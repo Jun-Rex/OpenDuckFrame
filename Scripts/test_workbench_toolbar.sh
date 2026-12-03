@@ -11,7 +11,7 @@ source=(root/'Apps/Mac/UI/Enhancement/EnhancementWorkbench.swift').read_text()
 prefix=source[:source.index('final class EnhancementWorkbenchController:')]
 test=(root/'Modules/VideoEnhancement/Tests/SPWorkbenchToolbarTests.swift').read_text()
 start='    private enum ToolbarID {'
-end='#if !SP_APP_STORE\n    @objc private func updateAvailabilityChanged()'
+end='    @objc private func pageControlChanged(_ sender: NSSegmentedControl) {'
 assert source.count(start)==1 and source.count(end)==1
 toolbar=start+source.split(start,1)[1].split(end,1)[0]
 assert '// ACTUAL_TOOLBAR' in test
