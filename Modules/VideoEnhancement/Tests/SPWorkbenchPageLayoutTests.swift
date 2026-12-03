@@ -92,10 +92,11 @@ enum SPAppleLowLatencySR { static func isSupported() -> Bool { true } }
       let column = (host.subviews[0] as! NSScrollView).documentView!.subviews[0].subviews[0]
       let frame = column.convert(column.bounds, to: root)
       precondition(abs(frame.midX - width / 2) < 0.5, "\(context): the page column is not centered: \(frame)")
-      if width <= 560 {
-       precondition(abs(frame.minX - WorkbenchStyle.stageMargin) < 0.5,
-                    "\(context): the page column starts at x \(frame.minX); the Workbench page uses \(WorkbenchStyle.stageMargin).")
-      }
+      // The column fills the window inside the Workbench page's margins, up to its own maximum width.
+      let maximum = column.constraints.first { $0.firstItem === column && $0.firstAttribute == .width && $0.relation == .lessThanOrEqual }!.constant
+      let expected = min(width - 2 * WorkbenchStyle.stageMargin, maximum)
+      precondition(abs(frame.width - expected) < 0.5,
+                   "\(context): the page column is \(frame.width) wide, expected \(expected). Keep the Workbench margins, and keep width preferences inside the column below its fill priority.")
       checked += 1
      }
     }

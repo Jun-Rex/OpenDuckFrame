@@ -2152,8 +2152,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     /// Wrapping text follows the column width up to a readable maximum, so it reflows instead of overflowing.
     private func wrap(_ label: NSTextField, in column: NSView, maxWidth: CGFloat = 640) {
         let fill = label.widthAnchor.constraint(equalTo: column.widthAnchor)
-        // Preferred fill must yield to window resizing, whose priority is 500.
-        fill.priority = .dragThatCannotResizeWindow
+        // One step below the column's own fill: capped text must not narrow the column.
+        fill.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.dragThatCannotResizeWindow.rawValue - 1)
         NSLayoutConstraint.activate([fill, label.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth)])
     }
 
