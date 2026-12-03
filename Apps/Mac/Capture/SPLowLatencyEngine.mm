@@ -15,8 +15,25 @@ static NSSize SPLLFitLiveSize(int width, int height, NSInteger maxDimension, NSI
     return NSMakeSize(std::max(2, (int)(width * scale) & ~1), std::max(2, (int)(height * scale) & ~1));
 }
 
+// Largest even size of the source's aspect whose 32-pixel-aligned area fits maxPixels.
+// On macOS 27.2 (M5 Max) a session starts at, but inference then rejects with
+// VTFrameProcessorUnknownError (-19730), some sizes inside the published limits whose
+// aligned area exceeds the pixel limit: 1820x1138 from a 16:10 display, for one.
+static NSSize SPLLFitAlignedLiveSize(int width, int height, NSInteger maxDimension, NSInteger maxPixels) {
+    NSSize fit = SPLLFitLiveSize(width, height, maxDimension, maxPixels);
+    auto aligned = [](int value) { return (int64_t)((value + 31) & ~31); };
+    for (int w = (int)fit.width; w >= 2; w -= 2) {
+        int h = std::min((int)fit.height, std::max(2, (int)((double)w * height / width) & ~1));
+        if (aligned(w) * aligned(h) <= maxPixels) return NSMakeSize(w, h);
+    }
+    return fit;
+}
+
+static NSString *const SPLLErrorDomain = @"app.openduckframe.lowlatency";
+static const NSInteger SPLLVerifyTimeoutCode = 16;
+
 static NSError *SPLLError(NSInteger code, NSString *text) {
-    return [NSError errorWithDomain:@"app.openduckframe.lowlatency" code:code userInfo:@{NSLocalizedDescriptionKey: text}];
+    return [NSError errorWithDomain:SPLLErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: text}];
 }
 
 static BOOL SPLLSame(int64_t n, int64_t d, int64_t tn, int64_t td) {
@@ -231,6 +248,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     int _outputHeight;
     NSString *_modelID;
     NSString *_preparationFallbackReason;
+    double _verificationDelayForTesting;
     std::atomic<uint64_t> _epoch;
 }
 
@@ -299,19 +317,73 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         maxDimension = MIN(maxDimension, 1280);
         maxPixels = MIN(maxPixels, 1280 * 720);
     }
-    NSSize size = SPLLFitLiveSize(width, height, maxDimension, maxPixels);
-    NSError *primaryError = nil;
-    if (![self prepareWidth:(int)size.width height:(int)size.height frames:frames error:&primaryError]) {
-        NSSize fallback = SPLLFitLiveSize(width, height, MIN(maxDimension, 1280), MIN(maxPixels, 1280 * 720));
-        if (NSEqualSizes(size, fallback) || ![self prepareWidth:(int)fallback.width height:(int)fallback.height frames:frames error:error]) {
-            if (NSEqualSizes(size, fallback) && error) *error = primaryError;
-            return NO;
+    // A session can start at a size its inference then rejects, so each candidate runs one
+    // real inference before it is used: the documented fit, the largest size whose aligned
+    // area fits the pixel limit, then 720p.
+    const NSSize candidates[3] = {
+        SPLLFitLiveSize(width, height, maxDimension, maxPixels),
+        SPLLFitAlignedLiveSize(width, height, maxDimension, maxPixels),
+        SPLLFitLiveSize(width, height, MIN(maxDimension, 1280), MIN(maxPixels, 1280 * 720)),
+    };
+    NSString *firstFailure = nil;
+    NSError *lastError = nil;
+    for (int i = 0; i < 3; ++i) {
+        const NSSize size = candidates[i];
+        if ((i > 0 && NSEqualSizes(size, candidates[0])) || (i > 1 && NSEqualSizes(size, candidates[1]))) continue;
+        NSError *candidateError = nil;
+        if ([self prepareWidth:(int)size.width height:(int)size.height frames:frames error:&candidateError])
+            candidateError = [self verifyPreparedSession];
+        if (!candidateError) {
+            _preparationFallbackReason = firstFailure ?: @"";
+            _outputWidth = width;
+            _outputHeight = height;
+            return YES;
         }
-        _preparationFallbackReason = primaryError.localizedDescription ?: @"Low-latency preparation failed at the larger size";
+        if (!firstFailure) firstFailure = [NSString stringWithFormat:@"%dx%d: %@", (int)size.width, (int)size.height,
+            candidateError.localizedDescription ?: @"Low-latency preparation failed at the larger size"];
+        lastError = candidateError;
+        // A rejected size fails at once. A timeout says nothing about the size, so stop
+        // rather than hold the caller's serial preparation queue for another candidate.
+        if ([candidateError.domain isEqualToString:SPLLErrorDomain] && candidateError.code == SPLLVerifyTimeoutCode) break;
     }
-    _outputWidth = width;
-    _outputHeight = height;
-    return YES;
+    [self invalidate];
+    if (error) *error = lastError;
+    return NO;
+}
+
+- (void)setVerificationDelayForTesting:(double)seconds { _verificationDelayForTesting = seconds; }
+
+// One inference at the prepared size, through the same adapt and submit path as live frames.
+// The wait is bounded at one second; a rejected size reports in milliseconds.
+- (nullable NSError *)verifyPreparedSession {
+    CVPixelBufferRef a = SPLLCreate((size_t)_width, (size_t)_height, kCVPixelFormatType_32BGRA);
+    CVPixelBufferRef b = SPLLCreate((size_t)_width, (size_t)_height, kCVPixelFormatType_32BGRA);
+    if (!a || !b) {
+        if (a) CVPixelBufferRelease(a);
+        if (b) CVPixelBufferRelease(b);
+        return SPLLError(14, @"低延迟验证画面创建失败");
+    }
+    SPLLPaintBar(a, _width / 3, _width / 3 + _width / 16);
+    SPLLPaintBar(b, _width / 3 + _width / 32, _width / 3 + _width / 32 + _width / 16);
+    NSArray<NSNumber *> *phases = _frames >= 2 ? @[@0.25, @0.5, @0.75] : @[@0.5];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *failure = nil;
+    const double delay = _verificationDelayForTesting;
+    BOOL submitted = [self submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30)
+        phases:phases token:0 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
+            (void)token; (void)seconds;
+            failure = callError ?: (frames.count == phases.count ? nil : SPLLError(12, @"低延迟输出数量和相位不一致"));
+            if (delay > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                                          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dispatch_semaphore_signal(done); });
+            else dispatch_semaphore_signal(done);
+        }];
+    NSError *result = nil;
+    if (!submitted) result = SPLLError(15, @"低延迟验证推理未能提交");
+    else if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) result = SPLLError(SPLLVerifyTimeoutCode, @"低延迟验证推理超时");
+    else result = failure;
+    CVPixelBufferRelease(a);
+    CVPixelBufferRelease(b);
+    return result;
 }
 
 - (BOOL)prepareWidth:(int)width height:(int)height frames:(NSInteger)frames error:(NSError **)error {
@@ -386,10 +458,15 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
 
 - (CVPixelBufferRef)adapt:(CVPixelBufferRef)source format:(OSType)format {
     if (!source) return NULL;
+    // Pass a frame through only if it already meets the session's buffer requirements.
+    // Window captures arrive as unpadded 420v; when a dimension is not a multiple of 16
+    // the session asks for extended pixels and rejects such a frame with
+    // VTFrameProcessorProcessingError (-19740). Those frames are copied below.
     if (CVPixelBufferGetPixelFormatType(source) == format &&
         (int)CVPixelBufferGetWidth(source) == _width &&
         (int)CVPixelBufferGetHeight(source) == _height &&
-        CVPixelBufferGetIOSurface(source) != NULL) {
+        CVPixelBufferGetIOSurface(source) != NULL &&
+        CVPixelBufferIsCompatibleWithAttributes(source, (__bridge CFDictionaryRef)_sourceAttributes)) {
         CVPixelBufferRetain(source);
         return source;
     }
