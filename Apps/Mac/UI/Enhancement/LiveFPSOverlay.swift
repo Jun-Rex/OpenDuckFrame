@@ -22,7 +22,8 @@ enum LiveFPSOverlay {
         }
         func value(_ rate: Double?) -> String { rate.map { String(format: "%.1f", $0) } ?? "—" }
         let input = rate("overlayInputEstimateFPS", canObserve)
-        let output = rate("overlayPresentedFPS", outputObservable)
+        // Without presentation times (monitor off, virtual display) any presented rate is a stale sample.
+        let output = rate("overlayPresentedFPS", outputObservable && (stats["outputPresentationUntimed"] as? Bool) != true)
         let target = rate("estimatedRequestedFPS", committed && interpolation)
         let multiplier = fresh && (stats["rateKind"] as? String) == "multiplier"
             ? (stats["rateRequestedMultiplier"] as? Int ?? stats["rateMultiplier"] as? Int ?? 0) : 0

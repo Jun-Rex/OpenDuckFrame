@@ -62,6 +62,11 @@ import Foundation
         stats["rateBudgetLimit"] = "compute"
         check(render().contains(" · 算力受限") && !render().contains("屏幕上限"), "explicit compute remains unchanged")
         print("PASS HUD: display passthrough, display cap, stale display state and English")
+        // A display that reports no presentation times has no presented rate, only stale samples.
+        check(render().contains("呈现 48.0 FPS"), "timed display shows the presented rate")
+        stats["outputPresentationUntimed"] = true
+        check(render().contains("呈现 — FPS") && render(false).contains("Presented — FPS"), "untimed display hides the presented rate")
+        print("PASS HUD: untimed display")
     }
 }
 SWIFT

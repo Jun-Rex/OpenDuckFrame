@@ -2,7 +2,7 @@
 
 [SPFrameGeneration.h](SPFrameGeneration.h) defines the shared core/generator contract.
 [SPRateSchedule.hpp](SPRateSchedule.hpp) and [SPRateBudget.hpp](SPRateBudget.hpp) own rational schedules and rate admission.
-SPPresentationOrder, SPPresentationBudget and SPPresentationGeometry cover output policy.
+SPPresentationOrder, SPPresentationBudget and SPPresentationGeometry cover output policy. SPUntimedPresentation decides when a display that never reports presentation times (monitor off, virtual display) has shown the current source.
 The SPFile* providers/scalers integrate decoded files with frame generation and scaling.
 Live adapters remain in [Apps/Mac/Capture](../../Apps/Mac/Capture/AGENTS.md).
 
@@ -19,7 +19,7 @@ Preserve model identity, quality tier, dimensions, padding, color metadata and c
 
 Policy sources have focused tests in [Tests](Tests/) with wrappers under Scripts.
 Use `./Scripts/test_rate_budget.sh` for budget and FPS HUD behavior.
-Use `./Scripts/test_presentation_order.sh` or `./Scripts/test_presentation_budget.sh` for their respective policies.
+Use `./Scripts/test_presentation_order.sh`, `./Scripts/test_presentation_budget.sh` or `./Scripts/test_untimed_presentation.sh` for their respective policies.
 Use `./Scripts/test_live_display_queue.sh` for live queue selection and bounded lag. The visible Apple live presentation probe and its scope are documented in the capture entry.
 `SPVideoCadence.hpp` owns the visible-content estimator and rational bucket clock for the opt-in live Apple mode; `./Scripts/test_video_cadence.sh` checks its CPU policy. File decoder timestamps remain independent.
 Read file-provider/scaler test scripts before running them; some need built frameworks, models, macOS features or GPU work.
