@@ -2273,6 +2273,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let preferredWidth = plate.widthAnchor.constraint(equalToConstant: 220)
         // Preferred width must yield to window resizing, whose priority is 500.
         preferredWidth.priority = .dragThatCannotResizeWindow
+        // The card stays as short as its text allows; without this its height is ambiguous.
+        let compact = plate.heightAnchor.constraint(equalToConstant: 140)
+        compact.priority = .defaultLow
         NSLayoutConstraint.activate([
             text.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 14),
             text.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -14),
@@ -2283,6 +2286,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             preferredWidth,
             plate.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
             plate.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            compact,
         ])
         return plate
     }
@@ -2585,13 +2589,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let line = NSStackView()
         line.orientation = .horizontal
         line.alignment = .centerY
-        line.distribution = .fill
         line.spacing = 16
         line.translatesAutoresizingMaskIntoConstraints = false
         line.addArrangedSubview(icon)
         line.addArrangedSubview(labels)
         let spacer = NSView()
-        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         line.addArrangedSubview(spacer)
         if enabled {
             let use = button(EnhancementText.t("Use", "使用"), #selector(useLibrary(_:)), primary: true)

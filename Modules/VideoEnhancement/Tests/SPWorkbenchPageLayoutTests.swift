@@ -45,14 +45,16 @@ enum SPAppleLowLatencySR { static func isSupported() -> Bool { true } }
   let long = String(repeating: "A very long window title that never fits the workbench – ", count: 6)
   var checked = 0
   // The registration domain is in memory only; no preference file is written.
-  for language in ["zh", "en"] {
+  for (language, airBeta) in [("zh", false), ("en", false), ("zh", true), ("en", true)] {
    UserDefaults.standard.register(defaults: [EnhancementText.languageKey: language])
+   SPRifeExperiments.airBeta = airBeta
    let pages = WorkbenchPages()
    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 700),
                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
    let root = pages.build()
    window.contentView = root
-   for (name, host) in [("Input", pages.sourceHost), ("Library", pages.libraryHost)] {
+   // The Air beta has a single source card and no Library page.
+   for (name, host) in [("Input", pages.sourceHost), ("Library", pages.libraryHost)] where !(airBeta && host === pages.libraryHost) {
     pages.sourceHost.isHidden = host !== pages.sourceHost
     pages.libraryHost.isHidden = host !== pages.libraryHost
     for stressed in [false, true] {
@@ -67,8 +69,9 @@ enum SPAppleLowLatencySR { static func isSupported() -> Bool { true } }
      // 540 is the minimum content width the workbench window declares; 560 is its default.
      // The fine sweep crosses every width at which a line of text wraps.
      for width in Array(stride(from: 540, through: 760, by: 2)) + [1100, 1728] as [CGFloat] {
-      let context = "\(name) page, \(language), width \(Int(width))\(stressed ? ", long titles" : "")"
-      window.setContentSize(NSSize(width: width, height: 700))
+      let context = "\(name) page, \(language)\(airBeta ? ", Air beta" : ""), width \(Int(width))\(stressed ? ", long titles" : "")"
+      // The minimum window is 540 by 620; the default is 560 by 700.
+      window.setContentSize(NSSize(width: width, height: width == 540 ? 620 : 700))
       // Wrapping labels settle their height one pass after their width.
       for _ in 0..<3 { root.needsLayout = true; window.layoutIfNeeded() }
       precondition(abs(root.bounds.width - width) < 0.5,
@@ -76,6 +79,9 @@ enum SPAppleLowLatencySR { static func isSupported() -> Bool { true } }
       func visit(_ view: NSView) {
        guard !view.isHidden else { return }
        let frame = view.convert(view.bounds, to: root)
+       // Everything drawn has one position and size. A leading-aligned container may still be wider than its content.
+       precondition(!(view is NSControl || view is WorkbenchPages.Plate) || !view.hasAmbiguousLayout,
+                    "\(context): \(type(of: view)) \(describe(view)) has an ambiguous layout. Give it a preferred size below priority 500 so one solution remains.")
        precondition(frame.minX > -0.5 && frame.maxX < width + 0.5,
                     "\(context): \(type(of: view)) \(describe(view)) spans x \(frame.minX)...\(frame.maxX), outside the window. Constrain it to the page column so it shrinks, wraps or truncates.")
        if let label = view as? NSTextField, label.lineBreakMode == .byWordWrapping, let cell = label.cell, let font = label.font {
@@ -97,6 +103,21 @@ enum SPAppleLowLatencySR { static func isSupported() -> Bool { true } }
       let expected = min(width - 2 * WorkbenchStyle.stageMargin, maximum)
       precondition(abs(frame.width - expected) < 0.5,
                    "\(context): the page column is \(frame.width) wide, expected \(expected). Keep the Workbench margins, and keep width preferences inside the column below its fill priority.")
+      // Cards share one height with their buttons on one line; each row spans the column with its action at the trailing edge.
+      func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+      let plates = descendants(host).compactMap { $0 as? WorkbenchPages.Plate }
+      let actions = plates.map { plate in descendants(plate).compactMap { $0 as? NSButton }.last! }
+      for (plate, action) in zip(plates, actions) {
+       let box = plate.convert(plate.bounds, to: root), button = action.convert(action.bounds, to: root)
+       let first = plates[0].convert(plates[0].bounds, to: root), firstButton = actions[0].convert(actions[0].bounds, to: root)
+       if host === pages.sourceHost {
+        precondition(abs(box.minY - first.minY) < 0.5 && abs(box.height - first.height) < 0.5 && abs(button.minY - firstButton.minY) < 0.5,
+                     "\(context): source cards or their buttons are not on one line: \(box) \(button) against \(first) \(firstButton)")
+       } else {
+        precondition(abs(box.width - frame.width) < 0.5 && abs(box.maxX - button.maxX - 16) < 1,
+                     "\(context): a library row is \(box.width) wide in a \(frame.width) column, or its button ends at \(button.maxX) in a row ending at \(box.maxX)")
+       }
+      }
       checked += 1
      }
     }
