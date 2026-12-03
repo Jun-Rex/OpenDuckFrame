@@ -236,6 +236,13 @@ enum R7ContentChangeEvidence {
 }
 
 enum FooterMetrics {
+    // Untimed: no display times to count. The note rides with the "—" on the first line so
+    // the second line (stall text and low-output hint, truncated at the tail) is unchanged.
+    @MainActor static func output(_ rate: Double?, untimed: Bool) -> String {
+        if untimed { return EnhancementText.t("Output — FPS (display reports no frame timing)", "输出 — FPS（屏幕不回报显示时间）") }
+        return rate.map { String(format: EnhancementText.t("Output %.1f FPS", "输出 %.1f FPS"), $0) }
+            ?? EnhancementText.t("Output — FPS", "输出 — FPS")
+    }
     static func lines(target: String, output: String, generation: String, budget: String,
                       stalled: String, overdue: String, supplemental: [String]) -> (primary: String, secondary: String) {
         let primary = [target, output, generation].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -3582,14 +3589,16 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let limited = processor.resolvedPlan.presentationLimited
         let budgetSkipped = (stats["nativeBudgetSkippedPhases"] as? Int) ?? 0
         let attempted = max(0, scheduled - budgetSkipped)
+        // Untimed: a run of presents without display times. Monitor off and drops before the display
+        // ever reported a time look the same, so the hints stay as they are; only the FPS changes.
+        let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
         let short = attempted > 120 && presented * 20 < attempted * 19
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
             : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier or capture window size.", " 实际输出低于请求。可降低倍率或缩小采集窗口。") : "")
         let output = FPSPresentation.rate(stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
                                           now: ProcessInfo.processInfo.systemUptime, receipt: lastStatsReceipt)
-        let rate = output.map { String(format: EnhancementText.t("Output %.1f FPS", "输出 %.1f FPS"), $0) }
-            ?? EnhancementText.t("Output — FPS", "输出 — FPS")
+        let rate = FooterMetrics.output(output, untimed: untimed)
         let targetFPS = (stats["estimatedRequestedFPS"] as? Double) ?? -1
         let targetText = targetFPS > 0 ? String(format: (stats["requestedFPSIsEstimated"] as? Bool) == true
             ? EnhancementText.t("Target ≈%.0f", "目标 ≈%.0f") : EnhancementText.t("Target %.0f", "目标 %.0f"), targetFPS) : ""
@@ -3847,6 +3856,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             evidenceConfig: (evidence["configVersion"] as? NSNumber)?.uint64Value ?? 0,
             evidenceEpoch: (evidence["measurementEpoch"] as? NSNumber)?.uint64Value ?? 0,
             snapshotStale: (stats["snapshotStale"] as? Bool) == true)
+        // Stays on for displays without presentation times: the untimed flag can also come
+        // from drops on an ordinary display, so it must not switch off stall recovery there.
+        // On a display that really has no clock this re-arms once per source and config.
         let result = r7Health.observe(generation: generation, config: config,
             running: capture.running && !capture.paused, visible: visible,
             accepted: accepted, presented: presented, changingContent: contentFresh)

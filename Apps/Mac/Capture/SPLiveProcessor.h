@@ -142,6 +142,10 @@ FOUNDATION_EXPORT BOOL SPWindowNativeFits(double taskMs, double refreshHz);
 @property (nonatomic, copy, nullable) void (^presentationFailure)(NSDictionary<NSString *, id> *info);
 /// Successful GPU completion for a drawable submission; does not imply physical presentation.
 @property (nonatomic, copy, nullable) void (^surfaceReady)(NSDictionary<NSString *, id> *info);
+/// YES while the current source's visible presents keep returning no display time. Some
+/// displays never report one (a Mac whose monitor is off, a virtual display); the picture
+/// still reaches the screen, but presented FPS cannot be measured.
+@property (nonatomic, readonly) BOOL presentationTimingUnavailable;
 - (void)setGeneration:(uint64_t)generation;
 - (void)setDiagnosticsConfig:(uint64_t)config epoch:(uint64_t)epoch;
 - (void)setSurfaceToken:(uint64_t)token;
