@@ -3569,10 +3569,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let allowedBudget = stats["r9AllowedBudgetMs"] as? Double ?? 0
         let budgetLimited = (stats["r9BudgetLimited"] as? Bool) == true
             ? String(format: EnhancementText.t("FRC budget limited (needs %.0f ms, allows %.0f ms)", "插帧预算不足（需要 %.0f ms，可用 %.0f ms）"), requiredBudget, allowedBudget) : ""
-        let outputStalled = r7Health.stallSeconds >= 3
-            ? EnhancementText.t("Capture continues; output has not presented", "采集持续，输出尚未呈现")
-            : (untimed ? EnhancementText.t("Display reports no frame timing (e.g. monitor off); output FPS can't be measured",
-                                           "这块屏不回报画面显示时间（比如显示器关着），输出帧率测不到") : "")
+        // Without display times the stall counter always runs; say why instead of "not presented".
+        let outputStalled = untimed
+            ? EnhancementText.t("Display reports no frame timing (e.g. monitor off); output FPS can't be measured",
+                                "这块屏不回报画面显示时间（比如显示器关着），输出帧率测不到")
+            : (r7Health.stallSeconds >= 3 ? EnhancementText.t("Capture continues; output has not presented", "采集持续，输出尚未呈现") : "")
         let modelOverdue = (stats["r7OldestJobAgeMs"] as? Double ?? -1) > 1000
             ? EnhancementText.t("Enhancement job delayed", "增强任务超时") : ""
         let holds = ((stats["epochStaticHoldPhases"] as? Int) ?? 0) > 0
@@ -3815,11 +3816,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             evidenceConfig: (evidence["configVersion"] as? NSNumber)?.uint64Value ?? 0,
             evidenceEpoch: (evidence["measurementEpoch"] as? NSNumber)?.uint64Value ?? 0,
             snapshotStale: (stats["snapshotStale"] as? Bool) == true)
-        // Displays that never report a display time are not a stalled presenter; re-arming
-        // there only hides output that is on screen.
-        let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
+        // Stays on for displays without presentation times: the untimed flag can also come
+        // from drops on an ordinary display, so it must not switch off stall recovery there.
+        // On a display that really has no clock this re-arms once per source and config.
         let result = r7Health.observe(generation: generation, config: config,
-            running: capture.running && !capture.paused, visible: visible && !untimed,
+            running: capture.running && !capture.paused, visible: visible,
             accepted: accepted, presented: presented, changingContent: contentFresh)
         if result.firstStall {
             recordPlanEvent("capture_advancing_present_stalled", extra: ["observationSeconds": r7Health.stallSeconds])

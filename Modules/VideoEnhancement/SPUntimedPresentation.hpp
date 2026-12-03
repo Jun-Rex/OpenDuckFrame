@@ -28,6 +28,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return displays_.count(display) != 0;
     }
+    // A reconfigured display (connected, removed, mode or mirroring change) must prove its clock again.
+    void forget(uint32_t display) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        displays_.erase(display);
+    }
     static TimedDisplayHistory &shared() {
         static TimedDisplayHistory *history = new TimedDisplayHistory();
         return *history;
@@ -52,14 +57,16 @@ struct PresentOutcome {
 
 // Counts the current source's untimed presents on a display that never reported a time.
 // The run must be unbroken: a timed present, a present that could not be seen (hidden,
-// occluded, not yet exposed, GPU failure) or a change of display restarts it. Events of
-// an earlier source, or older than the last break, never count.
+// occluded, not yet exposed, GPU failure), a visibility change or a change of display
+// restarts it. Events of an earlier source, or older than the last break, never count.
+// The flag belongs to the display the run was seen on. It only lifts the cover and
+// explains the missing FPS; stall recovery keeps running on presented counts.
 class UntimedPresentTracker {
     mutable std::mutex mutex_;
     TimedDisplayHistory *history_ = &TimedDisplayHistory::shared();
     uint64_t epoch_ = 0, generation_ = 0, breakSequence_ = 0;
     uint32_t display_ = 0, streak_ = 0;
-    bool unavailable_ = false;
+    bool unavailable_ = false, revealRequested_ = false;
     bool current(uint64_t epoch, uint64_t generation) const {
         return generation && epoch == epoch_ && generation == generation_;
     }
@@ -70,33 +77,51 @@ public:
     // source. Returns the epoch that events of this source carry.
     uint64_t reset(uint64_t generation) {
         std::lock_guard<std::mutex> lock(mutex_);
-        ++epoch_; generation_ = generation; breakSequence_ = 0; display_ = 0; streak_ = 0; unavailable_ = false;
+        ++epoch_; generation_ = generation; breakSequence_ = 0; display_ = 0; streak_ = 0;
+        unavailable_ = false; revealRequested_ = false;
         return epoch_;
     }
     uint64_t epoch() const { std::lock_guard<std::mutex> lock(mutex_); return epoch_; }
-    bool unavailable() const { std::lock_guard<std::mutex> lock(mutex_); return unavailable_; }
+    // Whether the current source's output on this display has no presentation times.
+    bool unavailable(uint32_t display) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return unavailable_ && display && display == display_;
+    }
     // Any timed present of the current source ends the fallback, visible or not.
     void timed(uint64_t epoch, uint64_t generation, uint64_t sequence, uint32_t display) {
         history_->note(display);
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current(epoch, generation)) return;
-        breakSequence_ = std::max(breakSequence_, sequence); streak_ = 0; unavailable_ = false;
+        breakSequence_ = std::max(breakSequence_, sequence); streak_ = 0; unavailable_ = false; revealRequested_ = false;
     }
     void interrupted(uint64_t epoch, uint64_t generation, uint64_t sequence) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current(epoch, generation)) return;
         breakSequence_ = std::max(breakSequence_, sequence); streak_ = 0;
     }
-    // A visible, GPU-completed present without a time. True while the cover may lift:
-    // from the revealCount-th present of an unbroken run until a timed present or reset.
+    // Visibility changed: presents drawn up to sequence no longer count, whatever their source.
+    void interruptAll(uint64_t sequence) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        breakSequence_ = std::max(breakSequence_, sequence); streak_ = 0;
+    }
+    // A visible, GPU-completed present without a time. True when the caller should ask
+    // the main thread to lift the cover: once per established run, and again after
+    // revealDeferred().
     bool untimed(uint64_t epoch, uint64_t generation, uint64_t sequence, uint32_t display) {
         if (!display || history_->contains(display)) return false;
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current(epoch, generation) || sequence <= breakSequence_) return false;
-        if (display != display_) { display_ = display; streak_ = 0; }
+        if (display != display_) { display_ = display; streak_ = 0; unavailable_ = false; revealRequested_ = false; }
         if (streak_ < revealCount) ++streak_;
         if (streak_ >= revealCount) unavailable_ = true;
-        return unavailable_;
+        if (!unavailable_ || revealRequested_) return false;
+        revealRequested_ = true;
+        return true;
+    }
+    // The main thread could not lift the cover (hidden by then); the next eligible present asks again.
+    void revealDeferred(uint64_t epoch) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (epoch == epoch_) revealRequested_ = false;
     }
 };
 
