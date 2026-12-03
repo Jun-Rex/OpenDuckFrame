@@ -1,0 +1,14 @@
+<h2>OpenDuckFrame 0.8.1</h2>
+<ul>
+  <li>修复 Apple 低延迟在一些窗口和屏幕尺寸下一帧也补不出来的问题：宽或高不是 16 的倍数的窗口（比如 1276×544），以及 16:10 的屏幕（比如 1920×1200、3024×1890）。现在开始前会先试补一帧，这个尺寸补不出来就自动换成能用的尺寸。</li>
+  <li>显示器关着或不回报画面显示时间时（比如没接显示器的 Mac、虚拟屏），补帧画面不再一直是黑的；帧率读数里“呈现”显示为“—”，并注明屏幕不回报帧时间。</li>
+  <li>工作台“输入源”“技术库”两页在默认窗口宽度下不再被裁掉左右两边。</li>
+  <li>英文界面下，顶栏的页面切换和设置按钮不再被收进“»”菜单。</li>
+</ul>
+<ul>
+  <li>Apple low latency no longer fails to generate any frames at some window and display sizes: windows whose width or height is not a multiple of 16 (for example 1276×544) and 16:10 displays (for example 1920×1200 or 3024×1890). Each candidate size is now checked with one real frame first, and a size that fails gives way to one that works.</li>
+  <li>On a display that reports no presentation time, such as a Mac with its monitor off or a virtual display, enhanced output no longer stays black. The presented FPS shows “—” with a note that the display reports no frame timing.</li>
+  <li>The Input and Library pages of the workbench are no longer clipped on both sides at the default window width.</li>
+  <li>In English, the page switcher and Settings no longer move into the “»” toolbar menu.</li>
+</ul>
+<p>实际画质和持续帧率仍取决于设备、片源与设置。此社区版使用临时签名，未经过 Apple 公证，升级后可能需要重新授予屏幕录制或辅助功能权限。 Actual quality and sustained frame rate depend on the device, source and settings. This ad-hoc-signed community build is not Apple notarized; macOS may ask for Screen Recording or Accessibility permission again after an upgrade.</p>

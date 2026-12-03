@@ -2,6 +2,21 @@
 
 All notable public releases will be documented here.
 
+## 0.8.1 — 2026-12-03
+
+- Check each live Apple low-latency candidate size with one real inference
+  before using it, and copy window captures that are not compatible with the
+  session's source attributes. Windows whose width or height is not a multiple
+  of 16 and 16:10 displays now generate frames instead of failing every frame
+  (#45).
+- Lift the output cover on displays that never report a presentation time
+  (monitor off, virtual displays) and show presented FPS as unavailable there
+  (#44).
+- Keep the Input and Library pages inside the workbench window at its default
+  width (#42).
+- Keep the page switcher and Settings out of the English toolbar overflow menu
+  (#43).
+
 ## 0.8.0 — 2026-11-25
 
 - Keep the captured pixels in unchanged 16×16 tiles of live generated frames,
