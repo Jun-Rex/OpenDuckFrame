@@ -30,6 +30,7 @@
 #import "SPOutputGeometry.hpp"
 #import "SPSharedGeometry.hpp"
 #import "SPSRResizePolicy.hpp"
+#include "SPUntimedPresentation.hpp"
 #import "SPLivePixelProbeCV.h"
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
 #include "SPAirFusedPresentation.hpp"
@@ -1543,6 +1544,11 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
 - (void)discardOutdatedPresentations;
 - (void)reportPendingPresentation:(SPDisplayFrameRequest *)frame reason:(NSString *)reason;
 - (void)renderPendingPresentation:(SPDisplayFrameRequest *)frame slot:(SPProspectiveDisplaySlot *)slot selectionHost:(int64_t)selectionHost;
+- (void)settleUntimedPresent:(sp::PresentOutcome *)outcome generation:(uint64_t)generation epoch:(uint64_t)epoch
+                    sequence:(uint64_t)sequence display:(uint32_t)display shownAtRender:(BOOL)shown;
+- (void)revealSourceGeneration:(uint64_t)generation untimedEpoch:(uint64_t)epoch;
+- (void)storeVisibility:(BOOL)visible drawable:(BOOL)drawable exposed:(BOOL)exposed display:(uint32_t)display;
++ (BOOL)runUntimedCoverContract;
 - (void)observeSourceGeometry:(NSDictionary *)value generation:(uint64_t)generation;
 - (CVMetalTextureRef)createTexture:(CVPixelBufferRef)buffer apiStartedHostTicks:(int64_t *)started apiEndedHostTicks:(int64_t *)ended;
 - (NSDictionary *)runPreparedTextureLifetimeProbe;
@@ -1554,6 +1560,12 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
 - (void)setLowLatencyPresentationEnabled:(BOOL)enabled;
 - (BOOL)boundedPresentationEnabled;
 @end
+
+// A display that was connected, removed or changed mode must report a presentation time again
+// before its zero times are treated as drops (SPUntimedPresentation.hpp).
+static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *) {
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) sp::TimedDisplayHistory::shared().forget(display);
+}
 
 @implementation SPLivePreviewView {
     CAMetalLayer *_metalLayer;
@@ -1594,6 +1606,9 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     std::mutex _generationMutex;
     uint64_t _highestGeneration;
     uint64_t _revealedGeneration;
+    // Lifts the cover on displays that never report a presentation time; reset with _generation.
+    sp::UntimedPresentTracker _untimed;
+    std::atomic<uint64_t> _presentSequence;
     std::atomic<bool> _windowVisible;
     std::atomic<bool> _drawableVisible;
     std::atomic<bool> _exposed;
@@ -1653,6 +1668,9 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     _generation.store(0);
     _highestGeneration = 0;
     _revealedGeneration = 0;
+    _presentSequence.store(0);
+    static dispatch_once_t reconfigurationOnce;
+    dispatch_once(&reconfigurationOnce, ^{ CGDisplayRegisterReconfigurationCallback(SPForgetReconfiguredDisplay, NULL); });
     _windowVisible.store(false);
     _drawableVisible.store(false);
     _exposed.store(false);
@@ -1867,20 +1885,47 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     [self refreshVisibilitySnapshot];
 }
 
+// Occlusion and screen changes can fall between the workbench's visibility polls.
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[NSWindowDidChangeOcclusionStateNotification, NSWindowDidChangeScreenNotification]) {
+        if (self.window) [center removeObserver:self name:name object:self.window];
+        if (newWindow) [center addObserver:self selector:@selector(windowVisibilityChanged:) name:name object:newWindow];
+    }
+    [super viewWillMoveToWindow:newWindow];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self refreshVisibilitySnapshot];
+}
+
+- (void)windowVisibilityChanged:(NSNotification *)notification {
+    (void)notification;
+    [self refreshVisibilitySnapshot];
+}
+
 - (void)refreshVisibilitySnapshot {
     NSAssert(NSThread.isMainThread, @"AppKit visibility must be read on the main thread");
     NSWindow *window = self.window;
     BOOL visible = window != nil && window.isVisible && !self.isHiddenOrHasHiddenAncestor;
     BOOL drawable = visible && (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
-    _windowVisible.store(visible);
-    _drawableVisible.store(drawable);
-    _exposed.store(visible && window.alphaValue >= 0.99);
-    _diagnosticDisplayID.store([window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]);
+    [self storeVisibility:visible drawable:drawable exposed:visible && window.alphaValue >= 0.99
+                  display:[window.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]];
     [self updateDisplayLinkConfiguration];
     if (!drawable || window.alphaValue < 0.99) {
         std::lock_guard<std::mutex> lock(_geometryMutex);
         _sharedGeometry.observeTarget({}, false);
     }
+}
+
+- (void)storeVisibility:(BOOL)visible drawable:(BOOL)drawable exposed:(BOOL)exposed display:(uint32_t)display {
+    const bool changed = _windowVisible.exchange(visible) != (bool)visible;
+    const bool drawableChanged = _drawableVisible.exchange(drawable) != (bool)drawable;
+    const bool exposedChanged = _exposed.exchange(exposed) != (bool)exposed;
+    const bool displayChanged = _diagnosticDisplayID.exchange(display) != display;
+    // A hidden or occluded window may get no callbacks at all; the change itself ends an untimed run.
+    if (changed || drawableChanged || exposedChanged || displayChanged) _untimed.interruptAll(_presentSequence.load());
 }
 
 - (BOOL)windowVisibleSnapshot { return _windowVisible.load(); }
@@ -1898,7 +1943,8 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
         if (generation > _highestGeneration) _highestGeneration = generation;
         std::lock_guard<std::mutex> pendingLock(_presentationMutex);
         old = _generation.exchange(generation);
-        if (generation != old) { _haveSubmittedPresentationPTS = false; [self resetAirDisplayPolicyLocked]; }
+        // Under the generation lock, so a queued untimed reveal cannot pass for the new source.
+        if (generation != old) { _haveSubmittedPresentationPTS = false; [self resetAirDisplayPolicyLocked]; _untimed.reset(generation); }
     }
     if (generation != old) {
         { std::lock_guard<std::mutex> lock(_geometryMutex); _sharedGeometry.invalidate(); }
@@ -1929,6 +1975,98 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
 }
 
 - (BOOL)sourceCoverVisibleForTesting { return !_sourceCover.hidden; }
+
+// Settles one untimed present once both Metal callbacks have arrived (see SPUntimedPresentation.hpp).
+- (void)settleUntimedPresent:(sp::PresentOutcome *)outcome generation:(uint64_t)generation epoch:(uint64_t)epoch
+                    sequence:(uint64_t)sequence display:(uint32_t)display shownAtRender:(BOOL)shown {
+    const int gpu = outcome->settleUntimed();
+    if (gpu == sp::PresentOutcome::pending) return;
+    // Visible when drawn and still visible now: a window hidden in between shows nothing,
+    // so its zero time says nothing about the display.
+    const BOOL shownNow = _drawableVisible.load() && _exposed.load();
+    if (gpu != sp::PresentOutcome::gpuCompleted || !shown || !shownNow) {
+        _untimed.interrupted(epoch, generation, sequence);
+        return;
+    }
+    if (!_untimed.untimed(epoch, generation, sequence, display)) return;
+    void (^reveal)(void) = ^{ [self revealSourceGeneration:generation untimedEpoch:epoch]; };
+    if (NSThread.isMainThread) reveal(); else dispatch_async(dispatch_get_main_queue(), reveal);
+}
+
+- (void)revealSourceGeneration:(uint64_t)generation untimedEpoch:(uint64_t)epoch {
+    NSAssert(NSThread.isMainThread, @"preview cover must be updated on the main thread");
+    // Read AppKit now rather than the last poll; a change also ends the run. Before the lock:
+    // the refresh takes the geometry lock and reconfigures the display link.
+    if (self.window) [self refreshVisibilitySnapshot];
+    std::lock_guard<std::mutex> lock(_generationMutex);
+    if (_generation.load() != generation || _untimed.epoch() != epoch) return;
+    // Queued from a callback thread: the window may have been hidden or moved since.
+    if (!_untimed.unavailable(_diagnosticDisplayID.load()) || !_drawableVisible.load() || !_exposed.load()) {
+        _untimed.revealDeferred(epoch);
+        return;
+    }
+    _revealedGeneration = generation;
+    [CATransaction begin]; [CATransaction setDisableActions:YES]; _sourceCover.hidden = YES; [CATransaction commit];
+}
+
+- (BOOL)presentationTimingUnavailable { return _untimed.unavailable(_diagnosticDisplayID.load()); }
+
+// Drives the view's Metal callback path and cover for a display that never reports
+// presentedTime. Policy details are in Scripts/test_untimed_presentation.sh. Main thread.
++ (BOOL)runUntimedCoverContract {
+    SPLivePreviewView *view=[[SPLivePreviewView alloc] initWithFrame:NSMakeRect(0,0,64,32)];
+    sp::TimedDisplayHistory history; view->_untimed.useHistory(&history);
+    [view storeVisibility:YES drawable:YES exposed:YES display:7];
+    BOOL (^untimed)(uint64_t, uint64_t, int, BOOL, BOOL, int)=^BOOL(uint64_t generation, uint64_t epoch, int count, BOOL shown, BOOL gpuFirst, int gpu) {
+        for (int i=0;i<count;i++) {
+            sp::PresentOutcome outcome; const uint64_t s=view->_presentSequence.fetch_add(1)+1;
+            if (gpuFirst) outcome.gpu=gpu; else outcome.present=sp::PresentOutcome::untimed;
+            [view settleUntimedPresent:&outcome generation:generation epoch:epoch sequence:s display:7 shownAtRender:shown];
+            if (gpuFirst) outcome.present=sp::PresentOutcome::untimed; else outcome.gpu=gpu;
+            [view settleUntimedPresent:&outcome generation:generation epoch:epoch sequence:s display:7 shownAtRender:shown];
+        }
+        return [view sourceCoverVisibleForTesting];
+    };
+    const int done=sp::PresentOutcome::gpuCompleted, failed=sp::PresentOutcome::gpuFailed;
+    [view setGeneration:4]; const uint64_t e4=view->_untimed.epoch();
+    BOOL untimedCovered=[view sourceCoverVisibleForTesting] && !view.presentationTimingUnavailable;
+    BOOL untimedWaits=untimed(4,e4,29,YES,YES,done) && !view.presentationTimingUnavailable;
+    BOOL untimedReveals=!untimed(4,e4,1,YES,NO,done) && view.presentationTimingUnavailable;
+    // A new source starts covered with the flag clear, before any of its presents.
+    [view setGeneration:5]; const uint64_t e5=view->_untimed.epoch();
+    BOOL newSourceClears=[view sourceCoverVisibleForTesting] && !view.presentationTimingUnavailable;
+    BOOL oldSourceIgnored=untimed(4,e4,40,YES,YES,done);
+    [view storeVisibility:YES drawable:NO exposed:YES display:7];
+    BOOL hiddenNowIgnored=untimed(5,e5,40,YES,YES,done);
+    [view storeVisibility:YES drawable:YES exposed:YES display:7];
+    BOOL hiddenAtRenderIgnored=untimed(5,e5,40,NO,NO,done);
+    BOOL failedGPUIgnored=untimed(5,e5,40,YES,YES,failed);
+    BOOL interruptedRuns=untimed(5,e5,20,YES,YES,done) && untimed(5,e5,1,NO,YES,done) && untimed(5,e5,29,YES,NO,done) && !view.presentationTimingUnavailable;
+    // Occlusion may stop callbacks altogether; the visibility change itself ends the 29-present run.
+    [view storeVisibility:YES drawable:NO exposed:YES display:7]; [view storeVisibility:YES drawable:YES exposed:YES display:7];
+    BOOL visibilityBreaksRun=untimed(5,e5,1,YES,YES,done) && !view.presentationTimingUnavailable;
+    BOOL newSourceReveals=!untimed(5,e5,29,YES,YES,done) && view.presentationTimingUnavailable;
+    // Any timed present of the current source clears the flag, visible or not.
+    view->_untimed.timed(e5,5,view->_presentSequence.fetch_add(1)+1,8);
+    BOOL timedClears=!view.presentationTimingUnavailable;
+    // A queued reveal re-checks the window: moved to another display, it waits and is asked again.
+    [view setGeneration:6]; const uint64_t e6=view->_untimed.epoch();
+    [view storeVisibility:YES drawable:YES exposed:YES display:9];
+    BOOL movedWaits=untimed(6,e6,30,YES,YES,done) && !view.presentationTimingUnavailable;
+    [view storeVisibility:YES drawable:YES exposed:YES display:7];
+    BOOL deferredRevealRetries=!untimed(6,e6,1,YES,YES,done) && view.presentationTimingUnavailable;
+    // Stop and resume of an unrevealed source: earlier presents and queued reveals stay out.
+    [view setGeneration:7]; const uint64_t e7=view->_untimed.epoch();
+    untimed(7,e7,29,YES,YES,done);
+    [view setGeneration:0]; [view setGeneration:7]; const uint64_t resumed=view->_untimed.epoch();
+    [view revealSourceGeneration:7 untimedEpoch:e7];
+    BOOL resumeIgnoresOld=untimed(7,e7,40,YES,YES,done) && untimed(7,resumed,29,YES,YES,done);
+    BOOL resumeReveals=!untimed(7,resumed,1,YES,YES,done);
+    view->_untimed.useHistory(&sp::TimedDisplayHistory::shared());
+    return untimedCovered && untimedWaits && untimedReveals && newSourceClears && oldSourceIgnored && hiddenNowIgnored &&
+        hiddenAtRenderIgnored && failedGPUIgnored && interruptedRuns && visibilityBreaksRun && newSourceReveals && timedClears &&
+        movedWaits && deferredRevealRetries && resumeIgnoresOld && resumeReveals;
+}
 
 - (void)setDiagnosticsConfig:(uint64_t)config epoch:(uint64_t)epoch {
     uint64_t oldConfig, oldEpoch;
@@ -2850,6 +2988,8 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     BOOL windowVisible = _windowVisible.load(), occluded = windowVisible && !_drawableVisible.load(), exposed = _exposed.load();
     BOOL fillTarget = _followTargetContent.load() && mode != SPLiveViewCompare;
     uint32_t diagnosticDisplayID = _diagnosticDisplayID.load();
+    const uint64_t untimedEpoch = _untimed.epoch(), presentSequence = _presentSequence.fetch_add(1) + 1;
+    const BOOL shownAtRender = windowVisible && exposed && !occluded;
     int width = (int)CVPixelBufferGetWidth(primary), height = (int)CVPixelBufferGetHeight(primary);
     int enhancedWidth = enhanced ? (int)CVPixelBufferGetWidth(enhanced) : 0, enhancedHeight = enhanced ? (int)CVPixelBufferGetHeight(enhanced) : 0;
     int originalWidth = original ? (int)CVPixelBufferGetWidth(original) : 0, originalHeight = original ? (int)CVPixelBufferGetHeight(original) : 0;
@@ -2857,6 +2997,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     id<CAMetalDrawable> drawable = slot.drawable;
     struct SPDrawNote {
         std::atomic<long long> gpuHost{0};
+        sp::PresentOutcome untimed;
         std::atomic<long long> commitHost{0};
         std::atomic<long long> scheduledHost{0};
         std::atomic<double> scheduledMedia{0};
@@ -3131,6 +3272,9 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
             frame->_measurementTrace->append(event);
         }
         if (done.status != MTLCommandBufferStatusCompleted) reportFailure(@"gpu");
+        note->untimed.gpu.store(done.status == MTLCommandBufferStatusCompleted ? sp::PresentOutcome::gpuCompleted : sp::PresentOutcome::gpuFailed);
+        [self settleUntimedPresent:&note->untimed generation:seen epoch:untimedEpoch sequence:presentSequence
+                           display:diagnosticDisplayID shownAtRender:shownAtRender];
         note->gpuHost.store((long long)SPHostNow());
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
         if (fusedRecord) {
@@ -3188,6 +3332,10 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
         }
 #endif
         if (!physicallyPresented) reportFailure(@"display-not-presented");
+        note->untimed.present.store(physicallyPresented ? sp::PresentOutcome::timed : sp::PresentOutcome::untimed);
+        if (physicallyPresented) self->_untimed.timed(untimedEpoch, seen, presentSequence, diagnosticDisplayID);
+        else [self settleUntimedPresent:&note->untimed generation:seen epoch:untimedEpoch sequence:presentSequence
+                                display:diagnosticDisplayID shownAtRender:shownAtRender];
         BOOL geometryActivated = NO;
         if (geometryCandidate.valid && counts && windowVisible && exposed && !occluded && presentedDrawable.presentedTime > 0 &&
             seen==self->_generation.load() && seenConfig==self->_diagnosticConfig.load() && seenEpoch==self->_diagnosticEpoch.load() && seenClock==self->_presentationClockEpoch.load()) {
@@ -4569,6 +4717,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"outputWarmRejected": @(_outputWarmRejected),
         @"outputPresentedZeroTime": @(_outputPresentedZeroTime),
         @"outputPresentedValidTime": @(_outputPresentedValidTime),
+        @"outputPresentationUntimed": @(self.outputPreview.presentationTimingUnavailable),
         @"epochPhysicalSource": @(_epochPhysicalSource),
         @"epochPhysicalSynthetic": @(_epochPhysicalSynthetic),
         @"deadlineDrops": @(_deadlineDrops),
@@ -10605,7 +10754,7 @@ presentationHost:(int64_t)presentationHost
     if (!frame) { [p stop]; return @{ @"ok":@NO, @"error":@"frame allocation" }; }
     __block BOOL preEnable=NO, epochPreserves=NO, nativeCross=NO, pressureSource=NO, pressureRecovery=NO, bounded=NO, timelyOrder=NO, lateRejected=NO, sameContext=NO;
     __block BOOL deferredAdmission=NO, deferredCapacity=NO, deferredExpiry=NO, deferredClockReset=NO, deferredGenerationReset=NO, deferredSubmitFailure=NO, poolRetry=NO, deferredStale=NO;
-    __block BOOL independentNativeSources=YES, captureLimitTransition=NO, unconfiguredRequestPreserved=NO, sourceChangeClears=NO, previewGenerationGuard=NO, coverOrderGuard=NO, stopResumeGuard=NO, deferredRetiredWake=NO, nativeBGRARecovery=NO, steppedPlayout=NO;
+    __block BOOL independentNativeSources=YES, captureLimitTransition=NO, unconfiguredRequestPreserved=NO, sourceChangeClears=NO, previewGenerationGuard=NO, coverOrderGuard=NO, stopResumeGuard=NO, deferredRetiredWake=NO, nativeBGRARecovery=NO, steppedPlayout=NO, untimedCoverGuard=NO;
     dispatch_sync(p->_q, ^{
         p->_request.interpolationEnabled=NO; p->_request.engineID=@"rife.metal";
         p->_request.rateKind=SPLiveRateMultiplier; p->_request.multiplier=2; p->_request.displayRefreshHz=120;
@@ -10725,6 +10874,8 @@ presentationHost:(int64_t)presentationHost
         [view setGeneration:3];
         [view revealSourceGeneration:3];
         stopResumeGuard=sameSourceResumed && olderRemainsCovered && stoppedCannotReveal && ![view sourceCoverVisibleForTesting];
+        // A display that never reports presentedTime still lifts the cover (SPUntimedPresentation.hpp).
+        untimedCoverGuard=[SPLivePreviewView runUntimedCoverContract];
     });
     SPLiveProcessor *d = [[SPLiveProcessor alloc] init];
     dispatch_sync(d->_q, ^{
@@ -10873,7 +11024,7 @@ presentationHost:(int64_t)presentationHost
     });
     [late stop];
     [t stop]; [d stop]; [p stop]; CVPixelBufferRelease(frame);
-    BOOL ok=preEnable && epochPreserves && nativeCross && pressureSource && pressureRecovery && bounded && timelyOrder && lateRejected && sameContext && deferredAdmission && deferredCapacity && deferredExpiry && deferredClockReset && deferredGenerationReset && deferredSubmitFailure && poolRetry && deferredStale && independentNativeSources && captureLimitTransition && unconfiguredRequestPreserved && sourceChangeClears && previewGenerationGuard && coverOrderGuard && stopResumeGuard && deferredRetiredWake && nativeBGRARecovery && steppedPlayout;
+    BOOL ok=preEnable && epochPreserves && nativeCross && pressureSource && pressureRecovery && bounded && timelyOrder && lateRejected && sameContext && deferredAdmission && deferredCapacity && deferredExpiry && deferredClockReset && deferredGenerationReset && deferredSubmitFailure && poolRetry && deferredStale && independentNativeSources && captureLimitTransition && unconfiguredRequestPreserved && sourceChangeClears && previewGenerationGuard && coverOrderGuard && stopResumeGuard && deferredRetiredWake && nativeBGRARecovery && steppedPlayout && untimedCoverGuard;
     return @{ @"ok":@(ok), @"rawBeforeEnhancement":@(preEnable), @"measurementEpochPreservesRaw":@(epochPreserves),
         @"oldSlowAndNativeStillPresentSources":@(nativeCross), @"sixPoolPressureEventsStillPresentSources":@(pressureSource), @"syntheticResumesAfterPressure":@(pressureRecovery),
         @"queueBounded":@(bounded), @"timely60to120SourceMidpointSource":@(timelyOrder), @"lateMidpointRejected":@(lateRejected),
@@ -10883,7 +11034,7 @@ presentationHost:(int64_t)presentationHost
         @"distilAndLowNativeStillPresentSource":@(independentNativeSources), @"stalePlanRetainsCurrentCapAndRefresh":@(captureLimitTransition),
         @"unconfiguredEnvironmentPreservesRequest":@(unconfiguredRequestPreserved),
         @"sourceChangeReleasesOldBuffers":@(sourceChangeClears), @"oldGenerationCannotRevealCover":@(previewGenerationGuard),
-        @"lateSameGenerationCoverCannotHidePresented":@(coverOrderGuard), @"stopResumeGenerationSafe":@(stopResumeGuard), @"retiredCompletionWakesCurrentDeferred":@(deferredRetiredWake),
+        @"lateSameGenerationCoverCannotHidePresented":@(coverOrderGuard), @"stopResumeGenerationSafe":@(stopResumeGuard), @"untimedPresentsRevealCover":@(untimedCoverGuard), @"retiredCompletionWakesCurrentDeferred":@(deferredRetiredWake),
         @"nativeBGRADirectExitAttemptsInterpolation":@(nativeBGRARecovery), @"steppedDrainSourceMidpointSource":@(steppedPlayout), @"steppedDrainScope":@"logic simulation with manually due production queue, not a real timer result",
         @"sourceDeliveryIntervalMs":@((double)SPHostToNs(timelySecond-timelyStart)/1e6),
         @"firstEnqueueDispatchWaitMs":@((double)SPHostToNs(firstEnqueueStart-timelyStart)/1e6),

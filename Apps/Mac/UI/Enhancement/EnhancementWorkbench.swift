@@ -236,6 +236,13 @@ enum R7ContentChangeEvidence {
 }
 
 enum FooterMetrics {
+    // Untimed: no display times to count. The note rides with the "—" on the first line so
+    // the second line (stall text and low-output hint, truncated at the tail) is unchanged.
+    @MainActor static func output(_ rate: Double?, untimed: Bool) -> String {
+        if untimed { return EnhancementText.t("Output — FPS (display reports no frame timing)", "输出 — FPS（屏幕不回报显示时间）") }
+        return rate.map { String(format: EnhancementText.t("Output %.1f FPS", "输出 %.1f FPS"), $0) }
+            ?? EnhancementText.t("Output — FPS", "输出 — FPS")
+    }
     static func lines(target: String, output: String, generation: String, budget: String,
                       stalled: String, overdue: String, supplemental: [String]) -> (primary: String, secondary: String) {
         let primary = [target, output, generation].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -1129,8 +1136,10 @@ private final class CollapsingLabel: NSTextField {
 private final class FittingLabel: NSTextField {
     override func layout() {
         super.layout()
-        guard abs(preferredMaxLayoutWidth - bounds.width) > 0.5 else { return }
-        preferredMaxLayoutWidth = bounds.width
+        // The wrapping width is measured on the alignment rect, which is narrower than the bounds.
+        let width = alignmentRect(forFrame: bounds).width
+        guard abs(preferredMaxLayoutWidth - width) > 0.5 else { return }
+        preferredMaxLayoutWidth = width
         invalidateIntrinsicContentSize()
     }
 }
@@ -1224,7 +1233,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private let airBetaStatusLabel = FittingLabel(wrappingLabelWithString: "")
     private let airBetaReasonLabel = FittingLabel(wrappingLabelWithString: "")
     private let sourceLabel = NSTextField(labelWithString: "")
-    private let fileLimitLabel = NSTextField(wrappingLabelWithString: "")
+    private let fileLimitLabel = FittingLabel(wrappingLabelWithString: "")
     private let interpolationSwitch = NSSwitch()
     private let scaleSwitch = NSSwitch()
     private let qualityPopup = NSPopUpButton()
@@ -1829,7 +1838,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             item.view = brand
             item.label = "OpenDuckFrame"
             item.isBordered = false
-            item.visibilityPriority = .high
+            // The brand is decoration: when the toolbar is too narrow it leaves first, without an overflow entry.
+            item.visibilityPriority = NSToolbarItem.VisibilityPriority(rawValue: NSToolbarItem.VisibilityPriority.low.rawValue - 1)
+            item.menuFormRepresentation = nil
         case ToolbarID.pages:
             var titles = [EnhancementText.t("Workbench", "工作台"), EnhancementText.t("Input", "输入源")]
             if !SPRifeExperiments.airBeta { titles.append(EnhancementText.t("Library", "技术库")) }
@@ -1837,7 +1848,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             for (index, title) in titles.enumerated() { pageControl.setLabel(title, forSegment: index) }
             pageControl.selectedSegment = page
             pageControl.trackingMode = .selectOne
-            pageControl.segmentDistribution = .fillEqually
+            // Equal segments are all as wide as the longest title, which pushes Settings into the overflow menu in English.
+            pageControl.segmentDistribution = .fit
             pageControl.target = self
             pageControl.action = #selector(pageControlChanged(_:))
             item.view = pageControl
@@ -2132,17 +2144,33 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let host = NSView()
         content.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(content)
-        let fill = content.widthAnchor.constraint(equalTo: host.widthAnchor, constant: -32)
+        let fill = content.widthAnchor.constraint(equalTo: host.widthAnchor)
         // Preferred fill must yield to window resizing, whose priority is 500.
-        fill.priority = .defaultLow
+        fill.priority = .dragThatCannotResizeWindow
         NSLayoutConstraint.activate([
             fill,
             content.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth),
+            // A centered column wider than its host is clipped on both sides.
+            content.leadingAnchor.constraint(greaterThanOrEqualTo: host.leadingAnchor),
             content.centerXAnchor.constraint(equalTo: host.centerXAnchor),
             content.topAnchor.constraint(equalTo: host.topAnchor),
             content.bottomAnchor.constraint(equalTo: host.bottomAnchor),
         ])
         return host
+    }
+
+    /// Wrapping text follows the column width up to a readable maximum, so it reflows instead of overflowing.
+    private func wrap(_ label: NSTextField, in column: NSView, maxWidth: CGFloat = 640) {
+        let fill = label.widthAnchor.constraint(equalTo: column.widthAnchor)
+        // One step below the column's own fill: capped text must not narrow the column.
+        fill.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.dragThatCannotResizeWindow.rawValue - 1)
+        NSLayoutConstraint.activate([fill, label.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth)])
+    }
+
+    /// A source title of any length truncates at the column edge instead of widening the window.
+    private func truncate(_ control: NSControl) {
+        control.lineBreakMode = .byTruncatingTail
+        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
     private final class Plate: NSView {
@@ -2241,27 +2269,34 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     private func sourceCard(_ title: String, _ detail: String, _ action: Selector) -> NSView {
         let plate = Plate()
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
         let heading = NSTextField(labelWithString: title)
         heading.font = .systemFont(ofSize: 16, weight: .semibold)
-        let body = NSTextField(wrappingLabelWithString: detail)
-        body.preferredMaxLayoutWidth = 180
+        let body = FittingLabel(wrappingLabelWithString: detail)
         body.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(heading)
-        stack.addArrangedSubview(body)
-        stack.addArrangedSubview(button(EnhancementText.t("Choose", "选择"), action, primary: true))
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        plate.addSubview(stack)
+        let text = column([heading, body])
+        // The action sits on the bottom edge so the cards' buttons line up when their text wraps differently.
+        let choose = button(EnhancementText.t("Choose", "选择"), action, primary: true)
+        for view in [text, choose] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            plate.addSubview(view)
+        }
+        let preferredWidth = plate.widthAnchor.constraint(equalToConstant: 220)
+        // Preferred width must yield to window resizing, whose priority is 500.
+        preferredWidth.priority = .dragThatCannotResizeWindow
+        // The card stays as short as its text allows; without this its height is ambiguous.
+        let compact = plate.heightAnchor.constraint(equalToConstant: 140)
+        compact.priority = .defaultLow
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -14),
-            stack.topAnchor.constraint(equalTo: plate.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(equalTo: plate.bottomAnchor, constant: -14),
-            plate.widthAnchor.constraint(equalToConstant: 220),
+            text.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 14),
+            text.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -14),
+            text.topAnchor.constraint(equalTo: plate.topAnchor, constant: 14),
+            choose.leadingAnchor.constraint(equalTo: text.leadingAnchor),
+            choose.topAnchor.constraint(greaterThanOrEqualTo: text.bottomAnchor, constant: 8),
+            choose.bottomAnchor.constraint(equalTo: plate.bottomAnchor, constant: -14),
+            preferredWidth,
+            plate.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
             plate.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            compact,
         ])
         return plate
     }
@@ -2271,7 +2306,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 16
-        sourceLabel.maximumNumberOfLines = 2
+        truncate(sourceLabel)
+        sourceLabel.allowsExpansionToolTips = true
         fileLimitLabel.maximumNumberOfLines = 3
         fileLimitLabel.textColor = .secondaryLabelColor
         recentStack.orientation = .vertical
@@ -2280,13 +2316,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         shareStack.alignment = .leading
         let title = NSTextField(labelWithString: EnhancementText.t("Choose Input", "选择输入源"))
         title.font = .systemFont(ofSize: 22, weight: .bold)
-        let subtitle = NSTextField(wrappingLabelWithString: EnhancementText.t(
+        let subtitle = FittingLabel(wrappingLabelWithString: EnhancementText.t(
             SPRifeExperiments.airBeta ? "Choose the window playing your video." : "Window, display, or a video file. A capture card is just that app's preview window.",
             SPRifeExperiments.airBeta ? "选择正在播放视频的窗口。" : "窗口、显示器或视频文件。采集卡就是那个软件自己的预览窗口。"))
-        subtitle.preferredMaxLayoutWidth = 640
         subtitle.textColor = .secondaryLabelColor
         stack.addArrangedSubview(title)
         stack.addArrangedSubview(subtitle)
+        wrap(subtitle, in: stack)
         let cards = NSStackView()
         cards.orientation = .horizontal
         cards.alignment = .top
@@ -2295,6 +2331,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if !SPRifeExperiments.airBeta {
             cards.addArrangedSubview(sourceCard(EnhancementText.t("Display", "显示器"), EnhancementText.t("Capture one display, excluding this app.", "捕获一块显示器，排除本应用。"), #selector(chooseDisplay)))
             cards.addArrangedSubview(sourceCard(EnhancementText.t("Video File", "视频文件"), EnhancementText.t("Open a video in the player to use supported file enhancement.", "在播放器中打开视频，使用支持的文件增强。"), #selector(chooseFile)))
+        }
+        // Cards narrow together below their preferred width and keep one height.
+        for card in cards.arrangedSubviews.dropFirst() {
+            card.widthAnchor.constraint(equalTo: cards.arrangedSubviews[0].widthAnchor).isActive = true
+            card.heightAnchor.constraint(equalTo: cards.arrangedSubviews[0].heightAnchor).isActive = true
         }
         stack.addArrangedSubview(cards)
         stack.addArrangedSubview(heading(EnhancementText.t("Current source", "当前来源")))
@@ -2308,6 +2349,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         stack.addArrangedSubview(sourceLabel)
         stack.addArrangedSubview(fileLimitLabel)
+        wrap(fileLimitLabel, in: stack)
         stack.addArrangedSubview(heading(EnhancementText.t("Recent", "最近")))
         stack.addArrangedSubview(recentStack)
         stack.addArrangedSubview(heading(EnhancementText.t("Authorized now", "当前可共享")))
@@ -2511,12 +2553,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         stack.alignment = .leading
         stack.spacing = 14
         stack.addArrangedSubview(heading(EnhancementText.t("Technology Library", "技术库")))
-        let intro = NSTextField(wrappingLabelWithString: EnhancementText.t(
+        let intro = FittingLabel(wrappingLabelWithString: EnhancementText.t(
             "Choose the technology that fits your content and device.",
             "根据内容和设备选择合适的画质技术。"))
-        intro.preferredMaxLayoutWidth = 640
         intro.textColor = .secondaryLabelColor
         stack.addArrangedSubview(intro)
+        wrap(intro, in: stack)
         stack.addArrangedSubview(heading(EnhancementText.t("Frame generation", "帧生成")))
         stack.addArrangedSubview(libraryRow(
             "ODF-VFI",
@@ -2531,21 +2573,22 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         stack.addArrangedSubview(heading(EnhancementText.t("Scale and super-resolution", "缩放与超分")))
         stack.addArrangedSubview(libraryRow(AppleSRSelection.title("apple.low-sr"), EnhancementText.t("Low-latency super resolution for real-time use.", "适合实时使用的低延迟超分。"), "scale|apple.low-sr", enabled: true))
         stack.addArrangedSubview(libraryRow(AppleSRSelection.title("apple.video-sr"), EnhancementText.t("Apple video super resolution; its system model may need downloading.", "苹果视频超分，可能需要下载系统模型。"), "scale|apple.video-sr", enabled: true))
+        for row in stack.arrangedSubviews where row is Plate {
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
         return stack
     }
 
     private func libraryRow(_ title: String, _ detail: String, _ identifier: String, enabled: Bool, unavailableStatus: String? = nil) -> NSView {
         let titleLabel = NSTextField(labelWithString: title)
         titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
-        let body = NSTextField(wrappingLabelWithString: detail)
-        body.preferredMaxLayoutWidth = 430
+        let body = FittingLabel(wrappingLabelWithString: detail)
         body.maximumNumberOfLines = 3
         body.textColor = .secondaryLabelColor
-        let labels = NSStackView(views: [titleLabel, body])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 5
-        labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let labels = column([titleLabel, body], spacing: 5)
+        let textWidth = labels.widthAnchor.constraint(equalToConstant: 430)
+        // Preferred text width must yield to window resizing, whose priority is 500.
+        textWidth.priority = .dragThatCannotResizeWindow
         let symbol = identifier.hasPrefix("scale") ? "square.resize" : "play.rectangle"
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.contentTintColor = enabled ? .controlAccentColor : .secondaryLabelColor
@@ -2584,7 +2627,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             line.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
             line.topAnchor.constraint(equalTo: box.topAnchor, constant: 14),
             line.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -14),
-            box.widthAnchor.constraint(equalToConstant: 680),
+            textWidth,
         ])
         return box
     }
@@ -3546,14 +3589,16 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let limited = processor.resolvedPlan.presentationLimited
         let budgetSkipped = (stats["nativeBudgetSkippedPhases"] as? Int) ?? 0
         let attempted = max(0, scheduled - budgetSkipped)
+        // Untimed: a run of presents without display times. Monitor off and drops before the display
+        // ever reported a time look the same, so the hints stay as they are; only the FPS changes.
+        let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
         let short = attempted > 120 && presented * 20 < attempted * 19
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
             : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier or capture window size.", " 实际输出低于请求。可降低倍率或缩小采集窗口。") : "")
         let output = FPSPresentation.rate(stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
                                           now: ProcessInfo.processInfo.systemUptime, receipt: lastStatsReceipt)
-        let rate = output.map { String(format: EnhancementText.t("Output %.1f FPS", "输出 %.1f FPS"), $0) }
-            ?? EnhancementText.t("Output — FPS", "输出 — FPS")
+        let rate = FooterMetrics.output(output, untimed: untimed)
         let targetFPS = (stats["estimatedRequestedFPS"] as? Double) ?? -1
         let targetText = targetFPS > 0 ? String(format: (stats["requestedFPSIsEstimated"] as? Bool) == true
             ? EnhancementText.t("Target ≈%.0f", "目标 ≈%.0f") : EnhancementText.t("Target %.0f", "目标 %.0f"), targetFPS) : ""
@@ -3811,6 +3856,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             evidenceConfig: (evidence["configVersion"] as? NSNumber)?.uint64Value ?? 0,
             evidenceEpoch: (evidence["measurementEpoch"] as? NSNumber)?.uint64Value ?? 0,
             snapshotStale: (stats["snapshotStale"] as? Bool) == true)
+        // Stays on for displays without presentation times: the untimed flag can also come
+        // from drops on an ordinary display, so it must not switch off stall recovery there.
+        // On a display that really has no clock this re-arms once per source and config.
         let result = r7Health.observe(generation: generation, config: config,
             running: capture.running && !capture.paused, visible: visible,
             accepted: accepted, presented: presented, changingContent: contentFresh)
@@ -4036,12 +4084,14 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             button.bezelStyle = .recessed
             button.identifier = NSUserInterfaceItemIdentifier("window")
             button.toolTip = item.bundle
+            truncate(button)
             shareStack.addArrangedSubview(button)
         }
         for item in shareableDisplays {
             let button = NSButton(title: item.title, target: self, action: #selector(pickShareable(_:)))
             button.bezelStyle = .recessed
             button.identifier = NSUserInterfaceItemIdentifier("display")
+            truncate(button)
             shareStack.addArrangedSubview(button)
         }
     }
@@ -4086,6 +4136,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             let label = NSTextField(labelWithString: recent.title)
             label.textColor = .secondaryLabelColor
             label.toolTip = EnhancementText.t("Choose this source again to resume.", "重新选择此来源即可继续。")
+            truncate(label)
             recentStack.addArrangedSubview(label)
         }
     }

@@ -5,13 +5,33 @@
 #import "SPLowLatencyEngine.h"
 #import "SPLiveProcessor.h"
 
-static CVPixelBufferRef source(int width, int height, int offset) {
+@interface SPLowLatencyEngine (VerificationTesting)
+- (void)setVerificationDelayForTesting:(double)seconds;
+@end
+
+static double elapsedMS(uint64_t start) {
+    mach_timebase_info_data_t base; mach_timebase_info(&base);
+    return (double)(mach_absolute_time()-start)*base.numer/base.denom/1e6;
+}
+
+// Window captures arrive as 420v without extended pixels; display captures as BGRA.
+static CVPixelBufferRef source(int width, int height, int offset, OSType format=kCVPixelFormatType_32BGRA) {
     CVPixelBufferRef buffer = NULL;
-    CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA,
+    CVPixelBufferCreate(NULL, width, height, format,
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},
                                     (id)kCVPixelBufferMetalCompatibilityKey:@YES}, &buffer);
     if (!buffer) return NULL;
     CVPixelBufferLockBaseAddress(buffer, 0);
+    if (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        uint8_t *luma=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,0), *chroma=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,1);
+        size_t lumaStride=CVPixelBufferGetBytesPerRowOfPlane(buffer,0), chromaStride=CVPixelBufferGetBytesPerRowOfPlane(buffer,1);
+        for (int y=0; y<height; ++y) for (int x=0; x<width; ++x)
+            luma[y*lumaStride+x]=(x>width/3+offset && x<width/3+offset+100 && y>height/3 && y<height*2/3) ? 220 : 30;
+        for (int y=0; y<height/2; ++y) memset(chroma+y*chromaStride, 128, (size_t)width);
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        return buffer;
+    }
     uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(buffer);
     size_t stride = CVPixelBufferGetBytesPerRow(buffer);
     for (int y=0; y<height; ++y) for (int x=0; x<width; ++x) {
@@ -23,11 +43,13 @@ static CVPixelBufferRef source(int width, int height, int offset) {
     return buffer;
 }
 
-static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=0) {
+static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=0, OSType format=kCVPixelFormatType_32BGRA) {
     SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
     NSError *prepareError=nil;
+    const uint64_t start=mach_absolute_time();
     BOOL prepared=[engine prepareLiveWidth:width height:height frames:slots processingPreset:preset error:&prepareError];
-    if (!prepared) return @{@"ok":@NO, @"error":prepareError.localizedDescription ?: @"prepare"};
+    const double prepareMS=elapsedMS(start);
+    if (!prepared) return @{@"ok":@NO, @"error":prepareError.localizedDescription ?: @"prepare", @"prepareMS":@(prepareMS)};
     NSInteger maxDimension=1280, maxPixels=1280*720;
     if (@available(macOS 27.0, *)) {
         maxDimension=[VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1];
@@ -38,7 +60,7 @@ static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=
         (maxPixels<=0 || (int64_t)engine.width*engine.height<=maxPixels);
     BOOL unchangedSmall=width!=1280 || height!=720 || (engine.width==width && engine.height==height);
     if (preset==720) bounded=bounded && engine.width<=1280 && engine.height<=1280 && (int64_t)engine.width*engine.height<=1280*720;
-    CVPixelBufferRef a=source(width,height,0), b=source(width,height,24);
+    CVPixelBufferRef a=source(width,height,0,format), b=source(width,height,24,format);
     NSArray *phases=slots==2 ? @[@0.25,@0.5,@0.75] : @[@0.5];
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
     __block NSArray<SPOwnedPixelBuffer *> *outputs=nil;
@@ -59,10 +81,25 @@ static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=
     if(a) CVPixelBufferRelease(a); if(b) CVPixelBufferRelease(b);
     NSDictionary *report=@{@"ok":@(prepared && bounded && unchangedSmall && submitted && finished && geometry && color && tokenOK && !runError && sourceIntact),
         @"input":@[@(width),@(height)], @"processing":@[@(engine.width),@(engine.height)],
-        @"processingPreset":@(preset),
+        @"processingPreset":@(preset), @"format":format==kCVPixelFormatType_32BGRA ? @"BGRA" : @"420v",
         @"phases":phases, @"outputCount":@(outputs.count), @"sourceGeometryPreserved":@(sourceIntact),
         @"outputGeometryPreserved":@(geometry), @"bt709Preserved":@(color), @"bounded":@(bounded),
-        @"error":runError.localizedDescription ?: @"", @"fallbackReason":engine.preparationFallbackReason};
+        @"error":runError.localizedDescription ?: @"", @"fallbackReason":engine.preparationFallbackReason, @"prepareMS":@(prepareMS)};
+    [engine invalidate]; return report;
+}
+
+// A verification callback later than the one-second bound fails preparation after one
+// candidate instead of trying the next; one inside the bound is accepted.
+static NSDictionary *runSlowVerification(double delay, BOOL expectPrepared) {
+    SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
+    [engine setVerificationDelayForTesting:delay];
+    NSError *error=nil;
+    const uint64_t start=mach_absolute_time();
+    BOOL prepared=[engine prepareLiveWidth:1920 height:1200 frames:1 processingPreset:0 error:&error];
+    const double ms=elapsedMS(start);
+    BOOL ok=expectPrepared ? prepared && ms<1500 : !prepared && error.code==16 && ms<1500;
+    NSDictionary *report=@{@"ok":@(ok), @"callbackDelayMS":@(delay*1000), @"prepared":@(prepared), @"prepareMS":@(ms),
+        @"error":error.localizedDescription ?: @""};
     [engine invalidate]; return report;
 }
 
@@ -107,13 +144,22 @@ int main(int argc,const char **argv) { @autoreleasepool {
             [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue])];
         [cases addObject:runSize(2560,1440,1,720)];
         [cases addObject:runSize(1410,2560,1,720)];
+        // 16:10 displays and a window just inside the limits: sizes the session starts at but
+        // inference rejected (-19730) before preparation verified each candidate.
+        for(NSArray *size in @[@[@1920,@1200,@1],@[@3024,@1890,@1],@[@3024,@1890,@2],@[@1918,@1078,@1]])
+            [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue])];
+        // Unpadded 420v window captures whose width is not a multiple of 16 (-19740 when passed through),
+        // and one that is.
+        for(NSArray *size in @[@[@1276,@544,@1],@[@1278,@544,@1],@[@1276,@544,@2],@[@1000,@562,@1],@[@1280,@544,@1]])
+            [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue],0,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)];
         SPLowLatencyEngine *invalid=[NSClassFromString(@"SPLowLatencyEngine") new];
         NSError *error=nil;
         BOOL oddRejected=![invalid prepareLiveWidth:1279 height:720 frames:1 error:&error] && error!=nil;
+        NSArray *slow=@[runSlowVerification(3.0,NO), runSlowVerification(0.3,YES)];
         NSDictionary *live=runLivePlan();
         BOOL ok=oddRejected && [live[@"ok"] boolValue];
-        for(NSDictionary *item in cases) ok=ok && [item[@"ok"] boolValue];
-        NSDictionary *result=@{@"ok":@(ok), @"cases":cases, @"oddRejected":@(oddRejected), @"livePlan":live,
+        for(NSDictionary *item in [cases arrayByAddingObjectsFromArray:slow]) ok=ok && [item[@"ok"] boolValue];
+        NSDictionary *result=@{@"ok":@(ok), @"cases":cases, @"slowVerification":slow, @"oddRejected":@(oddRejected), @"livePlan":live,
             @"scope":@"Real Apple inference and live plan; synthetic inputs. No capture permission, window, drawable or physical FPS measurement."};
         NSData *json=[NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
         fwrite(json.bytes,1,json.length,stdout); putchar('\n'); exit(ok?0:1);

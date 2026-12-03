@@ -865,6 +865,15 @@ private final class SourceSizeControls {
   precondition(englishFooter.primary.contains("Target ≈120") && englishFooter.primary.contains("Output 59.5 FPS") && englishFooter.primary.contains("on-time 0.0/s"))
   precondition(englishFooter.secondary == "FRC budget limited (needs 124 ms, allows 71 ms)")
   precondition(FooterMetrics.lines(target:"",output:"",generation:"",budget:"",stalled:"",overdue:"",supplemental:[]).primary.isEmpty)
+  // Untimed display: the note stays on the first line, visible in the default 560 pt workbench;
+  // the second line, where the low-output hint is truncated at the tail, does not change.
+  precondition(FooterMetrics.output(59.5, untimed: false) == "Output 59.5 FPS" && FooterMetrics.output(nil, untimed: false) == "Output — FPS")
+  let untimedOutput = FooterMetrics.output(59.5, untimed: true)
+  precondition(untimedOutput.contains("—") && !untimedOutput.contains("59.5") && untimedOutput.contains("no frame timing"))
+  let untimedPrimary = FooterMetrics.lines(target:"Target ≈120",output:untimedOutput,generation:"",budget:"",stalled:"",overdue:"",supplemental:[]).primary
+  let footerFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+  precondition((untimedPrimary as NSString).size(withAttributes: [.font: footerFont]).width <= 500,
+               "untimed FPS note must fit the first footer line of the default workbench")
   precondition(TargetOverlayPolicy.windowInputAligned(viewMode:"enhanced"))
   precondition(TargetOverlayPolicy.windowInputAligned(viewMode:"original"))
   precondition(!TargetOverlayPolicy.windowInputAligned(viewMode:"compare"))

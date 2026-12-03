@@ -30,10 +30,12 @@ Live Apple low latency also offers an interpolation detail budget: Automatic ret
 
 Run `./Scripts/test_workbench_store.sh` for profile, countdown or workbench action changes.
 Run `./Scripts/test_workbench_guide.sh` for coach-mark preferences, navigation and source-specific guidance.
+Run `./Scripts/test_workbench_page_layout.sh` for Input or Library page layout changes; it lays both pages out offscreen in Chinese and English from the minimum width up.
 Run `./Scripts/test_screen_capture_permission.sh` and `./Scripts/test_window_permission_prompt.sh` for window selection permission changes; the latter does not replace native permission and capture validation.
 Use the existing localization catalog and EnhancementText flow according to the current surface.
 Verify actual English/Chinese, light/dark, source types, long names and keyboard actions when affected.
 Check default 560×700, minimum 540×620, native fullscreen and ordinary window resizing for layout changes.
+Run `./Scripts/test_workbench_toolbar.sh` for toolbar item, page title or window width changes; it keeps every item except the brand out of the overflow menu at 540 and 560 points in Chinese and English.
 Keep the controls usable when parameters scroll.
 Preferred fill constraints must yield to window resizing; AppKit's window size priority is 500.
 Native rendering and real controls are the UI acceptance evidence. Parse or store tests cover a narrower layer.
