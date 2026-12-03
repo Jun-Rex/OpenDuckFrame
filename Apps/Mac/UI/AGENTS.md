@@ -34,6 +34,7 @@ Run `./Scripts/test_screen_capture_permission.sh` and `./Scripts/test_window_per
 Use the existing localization catalog and EnhancementText flow according to the current surface.
 Verify actual English/Chinese, light/dark, source types, long names and keyboard actions when affected.
 Check default 560×700, minimum 540×620, native fullscreen and ordinary window resizing for layout changes.
+Run `./Scripts/test_workbench_toolbar.sh` for toolbar item, page title or window width changes; it keeps every item except the brand out of the overflow menu at 540 and 560 points in Chinese and English.
 Keep the controls usable when parameters scroll.
 Preferred fill constraints must yield to window resizing; AppKit's window size priority is 500.
 Native rendering and real controls are the UI acceptance evidence. Parse or store tests cover a narrower layer.

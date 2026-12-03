@@ -1829,7 +1829,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             item.view = brand
             item.label = "OpenDuckFrame"
             item.isBordered = false
-            item.visibilityPriority = .high
+            // The brand is decoration: when the toolbar is too narrow it leaves first, without an overflow entry.
+            item.visibilityPriority = NSToolbarItem.VisibilityPriority(rawValue: NSToolbarItem.VisibilityPriority.low.rawValue - 1)
+            item.menuFormRepresentation = nil
         case ToolbarID.pages:
             var titles = [EnhancementText.t("Workbench", "工作台"), EnhancementText.t("Input", "输入源")]
             if !SPRifeExperiments.airBeta { titles.append(EnhancementText.t("Library", "技术库")) }
@@ -1837,7 +1839,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             for (index, title) in titles.enumerated() { pageControl.setLabel(title, forSegment: index) }
             pageControl.selectedSegment = page
             pageControl.trackingMode = .selectOne
-            pageControl.segmentDistribution = .fillEqually
+            // Equal segments are all as wide as the longest title, which pushes Settings into the overflow menu in English.
+            pageControl.segmentDistribution = .fit
             pageControl.target = self
             pageControl.action = #selector(pageControlChanged(_:))
             item.view = pageControl
