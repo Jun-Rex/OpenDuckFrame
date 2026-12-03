@@ -3546,9 +3546,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let limited = processor.resolvedPlan.presentationLimited
         let budgetSkipped = (stats["nativeBudgetSkippedPhases"] as? Int) ?? 0
         let attempted = max(0, scheduled - budgetSkipped)
-        // Presented counts need display times; without them they read zero and say nothing about output.
+        // Untimed: a run of presents without display times. Monitor off and drops before the display
+        // ever reported a time look the same, so the hints stay and the note below is added.
         let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
-        let short = !untimed && attempted > 120 && presented * 20 < attempted * 19
+        let short = attempted > 120 && presented * 20 < attempted * 19
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
             : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier or capture window size.", " 实际输出低于请求。可降低倍率或缩小采集窗口。") : "")
@@ -3569,11 +3570,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let allowedBudget = stats["r9AllowedBudgetMs"] as? Double ?? 0
         let budgetLimited = (stats["r9BudgetLimited"] as? Bool) == true
             ? String(format: EnhancementText.t("FRC budget limited (needs %.0f ms, allows %.0f ms)", "插帧预算不足（需要 %.0f ms，可用 %.0f ms）"), requiredBudget, allowedBudget) : ""
-        // Without display times the stall counter always runs; say why instead of "not presented".
-        let outputStalled = untimed
-            ? EnhancementText.t("Display reports no frame timing (e.g. monitor off); output FPS can't be measured",
-                                "这块屏不回报画面显示时间（比如显示器关着），输出帧率测不到")
-            : (r7Health.stallSeconds >= 3 ? EnhancementText.t("Capture continues; output has not presented", "采集持续，输出尚未呈现") : "")
+        let outputStalled = [
+            r7Health.stallSeconds >= 3 ? EnhancementText.t("Capture continues; output has not presented", "采集持续，输出尚未呈现") : "",
+            untimed ? EnhancementText.t("Display reports no frame timing (monitor off, or output not reaching the screen); output FPS can't be measured",
+                                        "这块屏没有回报画面显示时间（显示器关着，或输出没上屏），输出帧率测不到") : ""
+        ].filter { !$0.isEmpty }.joined(separator: " · ")
         let modelOverdue = (stats["r7OldestJobAgeMs"] as? Double ?? -1) > 1000
             ? EnhancementText.t("Enhancement job delayed", "增强任务超时") : ""
         let holds = ((stats["epochStaticHoldPhases"] as? Int) ?? 0) > 0

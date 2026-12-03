@@ -1885,6 +1885,26 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     [self refreshVisibilitySnapshot];
 }
 
+// Occlusion and screen changes can fall between the workbench's visibility polls.
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[NSWindowDidChangeOcclusionStateNotification, NSWindowDidChangeScreenNotification]) {
+        if (self.window) [center removeObserver:self name:name object:self.window];
+        if (newWindow) [center addObserver:self selector:@selector(windowVisibilityChanged:) name:name object:newWindow];
+    }
+    [super viewWillMoveToWindow:newWindow];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self refreshVisibilitySnapshot];
+}
+
+- (void)windowVisibilityChanged:(NSNotification *)notification {
+    (void)notification;
+    [self refreshVisibilitySnapshot];
+}
+
 - (void)refreshVisibilitySnapshot {
     NSAssert(NSThread.isMainThread, @"AppKit visibility must be read on the main thread");
     NSWindow *window = self.window;
@@ -1975,6 +1995,9 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 
 - (void)revealSourceGeneration:(uint64_t)generation untimedEpoch:(uint64_t)epoch {
     NSAssert(NSThread.isMainThread, @"preview cover must be updated on the main thread");
+    // Read AppKit now rather than the last poll; a change also ends the run. Before the lock:
+    // the refresh takes the geometry lock and reconfigures the display link.
+    if (self.window) [self refreshVisibilitySnapshot];
     std::lock_guard<std::mutex> lock(_generationMutex);
     if (_generation.load() != generation || _untimed.epoch() != epoch) return;
     // Queued from a callback thread: the window may have been hidden or moved since.
