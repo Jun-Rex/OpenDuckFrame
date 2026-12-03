@@ -1543,6 +1543,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
 - (void)discardOutdatedPresentations;
 - (void)reportPendingPresentation:(SPDisplayFrameRequest *)frame reason:(NSString *)reason;
 - (void)renderPendingPresentation:(SPDisplayFrameRequest *)frame slot:(SPProspectiveDisplaySlot *)slot selectionHost:(int64_t)selectionHost;
+- (void)observeVisiblePresentForGeneration:(uint64_t)generation timed:(BOOL)timed;
 - (void)observeSourceGeometry:(NSDictionary *)value generation:(uint64_t)generation;
 - (CVMetalTextureRef)createTexture:(CVPixelBufferRef)buffer apiStartedHostTicks:(int64_t *)started apiEndedHostTicks:(int64_t *)ended;
 - (NSDictionary *)runPreparedTextureLifetimeProbe;
@@ -1594,6 +1595,11 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     std::mutex _generationMutex;
     uint64_t _highestGeneration;
     uint64_t _revealedGeneration;
+    // Visible presents of the current source that returned no display time, in a row.
+    std::mutex _untimedMutex;
+    uint64_t _untimedGeneration;
+    uint32_t _untimedStreak;
+    std::atomic<bool> _presentationTimingUnavailable;
     std::atomic<bool> _windowVisible;
     std::atomic<bool> _drawableVisible;
     std::atomic<bool> _exposed;
@@ -1901,6 +1907,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
         if (generation != old) { _haveSubmittedPresentationPTS = false; [self resetAirDisplayPolicyLocked]; }
     }
     if (generation != old) {
+        _presentationTimingUnavailable.store(false);
         { std::lock_guard<std::mutex> lock(_geometryMutex); _sharedGeometry.invalidate(); }
         [self discardOutdatedPresentations];
         if (NSThread.isMainThread) [self updateDisplayLinkConfiguration];
@@ -1929,6 +1936,29 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
 }
 
 - (BOOL)sourceCoverVisibleForTesting { return !_sourceCover.hidden; }
+
+// Some displays never report when a drawable reached the screen: presentedTime is 0 for every
+// present on a Mac whose monitor is off and on a CGVirtualDisplay, although the picture is
+// composited (macOS 27, minimal CAMetalLayer window). Without this the source cover, which
+// otherwise waits for a timed present, would stay black for the whole session there.
+static const uint32_t SPUntimedPresentRevealCount = 30;
+
+- (void)observeVisiblePresentForGeneration:(uint64_t)generation timed:(BOOL)timed {
+    BOOL reveal = NO;
+    {
+        std::lock_guard<std::mutex> lock(_untimedMutex);
+        if (!generation || generation != _generation.load()) return;
+        if (generation != _untimedGeneration) { _untimedGeneration = generation; _untimedStreak = 0; }
+        if (timed) _untimedStreak = 0;
+        else if (_untimedStreak < UINT32_MAX) reveal = ++_untimedStreak == SPUntimedPresentRevealCount;
+        _presentationTimingUnavailable.store(_untimedStreak >= SPUntimedPresentRevealCount);
+    }
+    if (!reveal) return;
+    if (NSThread.isMainThread) [self revealSourceGeneration:generation];
+    else dispatch_async(dispatch_get_main_queue(), ^{ [self revealSourceGeneration:generation]; });
+}
+
+- (BOOL)presentationTimingUnavailable { return _presentationTimingUnavailable.load(); }
 
 - (void)setDiagnosticsConfig:(uint64_t)config epoch:(uint64_t)epoch {
     uint64_t oldConfig, oldEpoch;
@@ -2857,6 +2887,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     id<CAMetalDrawable> drawable = slot.drawable;
     struct SPDrawNote {
         std::atomic<long long> gpuHost{0};
+        std::atomic<bool> gpuCompleted{false};
         std::atomic<long long> commitHost{0};
         std::atomic<long long> scheduledHost{0};
         std::atomic<double> scheduledMedia{0};
@@ -3131,6 +3162,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
             frame->_measurementTrace->append(event);
         }
         if (done.status != MTLCommandBufferStatusCompleted) reportFailure(@"gpu");
+        note->gpuCompleted.store(done.status == MTLCommandBufferStatusCompleted);
         note->gpuHost.store((long long)SPHostNow());
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
         if (fusedRecord) {
@@ -3188,6 +3220,8 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
         }
 #endif
         if (!physicallyPresented) reportFailure(@"display-not-presented");
+        if (windowVisible && exposed && !occluded && (physicallyPresented || note->gpuCompleted.load()))
+            [self observeVisiblePresentForGeneration:seen timed:physicallyPresented];
         BOOL geometryActivated = NO;
         if (geometryCandidate.valid && counts && windowVisible && exposed && !occluded && presentedDrawable.presentedTime > 0 &&
             seen==self->_generation.load() && seenConfig==self->_diagnosticConfig.load() && seenEpoch==self->_diagnosticEpoch.load() && seenClock==self->_presentationClockEpoch.load()) {
@@ -4569,6 +4603,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"outputWarmRejected": @(_outputWarmRejected),
         @"outputPresentedZeroTime": @(_outputPresentedZeroTime),
         @"outputPresentedValidTime": @(_outputPresentedValidTime),
+        @"outputPresentationUntimed": @(self.outputPreview.presentationTimingUnavailable),
         @"epochPhysicalSource": @(_epochPhysicalSource),
         @"epochPhysicalSynthetic": @(_epochPhysicalSynthetic),
         @"deadlineDrops": @(_deadlineDrops),
@@ -10605,7 +10640,7 @@ presentationHost:(int64_t)presentationHost
     if (!frame) { [p stop]; return @{ @"ok":@NO, @"error":@"frame allocation" }; }
     __block BOOL preEnable=NO, epochPreserves=NO, nativeCross=NO, pressureSource=NO, pressureRecovery=NO, bounded=NO, timelyOrder=NO, lateRejected=NO, sameContext=NO;
     __block BOOL deferredAdmission=NO, deferredCapacity=NO, deferredExpiry=NO, deferredClockReset=NO, deferredGenerationReset=NO, deferredSubmitFailure=NO, poolRetry=NO, deferredStale=NO;
-    __block BOOL independentNativeSources=YES, captureLimitTransition=NO, unconfiguredRequestPreserved=NO, sourceChangeClears=NO, previewGenerationGuard=NO, coverOrderGuard=NO, stopResumeGuard=NO, deferredRetiredWake=NO, nativeBGRARecovery=NO, steppedPlayout=NO;
+    __block BOOL independentNativeSources=YES, captureLimitTransition=NO, unconfiguredRequestPreserved=NO, sourceChangeClears=NO, previewGenerationGuard=NO, coverOrderGuard=NO, stopResumeGuard=NO, deferredRetiredWake=NO, nativeBGRARecovery=NO, steppedPlayout=NO, untimedCoverGuard=NO;
     dispatch_sync(p->_q, ^{
         p->_request.interpolationEnabled=NO; p->_request.engineID=@"rife.metal";
         p->_request.rateKind=SPLiveRateMultiplier; p->_request.multiplier=2; p->_request.displayRefreshHz=120;
@@ -10725,6 +10760,23 @@ presentationHost:(int64_t)presentationHost
         [view setGeneration:3];
         [view revealSourceGeneration:3];
         stopResumeGuard=sameSourceResumed && olderRemainsCovered && stoppedCannotReveal && ![view sourceCoverVisibleForTesting];
+        // A display that never reports presentedTime still lifts the cover after a run of
+        // visible untimed presents; a timed present restarts the run, other sources do not count.
+        [view setGeneration:4];
+        BOOL untimedCovered=[view sourceCoverVisibleForTesting];
+        for (int i=0;i<29;i++) [view observeVisiblePresentForGeneration:4 timed:NO];
+        BOOL untimedWaits=[view sourceCoverVisibleForTesting] && !view.presentationTimingUnavailable;
+        [view observeVisiblePresentForGeneration:4 timed:YES];
+        for (int i=0;i<29;i++) [view observeVisiblePresentForGeneration:4 timed:NO];
+        [view observeVisiblePresentForGeneration:3 timed:NO];
+        BOOL timedRestartsRun=[view sourceCoverVisibleForTesting] && !view.presentationTimingUnavailable;
+        [view observeVisiblePresentForGeneration:4 timed:NO];
+        BOOL untimedReveals=![view sourceCoverVisibleForTesting] && view.presentationTimingUnavailable;
+        [view setGeneration:5];
+        for (int i=0;i<40;i++) [view observeVisiblePresentForGeneration:4 timed:NO];
+        BOOL oldSourceIgnored=[view sourceCoverVisibleForTesting];
+        [view observeVisiblePresentForGeneration:5 timed:YES];
+        untimedCoverGuard=untimedCovered && untimedWaits && timedRestartsRun && untimedReveals && oldSourceIgnored && !view.presentationTimingUnavailable;
     });
     SPLiveProcessor *d = [[SPLiveProcessor alloc] init];
     dispatch_sync(d->_q, ^{
@@ -10873,7 +10925,7 @@ presentationHost:(int64_t)presentationHost
     });
     [late stop];
     [t stop]; [d stop]; [p stop]; CVPixelBufferRelease(frame);
-    BOOL ok=preEnable && epochPreserves && nativeCross && pressureSource && pressureRecovery && bounded && timelyOrder && lateRejected && sameContext && deferredAdmission && deferredCapacity && deferredExpiry && deferredClockReset && deferredGenerationReset && deferredSubmitFailure && poolRetry && deferredStale && independentNativeSources && captureLimitTransition && unconfiguredRequestPreserved && sourceChangeClears && previewGenerationGuard && coverOrderGuard && stopResumeGuard && deferredRetiredWake && nativeBGRARecovery && steppedPlayout;
+    BOOL ok=preEnable && epochPreserves && nativeCross && pressureSource && pressureRecovery && bounded && timelyOrder && lateRejected && sameContext && deferredAdmission && deferredCapacity && deferredExpiry && deferredClockReset && deferredGenerationReset && deferredSubmitFailure && poolRetry && deferredStale && independentNativeSources && captureLimitTransition && unconfiguredRequestPreserved && sourceChangeClears && previewGenerationGuard && coverOrderGuard && stopResumeGuard && deferredRetiredWake && nativeBGRARecovery && steppedPlayout && untimedCoverGuard;
     return @{ @"ok":@(ok), @"rawBeforeEnhancement":@(preEnable), @"measurementEpochPreservesRaw":@(epochPreserves),
         @"oldSlowAndNativeStillPresentSources":@(nativeCross), @"sixPoolPressureEventsStillPresentSources":@(pressureSource), @"syntheticResumesAfterPressure":@(pressureRecovery),
         @"queueBounded":@(bounded), @"timely60to120SourceMidpointSource":@(timelyOrder), @"lateMidpointRejected":@(lateRejected),
@@ -10883,7 +10935,7 @@ presentationHost:(int64_t)presentationHost
         @"distilAndLowNativeStillPresentSource":@(independentNativeSources), @"stalePlanRetainsCurrentCapAndRefresh":@(captureLimitTransition),
         @"unconfiguredEnvironmentPreservesRequest":@(unconfiguredRequestPreserved),
         @"sourceChangeReleasesOldBuffers":@(sourceChangeClears), @"oldGenerationCannotRevealCover":@(previewGenerationGuard),
-        @"lateSameGenerationCoverCannotHidePresented":@(coverOrderGuard), @"stopResumeGenerationSafe":@(stopResumeGuard), @"retiredCompletionWakesCurrentDeferred":@(deferredRetiredWake),
+        @"lateSameGenerationCoverCannotHidePresented":@(coverOrderGuard), @"stopResumeGenerationSafe":@(stopResumeGuard), @"untimedPresentsRevealCover":@(untimedCoverGuard), @"retiredCompletionWakesCurrentDeferred":@(deferredRetiredWake),
         @"nativeBGRADirectExitAttemptsInterpolation":@(nativeBGRARecovery), @"steppedDrainSourceMidpointSource":@(steppedPlayout), @"steppedDrainScope":@"logic simulation with manually due production queue, not a real timer result",
         @"sourceDeliveryIntervalMs":@((double)SPHostToNs(timelySecond-timelyStart)/1e6),
         @"firstEnqueueDispatchWaitMs":@((double)SPHostToNs(firstEnqueueStart-timelyStart)/1e6),
