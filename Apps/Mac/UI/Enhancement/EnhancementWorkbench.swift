@@ -236,6 +236,13 @@ enum R7ContentChangeEvidence {
 }
 
 enum FooterMetrics {
+    // Untimed: no display times to count. The note rides with the "—" on the first line so
+    // the second line (stall text and low-output hint, truncated at the tail) is unchanged.
+    @MainActor static func output(_ rate: Double?, untimed: Bool) -> String {
+        if untimed { return EnhancementText.t("Output — FPS (display reports no frame timing)", "输出 — FPS（屏幕不回报显示时间）") }
+        return rate.map { String(format: EnhancementText.t("Output %.1f FPS", "输出 %.1f FPS"), $0) }
+            ?? EnhancementText.t("Output — FPS", "输出 — FPS")
+    }
     static func lines(target: String, output: String, generation: String, budget: String,
                       stalled: String, overdue: String, supplemental: [String]) -> (primary: String, secondary: String) {
         let primary = [target, output, generation].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -3547,16 +3554,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let budgetSkipped = (stats["nativeBudgetSkippedPhases"] as? Int) ?? 0
         let attempted = max(0, scheduled - budgetSkipped)
         // Untimed: a run of presents without display times. Monitor off and drops before the display
-        // ever reported a time look the same, so the hints stay and the note below is added.
+        // ever reported a time look the same, so the hints stay as they are; only the FPS changes.
         let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
         let short = attempted > 120 && presented * 20 < attempted * 19
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
             : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier or capture window size.", " 实际输出低于请求。可降低倍率或缩小采集窗口。") : "")
-        let output = FPSPresentation.rate(untimed ? nil : stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
+        let output = FPSPresentation.rate(stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
                                           now: ProcessInfo.processInfo.systemUptime, receipt: lastStatsReceipt)
-        let rate = output.map { String(format: EnhancementText.t("Output %.1f FPS", "输出 %.1f FPS"), $0) }
-            ?? EnhancementText.t("Output — FPS", "输出 — FPS")
+        let rate = FooterMetrics.output(output, untimed: untimed)
         let targetFPS = (stats["estimatedRequestedFPS"] as? Double) ?? -1
         let targetText = targetFPS > 0 ? String(format: (stats["requestedFPSIsEstimated"] as? Bool) == true
             ? EnhancementText.t("Target ≈%.0f", "目标 ≈%.0f") : EnhancementText.t("Target %.0f", "目标 %.0f"), targetFPS) : ""
@@ -3570,11 +3576,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let allowedBudget = stats["r9AllowedBudgetMs"] as? Double ?? 0
         let budgetLimited = (stats["r9BudgetLimited"] as? Bool) == true
             ? String(format: EnhancementText.t("FRC budget limited (needs %.0f ms, allows %.0f ms)", "插帧预算不足（需要 %.0f ms，可用 %.0f ms）"), requiredBudget, allowedBudget) : ""
-        let outputStalled = [
-            r7Health.stallSeconds >= 3 ? EnhancementText.t("Capture continues; output has not presented", "采集持续，输出尚未呈现") : "",
-            untimed ? EnhancementText.t("Display reports no frame timing (monitor off, or output not reaching the screen); output FPS can't be measured",
-                                        "这块屏没有回报画面显示时间（显示器关着，或输出没上屏），输出帧率测不到") : ""
-        ].filter { !$0.isEmpty }.joined(separator: " · ")
+        let outputStalled = r7Health.stallSeconds >= 3
+            ? EnhancementText.t("Capture continues; output has not presented", "采集持续，输出尚未呈现") : ""
         let modelOverdue = (stats["r7OldestJobAgeMs"] as? Double ?? -1) > 1000
             ? EnhancementText.t("Enhancement job delayed", "增强任务超时") : ""
         let holds = ((stats["epochStaticHoldPhases"] as? Int) ?? 0) > 0
