@@ -5,13 +5,24 @@
 #import "SPLowLatencyEngine.h"
 #import "SPLiveProcessor.h"
 
-static CVPixelBufferRef source(int width, int height, int offset) {
+// Window captures arrive as 420v without extended pixels; display captures as BGRA.
+static CVPixelBufferRef source(int width, int height, int offset, OSType format=kCVPixelFormatType_32BGRA) {
     CVPixelBufferRef buffer = NULL;
-    CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_32BGRA,
+    CVPixelBufferCreate(NULL, width, height, format,
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},
                                     (id)kCVPixelBufferMetalCompatibilityKey:@YES}, &buffer);
     if (!buffer) return NULL;
     CVPixelBufferLockBaseAddress(buffer, 0);
+    if (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        uint8_t *luma=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,0), *chroma=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,1);
+        size_t lumaStride=CVPixelBufferGetBytesPerRowOfPlane(buffer,0), chromaStride=CVPixelBufferGetBytesPerRowOfPlane(buffer,1);
+        for (int y=0; y<height; ++y) for (int x=0; x<width; ++x)
+            luma[y*lumaStride+x]=(x>width/3+offset && x<width/3+offset+100 && y>height/3 && y<height*2/3) ? 220 : 30;
+        for (int y=0; y<height/2; ++y) memset(chroma+y*chromaStride, 128, (size_t)width);
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        return buffer;
+    }
     uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(buffer);
     size_t stride = CVPixelBufferGetBytesPerRow(buffer);
     for (int y=0; y<height; ++y) for (int x=0; x<width; ++x) {
@@ -23,7 +34,7 @@ static CVPixelBufferRef source(int width, int height, int offset) {
     return buffer;
 }
 
-static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=0) {
+static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=0, OSType format=kCVPixelFormatType_32BGRA) {
     SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
     NSError *prepareError=nil;
     BOOL prepared=[engine prepareLiveWidth:width height:height frames:slots processingPreset:preset error:&prepareError];
@@ -38,7 +49,7 @@ static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=
         (maxPixels<=0 || (int64_t)engine.width*engine.height<=maxPixels);
     BOOL unchangedSmall=width!=1280 || height!=720 || (engine.width==width && engine.height==height);
     if (preset==720) bounded=bounded && engine.width<=1280 && engine.height<=1280 && (int64_t)engine.width*engine.height<=1280*720;
-    CVPixelBufferRef a=source(width,height,0), b=source(width,height,24);
+    CVPixelBufferRef a=source(width,height,0,format), b=source(width,height,24,format);
     NSArray *phases=slots==2 ? @[@0.25,@0.5,@0.75] : @[@0.5];
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
     __block NSArray<SPOwnedPixelBuffer *> *outputs=nil;
@@ -59,7 +70,7 @@ static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=
     if(a) CVPixelBufferRelease(a); if(b) CVPixelBufferRelease(b);
     NSDictionary *report=@{@"ok":@(prepared && bounded && unchangedSmall && submitted && finished && geometry && color && tokenOK && !runError && sourceIntact),
         @"input":@[@(width),@(height)], @"processing":@[@(engine.width),@(engine.height)],
-        @"processingPreset":@(preset),
+        @"processingPreset":@(preset), @"format":format==kCVPixelFormatType_32BGRA ? @"BGRA" : @"420v",
         @"phases":phases, @"outputCount":@(outputs.count), @"sourceGeometryPreserved":@(sourceIntact),
         @"outputGeometryPreserved":@(geometry), @"bt709Preserved":@(color), @"bounded":@(bounded),
         @"error":runError.localizedDescription ?: @"", @"fallbackReason":engine.preparationFallbackReason};
@@ -107,6 +118,14 @@ int main(int argc,const char **argv) { @autoreleasepool {
             [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue])];
         [cases addObject:runSize(2560,1440,1,720)];
         [cases addObject:runSize(1410,2560,1,720)];
+        // 16:10 displays and a window just inside the limits: sizes the session starts at but
+        // inference rejected (-19730) before preparation verified each candidate.
+        for(NSArray *size in @[@[@1920,@1200,@1],@[@3024,@1890,@1],@[@3024,@1890,@2],@[@1918,@1078,@1]])
+            [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue])];
+        // Unpadded 420v window captures whose width is not a multiple of 16 (-19740 when passed through),
+        // and one that is.
+        for(NSArray *size in @[@[@1276,@544,@1],@[@1278,@544,@1],@[@1276,@544,@2],@[@1000,@562,@1],@[@1280,@544,@1]])
+            [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue],0,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)];
         SPLowLatencyEngine *invalid=[NSClassFromString(@"SPLowLatencyEngine") new];
         NSError *error=nil;
         BOOL oddRejected=![invalid prepareLiveWidth:1279 height:720 frames:1 error:&error] && error!=nil;
