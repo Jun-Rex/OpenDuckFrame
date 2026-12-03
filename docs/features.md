@@ -49,7 +49,9 @@ For live Apple low latency, inference fits the runtime dimension/pixel limits on
 macOS 27+ (a 720p pixel budget on macOS 26). A session can start at a size its
 inference then rejects, as 16:10 displays did on macOS 27.2, so preparation runs one
 real inference per candidate: the fitted size, then the largest size of the same
-aspect whose 32-pixel-aligned area fits the pixel limit, then the 720p budget. Generated frames are resized back to the captured
+aspect whose 32-pixel-aligned area fits the pixel limit, then the 720p budget. Each
+check waits at most one second; a timeout fails preparation instead of trying the
+next size. Generated frames are resized back to the captured
 source dimensions; original frames, timestamps and output geometry are preserved.
 The workbench reports the actual inference size. This resizing does not enable
 super resolution and can soften generated detail. File preparation is unchanged.

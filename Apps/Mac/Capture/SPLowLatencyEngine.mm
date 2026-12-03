@@ -29,6 +29,8 @@ static NSSize SPLLFitAlignedLiveSize(int width, int height, NSInteger maxDimensi
     return fit;
 }
 
+static const NSInteger SPLLVerifyTimeoutCode = 16;
+
 static NSError *SPLLError(NSInteger code, NSString *text) {
     return [NSError errorWithDomain:@"app.openduckframe.lowlatency" code:code userInfo:@{NSLocalizedDescriptionKey: text}];
 }
@@ -245,6 +247,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     int _outputHeight;
     NSString *_modelID;
     NSString *_preparationFallbackReason;
+    double _verificationDelayForTesting;
     std::atomic<uint64_t> _epoch;
 }
 
@@ -338,13 +341,19 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         if (!firstFailure) firstFailure = [NSString stringWithFormat:@"%dx%d: %@", (int)size.width, (int)size.height,
             candidateError.localizedDescription ?: @"Low-latency preparation failed at the larger size"];
         lastError = candidateError;
+        // A rejected size fails at once. A timeout says nothing about the size, so stop
+        // rather than hold the caller's serial preparation queue for another candidate.
+        if (candidateError.code == SPLLVerifyTimeoutCode) break;
     }
     [self invalidate];
     if (error) *error = lastError;
     return NO;
 }
 
+- (void)setVerificationDelayForTesting:(double)seconds { _verificationDelayForTesting = seconds; }
+
 // One inference at the prepared size, through the same adapt and submit path as live frames.
+// The wait is bounded at one second; a rejected size reports in milliseconds.
 - (nullable NSError *)verifyPreparedSession {
     CVPixelBufferRef a = SPLLCreate((size_t)_width, (size_t)_height, kCVPixelFormatType_32BGRA);
     CVPixelBufferRef b = SPLLCreate((size_t)_width, (size_t)_height, kCVPixelFormatType_32BGRA);
@@ -358,15 +367,18 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     NSArray<NSNumber *> *phases = _frames >= 2 ? @[@0.25, @0.5, @0.75] : @[@0.5];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block NSError *failure = nil;
+    const double delay = _verificationDelayForTesting;
     BOOL submitted = [self submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30)
         phases:phases token:0 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
             (void)token; (void)seconds;
             failure = callError ?: (frames.count == phases.count ? nil : SPLLError(12, @"低延迟输出数量和相位不一致"));
-            dispatch_semaphore_signal(done);
+            if (delay > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                                          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dispatch_semaphore_signal(done); });
+            else dispatch_semaphore_signal(done);
         }];
     NSError *result = nil;
     if (!submitted) result = SPLLError(15, @"低延迟验证推理未能提交");
-    else if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) result = SPLLError(16, @"低延迟验证推理超时");
+    else if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) result = SPLLError(SPLLVerifyTimeoutCode, @"低延迟验证推理超时");
     else result = failure;
     CVPixelBufferRelease(a);
     CVPixelBufferRelease(b);

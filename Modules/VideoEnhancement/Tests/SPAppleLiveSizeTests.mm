@@ -5,6 +5,15 @@
 #import "SPLowLatencyEngine.h"
 #import "SPLiveProcessor.h"
 
+@interface SPLowLatencyEngine (VerificationTesting)
+- (void)setVerificationDelayForTesting:(double)seconds;
+@end
+
+static double elapsedMS(uint64_t start) {
+    mach_timebase_info_data_t base; mach_timebase_info(&base);
+    return (double)(mach_absolute_time()-start)*base.numer/base.denom/1e6;
+}
+
 // Window captures arrive as 420v without extended pixels; display captures as BGRA.
 static CVPixelBufferRef source(int width, int height, int offset, OSType format=kCVPixelFormatType_32BGRA) {
     CVPixelBufferRef buffer = NULL;
@@ -37,8 +46,10 @@ static CVPixelBufferRef source(int width, int height, int offset, OSType format=
 static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=0, OSType format=kCVPixelFormatType_32BGRA) {
     SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
     NSError *prepareError=nil;
+    const uint64_t start=mach_absolute_time();
     BOOL prepared=[engine prepareLiveWidth:width height:height frames:slots processingPreset:preset error:&prepareError];
-    if (!prepared) return @{@"ok":@NO, @"error":prepareError.localizedDescription ?: @"prepare"};
+    const double prepareMS=elapsedMS(start);
+    if (!prepared) return @{@"ok":@NO, @"error":prepareError.localizedDescription ?: @"prepare", @"prepareMS":@(prepareMS)};
     NSInteger maxDimension=1280, maxPixels=1280*720;
     if (@available(macOS 27.0, *)) {
         maxDimension=[VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1];
@@ -73,7 +84,22 @@ static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=
         @"processingPreset":@(preset), @"format":format==kCVPixelFormatType_32BGRA ? @"BGRA" : @"420v",
         @"phases":phases, @"outputCount":@(outputs.count), @"sourceGeometryPreserved":@(sourceIntact),
         @"outputGeometryPreserved":@(geometry), @"bt709Preserved":@(color), @"bounded":@(bounded),
-        @"error":runError.localizedDescription ?: @"", @"fallbackReason":engine.preparationFallbackReason};
+        @"error":runError.localizedDescription ?: @"", @"fallbackReason":engine.preparationFallbackReason, @"prepareMS":@(prepareMS)};
+    [engine invalidate]; return report;
+}
+
+// A verification callback later than the one-second bound fails preparation after one
+// candidate instead of trying the next; one inside the bound is accepted.
+static NSDictionary *runSlowVerification(double delay, BOOL expectPrepared) {
+    SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
+    [engine setVerificationDelayForTesting:delay];
+    NSError *error=nil;
+    const uint64_t start=mach_absolute_time();
+    BOOL prepared=[engine prepareLiveWidth:1920 height:1200 frames:1 processingPreset:0 error:&error];
+    const double ms=elapsedMS(start);
+    BOOL ok=expectPrepared ? prepared && ms<1500 : !prepared && error.code==16 && ms<1500;
+    NSDictionary *report=@{@"ok":@(ok), @"callbackDelayMS":@(delay*1000), @"prepared":@(prepared), @"prepareMS":@(ms),
+        @"error":error.localizedDescription ?: @""};
     [engine invalidate]; return report;
 }
 
@@ -129,10 +155,11 @@ int main(int argc,const char **argv) { @autoreleasepool {
         SPLowLatencyEngine *invalid=[NSClassFromString(@"SPLowLatencyEngine") new];
         NSError *error=nil;
         BOOL oddRejected=![invalid prepareLiveWidth:1279 height:720 frames:1 error:&error] && error!=nil;
+        NSArray *slow=@[runSlowVerification(3.0,NO), runSlowVerification(0.3,YES)];
         NSDictionary *live=runLivePlan();
         BOOL ok=oddRejected && [live[@"ok"] boolValue];
-        for(NSDictionary *item in cases) ok=ok && [item[@"ok"] boolValue];
-        NSDictionary *result=@{@"ok":@(ok), @"cases":cases, @"oddRejected":@(oddRejected), @"livePlan":live,
+        for(NSDictionary *item in [cases arrayByAddingObjectsFromArray:slow]) ok=ok && [item[@"ok"] boolValue];
+        NSDictionary *result=@{@"ok":@(ok), @"cases":cases, @"slowVerification":slow, @"oddRejected":@(oddRejected), @"livePlan":live,
             @"scope":@"Real Apple inference and live plan; synthetic inputs. No capture permission, window, drawable or physical FPS measurement."};
         NSData *json=[NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
         fwrite(json.bytes,1,json.length,stdout); putchar('\n'); exit(ok?0:1);
