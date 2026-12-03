@@ -29,10 +29,11 @@ static NSSize SPLLFitAlignedLiveSize(int width, int height, NSInteger maxDimensi
     return fit;
 }
 
+static NSString *const SPLLErrorDomain = @"app.openduckframe.lowlatency";
 static const NSInteger SPLLVerifyTimeoutCode = 16;
 
 static NSError *SPLLError(NSInteger code, NSString *text) {
-    return [NSError errorWithDomain:@"app.openduckframe.lowlatency" code:code userInfo:@{NSLocalizedDescriptionKey: text}];
+    return [NSError errorWithDomain:SPLLErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: text}];
 }
 
 static BOOL SPLLSame(int64_t n, int64_t d, int64_t tn, int64_t td) {
@@ -343,7 +344,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         lastError = candidateError;
         // A rejected size fails at once. A timeout says nothing about the size, so stop
         // rather than hold the caller's serial preparation queue for another candidate.
-        if (candidateError.code == SPLLVerifyTimeoutCode) break;
+        if ([candidateError.domain isEqualToString:SPLLErrorDomain] && candidateError.code == SPLLVerifyTimeoutCode) break;
     }
     [self invalidate];
     if (error) *error = lastError;
