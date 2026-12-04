@@ -607,6 +607,8 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     private let queue = DispatchQueue(label: "app.openduckframe.capture", qos: .userInitiated)
     private var filter: SCContentFilter?
     private var selection: CaptureSelection?
+    /// Displays present when the system picker opened, before macOS 15.2.
+    private var displaysAtPicker: Set<CGDirectDisplayID>?
     private var filterRectAtStart: CGRect?
     private var selectionRevision: UInt64 = 0
     private var streamUsesBiplanar = true
@@ -691,6 +693,13 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
         configuration.excludedWindowIDs = excludedWindowIDs()
         picker.defaultConfiguration = configuration
+        if #unavailable(macOS 15.2), !windows {
+            displaysAtPicker = nil
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, _ in
+                let ids = Set((content?.displays ?? []).map(\.displayID))
+                DispatchQueue.main.async { self?.displaysAtPicker = ids }
+            }
+        }
         if !pickerArmed {
             picker.add(self)
             pickerArmed = true
@@ -768,10 +777,12 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                     self.onStatus?("无法安全排除本应用，请重新选择显示器。", true)
                     return
                 }
-                // Both sizes are in points; allow one point of rounding.
+                // Both sizes are in points; allow one point of rounding. A display
+                // set that changed since the picker opened may have lost the pick.
                 let sized = content.displays.filter { abs($0.frame.width - size.width) <= 1 && abs($0.frame.height - size.height) <= 1 }
-                guard sized.count == 1, let display = sized.first else {
-                    self.onDiagnostic?("picked display unresolved: \(sized.count) of \(content.displays.count) match")
+                let unchanged = self.displaysAtPicker == Set(content.displays.map(\.displayID))
+                guard unchanged, sized.count == 1, let display = sized.first else {
+                    self.onDiagnostic?("picked display unresolved: \(sized.count) of \(content.displays.count) match, unchanged \(unchanged)")
                     self.onStatus?("无法确认选中的是哪台显示器，请重新选择。", true)
                     return
                 }
