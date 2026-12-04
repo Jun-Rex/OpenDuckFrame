@@ -782,10 +782,11 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     /// application excluded; refuse when the match is not unique.
     private func resolvePickedDisplay(_ filter: SCContentFilter, revision: UInt64) {
         let size = filter.contentRect.size
+        let request = pickerRequest, snapshot = displaysAtPicker
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
             let result = ShareableResult(content.map { .success($0) } ?? .failure(error ?? NSError(domain: "app.openduckframe.capture", code: 1)))
             DispatchQueue.main.async {
-                guard let self, self.selectionRevision == revision else { return }
+                guard let self, self.selectionRevision == revision, self.pickerRequest == request else { return }
                 guard case let .success(content) = result.value, let bundle = Bundle.main.bundleIdentifier else {
                     self.onStatus?("无法安全排除本应用，请重新选择显示器。", true)
                     return
@@ -793,7 +794,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                 // Both sizes are in points; allow one point of rounding. A display
                 // set that changed since the picker opened may have lost the pick.
                 let sized = content.displays.filter { abs($0.frame.width - size.width) <= 1 && abs($0.frame.height - size.height) <= 1 }
-                let unchanged = self.displaysAtPicker == Set(content.displays.map(\.displayID))
+                let unchanged = snapshot != nil && snapshot == Set(content.displays.map(\.displayID))
                 guard unchanged, sized.count == 1, let display = sized.first else {
                     self.onDiagnostic?("picked display unresolved: \(sized.count) of \(content.displays.count) match, unchanged \(unchanged)")
                     self.onStatus?("无法确认选中的是哪台显示器，请重新选择。", true)
