@@ -2069,7 +2069,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             self.inputRouter?.stop(reason: "source_changed")
             self.interactionArmed = false
             self.profile.sourceKind = "window"
-            self.capture.start(filter: SCContentFilter(desktopIndependentWindow: selected))
+            self.capture.start(filter: SCContentFilter(desktopIndependentWindow: selected), selection: CaptureSelection(window: selected))
         }
         windowSelectionList = windows
         DispatchQueue.main.async { [weak self, weak windows] in
@@ -4104,12 +4104,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if sender.identifier?.rawValue == "display",
            let box = shareableDisplays.first(where: { $0.title == sender.title }),
            let display = box.display as? SCDisplay {
-            capture.start(filter: SCContentFilter(display: display, excludingApplications: ownCaptureApplications, exceptingWindows: []))
+            capture.start(filter: SCContentFilter(display: display, excludingApplications: ownCaptureApplications, exceptingWindows: []),
+                          selection: CaptureSelection(display: display))
             profile.sourceKind = "display"
             profile.sourceTitle = box.title
         } else if let box = shareableWindows.first(where: { $0.title == sender.title }),
                   let window = box.window as? SCWindow {
-            capture.start(filter: SCContentFilter(desktopIndependentWindow: window))
+            capture.start(filter: SCContentFilter(desktopIndependentWindow: window), selection: CaptureSelection(window: window))
             profile.sourceKind = "window"
             profile.sourceTitle = box.title
             profile.sourceBundleIdentifier = box.bundle
@@ -4273,7 +4274,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     return
                 }
                 self.recordPlanEvent("focused_window_selected", extra: ["windowID": target.id, "ownerPID": target.owner])
-                self.capture.start(filter: SCContentFilter(desktopIndependentWindow: window))
+                self.capture.start(filter: SCContentFilter(desktopIndependentWindow: window), selection: CaptureSelection(window: window))
                 let generation = self.capture.currentGeneration
                 let started = ProcessInfo.processInfo.systemUptime
                 let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in

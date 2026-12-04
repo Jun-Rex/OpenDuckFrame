@@ -373,6 +373,26 @@ enum CaptureTarget: Equatable {
     case display(id: CGDirectDisplayID)
 }
 
+/// What the caller selected, for systems before macOS 15.2 where a content
+/// filter cannot report its window or display.
+struct CaptureSelection {
+    let target: CaptureTarget
+    let title: String
+    let bundle: String
+
+    init(window: SCWindow) {
+        target = .window(id: window.windowID, owner: window.owningApplication?.processID ?? 0)
+        title = window.title ?? window.owningApplication?.applicationName ?? "窗口"
+        bundle = window.owningApplication?.bundleIdentifier ?? ""
+    }
+
+    init(display: SCDisplay) {
+        target = .display(id: display.displayID)
+        title = "显示器 \(display.displayID)"
+        bundle = ""
+    }
+}
+
 final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCContentSharingPickerObserver, @unchecked Sendable {
     private final class ResizeStreamBox: @unchecked Sendable {
         let stream: SCStream
@@ -586,6 +606,10 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     private let streamBinding = CaptureStreamBinding()
     private let queue = DispatchQueue(label: "app.openduckframe.capture", qos: .userInitiated)
     private var filter: SCContentFilter?
+    private var selection: CaptureSelection?
+    /// Displays present when the system picker opened, before macOS 15.2.
+    private var displaysAtPicker: Set<CGDirectDisplayID>?
+    private var pickerRequest: UInt64 = 0
     private var filterRectAtStart: CGRect?
     private var selectionRevision: UInt64 = 0
     private var streamUsesBiplanar = true
@@ -674,6 +698,25 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             picker.add(self)
             pickerArmed = true
         }
+        pickerRequest &+= 1
+        displaysAtPicker = nil
+        if #unavailable(macOS 15.2), !windows {
+            // Snapshot the displays before the user can pick one.
+            let request = pickerRequest
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, _ in
+                let ids = content.map { Set($0.displays.map(\.displayID)) }
+                DispatchQueue.main.async {
+                    guard let self, self.pickerRequest == request else { return }
+                    guard let ids else {
+                        self.onStatus?("无法读取显示器列表，请检查屏幕录制权限后重试。", true)
+                        return
+                    }
+                    self.displaysAtPicker = ids
+                    SCContentSharingPicker.shared.present(using: .display)
+                }
+            }
+            return
+        }
         picker.present(using: windows ? .window : .display)
     }
 
@@ -684,7 +727,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
     }
 
-    func start(filter: SCContentFilter) {
+    func start(filter: SCContentFilter, selection: CaptureSelection? = nil) {
 #if ODF_AIR_BETA_DIAGNOSTIC
         guard airBetaSessionCanCommitSource() else { return }
         diagnosticHookLock.lock()
@@ -695,7 +738,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         selectionRevision &+= 1
         let revision = selectionRevision
         stopStream()
-        if rejectsOwnContent(filter) {
+        if rejectsOwnContent(filter, selection: selection) {
             onDiagnostic?("rejected own window")
             onStatus?("不能选择本应用的窗口或输出画面", true)
             return
@@ -725,14 +768,55 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             }
             return
         }
-        commit(filter: filter)
+        if #unavailable(macOS 15.2) {
+            if selection == nil, filter.style == .display {
+                resolvePickedDisplay(filter, revision: revision)
+                return
+            }
+        }
+        commit(filter: filter, selection: selection)
     }
 
-    private func commit(filter: SCContentFilter, restartSize: CaptureResizePolicy.Size? = nil) {
+    /// Before macOS 15.2 the system picker's filter does not name its display.
+    /// Match it by size among the shareable displays and rebuild it with our
+    /// application excluded; refuse when the match is not unique.
+    private func resolvePickedDisplay(_ filter: SCContentFilter, revision: UInt64) {
+        let size = filter.contentRect.size
+        let request = pickerRequest, snapshot = displaysAtPicker
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
+            let result = ShareableResult(content.map { .success($0) } ?? .failure(error ?? NSError(domain: "app.openduckframe.capture", code: 1)))
+            DispatchQueue.main.async {
+                guard let self, self.selectionRevision == revision, self.pickerRequest == request else { return }
+                guard case let .success(content) = result.value, let bundle = Bundle.main.bundleIdentifier else {
+                    self.onStatus?("无法安全排除本应用，请重新选择显示器。", true)
+                    return
+                }
+                // Both sizes are in points; allow one point of rounding. A display
+                // set that changed since the picker opened may have lost the pick.
+                let sized = content.displays.filter { abs($0.frame.width - size.width) <= 1 && abs($0.frame.height - size.height) <= 1 }
+                let unchanged = snapshot != nil && snapshot == Set(content.displays.map(\.displayID))
+                guard unchanged, sized.count == 1, let display = sized.first else {
+                    self.onDiagnostic?("picked display unresolved: \(sized.count) of \(content.displays.count) match, unchanged \(unchanged)")
+                    self.onStatus?("无法确认选中的是哪台显示器，请重新选择。", true)
+                    return
+                }
+                let own = content.applications.filter { $0.bundleIdentifier == bundle }
+                guard !own.isEmpty else {
+                    self.onStatus?("无法排除本应用画面，请重新选择显示器。", true)
+                    return
+                }
+                self.commit(filter: SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []),
+                            selection: CaptureSelection(display: display))
+            }
+        }
+    }
+
+    private func commit(filter: SCContentFilter, selection: CaptureSelection? = nil, restartSize: CaptureResizePolicy.Size? = nil) {
 #if ODF_AIR_BETA_DIAGNOSTIC
         guard airBetaSessionCanCommitSource() else { return }
 #endif
         self.filter = filter
+        self.selection = selection
         filterRectAtStart = filter.contentRect
         if #available(macOS 15.2, *) {
             if filter.style == .display, let display = filter.includedDisplays.first {
@@ -740,7 +824,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             } else if filter.style != .display, let window = filter.includedWindows.first, let app = window.owningApplication {
                 target = .window(id: window.windowID, owner: app.processID)
             } else { target = nil }
-        } else { target = nil }
+        } else { target = selection?.target }
         issuedGeneration += 1
         let generation = issuedGeneration
         currentGeneration = generation
@@ -794,7 +878,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         selectionRevision &+= 1
         let remembered = confirmedResizeSize
         stopStream()
-        commit(filter: filter, restartSize: remembered)
+        commit(filter: filter, selection: selection, restartSize: remembered)
         return true
     }
 
@@ -853,9 +937,9 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
     }
 
-    private func rejectsOwnContent(_ filter: SCContentFilter) -> Bool {
+    private func rejectsOwnContent(_ filter: SCContentFilter, selection: CaptureSelection?) -> Bool {
         let bundleID = Bundle.main.bundleIdentifier
-        guard #available(macOS 15.2, *) else { return false }
+        guard #available(macOS 15.2, *) else { return selection?.bundle == bundleID }
         return filter.includedWindows.contains { window in
             window.owningApplication?.bundleIdentifier == bundleID
         }
@@ -863,7 +947,8 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
 
     private func describe(_ filter: SCContentFilter) {
         guard #available(macOS 15.2, *) else {
-            onSource?(filter.style == .display ? "display" : "window", "已选来源", "")
+            let kind = filter.style == .display ? "display" : "window"
+            onSource?(kind, selection?.title ?? "已选来源", selection?.bundle ?? "")
             return
         }
         if let window = filter.includedWindows.first {

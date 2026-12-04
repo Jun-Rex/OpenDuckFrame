@@ -39,10 +39,12 @@ and English. Experimental backends and constraints are described in [the feature
 
 Download the [Mac app](https://github.com/Jun-Rex/OpenDuckFrame/releases/latest/download/OpenDuckFrame.dmg)
 or [browse releases](https://github.com/Jun-Rex/OpenDuckFrame/releases).
-The community download is ad-hoc signed and **not Apple notarized**, so macOS may
+The community download is self-signed and **not Apple notarized**, so macOS may
 block its first launch. Only allow it in System Settings → Privacy & Security if
-you trust the source. Updates may require granting Screen Recording or
-Accessibility access again because this community lane uses ad-hoc signing. Apple silicon and macOS 14+ are required.
+you trust the source. From 0.8.2 every community build uses the same signing
+certificate, so Screen Recording and Accessibility access carry over to later
+updates. When updating from 0.8.1 or earlier, macOS may ask once more for any of
+them the app uses. Apple silicon and macOS 14+ are required.
 
 The app checks for signed updates and lets you choose when to install them.
 You can also use **OpenDuckFrame → Check for Updates**, or disable automatic
