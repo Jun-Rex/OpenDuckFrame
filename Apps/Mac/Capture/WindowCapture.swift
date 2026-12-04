@@ -609,6 +609,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     private var selection: CaptureSelection?
     /// Displays present when the system picker opened, before macOS 15.2.
     private var displaysAtPicker: Set<CGDirectDisplayID>?
+    private var pickerRequest: UInt64 = 0
     private var filterRectAtStart: CGRect?
     private var selectionRevision: UInt64 = 0
     private var streamUsesBiplanar = true
@@ -693,16 +694,28 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
         configuration.excludedWindowIDs = excludedWindowIDs()
         picker.defaultConfiguration = configuration
-        if #unavailable(macOS 15.2), !windows {
-            displaysAtPicker = nil
-            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, _ in
-                let ids = Set((content?.displays ?? []).map(\.displayID))
-                DispatchQueue.main.async { self?.displaysAtPicker = ids }
-            }
-        }
         if !pickerArmed {
             picker.add(self)
             pickerArmed = true
+        }
+        pickerRequest &+= 1
+        displaysAtPicker = nil
+        if #unavailable(macOS 15.2), !windows {
+            // Snapshot the displays before the user can pick one.
+            let request = pickerRequest
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, _ in
+                let ids = content.map { Set($0.displays.map(\.displayID)) }
+                DispatchQueue.main.async {
+                    guard let self, self.pickerRequest == request else { return }
+                    guard let ids else {
+                        self.onStatus?("无法读取显示器列表，请检查屏幕录制权限后重试。", true)
+                        return
+                    }
+                    self.displaysAtPicker = ids
+                    SCContentSharingPicker.shared.present(using: .display)
+                }
+            }
+            return
         }
         picker.present(using: windows ? .window : .display)
     }
