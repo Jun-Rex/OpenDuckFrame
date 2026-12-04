@@ -1,8 +1,9 @@
 # Community update validation — 2026-11-03
 
-The community lane uses ad-hoc application signing plus EdDSA-signed update
-archives and feeds. It does not use a Developer ID certificate or Apple
-notarization.
+At the time of this validation (0.1.0), the community lane used ad-hoc application signing plus EdDSA-signed update
+archives and feeds. It did not use a Developer ID certificate or Apple
+notarization. From 0.8.2 community builds are signed with one stable self-signed
+certificate; see [RELEASING.md](../RELEASING.md).
 
 ## Fixed inputs
 

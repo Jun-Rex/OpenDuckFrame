@@ -6,7 +6,7 @@ The complete workflow and version/build policy is [RELEASING.md](../RELEASING.md
 
 ## Select the correct lane
 
-Community downloads are ad-hoc signed and use independent EdDSA update signatures.
+Community downloads are signed with the one self-signed certificate in [community-signing.json](community-signing.json), so macOS permissions survive updates, and use independent EdDSA update signatures. Never replace that certificate.
 Developer ID distribution has its own signed archive, notarization and DMG flow.
 App Store uses its dedicated archive/export configuration and excludes Sparkle.
 Keep each lane's actual signing and approval status explicit.

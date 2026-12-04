@@ -29,7 +29,7 @@ Debug products remain under `.build/Build/Products/Debug/`; opening them can sti
 [Scripts/run.sh](../../Scripts/run.sh) builds and opens that Debug product.
 For normal delivery, reconcile copies and registrations with the root rule for `/Applications/OpenDuckFrame.app`.
 Verify the exact running binary and version/build before using its UI as evidence.
-App Store, ad-hoc community and Developer ID lanes have distinct signing and packaging requirements.
+App Store, self-signed community and Developer ID lanes have distinct signing and packaging requirements.
 Read [RELEASING.md](../../RELEASING.md) before changing distribution behavior.
 
 ## Permission continuity when replacing an app

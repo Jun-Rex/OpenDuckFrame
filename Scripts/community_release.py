@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Package and optionally publish an ad-hoc Mac build with signed Sparkle updates.
+"""Package and optionally publish a self-signed Mac build with signed Sparkle updates.
 
-This lane never represents an ad-hoc package as Developer ID signed or notarized.
-Private update keys stay in the login Keychain. Run --help before publishing.
+Every community build is signed with the same self-signed code-signing
+certificate (Distribution/community-signing.json). macOS privacy permissions
+such as Screen Recording follow that certificate, so they survive updates; an
+ad-hoc signature would change with every build. This lane never represents its
+package as Developer ID signed or notarized. The private update key stays in the
+login Keychain and the code-signing identity in a separate Keychain supplied with
+--signing-keychain. Run --help before publishing.
 """
 from __future__ import annotations
 
@@ -20,6 +25,10 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
+APP_ID = 'app.openduckframe.OpenDuckFrame'
+EXTENSION = 'OpenDuckFrameQuickLook.appex'
+EXTENSION_ID = APP_ID + '.QuickLook'
+EXTENSION_ENTITLEMENTS = ('com.apple.security.app-sandbox', 'com.apple.security.files.user-selected.read-only')
 
 
 def run(args, **kwargs):
@@ -49,6 +58,8 @@ def main():
     parser.add_argument('--notes', type=Path, required=True, help='HTML release notes, embedded in the signed feed')
     parser.add_argument('--output', type=Path, required=True, help='new output directory')
     parser.add_argument('--previous-feed', type=Path, help='existing signed appcast, to preserve earlier releases')
+    parser.add_argument('--signing-keychain', type=Path, required=True,
+                        help='unlocked Keychain holding the community code-signing identity')
     parser.add_argument('--publish', action='store_true', help='publish GitHub release assets, then update the gh-pages feed')
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version) or args.build_number < 1:
@@ -63,11 +74,45 @@ def main():
     repo, feed, key, account = (config[k] for k in ('repository', 'feedUrl', 'publicKey', 'keychainAccount'))
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or not feed.startswith('https://') or not key:
         parser.error('configure a repository, HTTPS appcast and public key first')
+    identity = json.loads((ROOT / 'Distribution/community-signing.json').read_text())['certificateSHA1'].upper()
+    keychain = args.signing_keychain.resolve()
+    if not re.fullmatch(r'[0-9A-F]{40}', identity):
+        parser.error('configure the community signing certificate SHA-1 first')
+    if identity not in run(['security', 'find-identity', '-p', 'codesigning', keychain]):
+        raise SystemExit('the signing Keychain lacks the configured community certificate; restore it, never replace it')
+
+    def designated(bundle_id):
+        # Written explicitly, never left to codesign: macOS privacy permissions
+        # follow this exact requirement, so it must not change between releases.
+        return f'identifier "{bundle_id}" and certificate root = H"{identity.lower()}"'
+
+    def sign(bundle, bundle_id, *options):
+        run(['codesign', '--force', '--sign', identity, '--keychain', keychain,
+             '--requirements', '=designated => ' + designated(bundle_id), *options, bundle])
+
+    def check_signed(bundle):
+        extensions = sorted(x.name for x in (bundle / 'Contents/PlugIns').glob('*.appex'))
+        if extensions != [EXTENSION]:
+            raise SystemExit(f'expected exactly {EXTENSION} in PlugIns, found {extensions}')
+        extension = bundle / 'Contents/PlugIns' / EXTENSION
+        for code, bundle_id in ((bundle, APP_ID), (extension, EXTENSION_ID)):
+            if plist(code / 'Contents/Info.plist').get('CFBundleIdentifier') != bundle_id:
+                raise SystemExit(f'unexpected bundle identifier in {code.name}')
+            actual = [line for line in run(['codesign', '-d', '-r-', code]).splitlines() if line.startswith('designated => ')]
+            if actual != ['designated => ' + designated(bundle_id)]:
+                raise SystemExit(f'{code.name} designated requirement changed: {actual}')
+            run(['codesign', '--verify', '--strict', '-R=' + designated(bundle_id), code])
+        text = run(['codesign', '-d', '--entitlements', '-', '--xml', extension])
+        granted = plistlib.loads(text.encode()) if text else {}
+        missing = [k for k in EXTENSION_ENTITLEMENTS if granted.get(k) is not True]
+        if missing:
+            raise SystemExit(f'Quick Look extension signature lacks {missing}')
+
     tools = args.sparkle_tools.resolve() if args.sparkle_tools else verification / 'ThirdParty/sparkle-min/bin'
     if run([tools / 'generate_keys', '--account', account, '-p']) != key:
         raise SystemExit('Keychain public key does not match the release configuration')
     source = plist(app / 'Contents/Info.plist')
-    if source.get('CFBundleIdentifier') != 'app.openduckframe.OpenDuckFrame':
+    if source.get('CFBundleIdentifier') != APP_ID:
         raise SystemExit('unexpected source application identity')
     if source.get('CFBundleShortVersionString') != args.version:
         raise SystemExit('source app version differs from requested release; compile that version first')
@@ -102,13 +147,16 @@ def main():
                  ODFRepositoryURL='https://github.com/' + repo)
     write_plist(info, value)
     (staged / 'Contents/Resources/PRIVACY.md').write_bytes((ROOT / 'PRIVACY.md').read_bytes())
-    for extension in (staged / 'Contents/PlugIns').glob('*.appex'):
-        p = extension / 'Contents/Info.plist'
-        v = plist(p)
-        v.update(CFBundleVersion=str(args.build_number), CFBundleShortVersionString=args.version)
-        write_plist(p, v)
-        run(['codesign', '--force', '--sign', '-', '--preserve-metadata=entitlements', extension])
-    run(['codesign', '--force', '--sign', '-', staged])
+    extension = staged / 'Contents/PlugIns' / EXTENSION
+    if not extension.is_dir():
+        raise SystemExit(f'source app lacks {EXTENSION}')
+    p = extension / 'Contents/Info.plist'
+    v = plist(p)
+    v.update(CFBundleVersion=str(args.build_number), CFBundleShortVersionString=args.version)
+    write_plist(p, v)
+    sign(extension, EXTENSION_ID, '--preserve-metadata=entitlements')
+    sign(staged, APP_ID)
+    check_signed(staged)
     run([verification / 'Scripts/verify_app_bundle.sh', staged])
     archive = output / f'OpenDuckFrame-{args.version}.zip'
     run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', staged, archive])
@@ -116,6 +164,7 @@ def main():
         restored = Path(temporary) / 'OpenDuckFrame.app'
         run(['ditto', '-x', '-k', archive, temporary])
         run([verification / 'Scripts/verify_app_bundle.sh', restored])
+        check_signed(restored)
         if plist(restored / 'Contents/Info.plist') != value:
             raise SystemExit('archive round-trip changed release metadata')
     dmgtree = output / 'dmg-content'
@@ -145,7 +194,7 @@ def main():
     run([tools / 'sign_update', '--account', account, '--verify', feedfile])
     record = {'version': args.version, 'build': args.build_number, 'bundleIdentifier': value['CFBundleIdentifier'],
               'binarySourceCommit': args.binary_source_commit, 'packagingCommit': run(['git', '-C', ROOT, 'rev-parse', 'HEAD']),
-              'codeSigning': 'ad-hoc', 'appleNotarized': False, 'updateFeed': feed, 'updatePublicKey': key,
+              'codeSigning': 'self-signed', 'codeSigningCertificateSHA1': identity, 'appleNotarized': False, 'updateFeed': feed, 'updatePublicKey': key,
               'sourceExecutableSHA256': digest(app / 'Contents/MacOS/OpenDuckFrame'),
               'artifacts': {p.name: digest(p) for p in (archive, dmg, feedfile)}}
     (output / 'release-record.json').write_text(json.dumps(record, indent=2) + '\n')
