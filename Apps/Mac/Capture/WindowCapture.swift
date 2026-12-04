@@ -768,9 +768,9 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                     self.onStatus?("无法安全排除本应用，请重新选择显示器。", true)
                     return
                 }
-                let sized = content.displays.filter { $0.frame.size == size }
-                let candidates = content.displays.count == 1 ? content.displays : sized
-                guard candidates.count == 1, let display = candidates.first else {
+                // Both sizes are in points; allow one point of rounding.
+                let sized = content.displays.filter { abs($0.frame.width - size.width) <= 1 && abs($0.frame.height - size.height) <= 1 }
+                guard sized.count == 1, let display = sized.first else {
                     self.onDiagnostic?("picked display unresolved: \(sized.count) of \(content.displays.count) match")
                     self.onStatus?("无法确认选中的是哪台显示器，请重新选择。", true)
                     return
