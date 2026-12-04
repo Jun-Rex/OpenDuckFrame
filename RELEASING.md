@@ -84,10 +84,23 @@ automation and stress controls are not part of the shipping source.
 
 ### Community downloads without an Apple Developer account
 
-The community lane uses an ad-hoc code signature and an independent EdDSA update
-signature. It is not Apple notarized. Never describe this lane as Developer ID
-signed, Gatekeeper approved or App Store approved. A user may need to allow the
-first launch through macOS Privacy & Security.
+The community lane signs every build with one self-signed code-signing
+certificate and adds an independent EdDSA update signature. It is not Apple
+notarized. Never describe this lane as Developer ID signed, Gatekeeper approved
+or App Store approved. A user may need to allow the first launch through macOS
+Privacy & Security.
+
+macOS ties Screen Recording, Accessibility and similar permissions to the app's
+designated requirement. An ad-hoc signature pins that requirement to one build,
+so every update lost those permissions. The community certificate keeps the
+requirement identical across builds (`identifier "app.openduckframe.OpenDuckFrame"
+and certificate root = H"<SHA-1>"`), so permissions survive updates.
+`Distribution/community-signing.json` records the certificate's SHA-1; the release
+script refuses to package without that exact certificate and verifies the signed
+app and Quick Look extension against it. Never generate a replacement certificate:
+a new certificate makes every user grant those permissions again. Restore the
+maintainer's backup instead. Keep the certificate in a dedicated Keychain, unlock
+it before packaging and pass it with `--signing-keychain`.
 
 `Distribution/sparkle.json` contains the public feed and public key. The private
 key remains in the maintainer's login Keychain under the configured account;
@@ -106,11 +119,12 @@ python3 Scripts/community_release.py \
   --version 0.1.0 --build-number 2 \
   --binary-source-commit FULL_40_CHARACTER_COMMIT \
   --notes Distribution/release-notes/0.1.0.html \
+  --signing-keychain /path/to/community-signing.keychain-db \
   --output .build/releases/0.1.0-2
 ```
 
 This preserves the supplied app, verifies it, configures a separate copy, aligns
-the Quick Look build, re-signs the changed bundles ad hoc, validates a ZIP round
+the Quick Look build, re-signs the changed bundles with the community certificate, validates a ZIP round
 trip, creates a DMG, and generates and verifies a signed appcast. Its release
 record distinguishes the compiled binary's source from the packaging commit.
 It does not claim a new compilation. Inspect and test these artifacts before

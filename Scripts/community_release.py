@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Package and optionally publish an ad-hoc Mac build with signed Sparkle updates.
+"""Package and optionally publish a self-signed Mac build with signed Sparkle updates.
 
-This lane never represents an ad-hoc package as Developer ID signed or notarized.
-Private update keys stay in the login Keychain. Run --help before publishing.
+Every community build is signed with the same self-signed code-signing
+certificate (Distribution/community-signing.json). macOS privacy permissions
+such as Screen Recording follow that certificate, so they survive updates; an
+ad-hoc signature would change with every build. This lane never represents its
+package as Developer ID signed or notarized. The private update key stays in the
+login Keychain and the code-signing identity in a separate Keychain supplied with
+--signing-keychain. Run --help before publishing.
 """
 from __future__ import annotations
 
@@ -49,6 +54,8 @@ def main():
     parser.add_argument('--notes', type=Path, required=True, help='HTML release notes, embedded in the signed feed')
     parser.add_argument('--output', type=Path, required=True, help='new output directory')
     parser.add_argument('--previous-feed', type=Path, help='existing signed appcast, to preserve earlier releases')
+    parser.add_argument('--signing-keychain', type=Path, required=True,
+                        help='unlocked Keychain holding the community code-signing identity')
     parser.add_argument('--publish', action='store_true', help='publish GitHub release assets, then update the gh-pages feed')
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version) or args.build_number < 1:
@@ -63,6 +70,19 @@ def main():
     repo, feed, key, account = (config[k] for k in ('repository', 'feedUrl', 'publicKey', 'keychainAccount'))
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo) or not feed.startswith('https://') or not key:
         parser.error('configure a repository, HTTPS appcast and public key first')
+    identity = json.loads((ROOT / 'Distribution/community-signing.json').read_text())['certificateSHA1'].upper()
+    keychain = args.signing_keychain.resolve()
+    if not re.fullmatch(r'[0-9A-F]{40}', identity):
+        parser.error('configure the community signing certificate SHA-1 first')
+    if identity not in run(['security', 'find-identity', '-p', 'codesigning', keychain]):
+        raise SystemExit('the signing Keychain lacks the configured community certificate; restore it, never replace it')
+    requirement = f'certificate root = H"{identity}"'
+
+    def sign(bundle, *options):
+        run(['codesign', '--force', '--sign', identity, '--keychain', keychain, *options, bundle], stderr=subprocess.STDOUT)
+        bundle_id = plist(bundle / 'Contents/Info.plist')['CFBundleIdentifier']
+        run(['codesign', '--verify', '--strict', f'-R=identifier "{bundle_id}" and {requirement}', bundle])
+
     tools = args.sparkle_tools.resolve() if args.sparkle_tools else verification / 'ThirdParty/sparkle-min/bin'
     if run([tools / 'generate_keys', '--account', account, '-p']) != key:
         raise SystemExit('Keychain public key does not match the release configuration')
@@ -107,8 +127,8 @@ def main():
         v = plist(p)
         v.update(CFBundleVersion=str(args.build_number), CFBundleShortVersionString=args.version)
         write_plist(p, v)
-        run(['codesign', '--force', '--sign', '-', '--preserve-metadata=entitlements', extension])
-    run(['codesign', '--force', '--sign', '-', staged])
+        sign(extension, '--preserve-metadata=entitlements')
+    sign(staged)
     run([verification / 'Scripts/verify_app_bundle.sh', staged])
     archive = output / f'OpenDuckFrame-{args.version}.zip'
     run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', staged, archive])
@@ -145,7 +165,7 @@ def main():
     run([tools / 'sign_update', '--account', account, '--verify', feedfile])
     record = {'version': args.version, 'build': args.build_number, 'bundleIdentifier': value['CFBundleIdentifier'],
               'binarySourceCommit': args.binary_source_commit, 'packagingCommit': run(['git', '-C', ROOT, 'rev-parse', 'HEAD']),
-              'codeSigning': 'ad-hoc', 'appleNotarized': False, 'updateFeed': feed, 'updatePublicKey': key,
+              'codeSigning': 'self-signed', 'codeSigningCertificateSHA1': identity, 'appleNotarized': False, 'updateFeed': feed, 'updatePublicKey': key,
               'sourceExecutableSHA256': digest(app / 'Contents/MacOS/OpenDuckFrame'),
               'artifacts': {p.name: digest(p) for p in (archive, dmg, feedfile)}}
     (output / 'release-record.json').write_text(json.dumps(record, indent=2) + '\n')
