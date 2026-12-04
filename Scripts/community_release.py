@@ -102,7 +102,8 @@ def main():
             if actual != ['designated => ' + designated(bundle_id)]:
                 raise SystemExit(f'{code.name} designated requirement changed: {actual}')
             run(['codesign', '--verify', '--strict', '-R=' + designated(bundle_id), code])
-        granted = plistlib.loads(run(['codesign', '-d', '--entitlements', '-', '--xml', extension]).encode())
+        text = run(['codesign', '-d', '--entitlements', '-', '--xml', extension])
+        granted = plistlib.loads(text.encode()) if text else {}
         missing = [k for k in EXTENSION_ENTITLEMENTS if granted.get(k) is not True]
         if missing:
             raise SystemExit(f'Quick Look extension signature lacks {missing}')
