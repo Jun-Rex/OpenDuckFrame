@@ -8,6 +8,9 @@ All notable public releases will be documented here.
   designated requirement of the app and its Quick Look extension, so Screen
   Recording and Accessibility permissions carry over across updates. Updating
   from 0.8.1 or earlier may ask once more (#48).
+- Recognise the chosen window or display before macOS 15.2, where the
+  workbench showed "No source" and could not start enhancement after a window
+  was chosen (#50).
 
 ## 0.8.1 — 2026-12-03
 
