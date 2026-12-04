@@ -17,8 +17,8 @@ Settings → Privacy & Security** when macOS prompts. The precise setting name
 varies by macOS version. If access is denied, change it there and reopen the app
 when macOS requests it. Video-file playback does not need capture permission.
 From 0.8.2, community updates keep the same signing certificate, so capture and
-Accessibility permission carry over. Updating from 0.8.1 or earlier asks for
-them one last time.
+Accessibility permission carry over. When updating from 0.8.1 or earlier, macOS
+may ask once more for any of them the app uses.
 
 ## Start with a simple setup
 

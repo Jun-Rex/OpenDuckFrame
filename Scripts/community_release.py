@@ -25,6 +25,10 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
+APP_ID = 'app.openduckframe.OpenDuckFrame'
+EXTENSION = 'OpenDuckFrameQuickLook.appex'
+EXTENSION_ID = APP_ID + '.QuickLook'
+EXTENSION_ENTITLEMENTS = ('com.apple.security.app-sandbox', 'com.apple.security.files.user-selected.read-only')
 
 
 def run(args, **kwargs):
@@ -76,18 +80,38 @@ def main():
         parser.error('configure the community signing certificate SHA-1 first')
     if identity not in run(['security', 'find-identity', '-p', 'codesigning', keychain]):
         raise SystemExit('the signing Keychain lacks the configured community certificate; restore it, never replace it')
-    requirement = f'certificate root = H"{identity}"'
 
-    def sign(bundle, *options):
-        run(['codesign', '--force', '--sign', identity, '--keychain', keychain, *options, bundle], stderr=subprocess.STDOUT)
-        bundle_id = plist(bundle / 'Contents/Info.plist')['CFBundleIdentifier']
-        run(['codesign', '--verify', '--strict', f'-R=identifier "{bundle_id}" and {requirement}', bundle])
+    def designated(bundle_id):
+        # Written explicitly, never left to codesign: macOS privacy permissions
+        # follow this exact requirement, so it must not change between releases.
+        return f'identifier "{bundle_id}" and certificate root = H"{identity.lower()}"'
+
+    def sign(bundle, bundle_id, *options):
+        run(['codesign', '--force', '--sign', identity, '--keychain', keychain,
+             '--requirements', '=designated => ' + designated(bundle_id), *options, bundle])
+
+    def check_signed(bundle):
+        extensions = sorted(x.name for x in (bundle / 'Contents/PlugIns').glob('*.appex'))
+        if extensions != [EXTENSION]:
+            raise SystemExit(f'expected exactly {EXTENSION} in PlugIns, found {extensions}')
+        extension = bundle / 'Contents/PlugIns' / EXTENSION
+        for code, bundle_id in ((bundle, APP_ID), (extension, EXTENSION_ID)):
+            if plist(code / 'Contents/Info.plist').get('CFBundleIdentifier') != bundle_id:
+                raise SystemExit(f'unexpected bundle identifier in {code.name}')
+            actual = [line for line in run(['codesign', '-d', '-r-', code]).splitlines() if line.startswith('designated => ')]
+            if actual != ['designated => ' + designated(bundle_id)]:
+                raise SystemExit(f'{code.name} designated requirement changed: {actual}')
+            run(['codesign', '--verify', '--strict', '-R=' + designated(bundle_id), code])
+        granted = plistlib.loads(run(['codesign', '-d', '--entitlements', '-', '--xml', extension]).encode())
+        missing = [k for k in EXTENSION_ENTITLEMENTS if granted.get(k) is not True]
+        if missing:
+            raise SystemExit(f'Quick Look extension signature lacks {missing}')
 
     tools = args.sparkle_tools.resolve() if args.sparkle_tools else verification / 'ThirdParty/sparkle-min/bin'
     if run([tools / 'generate_keys', '--account', account, '-p']) != key:
         raise SystemExit('Keychain public key does not match the release configuration')
     source = plist(app / 'Contents/Info.plist')
-    if source.get('CFBundleIdentifier') != 'app.openduckframe.OpenDuckFrame':
+    if source.get('CFBundleIdentifier') != APP_ID:
         raise SystemExit('unexpected source application identity')
     if source.get('CFBundleShortVersionString') != args.version:
         raise SystemExit('source app version differs from requested release; compile that version first')
@@ -122,13 +146,16 @@ def main():
                  ODFRepositoryURL='https://github.com/' + repo)
     write_plist(info, value)
     (staged / 'Contents/Resources/PRIVACY.md').write_bytes((ROOT / 'PRIVACY.md').read_bytes())
-    for extension in (staged / 'Contents/PlugIns').glob('*.appex'):
-        p = extension / 'Contents/Info.plist'
-        v = plist(p)
-        v.update(CFBundleVersion=str(args.build_number), CFBundleShortVersionString=args.version)
-        write_plist(p, v)
-        sign(extension, '--preserve-metadata=entitlements')
-    sign(staged)
+    extension = staged / 'Contents/PlugIns' / EXTENSION
+    if not extension.is_dir():
+        raise SystemExit(f'source app lacks {EXTENSION}')
+    p = extension / 'Contents/Info.plist'
+    v = plist(p)
+    v.update(CFBundleVersion=str(args.build_number), CFBundleShortVersionString=args.version)
+    write_plist(p, v)
+    sign(extension, EXTENSION_ID, '--preserve-metadata=entitlements')
+    sign(staged, APP_ID)
+    check_signed(staged)
     run([verification / 'Scripts/verify_app_bundle.sh', staged])
     archive = output / f'OpenDuckFrame-{args.version}.zip'
     run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', staged, archive])
@@ -136,6 +163,7 @@ def main():
         restored = Path(temporary) / 'OpenDuckFrame.app'
         run(['ditto', '-x', '-k', archive, temporary])
         run([verification / 'Scripts/verify_app_bundle.sh', restored])
+        check_signed(restored)
         if plist(restored / 'Contents/Info.plist') != value:
             raise SystemExit('archive round-trip changed release metadata')
     dmgtree = output / 'dmg-content'

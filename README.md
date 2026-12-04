@@ -43,7 +43,8 @@ The community download is self-signed and **not Apple notarized**, so macOS may
 block its first launch. Only allow it in System Settings → Privacy & Security if
 you trust the source. From 0.8.2 every community build uses the same signing
 certificate, so Screen Recording and Accessibility access carry over to later
-updates; updating from 0.8.1 or earlier asks for them one last time. Apple silicon and macOS 14+ are required.
+updates. When updating from 0.8.1 or earlier, macOS may ask once more for any of
+them the app uses. Apple silicon and macOS 14+ are required.
 
 The app checks for signed updates and lets you choose when to install them.
 You can also use **OpenDuckFrame → Check for Updates**, or disable automatic
