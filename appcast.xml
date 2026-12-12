@@ -6,6 +6,28 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>OpenDuckFrame</title>
         <item>
+            <title>0.13.1</title>
+            <pubDate>Sun, 13 Dec 2026 00:49:56 +0800</pubDate>
+            <link>https://openduckframe.cn/</link>
+            <sparkle:version>67</sparkle:version>
+            <sparkle:shortVersionString>0.13.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<h2>OpenDuckFrame 0.13.1</h2>
+<ul lang="zh-Hans">
+  <li>更新检查和下载迁移到 OpenDuckFrame 官网。安装后可从应用菜单检查更新，自动检查仍可关闭。</li>
+  <li>从 0.8.2 升级可使用新版工作台、轻量双开和隐私设置。使用统计默认开启，首次提示或在设置中均可关闭。错误报告需确认后才会发送。</li>
+  <li>本次沿用社区签名和更新签名，未经 Apple 公证。视频和屏幕内容仍在本机处理。</li>
+</ul>
+<ul lang="en">
+  <li>OpenDuckFrame now checks for and downloads updates from its official website. You can check manually or turn off automatic checks in the app menu.</li>
+  <li>Upgrading from 0.8.2 also brings the new workbench, Efficient Duo and privacy controls. Usage statistics start on and can be disabled at first notice or in Settings. Error reports require confirmation.</li>
+  <li>This community build uses the existing signing identities and is not notarized by Apple. Video and screen content stay on your Mac.</li>
+</ul>
+]]></description>
+            <enclosure url="https://openduckframe.cn/downloads/OpenDuckFrame-0.13.1-67.zip" length="43970014" type="application/octet-stream" sparkle:edSignature="l9Dw7Yts/8EQLmXkOWIhk2AeBQf6vxouB1jgh6Mky2WxI9ce7BBRTEXDFMnNKjc2RkIS9lM2X9jwGirBjfqEAA=="/>
+        </item>
+        <item>
             <title>0.8.2</title>
             <pubDate>Fri, 04 Dec 2026 20:49:06 +0900</pubDate>
             <link>https://github.com/Jun-Rex/OpenDuckFrame</link>
@@ -81,6 +103,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: +9Q/KRDGm+ja6Z9J1d7D90EMqcR7JW9ndEO+j41sP1V6GEsSc4t79BeUFbYiDrokcsyXcq4727xgumVos+7IAw==
-length: 8840
+edSignature: D9tmmeVAErYqvCnerCK+5TpwFMzPelHvNe3DoF8G1HBogQi1LwYZjU0t3gYHpkVF6kuP6DwQRfUEG/3AZWDTDQ==
+length: 10646
 -->
