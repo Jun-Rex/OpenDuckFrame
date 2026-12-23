@@ -398,8 +398,9 @@ NSError *writingError(AVAssetWriter *writer) {
     int64_t bytes = [info estimatedBytesForRequest:_request];
     if (_join) bytes += std::max<int64_t>(0, bytes - _saved.bytes);
     NSURL *directory = dest.URLByDeletingLastPathComponent;
-    struct statfs fs;
+    struct statfs fs, swap;
     if (statfs(directory.fileSystemRepresentation, &fs)) return failure(SPOfflineErrorWriting, @"Cannot access destination");
+    if (!statfs(swapVolume, &swap)) bytes += roomForSwap(fs.f_mntfromname, swap.f_mntfromname);
     if (spaceError(bytes + _request.additionalBytes, fs.f_bavail * fs.f_bsize)) return failure(SPOfflineErrorDiskSpace, @"Insufficient free space");
 
     if (!_saved.complete()) {

@@ -42,7 +42,9 @@ saves it in a folder of your choice, which is created when missing:
 | `--json` | One JSON object per line | Plain text |
 
 An export needs about 2 GB of memory, up to 4 GB for a 4K movie. Rendering always pauses while
-the Mac has run out of it (`reason` is `memory`), so close other apps if that lasts.
+the Mac has run out of it (`reason` is `memory`), so close other apps if that lasts. macOS also
+needs free space on the startup disk when memory runs short. An export that would leave less than
+4 GB there doesn't start, and rendering pauses below 2 GB (`disk`).
 
 Several movies can follow `export`. They run one at a time, and a failed movie does
 not stop the next one. Running the same command again skips what it already saved.
@@ -212,7 +214,7 @@ With `--json`, every line has `event` and `input`:
 | `event` | Other fields |
 | --- | --- |
 | `downloading` | `fraction` from 0 to 1, or `null` if unknown |
-| `paused` | `reason`: `battery`, `hot` or `memory` |
+| `paused` | `reason`: `battery`, `hot`, `memory` or `disk` |
 | `resumed` | Rendering has resumed |
 | `waiting` | `output` folder being retried |
 | `started` | `output`, `size`, `fps`, `dynamic_range`, `drops_dynamic_metadata` |

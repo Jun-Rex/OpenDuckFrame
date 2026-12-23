@@ -448,5 +448,8 @@ int main(int argc, char **argv) {
     assert(bytes > estimateBytes(rate, 128000, 60));
     assert(spaceError(bytes, bytes - 1) == SPOfflineErrorDiskSpace);
     assert(spaceError(bytes, bytes) == 0);
+    // Room for swap files only counts on the disk that holds them.
+    for (const char *device : {"/dev/disk3s5", "/dev/disk3s1s1", "/dev/disk3s6"}) assert(roomForSwap(device, "/dev/disk3s6") == swapReserve);
+    for (const char *device : {"/dev/disk4s1", "/dev/disk31s5", "//nas3/share", "map"}) assert(roomForSwap(device, "/dev/disk3s6") == 0);
     puts("Offline render policy passed");
 }

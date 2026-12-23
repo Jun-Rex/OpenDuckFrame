@@ -1,7 +1,9 @@
 #import "SPOfflineThrottle.h"
+#import "SPOfflinePolicy.hpp"
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #include <chrono>
+#include <sys/mount.h>
 #include <sys/sysctl.h>
 
 using namespace sp::offline;
@@ -25,6 +27,8 @@ NSString *Throttle::pauseReason(bool battery, bool hot) {
     size_t size = sizeof(pressure);
     if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) && pressure >= 4)
         return @"memory";
+    struct statfs swap;
+    if (!statfs(swapVolume, &swap) && int64_t(swap.f_bavail * swap.f_bsize) < swapMinimum) return @"disk";
     if (hot && NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) return @"hot";
     if (battery) {
         CFTypeRef info = IOPSCopyPowerSourcesInfo();
