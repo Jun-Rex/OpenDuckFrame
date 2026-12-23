@@ -9,6 +9,7 @@
 #import "SPFRCEngine.h"
 #import "SPAppleLowLatencySR.h"
 #import "SPAppleVideoSR.h"
+#import "SPArtCNNSR.h"
 #import "SPAnime4K.h"
 #import "SPRealCUGAN.h"
 #import "SPArtCNNSR.h"

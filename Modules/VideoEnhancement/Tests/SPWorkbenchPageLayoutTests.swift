@@ -4,6 +4,7 @@ enum SPFRCEngine { static var supported = true; static func availabilityIfResolv
 enum SPRifeExperiments { static var airBeta = false }
 enum SPAppleVideoSR { static var supported = true; static func isSupported() -> Bool { supported } }
 enum SPAppleLowLatencySR { static var supported = true; static func isSupported() -> Bool { supported } }
+enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
 
 // Lays out the production Input and Library pages in an offscreen window.
 // Nothing is shown, captured or written to preferences.
@@ -166,7 +167,7 @@ enum SPAppleLowLatencySR { static var supported = true; static func isSupported(
       func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
       let groups = descendants(host).compactMap { $0 as? WorkbenchPages.FormGroup }
       let input = host === pages.sourceHost
-      let counts = airBeta ? [1, 1] : [input ? 4 : 3, 2]
+      let counts = airBeta ? [1, 1] : (input ? [4, 2] : [3, 3])
       precondition(groups.count == counts.count, "\(context): expected two groups")
       for (index, group) in groups.enumerated() {
        let box = group.convert(group.bounds, to: root)
@@ -209,8 +210,9 @@ enum SPAppleLowLatencySR { static var supported = true; static func isSupported(
        precondition(actions.map { $0.identifier?.rawValue } == ["apple.lowlatency|vt.llfi.temporal.1", "rife.metal|rife-v4.25", "apple.frc|vt.frc.normal"])
        precondition(actions[0].isEnabled == (LiveEngineSelection.defaultSelection.engine == "apple.lowlatency"))
        if #available(macOS 15.4, *) { precondition(actions[2].isEnabled == supported) }
-       precondition(scalers.allSatisfy { $0.isEnabled == supported })
-       precondition(scalers[0] === pages.srLibraryButtons["apple.low-sr"] && scalers[1] === pages.srLibraryButtons["apple.video-sr"])
+       precondition(scalers[0].isEnabled == supported && scalers[1].isEnabled == supported && scalers[2].isEnabled)
+       precondition(scalers[0] === pages.srLibraryButtons["apple.low-sr"] && scalers[1] === pages.srLibraryButtons["apple.video-sr"] &&
+                    scalers[2] === pages.srLibraryButtons["artcnn.c4f16"])
       }
       checked += 1
      }

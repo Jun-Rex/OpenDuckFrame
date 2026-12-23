@@ -152,6 +152,8 @@ NS_SWIFT_UI_ACTOR
 /// Automatic real-time SR would shrink or reconstruct at native size. The
 /// file plan remains selected, but its scaler is not installed in the renderer.
 @property (nonatomic, readonly) BOOL fileSourceDetailPreserved;
+/// The upscaler at work. It can differ from the chosen one when that is too slow for this movie.
+@property (nonatomic, readonly, copy) NSString *fileScalerID;
 /// Actual provider geometry, or zero when the selected engine does not report it.
 @property (nonatomic, readonly) CGSize fileInferenceSize;
 @property (nonatomic, readonly) int fileLanczosWidth;

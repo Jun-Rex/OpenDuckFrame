@@ -788,6 +788,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     int64_t _preparedFileGeneration;
     BOOL _fileLanczosActive;
     BOOL _fileSourceDetailPreserved;
+    NSString *_fileScalerID;
     int _fileLanczosWidth, _fileLanczosHeight;
     BOOL _interpolationDynamicHDRUnsafe;
     BOOL _interpolationInterlaced;
@@ -4076,6 +4077,7 @@ static BOOL spThumbsEnabled(void) {
     }
     const int64_t generation = _generation.load();
     const int64_t samplePTS = _lastFramePTSUs;
+    const double sourceFPS = _videoFps > 0 ? _videoFps : 30;
     id<MTLDevice> device = _renderer.device;
     CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameBuffer);
     __weak SPPlayerCore *weakSelf = self;
@@ -4090,7 +4092,12 @@ static BOOL spThumbsEnabled(void) {
             candidate=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
         } else if ([engine isEqualToString:@"anime4k"] || [engine isEqualToString:@"realcugan"] || [engine isEqualToString:@"artcnn.c4f16"] || [engine isEqualToString:@"artcnn.c4f32"]) {
             int sourceWidth=(int)CVPixelBufferGetWidth(sample), sourceHeight=(int)CVPixelBufferGetHeight(sample);
-            if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
+            if (width==0 && height==0) {
+                // Doubled frames must leave half of the time free. Otherwise Apple's upscaler takes over.
+                SPFileAnimationScaler *animation=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:nil];
+                if (animation && animation.secondsPerFrame*sourceFPS*2<=0.5) candidate=animation;
+                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"none" error:&error];
+            } else if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
             else candidate=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:&error];
         } else {
             candidate=[[SPFileLanczosScaler alloc] initWithDevice:device width:width height:height error:&error];
@@ -4130,6 +4137,9 @@ static BOOL spThumbsEnabled(void) {
     _fileSourceDetailPreserved = [scaler isKindOfClass:SPFileAppleSRScaler.class] &&
                                  ((SPFileAppleSRScaler *)scaler).usesNativePassthrough;
     _fileLanczosActive = scaler && !_fileSourceDetailPreserved;
+    _fileScalerID = [scaler isKindOfClass:SPFileAnimationScaler.class] ? @"artcnn.c4f16"
+        : ([scaler isKindOfClass:SPFileAppleVideoSRScaler.class] ? @"apple.video-sr"
+        : ([scaler isKindOfClass:SPFileAppleSRScaler.class] ? @"apple.low-sr" : nil));
     _fileLanczosWidth = scaler.outputWidth;
     _fileLanczosHeight = scaler.outputHeight;
     [_renderer setFileLanczosScaler:_fileLanczosActive ? scaler : nil];
@@ -4157,6 +4167,7 @@ static BOOL spThumbsEnabled(void) {
 }
 - (BOOL)fileLanczosActive { return _fileLanczosActive; }
 - (BOOL)fileSourceDetailPreserved { return _fileSourceDetailPreserved; }
+- (NSString *)fileScalerID { return _fileLanczosActive ? _fileScalerID ?: @"" : @""; }
 - (CGSize)fileInferenceSize {
     id<SPFileFrameProvider> provider = _selectedFileProvider;
     return [provider respondsToSelector:@selector(fileInferenceSize)] ? [provider fileInferenceSize] : CGSizeZero;

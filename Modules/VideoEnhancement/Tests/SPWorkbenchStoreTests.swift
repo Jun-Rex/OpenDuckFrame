@@ -289,17 +289,17 @@ private final class SourceSizeControls {
   scalePreview.capture.running = true
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = true
-  for scaler in AppleSRSelection.ids {
+  for scaler in ScalerSelection.ids {
    scalePreview.profile.scaleEngineID = scaler
    scalePreview.applied = scalePreview.profile
    scalePreview.refreshPlanLabel()
-   let expected = "Previewing the original · Pending " + AppleSRSelection.title(scaler)
+   let expected = "Previewing the original · Pending " + ScalerSelection.title(scaler)
    precondition(scalePreview.statusLabel.stringValue == expected && !scalePreview.hasPendingFormChanges,
      "Scale-only preview must name the enabled scaler and omit the disabled interpolation engine and rate")
   }
   scalePreview.profile.interpolationEnabled = true
   scalePreview.refreshPlanLabel()
-  precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + AppleSRSelection.title(scalePreview.profile.scaleEngineID)))
+  precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + ScalerSelection.title(scalePreview.profile.scaleEngineID)))
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = false
   scalePreview.applied = scalePreview.profile
@@ -862,8 +862,8 @@ private final class SourceSizeControls {
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
   precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
-  precondition(AppleSRSelection.ids == ["apple.low-sr", "apple.video-sr"] && AppleSRSelection.fromPopup(0) == "apple.low-sr" && AppleSRSelection.fromPopup(1) == "apple.video-sr")
-  for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "artcnn.c4f16", "anime4k", "realcugan", "unknown"] {
+  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
    var profile = EnhancementProfile()
    profile.scaleEngineID = legacy; profile.scaleEnabled = true
    profile.srInputPreset = 0; profile.sourceWindowPreset = 1080
@@ -888,7 +888,7 @@ private final class SourceSizeControls {
   }
   for source in ["window", "file"] {
    for engine in ["rife.metal", "apple.lowlatency", "apple.frc"] {
-    for scaler in AppleSRSelection.ids {
+    for scaler in ScalerSelection.ids {
      var combined = EnhancementProfile()
      combined.sourceKind = source; combined.interpolationEngineID = engine
      combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.scaleEngineID = scaler

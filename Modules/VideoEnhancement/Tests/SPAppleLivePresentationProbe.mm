@@ -108,7 +108,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         request.followsDisplayRate=matchHz==120;
     }
     request.lowLatencyProcessingPreset=argc>=5 ? atoi(argv[4]) : 0;
-    request.displayRefreshHz=requestedDisplayHz>0?requestedDisplayHz:window.screen.maximumFramesPerSecond;request.scaleEnabled=srInput>0;if(srInput>0){request.scaleEngine=SPLiveScaleAppleLowLatencySR;request.scaleQualityID=@"none";request.srInputPreset=srInput;request.efficientSuperResolution=srInput==480;}request.requestID=1;
+    request.displayRefreshHz=requestedDisplayHz>0?requestedDisplayHz:window.screen.maximumFramesPerSecond;request.scaleEnabled=srInput>0;if(srInput>0){request.scaleEngine=option("ODF_PROBE_ARTCNN",0)?SPLiveScaleArtCNN16:SPLiveScaleAppleLowLatencySR;request.scaleQualityID=@"none";request.srInputPreset=srInput;request.efficientSuperResolution=srInput==480;}request.requestID=1;
     [p updateRequest:request];
     __block int frame=0,tick=0,lastVideo=-1;__block NSDictionary *baseline=nil; NSMutableArray *samples=[NSMutableArray array];
     NSTimeInterval began=CACurrentMediaTime();

@@ -721,6 +721,32 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
         : [SPAppleLowLatencySR automaticOutputForWidth:width height:height];
 }
 
+// A model that can't follow playback only delays it. Try the wanted input, then 720p.
+// If neither leaves half of the time free, the request goes on with Apple's upscaler.
+static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int height) {
+    const double hz = request.displayRefreshHz > 1 ? request.displayRefreshHz : 60;
+    double rate = 60;
+    if (request.interpolationEnabled)
+        rate = MIN(hz, request.rateKind == SPLiveRateFixedFPS && request.fpsDenominator > 0
+            ? (double)request.fpsNumerator / request.fpsDenominator : 30.0 * MAX(2, request.multiplier));
+    const int wanted = request.srInputPreset;
+    NSSize tried = NSZeroSize;
+    for (int preset : {wanted, 720}) {
+        request.srInputPreset = preset;
+        const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
+        if (NSEqualSizes(input, tried)) continue;
+        tried = input;
+        SPArtCNNSR *model = [[SPArtCNNSR alloc] initWithResourceBundle:NSBundle.mainBundle];
+        if ([model prepareWidth:(int)input.width height:(int)input.height
+                       features:request.scaleEngine == SPLiveScaleArtCNN32 ? 32 : 16 error:nil] &&
+            model.secondsPerFrame * rate <= 0.5) return model;
+        [model invalidate];
+    }
+    request.scaleEngine = SPLiveScaleAppleLowLatencySR;
+    request.srInputPreset = 720;
+    return nil;
+}
+
 // These are decisions for a prepared size, not persisted request settings.
 // Recompute them on each new request copy, including after a capture resize.
 @interface SPLivePlanRequest ()
@@ -5100,13 +5126,14 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (BOOL)validateRequest:(SPLivePlanRequest *)request reason:(NSString **)reason {
     BOOL sourceGuard = request.requiredSourceWidth || request.requiredSourceHeight || request.requiredSourceWindowID || request.requiredSourcePID || request.requiredSourceAfterHost;
-    BOOL appleLowSR = request.scaleEngine == SPLiveScaleAppleLowLatencySR || request.scaleEngine == SPLiveScaleAppleVideoSR;
-    if (sourceGuard && (request.requiredSourceWidth < 2 || request.requiredSourceHeight < 2 || !request.requiredSourceWindowID || request.requiredSourcePID <= 0 || !request.requiredSourceAfterHost || (!appleLowSR && request.srInputPreset != 0) || !request.scaleEnabled ||
-        (!appleLowSR && request.scaleEngine != SPLiveScaleMetalFX && !SPLiveIsNative2xScaleEngine(request.scaleEngine)))) {
+    BOOL resizesInput = request.scaleEngine == SPLiveScaleAppleLowLatencySR || request.scaleEngine == SPLiveScaleAppleVideoSR ||
+        SPLiveIsArtCNNScaleEngine(request.scaleEngine);
+    if (sourceGuard && (request.requiredSourceWidth < 2 || request.requiredSourceHeight < 2 || !request.requiredSourceWindowID || request.requiredSourcePID <= 0 || !request.requiredSourceAfterHost || (!resizesInput && request.srInputPreset != 0) || !request.scaleEnabled ||
+        (!resizesInput && request.scaleEngine != SPLiveScaleMetalFX && !SPLiveIsNative2xScaleEngine(request.scaleEngine)))) {
         if (reason) *reason = @"来源窗口尺寸计划无效或缺少已确认的窗口身份。";
         return NO;
     }
-    if (sourceGuard && !appleLowSR) {
+    if (sourceGuard && !resizesInput) {
         BOOL nativeOutput = request.outputWidth == request.requiredSourceWidth*2 && request.outputHeight == request.requiredSourceHeight*2;
         BOOL autoAnimation = SPLiveIsNative2xScaleEngine(request.scaleEngine) && request.outputWidth == 0 && request.outputHeight == 0;
         if (!nativeOutput && !autoAnimation) { if (reason) *reason = @"来源窗口模式需要匹配的 2× 输出尺寸。"; return NO; }
@@ -5269,7 +5296,14 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (BOOL)requestUsesLatestScale:(SPLivePlanRequest *)request {
-    return !request.favorsLatency && request.scaleEnabled && SPLiveIsNative2xScaleEngine(request.scaleEngine);
+    // ArtCNN is only installed after it proved fast enough, so it keeps the regular pacing.
+    return !request.favorsLatency && request.scaleEnabled && SPLiveIsNative2xScaleEngine(request.scaleEngine) &&
+        !SPLiveIsArtCNNScaleEngine(request.scaleEngine);
+}
+
+// Upscalers that keep up with playback and remember nothing between pictures.
+- (BOOL)hasPacedScaler {
+    return _appleSR || _artCNNSR;
 }
 
 - (BOOL)requestUsesLowPrescale:(SPLivePlanRequest *)request width:(int)width height:(int)height {
@@ -5854,6 +5888,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         BOOL needsAsyncInterpolation = [self requestUsesAsyncEngine:copy];
         if (!error && [self requestUsesAsyncScale:copy]) {
             const int captureWidth = width, captureHeight = height;
+            if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) artCNNSR = SPPrepareArtCNN(copy, width, height);
             NSSize effective = SPLiveSRInputSizeForRequest(width, height, copy);
             int width = (int)effective.width, height = (int)effective.height;
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
@@ -5871,15 +5906,14 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 // Keep the request for future resizes, but never downsample a
                 // source just to upscale it to an equal or smaller image.
                 copy.sourceDetailPreserved = YES;
+            } else if (artCNNSR && targetWidth < captureWidth && targetHeight < captureHeight) {
+                [artCNNSR invalidate]; artCNNSR = nil;
+                copy.sourceDetailPreserved = YES;
             } else {
                 if (SPLiveIsNative2xScaleEngine(copy.scaleEngine)) {
                     if (fabsf(scale - 2.0f) > 0.0001f) error = SPLiveError(39, @"该动画超分当前使用 2× 来源尺寸。");
                     else if (copy.scaleEngine == SPLiveScaleAnime4K) { animeSR = [[SPAnime4K alloc] init]; if (![animeSR prepareWidth:width height:height error:&error]) animeSR = nil; }
-                    else if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) {
-                        artCNNSR = [[SPArtCNNSR alloc] initWithResourceBundle:NSBundle.mainBundle];
-                        int features = copy.scaleEngine == SPLiveScaleArtCNN32 ? 32 : 16;
-                        if (![artCNNSR prepareWidth:width height:height features:features error:&error]) artCNNSR = nil;
-                    } else { cuganSR = [[SPRealCUGAN alloc] init]; if (![cuganSR prepareWidth:width height:height variant:copy.scaleQualityID ?: @"none" error:&error]) cuganSR = nil; }
+                    else if (!artCNNSR) { cuganSR = [[SPRealCUGAN alloc] init]; if (![cuganSR prepareWidth:width height:height variant:copy.scaleQualityID ?: @"none" error:&error]) cuganSR = nil; }
                 } else if (copy.scaleEngine == SPLiveScaleAppleVideoSR) {
                     int integerScale = (int)roundf(scale);
                     if (fabsf(scale-integerScale) > 0.0001f) error = SPLiveError(38, @"视频超分需要支持的整数倍率。");
@@ -6944,7 +6978,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     OSStatus status = noErr;
     // The dual-engine SR worker may still be reading this exact input.
     CVPixelBufferRef result = SPAirTransferWithSession(_transfer, source, format,
-        SPAirBetaEnabled() || _airPerformanceRequested || (_lowLatency && _appleSR), began, ended, status);
+        SPAirBetaEnabled() || _airPerformanceRequested || (_lowLatency && [self hasPacedScaler]), began, ended, status);
     if (began) SPPushSample(_transferNs, SPHostToNs(ended - began));
 #if ODF_AIR_BETA_DIAGNOSTIC
     if (!result && began && SPAirBetaEnabled()) {
@@ -7038,7 +7072,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 // to copy an incompatible capture, do not assume its active bytes match.
 // A missing pipeline, mismatched plane, or failed pass uses the BGRA path.
 - (CVPixelBufferRef)copyNativeSRPhase:(CVPixelBufferRef)generated job:(const SPLiveJob *)job {
-    if (!_lowLatency || !_appleSR || _srInputScaler || !generated || !CVPixelBufferIsPlanar(generated)) return NULL;
+    if (!_lowLatency || ![self hasPacedScaler] || _srInputScaler || !generated || !CVPixelBufferIsPlanar(generated)) return NULL;
     auto submitted = [&](uint64_t identity) -> CVPixelBufferRef {
         auto found = _held.find(identity);
         if (found == _held.end()) return NULL;
@@ -8051,7 +8085,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         return recent[(count - 1) * 80 / 100] / 1e9;
     };
     double frc = std::max(_frcEwmaSec, recentP80Seconds(_frcNs));
-    const BOOL adaptiveVideo = paced && SPLiveVideoPaced(_request) && (SPLiveUnscaledOutput(_request) || _appleSR);
+    const BOOL adaptiveVideo = paced && SPLiveVideoPaced(_request) && (SPLiveUnscaledOutput(_request) || [self hasPacedScaler]);
     const BOOL includeScale = _request.scaleEnabled && !(adaptiveVideo && _request.sourceDetailPreserved);
     double process = frc + (includeScale ? _scaleEwmaSec : 0);
     if ([self usesFixedSourceReuse] && _fixedMaxBatchCount > 0)
@@ -8765,16 +8799,16 @@ presentationHost:(int64_t)presentationHost
 
 - (size_t)asyncScaleWaitingLimit {
     const int burst = [self videoBurst];
-    if (!_appleSR || !_lowLatency || !_request.efficientSuperResolution || !_haveInterval ||
+    if (!(_artCNNSR || (_appleSR && _request.efficientSuperResolution)) || !_lowLatency || !_haveInterval ||
         _request.rateKind != SPLiveRateMultiplier || burst < 4) return 2;
     return _livePacing.allowsFourFrameBurst(SPHostToNs(_intervalHost) / 1e6, _scaleEwmaSec * 1000, burst) ? burst - 1 : 2;
 }
 
 // A burst of X4 phases can fill both waiting slots before the next
-// original arrives. Keep the authentic picture and its timestamp. Only
-// stateless Apple SR can drop a pending phase without breaking history.
+// original arrives. Keep the authentic picture and its timestamp. Only a
+// stateless upscaler can drop a pending phase without breaking history.
 - (NSInteger)replaceablePhaseBeforeSource:(sp::SPRational)pts bytes:(uint64_t)cost {
-    if (!_appleSR || !_lowLatency) return NSNotFound;
+    if (![self hasPacedScaler] || !_lowLatency) return NSNotFound;
     const auto index = sp::replaceableSRPhase(_srPending, pts, _srPendingBytes, cost, SPQueueByteBudget);
     return index >= 0 ? index : NSNotFound;
 }
@@ -8830,7 +8864,7 @@ presentationHost:(int64_t)presentationHost
     const BOOL videoHold = held && _request.rateKind == SPLiveRateMultiplier && [self automaticVideoCadenceActive];
     const bool submitted = captureHost > 0 && captureHost == _srLastSourceHost;
     if (videoHold && (submitted || !sp::admitVideoScaleHold(_srPending, pts, _srBusy, [self asyncScaleWaitingLimit],
-            _srPendingBytes, cost, SPQueueByteBudget, _appleSR && _lowLatency))) {
+            _srPendingBytes, cost, SPQueueByteBudget, [self hasPacedScaler] && _lowLatency))) {
         CVPixelBufferRelease(input);
         if (original) CVPixelBufferRelease(original);
         return;
@@ -9154,7 +9188,7 @@ presentationHost:(int64_t)presentationHost
     if ([self enqueueSourceConversion:found->second.source identity:identity pts:pts held:held
         host:host generation:generation deadline:pairClockDeadline]) return;
     if (_sessionReady && [self requestUsesAsyncScale:_request] && [self rejectAsyncScaleBeforeProcessing:pts synthetic:NO]) return;
-    if (_sessionReady && _appleSR && _lowLatency && !_srInputScaler) {
+    if (_sessionReady && [self hasPacedScaler] && _lowLatency && !_srInputScaler) {
         CVPixelBufferRef source = found->second.source;
         OSType format = CVPixelBufferGetPixelFormatType(source);
         BOOL nativeNV12 = (format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -9436,7 +9470,7 @@ presentationHost:(int64_t)presentationHost
         return;
     }
     if (wantLow && SPIdenticalSourcePixels(a,b)) {
-        if (_appleSR && _resolved.scaleActive) {
+        if ([self hasPacedScaler] && _resolved.scaleActive) {
             // Never interleave raw capture-size holds with scaled frames. Reuse
             // the first source if already ready, including its compare baseline.
             const auto &first = _held.at(events.front().frameA);
@@ -9786,7 +9820,7 @@ presentationHost:(int64_t)presentationHost
         // A retired midpoint cannot be presented. Avoid two conversions
         // and a synchronous GPU restore on the same queue as future frames.
         if (_lowLatency && SPLiveVideoPaced(_request) && phaseDeadline > 0 &&
-            (SPLiveUnscaledOutput(_request) || (_appleSR && !_srFailed && ![self requestUsesLatestPresentation:_request]))) {
+            (SPLiveUnscaledOutput(_request) || ([self hasPacedScaler] && !_srFailed && ![self requestUsesLatestPresentation:_request]))) {
             const int64_t observed = SPHostNow();
             if (phaseDeadline + SPRationalToHost(sp::spMake(2, 1000)) < observed) {
                 [self erasePending:pts];

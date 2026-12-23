@@ -24,6 +24,7 @@ saves it in a folder of your choice, which is created when missing:
 | `--size` | `4k`, `1440p`, `original` | `4k`; a movie already that large keeps its size |
 | `--fps` | `60`, `120`, `2x`, `original` | `2x` up to 30.5 fps, otherwise `original` |
 | `--slow` | `2` or `4`, without sound or subtitles | Normal speed |
+| `--content` | `animation` spreads the motion of cartoons and anime evenly when one drawing stays for two or three pictures | `video` |
 | `--clean` | `noise`, to remove noise and film grain first, or `compression`, to remove the blocks and smears of strong compression | Off |
 | `--start` | Nonnegative source seconds, including fractions | 0 |
 | `--duration` | Nonnegative source seconds, including fractions | 0, through the end |

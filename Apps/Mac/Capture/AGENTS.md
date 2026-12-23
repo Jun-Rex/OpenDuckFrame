@@ -4,7 +4,7 @@
 [SPLiveProcessor.h](SPLiveProcessor.h) defines live request and resolved-plan contracts.
 [SPLiveProcessor.mm](SPLiveProcessor.mm) processes, schedules and presents live enhancement.
 [SPRifeEngine.swift](SPRifeEngine.swift) bridges the pinned RIFE runtime.
-The Apple and animation scaler adapters here also serve file playback through the media framework.
+The Apple and animation scaler adapters here also serve file playback through the media framework. [SPArtCNNSR.mm](SPArtCNNSR.mm) times itself while preparing. Live plans and the player keep it only when it needs at most half of the output interval, and otherwise use Apple real-time super resolution. Set `ODF_PROBE_SR_INPUT=1080 ODF_PROBE_ARTCNN=1` to run it in the presentation probe.
 Read [project.yml](../project.yml) for their actual target membership.
 
 ## Preserve pipeline contracts

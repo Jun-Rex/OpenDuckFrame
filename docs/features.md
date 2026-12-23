@@ -232,6 +232,9 @@ to keep up with playback. Choose or drop several videos to give them the same se
   repeats a neighbouring picture instead.
 - **Speed.** 2× or 4× slow motion with new pictures in between. It is saved without sound
   or subtitles.
+- **Content.** Choose **Animation** for cartoons and anime. A drawing that stays for two
+  or three pictures no longer moves and stops in turn: the pictures in between are spread
+  over the whole time until the next drawing. A drawing that rests longer stays still.
 - **Clean up.** On macOS 26 or later, **Remove noise** compares each picture with its
   neighbours in the same scene before anything else. It suits night footage and heavy
   film grain; a clean movie doesn't need it. **Remove compression blocks** suits small
@@ -369,13 +372,26 @@ Scaled frames retain color information without inheriting the old crop or
 display dimensions. For live sources, the app can skip stale frames or work
 that cannot fit in the scaling queue before converting pixels.
 
+### Animation
+
+The **Animation** profile doubles the frame rate with Apple low latency and enlarges
+with **Animation upscaling**, a bundled ArtCNN model that keeps outlines and flat
+colors clean. It always enlarges to 2×, from at most 1920×1080. Before it starts, the
+app times the model on this Mac. If it would need more than half of the available time,
+a window or display is first reduced to 720p. If that is still too slow, or a movie file
+is, Apple real-time super resolution takes over, and the status line names the one at work.
+
+Animation is often drawn at 12 or 8 pictures a second and repeats each drawing. Live
+enhancement adds pictures between the drawings it receives. An export with **Content**
+set to **Animation** goes further and spreads the motion evenly, see
+[Exporting](#exporting-an-enhanced-copy).
+
 ### Window sizing
 
 Window inputs can optionally resize the selected source window before capture;
 that requires Accessibility permission and a resizable window. The source video
-must fill the captured window. The repository retains ArtCNN, Lanczos/MetalFX,
-Anime4K and Real-CUGAN implementations but they are not selectable in the normal
-workbench.
+must fill the captured window. The repository retains Lanczos/MetalFX, Anime4K and
+Real-CUGAN implementations but they are not selectable in the normal workbench.
 
 ## Local playback and subtitles
 

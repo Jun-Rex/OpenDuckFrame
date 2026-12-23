@@ -9,8 +9,8 @@ import pathlib, sys
 root = pathlib.Path(sys.argv[1])
 source = (root / 'Apps/Mac/UI/Enhancement/EnhancementWorkbench.swift').read_text()
 test = (root / 'Modules/VideoEnhancement/Tests/SPWorkbenchFilePreparationTests.swift').read_text()
-start = source.index('        let request = profile, sourcePath = player.openMediaPath', source.index('    private func applyFileRequest()'))
-end = source.index('\n    }\n\n    private func fileStatus()', start)
+start = source.index('        let sourcePath = player.openMediaPath', source.index('    private func applyFileRequest('))
+end = source.index('\n    }\n\n    /// The saved rate, or the one that fits this movie', start)
 assert test.count('// ACTUAL_FILE_REQUEST') == 1
 pathlib.Path(sys.argv[2]).write_text(test.replace('// ACTUAL_FILE_REQUEST', source[start:end]))
 PY

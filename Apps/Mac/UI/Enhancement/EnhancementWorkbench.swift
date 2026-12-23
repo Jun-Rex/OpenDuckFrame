@@ -777,13 +777,19 @@ enum LiveEngineSelection {
     }
 }
 
-enum AppleSRSelection {
-    static let ids = ["apple.low-sr", "apple.video-sr"]
+enum ScalerSelection {
+    /// Lines and flat colors stay clean. A Mac that can't follow playback gets Apple's instead.
+    static let animation = "artcnn.c4f16"
+    static let ids = ["apple.low-sr", "apple.video-sr", animation]
     static func contains(_ id: String) -> Bool { ids.contains(id) }
     static func fromPopup(_ index: Int) -> String { ids.indices.contains(index) ? ids[index] : ids[0] }
     static func popupIndex(_ id: String) -> Int { ids.firstIndex(of: id) ?? 0 }
     @MainActor static func title(_ id: String) -> String {
-        id == "apple.video-sr" ? EnhancementText.t("Apple video super resolution", "苹果视频超分") : EnhancementText.t("Apple real-time super resolution", "苹果实时超分")
+        switch id {
+        case "apple.video-sr": EnhancementText.t("Apple video super resolution", "苹果视频超分")
+        case animation: EnhancementText.t("Animation upscaling", "动画超分")
+        default: EnhancementText.t("Apple real-time super resolution", "苹果实时超分")
+        }
     }
 
     static func normalize(_ profile: inout EnhancementProfile) {
@@ -795,6 +801,10 @@ enum AppleSRSelection {
             if profile.srInputPreset == 0 || profile.srInputPreset == 1080 { profile.srInputPreset = 720 }
         }
         if ![0, 480, 720, 1080].contains(profile.srInputPreset) { profile.srInputPreset = 720 }
+        if profile.scaleEngineID == animation {
+            profile.outputWidth = 0
+            profile.outputHeight = 0
+        }
         profile.scaleQualityID = "none"
     }
 }
@@ -1034,7 +1044,7 @@ enum EnhancementProfileStore {
         // 2× was the default. 4× was chosen by hand.
         if beforeTiers && profile.followsTiers && profile.rate == .multiplier(4) { profile.tierID = "custom" }
         LiveEngineSelection.normalize(&profile)
-        AppleSRSelection.normalize(&profile)
+        ScalerSelection.normalize(&profile)
         return profile
     }
 
@@ -1049,7 +1059,7 @@ enum EnhancementProfileStore {
     static func save(_ profile: EnhancementProfile) throws {
         var profile = profile
         profile.viewMode = "enhanced"
-        AppleSRSelection.normalize(&profile)
+        ScalerSelection.normalize(&profile)
         let url = fileURL()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONEncoder().encode(profile)
@@ -1095,7 +1105,7 @@ enum EnhancementProfileStore {
     static func savePreset(_ profile: EnhancementProfile, id: String) throws {
         var profile = profile
         profile.viewMode = "enhanced"
-        AppleSRSelection.normalize(&profile)
+        ScalerSelection.normalize(&profile)
         guard presets.contains(where: { $0.id == id }) else { throw CocoaError(.fileWriteInvalidFileName) }
         let dir = presetDirectory()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1158,7 +1168,7 @@ enum EnhancementProfileStore {
     static func saveNamed(_ profile: EnhancementProfile) throws {
         var copy = profile
         copy.viewMode = "enhanced"
-        AppleSRSelection.normalize(&copy)
+        ScalerSelection.normalize(&copy)
         copy.configName = safeName(profile.configName)
         let url = namedDirectory().appendingPathComponent(copy.configName + ".json")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -3302,15 +3312,20 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                        "apple.frc|vt.frc.normal", symbol: "film", color: .systemTeal, enabled: supportsFRC)
         ])
         let scalers = formGroup([
-            libraryRow(AppleSRSelection.title("apple.low-sr"),
+            libraryRow(ScalerSelection.title("apple.low-sr"),
                        EnhancementText.t("Enlarge smaller videos as they play. Works with frame generation.",
                                          "边播放边放大低分辨率视频，可同时补帧。"),
                        "scale|apple.low-sr", symbol: "arrow.up.left.and.arrow.down.right", color: .systemGreen,
                        enabled: SPAppleLowLatencySR.isSupported()),
-            libraryRow(AppleSRSelection.title("apple.video-sr"),
+            libraryRow(ScalerSelection.title("apple.video-sr"),
                        EnhancementText.t("May need a model download. Turn off frame generation for windows and displays.",
                                          "首次使用可能需要下载模型。增强窗口或显示器时，请先关闭补帧。"),
-                       "scale|apple.video-sr", symbol: "video", color: .systemIndigo, enabled: SPAppleVideoSR.isSupported())
+                       "scale|apple.video-sr", symbol: "video", color: .systemIndigo, enabled: SPAppleVideoSR.isSupported()),
+            libraryRow(ScalerSelection.title(ScalerSelection.animation),
+                       EnhancementText.t("Keeps the lines of cartoons and anime clean. Switches to Apple real-time super resolution if this Mac can't keep up.",
+                                         "让动画的线条更干净。这台 Mac 跟不上播放时，会改用苹果实时超分。"),
+                       "scale|" + ScalerSelection.animation, symbol: "paintbrush.pointed", color: .systemPink,
+                       enabled: SPArtCNNSR.isPackagedForThisSystem())
         ])
         let stack = column([title, motion, engines, upscale, scalers], spacing: 8)
         stack.setCustomSpacing(16, after: title)
@@ -3536,15 +3551,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             profile.outputWidth = 0
             profile.outputHeight = 0
         case "preset:anime":
-            profile.interpolationEnabled = true
-            profile.interpolationEngineID = "rife.metal"
-            profile.modelID = "rife-v4.25"
-            profile.interpolationQuality = "fast"
-            profile.rate = .multiplier(2)
-            profile.scaleEnabled = true
-            profile.scaleEngineID = "apple.low-sr"
-            profile.outputWidth = 0
-            profile.outputHeight = 0
+            profile.applyDualPreset(efficient: false)
+            if ScalerSelection.supported(ScalerSelection.animation) {
+                profile.scaleEngineID = ScalerSelection.animation
+                profile.srInputPreset = 1080
+            }
         default:
             applyDefaultPreset(&profile)
         }
@@ -3910,7 +3921,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let parts = (sender.identifier?.rawValue ?? "").split(separator: "|").map(String.init)
         guard let id = parts.first, !id.isEmpty else { return }
         if id == "scale", parts.count > 1 {
-            guard AppleSRSelection.contains(parts[1]), (parts[1] == "apple.video-sr" ? SPAppleVideoSR.isSupported() : SPAppleLowLatencySR.isSupported()) else { return }
+            guard ScalerSelection.supported(parts[1]) else { return }
             profile.outputWidth = 0; profile.outputHeight = 0
             profile.scaleEnabled = true
             profile.scaleEngineID = parts[1]
@@ -4316,7 +4327,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         localizeLiveInterpolation()
         fpsPopup.addItems(withTitles: WorkbenchRate.presets.map(String.init) + [EnhancementText.t("Custom", "自定义")])
         fpsPopup.selectItem(withTitle: "60")
-        scalePopup.addItems(withTitles: AppleSRSelection.ids.map(AppleSRSelection.title))
+        scalePopup.addItems(withTitles: ScalerSelection.ids.map(ScalerSelection.title))
         scaleQualityPopup.addItems(withTitles: [EnhancementText.t("Off", "不降噪"), EnhancementText.t("Low", "轻度"), EnhancementText.t("Medium", "中等"), EnhancementText.t("Strong", "强")])
         srInputPopup.addItems(withTitles: [EnhancementText.t("Source size", "保持采集尺寸"), "480p (≤854×480)", "720p (≤1280×720)", "1080p (≤1920×1080)"])
         sourceWindowPopup.addItems(withTitles: [EnhancementText.t("Keep current size", "保持当前尺寸"), "480p (854×480)", "720p (1280×720)", "1080p (1920×1080)"])
@@ -4754,8 +4765,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     private func updateSRCapability() {
         if SPRifeExperiments.airBeta { applyModeVisibility(); return }
-        for (index, id) in AppleSRSelection.ids.enumerated() {
-            let supported = id == "apple.video-sr" ? SPAppleVideoSR.isSupported() : SPAppleLowLatencySR.isSupported()
+        for (index, id) in ScalerSelection.ids.enumerated() {
+            let supported = ScalerSelection.supported(id)
             scalePopup.item(at: index)?.isEnabled = supported
             srLibraryButtons[id]?.isEnabled = supported
         }
@@ -5662,7 +5673,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 statusLabel.stringValue = EnhancementText.t("The source window size is invalid.", "来源窗口尺寸无效。")
                 statusLabel.textColor = .systemRed; return
             }
-            guard AppleSRSelection.contains(snapshot.scaleEngineID), (snapshot.scaleEngineID == "apple.video-sr" ? SPAppleVideoSR.isSupported() : SPAppleLowLatencySR.isSupported()) else {
+            guard ScalerSelection.supported(snapshot.scaleEngineID) else {
                 statusLabel.stringValue = EnhancementText.t("This Mac can't use the selected upscaler. Choose another, or turn off upscaling.", "这台 Mac 用不了所选的超分，请换一种，或关掉超分。")
                 statusLabel.textColor = .systemRed; return
             }
@@ -5994,12 +6005,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let windowPresetChanged = sourceKindControl.selectedSegment == 0 && chosenWindowPreset != profile.sourceWindowPreset
         let windowResizeSelected = sourceKindControl.selectedSegment == 0 && scaleSwitch.state == .on && chosenWindowPreset > 0
         if windowResizeSelected && windowPresetChanged && !profile.usesEfficientScaling &&
-            AppleSRSelection.ids.indices.contains(selectedEngine) {
+            ScalerSelection.ids.indices.contains(selectedEngine) {
             selectOutputSize(0, 0)
         }
-        let wasLanczos = !AppleSRSelection.contains(profile.scaleEngineID)
+        let wasLanczos = !ScalerSelection.contains(profile.scaleEngineID)
         if wasLanczos { srInputPopup.selectItem(at: [0,480,720,1080].firstIndex(of: profile.srInputPreset == 0 ? 720 : profile.srInputPreset) ?? 2) }
-        let engineID = AppleSRSelection.fromPopup(selectedEngine)
+        let engineID = ScalerSelection.fromPopup(selectedEngine)
         let scaleJustEnabled = scaleSwitch.state == .on && !profile.scaleEnabled
         sizePopup.item(at: 5)?.isEnabled = true
         sizePopup.item(at: 0)?.isEnabled = false
@@ -6125,11 +6136,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         captureCapPopup.isEnabled = !profile.usesAutomaticVideoCadence
         captureCapPopup.selectItem(at: profile.usesAutomaticVideoCadence ? 2 : (["auto": 0, "30": 1, "60": 2][profile.captureLimit] ?? 0))
         sizePopup.item(at: 6)?.isHidden = profile.scaleEngineID != "apple.low-sr"
+        sizePopup.isEnabled = profile.scaleEngineID != ScalerSelection.animation
         srInputRow?.isHidden = profile.sourceKind == "file" || profile.usesEfficientScaling
         if profile.scaleEngineID == "apple.video-sr" {
             srInputHint.stringValue = profile.sourceKind == "file"
                 ? EnhancementText.t("Apple video SR may reduce large inputs and download a system model.", "苹果视频超分可能先缩小大画面并下载系统模型。")
                 : EnhancementText.t("Apple video SR may reduce large inputs and download a system model. Turn off frame generation for window or display capture.", "苹果视频超分可能先缩小大画面并下载系统模型；采集窗口或显示器时请关闭帧生成。")
+        } else if profile.scaleEngineID == ScalerSelection.animation {
+            srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. Switches to Apple real-time super resolution if this Mac can't keep up.",
+                                                        "放大到 2 倍。这台 Mac 跟不上播放时，会改用苹果实时超分。")
         } else {
             srInputHint.stringValue = realtimeScaleHint()
         }
@@ -6621,7 +6636,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             fileApplyError = EnhancementText.t("The selected display is unavailable.", "所选显示器不可用。")
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
-        guard !request.scaleEnabled || AppleSRSelection.contains(request.scaleEngineID) else {
+        guard !request.scaleEnabled || ScalerSelection.contains(request.scaleEngineID) else {
             fileApplyError = EnhancementText.t("This scaler is not connected to file playback yet.", "这个缩放引擎尚未接入文件播放。")
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
@@ -6740,7 +6755,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             guard self.filePreparing, self.filePrepareToken == token else { return }
             if ready { prepareScaler(finish) } else { finish(false, message) }
         }
-        if useLowLatency && request.scaleEnabled && request.scaleEngineID == "apple.low-sr" {
+        if useLowLatency && request.scaleEnabled && request.scaleEngineID != "apple.video-sr" {
             // Both engines warm up on independent queues and reply on the main thread.
             // A synchronous provider failure also prevents starting the scaler.
             enum Stage { case interpolation, scaler }
@@ -6767,7 +6782,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     private func fileStatus() -> String {
         if !fileApplyError.isEmpty { return fileApplyError }
-        if profile.scaleEnabled && !AppleSRSelection.contains(profile.scaleEngineID) { return EnhancementText.t("This scaler is not connected to file playback yet.", "这个缩放引擎尚未接入文件播放。") }
+        if profile.scaleEnabled && !ScalerSelection.contains(profile.scaleEngineID) { return EnhancementText.t("This scaler is not connected to file playback yet.", "这个缩放引擎尚未接入文件播放。") }
         if profile.interpolationEnabled && !["apple.frc", "rife.metal", "apple.lowlatency", "distildrba.coreml"].contains(profile.interpolationEngineID) {
             return EnhancementText.t("This interpolation engine is not connected to file playback yet; current playback is unchanged.", "这个插帧引擎尚未接入文件播放，当前播放保持不变。")
         }
@@ -6784,7 +6799,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             }
         }
         if player?.workbenchFileLanczosActive == true {
-            details.append("\(AppleSRSelection.title(active.scaleEngineID)) \(size.0)×\(size.1)")
+            details.append("\(ScalerSelection.title(player?.workbenchFileScalerID ?? "")) \(size.0)×\(size.1)")
         } else if player?.workbenchSourceDetailPreserved == true {
             details.append(EnhancementText.t("Original size", "保留原尺寸") + " \(size.0)×\(size.1)")
         }
@@ -6814,7 +6829,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         var profile = snapshot ?? self.profile
         applyAirBetaPreset(&profile)
         LiveEngineSelection.normalize(&profile)
-        AppleSRSelection.normalize(&profile)
+        ScalerSelection.normalize(&profile)
         let request = SPLivePlanRequest()
         if profile.sourceKind == "file" {
             request.captureSourceKind = .file
@@ -6860,7 +6875,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         request.scaleEnabled = profile.scaleEnabled
         request.scaleQualityID = profile.scaleQualityID
-        request.scaleEngine = profile.scaleEngineID == "apple.video-sr" ? .appleVideoSR : .appleLowLatencySR
+        request.scaleEngine = switch profile.scaleEngineID {
+        case "apple.video-sr": .appleVideoSR
+        case ScalerSelection.animation: .artCNN16
+        default: .appleLowLatencySR
+        }
         request.srInputPreset = Int32(profile.sourceKind == "file" ? 0 : profile.effectiveSRInput)
         request.efficientSuperResolution = profile.usesEfficientScaling
         if resizesSource(profile), case let .window(id, owner) = capture.target {
@@ -6927,7 +6946,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let liveEngine = processor.resolvedPlan.engineID ?? ""
         let liveModel = processor.resolvedPlan.modelID ?? ""
         let scaleEngine = processor.resolvedPlan.scaleEngineID ?? ""
-        let scaleName = AppleSRSelection.contains(scaleEngine) ? AppleSRSelection.title(scaleEngine) : scaleEngine
+        let scaleName = ScalerSelection.contains(scaleEngine) ? ScalerSelection.title(scaleEngine) : scaleEngine
         let parts = [processor.resolvedPlan.interpolationActive ? "\(liveEngine) \(liveModel)" : "", processor.resolvedPlan.scaleActive ? scaleName : ""].filter { !$0.isEmpty }.joined(separator: " + ")
         let live: String
         if profile.sourceKind == "file" {
@@ -6992,7 +7011,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             && (profile.interpolationEnabled || profile.scaleEnabled)
         let pendingFeatures = [
             profile.interpolationEnabled ? "\(Self.engineDisplayName(profile.interpolationEngineID, model: profile.modelID)) \(rate)" : "",
-            profile.scaleEnabled ? AppleSRSelection.title(profile.scaleEngineID) : ""
+            profile.scaleEnabled ? ScalerSelection.title(profile.scaleEngineID) : ""
         ].filter { !$0.isEmpty }.joined(separator: " + ")
         let pending = (formDiffers || awaitingStart)
             ? [EnhancementText.t("Pending", "待应用"), pendingFeatures].filter { !$0.isEmpty }.joined(separator: " ") : ""
@@ -7058,7 +7077,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private func loadControls() {
         applyAirBetaPreset(&profile)
         LiveEngineSelection.normalize(&profile)
-        AppleSRSelection.normalize(&profile)
+        ScalerSelection.normalize(&profile)
         interpolationSwitch.state = profile.interpolationEnabled ? .on : .off
         enginePopup.selectItem(at: LiveEngineSelection.engines.firstIndex(of: profile.interpolationEngineID) ?? 0)
         reloadQualityItems()
@@ -7070,7 +7089,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         srInputPopup.selectItem(at: [0, 480, 720, 1080].firstIndex(of: profile.sourceKind == "file" ? 720 : profile.srInputPreset) ?? 2)
         scaleQualityPopup.selectItem(at: ["none", "light", "medium", "strong"].firstIndex(of: profile.scaleQualityID) ?? 0)
         updateSRCapability()
-        scalePopup.selectItem(at: AppleSRSelection.popupIndex(profile.scaleEngineID))
+        scalePopup.selectItem(at: ScalerSelection.popupIndex(profile.scaleEngineID))
         sizePopup.item(at: 5)?.isEnabled = true
         sizePopup.item(at: 0)?.isEnabled = false
         sizePopup.item(at: 6)?.isHidden = profile.scaleEngineID != "apple.low-sr"
@@ -7273,7 +7292,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         profile.scaleEnabled = scaleSwitch.state == .on
         if profile.sourceKind == "window" { profile.sourceWindowPreset = [0,480,720,1080][max(0,min(3,sourceWindowPopup.indexOfSelectedItem))] }
         if profile.sourceKind != "file" { profile.srInputPreset = [0, 480, 720, 1080][max(0, min(3, srInputPopup.indexOfSelectedItem))] }
-        profile.scaleEngineID = AppleSRSelection.fromPopup(scalePopup.indexOfSelectedItem)
+        profile.scaleEngineID = ScalerSelection.fromPopup(scalePopup.indexOfSelectedItem)
         profile.scaleQualityID = "none"
         profile.efficientScaling = sizePopup.indexOfSelectedItem == 6 && profile.scaleEngineID == "apple.low-sr" ? true : nil
         switch sizePopup.indexOfSelectedItem {
@@ -8570,6 +8589,18 @@ extension EnhancementWorkbenchController {
             guard let self, self.quickNotice === panel else { return }
             panel?.orderOut(nil)
             self.quickNotice = nil
+        }
+    }
+}
+
+// Kept below the controller: the profile tests compile everything above it without the engines.
+extension ScalerSelection {
+    static func supported(_ id: String) -> Bool {
+        switch id {
+        case "apple.low-sr": SPAppleLowLatencySR.isSupported()
+        case "apple.video-sr": SPAppleVideoSR.isSupported()
+        case animation: SPArtCNNSR.isPackagedForThisSystem()
+        default: false
         }
     }
 }

@@ -3632,7 +3632,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
         workbenchScalerPreparationGeneration &+= 1
         let generation = workbenchScalerPreparationGeneration
-        if engine == "apple.low-sr" && width == 0 && height == 0 {
+        if ["apple.low-sr", "artcnn.c4f16"].contains(engine) && width == 0 && height == 0 {
             core.prepareFileScalerWidth(0, height: 0, engine: engine, variant: variant, completion: completion)
             return
         }
@@ -3673,6 +3673,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     func workbenchCancelFileLanczosPreparation() { workbenchScalerPreparationGeneration &+= 1; core?.cancelPreparedFileLanczos() }
     func workbenchDisableFileLanczos() { core?.disableFileLanczos() }
     var workbenchFileLanczosActive: Bool { core?.fileLanczosActive ?? false }
+    var workbenchFileScalerID: String { core?.fileScalerID ?? "" }
     var workbenchSourceDetailPreserved: Bool { core?.fileSourceDetailPreserved ?? false }
     var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
