@@ -31,7 +31,8 @@ your Mac, without an account or uploading your picture.
   with subtitles, HDR playback on compatible displays, playback resume, speed
   control, and Finder Quick Look previews.
 - **Export an enhanced copy.** Save an MP4, MOV, M4V, MKV or WebM at 1440p or 4K, at 60 or 120 FPS,
-  in slow motion or with noise or compression blocks removed. Try ten seconds first. Exports queue in the background. The original stays as it is.
+  in slow motion or with noise or compression blocks removed. HDR10 and HLG movies stay HDR.
+  Try ten seconds first. Exports queue in the background. The original stays as it is.
 - **On-device subtitles.** Generate, translate and export text subtitles on
   supported macOS versions. macOS may download its language models first.
 - **Private by design.** No account or ads. Community packages with usage statistics default to sharing installation-level activity. You can switch it off in Settings → Privacy Settings. Each error or frame rate report requires your approval. See [PRIVACY.md](PRIVACY.md).
