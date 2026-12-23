@@ -53,6 +53,12 @@ inline int detailPasses(CGSize source, CGSize target) {
     return passes;
 }
 
+// One interpolation session leaves most of a large chip idle, so two take turns there. A base chip has nothing left for
+// a second one while it also upscales: the export gets no faster and other apps wait. Each session holds up to 1 GB.
+inline int interpolationLanes(bool upscales, int performanceCores, uint64_t memory) {
+    return memory <= 8ull << 30 || (upscales && performanceCores <= 4) ? 1 : 2;
+}
+
 inline NSInteger mediaError(bool protectedContent, bool hdr, bool interlaced) {
     if (protectedContent) return SPOfflineErrorProtected;
     if (hdr) return SPOfflineErrorHDR;
@@ -94,6 +100,12 @@ inline CMTimeRange clipRange(CMTime total, double start, double seconds) {
     CMTime end = seconds > 0 && start + seconds < CMTimeGetSeconds(total)
         ? CMTimeAdd(begin, CMTimeMakeWithSeconds(seconds, 600000)) : total;
     return CMTimeCompare(begin, end) < 0 ? CMTimeRangeFromTimeToTime(begin, end) : kCMTimeRangeInvalid;
+}
+
+// Drawings change on every second or third picture of 24, now and then the fourth.
+// Anything held longer rests, and its next movement starts when the source says so.
+inline bool withinHold(CMTime drawn, CMTime repeat) {
+    return CMTimeGetSeconds(CMTimeSubtract(repeat, drawn)) < 0.13;
 }
 
 inline bool fractionalRate(double fps) {
@@ -159,6 +171,22 @@ struct Grid {
                 add(CMTimeAdd(left, offset));
             }
         }
+        return steps;
+    }
+
+    // One drawing held from `a` over `repeats`, then the next one at `b`. Output times stay those
+    // of the separate intervals. A movement is spread over the whole hold instead of its last interval.
+    std::vector<Step> held(CMTime a, const std::vector<CMTime> &repeats, CMTime b) const {
+        const CMTime left = output(a);
+        const double span = CMTimeGetSeconds(CMTimeSubtract(output(b), left));
+        std::vector<Step> steps;
+        for (size_t i = 0; i <= repeats.size(); ++i)
+            for (Step step : interval(i ? repeats[i-1] : a, i < repeats.size() ? repeats[i] : b, false)) {
+                step.mode = CMTimeCompare(step.pts, left) == 0 ? Mode::none : Mode::generate;
+                step.phase = float(CMTimeGetSeconds(CMTimeSubtract(step.pts, left)) / span);
+                step.next = false;
+                steps.push_back(step);
+            }
         return steps;
     }
 };

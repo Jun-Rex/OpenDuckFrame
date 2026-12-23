@@ -22,7 +22,7 @@ struct AppRule: Codable, Equatable {
         copy.interpolationQuality = profile.interpolationQuality
         copy.modelID = profile.modelID
         copy.rate = profile.rate
-        copy.automaticVideoCadence = profile.automaticVideoCadence
+        copy.liveContent = profile.liveContent
         copy.lowLatencyProcessingPreset = profile.lowLatencyProcessingPreset
         copy.tierID = profile.tierID
         copy.captureLimit = profile.captureLimit

@@ -17,6 +17,11 @@
 @property(nonatomic) CGSize displaySize;
 @property(nonatomic) double nominalFrameRate, duration, videoRate, audioRate;
 @property(nonatomic) BOOL hasAudio;
+@property(nonatomic, copy) NSString *dynamicRange;
+@property(nonatomic) BOOL dropsDynamicMetadata;
+@property(nonatomic, readonly) BOOL hdr;
+/// The video track is put together from several parts of its file.
+@property(nonatomic, readonly) BOOL joined;
 @property(nonatomic) NSURL *matroskaURL;
 @property(nonatomic) NSDictionary *sourceIdentity;
 - (NSError *)checkSource;
@@ -50,6 +55,7 @@ struct SourceTracks {
                   NSURL *directory, CMTimeRange range, std::atomic_bool *cancelled);
     NSURL *publish(OutputFiles &files, SPOfflineRequest *request, NSArray<NSURL *> **urls);
 };
+NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby);
 NSError *inspectMatroska(SPOfflineMediaInfo *info, NSURL *url);
 SPOfflineTrack *assetTrackInfo(AVAssetTrack *track);
 bool containerAccepts(AVFileType container, CMFormatDescriptionRef format, AVMediaType type);

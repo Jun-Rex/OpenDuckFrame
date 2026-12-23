@@ -754,7 +754,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.onFullscreen = { [weak self] in self?.perform(.toggleFullscreen) }
         c.onRateSelected = { [weak self] rate in self?.perform(.setPlaybackRate(rate)) }
         c.onMotionSmoothingToggle = { [weak self] in
-            self?.perform(.toggleFrameInterpolation)
+            guard let self else { return }
+            if currentMotionPresentation().requested { perform(.setFrameInterpolation(false)) }
+            else if hasVideoSession { EnhancementWorkbenchController.shared.startFileEnhancement(for: self) }
         }
         c.onXDRToggle = { [weak self] in self?.perform(.toggleXDR) }
         c.durationProvider = { [weak self] in self?.core?.duration ?? 0 }
@@ -3587,6 +3589,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             EnhancementWorkbenchController.shared.showFileEnhancement(for: self)
             return
         }
+        if EnhancementWorkbenchController.existing?.stopFileEnhancement(for: self) == true { return }
         core.selectDefaultFileInterpolationEngine()
         core.frameInterpolationMode = .off
         refreshMotionSmoothingControl()
@@ -3632,7 +3635,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
         workbenchScalerPreparationGeneration &+= 1
         let generation = workbenchScalerPreparationGeneration
-        if engine == "apple.low-sr" && width == 0 && height == 0 {
+        if ["apple.low-sr", "artcnn.c4f16"].contains(engine) && width == 0 && height == 0 {
             core.prepareFileScalerWidth(0, height: 0, engine: engine, variant: variant, completion: completion)
             return
         }
@@ -3673,6 +3676,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     func workbenchCancelFileLanczosPreparation() { workbenchScalerPreparationGeneration &+= 1; core?.cancelPreparedFileLanczos() }
     func workbenchDisableFileLanczos() { core?.disableFileLanczos() }
     var workbenchFileLanczosActive: Bool { core?.fileLanczosActive ?? false }
+    var workbenchFileScalerID: String { core?.fileScalerID ?? "" }
     var workbenchSourceDetailPreserved: Bool { core?.fileSourceDetailPreserved ?? false }
     var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
@@ -3810,7 +3814,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     var workbenchMotionPlusStatus: String { core?.frameInterpolationStatus ?? "" }
     var workbenchMotionPlusAwaitingScan: Bool { core?.frameInterpolationAwaitingScan ?? false }
 
-    private func refreshMotionSmoothingControl() {
+    func refreshMotionSmoothingControl() {
         guard let core else { return }
         transitionPresentation(.motionChanged(currentMotionPresentation(core: core)))
     }
@@ -3841,7 +3845,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         guard let core = core ?? self.core else { return .idle }
         return MotionPresentation(
             hasMedia: hasVideoSession,
-            requested: core.frameInterpolationMode.rawValue != 0,
+            requested: core.frameInterpolationMode.rawValue != 0
+                || EnhancementWorkbenchController.existing?.isPreparing(self) == true,
             available: core.frameInterpolationAvailable,
             active: core.frameInterpolationActive,
             contentBypassed: core.frameInterpolationContentBypassed,

@@ -417,7 +417,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         if ((i > 0 && NSEqualSizes(size, candidates[0])) || (i > 1 && NSEqualSizes(size, candidates[1]))) continue;
         NSError *candidateError = nil;
         if ([self prepareWidth:(int)size.width height:(int)size.height frames:frames error:&candidateError])
-            candidateError = [self verifyPreparedSession:nullptr];
+            candidateError = [self verifyPreparedSession:restore ? &_liveVerificationSeconds : nullptr];
         if (!candidateError) {
             _preparationFallbackReason = firstFailure ?: @"";
             if (restore && (width != _width || height != _height)) {

@@ -89,7 +89,7 @@ struct MotionPresentation: Equatable {
         return text
     }
 
-    // The chip either opens the workbench or cancels an existing request.
+    // The chip either starts enhancement or cancels an existing request.
     // Neither action requires the currently selected engine to be available.
     var isControlEnabled: Bool { hasMedia }
 
@@ -114,8 +114,7 @@ struct MotionPresentation: Equatable {
 
     var toolTip: String {
         guard hasMedia else { return explanation }
-        let action = requested ? "Motion+ → " + L("menu.motion.off") : L("menu.qualityWorkbench") + "…"
-        return action + "\n" + menuToolTip
+        return requested ? L("chrome.memc.title") + " → " + L("menu.motion.off") + "\n" + menuToolTip : menuToolTip
     }
 
     var accessibilityValue: String {

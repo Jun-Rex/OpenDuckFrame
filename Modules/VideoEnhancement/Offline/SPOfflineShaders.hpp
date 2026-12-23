@@ -9,7 +9,7 @@ struct Tap { uint index; float weight; };
 // Video range as BT.709 and BT.2020 define it, matching VideoToolbox within rounding.
 // Chroma covers its 2x2 block both ways, so an unscaled round trip is exact.
 // Keep headroom through RGB processing and clamp only the final codes.
-struct Conversion { float3 weights, chroma; };
+struct Conversion { float3 weights, chroma, limits; };
 
 kernel void decode420(texture2d<half, access::write> dst [[texture(0)]],
                       texture2d<float, access::read> y [[texture(1)]],
@@ -34,14 +34,14 @@ kernel void encode420(texture2d<half, access::read> src [[texture(0)]],
         uint2 q = p * 2 + uint2(i, j);
         float3 rgb = float3(src.read(q).rgb);
         sum += rgb;
-        float l = clamp(round(dot(rgb, m.weights * 876) + 64), 64.0f, 940.0f);
+        float l = clamp(round(dot(rgb, m.weights * 876) + 64), m.limits.x, m.limits.y);
         y.write(float4(l * (64.0f / 65535)), q);
     }
     // Average before quantization. Keep the multiply-add order at half-code ties.
     float3 a = sum * 0.25f;
     float cb = 512 + (a.b - a.g) * 448.0f + (a.g - a.r) * m.chroma.x;
     float cr = fma(a.b, m.chroma.z, fma(a.g, m.chroma.y, fma(a.r, 448.0f, 512.0f)));
-    float2 codes = clamp(round(float2(cb, cr)), 64.0f, 960.0f);
+    float2 codes = clamp(round(float2(cb, cr)), m.limits.x, m.limits.z);
     uv.write(float4(codes * (64.0f / 65535), 0, 0), p);
 }
 

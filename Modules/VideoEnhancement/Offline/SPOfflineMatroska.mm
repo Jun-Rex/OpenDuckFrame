@@ -127,11 +127,11 @@ NSError *sp::offline::inspectMatroska(SPOfflineMediaInfo *info, NSURL *url) {
     if (!video) return failure(SPOfflineErrorUnreadable, @"Missing video track");
     auto par = video->codecpar;
     switch (par->codec_id) {
-        case AV_CODEC_ID_H264: case AV_CODEC_ID_HEVC: case AV_CODEC_ID_VP9: case AV_CODEC_ID_AV1: break;
+        case AV_CODEC_ID_H264: case AV_CODEC_ID_HEVC: case AV_CODEC_ID_VP9: case AV_CODEC_ID_AV1: case AV_CODEC_ID_PRORES: break;
         default: return failure(SPOfflineErrorUnreadable, @"Unsupported video codec");
     }
-    if (sp::spRendererTransferForAVTrc(par->color_trc).hdr || side(par, AV_PKT_DATA_DOVI_CONF))
-        return failure(SPOfflineErrorHDR, @"HDR video");
+    if (par->color_trc == AVCOL_TRC_LINEAR)
+        return failure(SPOfflineErrorLinearHDR, @"Linear HDR cannot be exported");
     if (par->field_order != AV_FIELD_UNKNOWN && par->field_order != AV_FIELD_PROGRESSIVE)
         return failure(SPOfflineErrorInterlaced, @"Interlaced video");
 
@@ -183,7 +183,11 @@ NSError *sp::offline::inspectMatroska(SPOfflineMediaInfo *info, NSURL *url) {
     info.truncatedSegment = truncatedSegment(file->pb, length);
     info.matroskaURL = url;
     info.tracks = tracks;
-    return nil;
+    bool hdr = sp::spRendererTransferForAVTrc(par->color_trc).hdr;
+    bool dolby = side(par, AV_PKT_DATA_DOVI_CONF);
+    if (par->codec_id == AV_CODEC_ID_H264 && !dolby)
+        return hdr ? failure(SPOfflineErrorHDR, @"Unsupported HDR codec") : nil;
+    return inspectHDR(info, hdr, dolby);
 }
 
 static CFStringRef chromaLocation(AVChromaLocation location) {
@@ -218,20 +222,16 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     _lastEnd = kCMTimeZero;
     if (info.truncatedSegment) return failure(SPOfflineErrorIncompleteSource, @"Incomplete source movie");
     if (NSError *changed = [info checkSource]) return changed;
-    if (!_video.open(info.matroskaURL, cancelled) ||
-        !_video.select(info.tracks.firstObject.index, range.start, true))
+    // MP4 and MOV seek by decode time. That can end at a keyframe shown after the wanted picture, which the
+    // decoder then leaves out. A second earlier there is always one before it.
+    CMTime from = info.matroskaURL ? range.start : CMTimeSubtract(range.start, CMTimeMake(1, 1));
+    if (!_video.open(info.matroskaURL ?: info.asset.URL, cancelled, info.matroskaURL ? "matroska" : "mov") ||
+        !_video.select(info.tracks.firstObject.index, from, true))
         return failure(SPOfflineErrorUnreadable, @"Cannot seek video");
     auto stream = _video.stream;
     auto par = stream->codecpar;
-    auto codec = par->codec_id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("libdav1d") :
-                                                  avcodec_find_decoder(par->codec_id);
-    _decoder = avcodec_alloc_context3(codec);
-    if (!codec || !_decoder || avcodec_parameters_to_context(_decoder, par) < 0)
-        return failure(SPOfflineErrorUnreadable, @"Missing video decoder");
-    _decoder->thread_count = 0;
-    _decoder->pkt_timebase = stream->time_base;
-    if (avcodec_open2(_decoder, codec, nullptr) < 0)
-        return failure(SPOfflineErrorUnreadable, @"Cannot open video decoder");
+    _decoder = videoDecoder(stream, 0);
+    if (!_decoder) return failure(info.hdr ? SPOfflineErrorHDRBitDepth : SPOfflineErrorUnreadable, @"Cannot open video decoder");
     _frame = av_frame_alloc();
     _preceding = av_frame_alloc();
     NSMutableDictionary *pixel = [attributes mutableCopy];
@@ -250,8 +250,11 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     if (!_scale) return nil;
     auto par = _video.stream->codecpar;
     bool full = (par->color_range == AVCOL_RANGE_UNSPECIFIED ? frame->color_range : par->color_range) == AVCOL_RANGE_JPEG;
-    const int *matrix = sws_getCoefficients(SWS_CS_DEFAULT);
-    sws_setColorspaceDetails(_scale, matrix, full, matrix, 0, 0, 1 << 16, 1 << 16);
+    const int *matrix = sws_getCoefficients(_info.hdr ? SWS_CS_BT2020 : SWS_CS_DEFAULT);
+    // The planar 10-bit to P010 fast path ignores a range change. Request a
+    // same-range conversion and map full-range HDR explicitly after packing.
+    bool mapRange = full && _info.hdr;
+    if (sws_setColorspaceDetails(_scale, matrix, full, matrix, mapRange, 0, 1 << 16, 1 << 16) < 0) return nil;
     CVPixelBufferRef buffer = nullptr;
     if (CVPixelBufferPoolCreatePixelBuffer(nullptr, _pool, &buffer)) return nil;
     id result = CFBridgingRelease(buffer);
@@ -263,6 +266,18 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
         stride[i] = (int)CVPixelBufferGetBytesPerRowOfPlane(buffer, i);
     }
     int lines = sws_scale(_scale, frame->data, frame->linesize, 0, h, planes, stride);
+    if (mapRange && lines == h) {
+        for (int i = 0; i < 2; ++i) {
+            int center = i ? 512 : 0, span = i ? 896 : 876;
+            for (int y = 0; y < (h >> i); ++y) {
+                auto row = (uint16_t *)(planes[i] + y * stride[i]);
+                for (int x = 0; x < w; ++x) {
+                    int delta = ((row[x] >> 6) - center) * span;
+                    row[x] = ((i ? 512 : 64) + (delta + (delta < 0 ? -511 : 511)) / 1023) << 6;
+                }
+            }
+        }
+    }
     CVPixelBufferUnlockBaseAddress(buffer, 0);
     if (lines != h) return nil;
     CVBufferSetAttachments(buffer, (__bridge CFDictionaryRef)_info.colors, kCVAttachmentMode_ShouldPropagate);
@@ -288,9 +303,9 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
         int status = avcodec_receive_frame(_decoder, _frame);
         if (status == AVERROR_EOF) {
             CMTime observed = CMTimeMaximum(_lastEnd, _video.otherEnd);
-            auto missing = [&] { return CMTimeCompare(CMTimeSubtract(_info.movieEnd, observed), CMTimeMake(2, 1)) > 0; };
+            auto missing = [&] { return CMTimeCompare(CMTimeSubtract(_info.videoEnd, observed), CMTimeMake(2, 1)) > 0; };
             // A subtitle from before the seek may outlast everything read since.
-            if (missing() && _range.start.value > 0) observed = CMTimeMaximum(observed, subtitleEnd(_info, _video.cancelled));
+            if (_info.matroskaURL && missing() && _range.start.value > 0) observed = CMTimeMaximum(observed, subtitleEnd(_info, _video.cancelled));
             if (missing() && !_video.cancelled->load()) {
                 *error = failure(SPOfflineErrorIncompleteSource, @"Incomplete source movie");
                 return {};
@@ -312,9 +327,9 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
             *error = failure(SPOfflineErrorUnsupportedSize, @"Changing video size");
             return {};
         }
-        bool hdr = sp::spRendererTransferForAVTrc(_frame->color_trc).hdr;
-        if (hdr || (_frame->flags & AV_FRAME_FLAG_INTERLACED)) {
-            *error = hdr ? failure(SPOfflineErrorHDR, @"HDR video") : failure(SPOfflineErrorInterlaced, @"Interlaced video");
+        if ((*error = checkHDRFrame(_info, _video.stream->codecpar, _frame, false))) return {};
+        if (_frame->flags & AV_FRAME_FLAG_INTERLACED) {
+            *error = failure(SPOfflineErrorInterlaced, @"Interlaced video");
             return {};
         }
         CMTime pts = timestamp(_frame->best_effort_timestamp, _video.stream->time_base);

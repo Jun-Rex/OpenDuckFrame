@@ -778,6 +778,16 @@ final class SPChipButton: NSButton {
         return min(max(minWidth, textWidth + 16), maxWidth)
     }
 
+    /// An attributed title ignores the cell's alignment, and the lamp and digits are placed on a centred one.
+    private static func centred(_ title: NSAttributedString) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
+        let result = NSMutableAttributedString(attributedString: title)
+        result.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: result.length))
+        return result
+    }
+
     func setText(_ text: String, color: NSColor = .white) {
         guard text != lastText || color != textColor else { return }
         let textChanged = text != lastText
@@ -789,7 +799,7 @@ final class SPChipButton: NSButton {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
             .foregroundColor: color,
         ])
-        attributedTitle = title
+        attributedTitle = Self.centred(title)
         if textChanged { measuredTextWidth = ceil(title.size().width) }
     }
 
@@ -800,7 +810,7 @@ final class SPChipButton: NSButton {
         textColor = .clear
         let fullWidth = ceil(title.size().width)
         attributedTitleVariants = AttributedTitleVariants(
-            full: title, compact: compactTitle ?? title, fullWidth: fullWidth,
+            full: Self.centred(title), compact: Self.centred(compactTitle ?? title), fullWidth: fullWidth,
             compactWidth: compactTitle.map { ceil($0.size().width) } ?? fullWidth)
         usingCompactAttributedTitle = nil
         fitAttributedTitleToWidth()
@@ -3509,7 +3519,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         guard SPFeatures.enhancements else { return }
         let motionPresentation = turboFrozenMotion ?? self.motionPresentation
         let isOn = motionPresentation.visualState == .on
-        let title = shortMotionTitle ? "M+" : "Motion+"
+        // Two Chinese characters are as short as this gets, and need the space before them.
+        let full = L("chrome.memc.title"), latin = full == "Motion+"
+        let title = shortMotionTitle && latin ? "M+" : full
         let stateLabel: String?
         switch motionPresentation.visualState {
         case .bypassed: stateLabel = L("chrome.a11y.unavailable")
@@ -3553,7 +3565,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 
             lampColor = dotColor
             let rich = NSMutableAttributedString(attributedString: SPChipButton.lampSlot())
-            let name = (shortMotionTitle ? " " : "  ") + title
+            let name = (shortMotionTitle ? (latin ? " " : "") : "  ") + title
             rich.append(NSAttributedString(string: name, attributes: [.font: font, .foregroundColor: textColor]))
             // A narrow chip drops the status or measured FPS as one unit.
             compactRichTitle = NSAttributedString(attributedString: rich)

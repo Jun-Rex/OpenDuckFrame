@@ -1,5 +1,6 @@
 #pragma once
 #import "SPOfflinePolicy.hpp"
+#import "SPOfflineColor.hpp"
 #import "SPOfflineDetail.h"
 #include "SPOfflineHandoff.hpp"
 #import <AVFoundation/AVFoundation.h>
@@ -9,6 +10,10 @@
 #include <memory>
 
 namespace sp::offline {
+inline bool isHDR(NSDictionary *colors) {
+    return isHDRTransfer(colors[(id)kCVImageBufferTransferFunctionKey]);
+}
+
 using Clock = std::chrono::steady_clock;
 inline double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -37,7 +42,7 @@ struct Timing {
 
 struct Stats {
     CGSize input{}, output{};
-    int64_t read = 0, written = 0, generated = 0, cuts = 0;
+    int64_t read = 0, written = 0, generated = 0, remade = 0, cuts = 0;
     Timing decode, clean, resize, frc, write, audio, subtitles;
 };
 struct Frame {
@@ -51,6 +56,7 @@ struct Middle {
     std::vector<Frame> frames;
     NSError *error = nil;
     double seconds = 0;
+    bool remade = false; // the first try had the brightness of other pictures
 };
 NSError *failure(NSInteger code, NSString *detail, NSError *cause = nil);
 }

@@ -289,17 +289,17 @@ private final class SourceSizeControls {
   scalePreview.capture.running = true
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = true
-  for scaler in AppleSRSelection.ids {
+  for scaler in ScalerSelection.ids {
    scalePreview.profile.scaleEngineID = scaler
    scalePreview.applied = scalePreview.profile
    scalePreview.refreshPlanLabel()
-   let expected = "Previewing the original · Pending " + AppleSRSelection.title(scaler)
+   let expected = "Previewing the original · Pending " + ScalerSelection.title(scaler)
    precondition(scalePreview.statusLabel.stringValue == expected && !scalePreview.hasPendingFormChanges,
      "Scale-only preview must name the enabled scaler and omit the disabled interpolation engine and rate")
   }
   scalePreview.profile.interpolationEnabled = true
   scalePreview.refreshPlanLabel()
-  precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + AppleSRSelection.title(scalePreview.profile.scaleEngineID)))
+  precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + ScalerSelection.title(scalePreview.profile.scaleEngineID)))
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = false
   scalePreview.applied = scalePreview.profile
@@ -693,6 +693,12 @@ private final class SourceSizeControls {
     let changes=WorkbenchActionControls(); changes.profile=timing
     var baseline=timing; baseline.automaticVideoCadence=false
     precondition(changes.hasChanges(relativeTo:baseline) == active)
+    var game=timing; game.liveContent = .game
+    let savedGame=EnhancementProfileStore.decode(try JSONEncoder().encode(game),fallbackName:"game")!
+    precondition(savedGame.liveContent == .game && savedGame.usesLowestLatency == active)
+    precondition(!savedGame.usesAutomaticVideoCadence && !savedGame.matchesDisplay || source == "file")
+    precondition(savedGame.effectiveCaptureLimit == 30 && changes.hasChanges(relativeTo:game) == active)
+    precondition(baseline.liveContent == .other && !baseline.usesLowestLatency)
     var smaller=timing; smaller.lowLatencyProcessingPreset=720
     let detail=EnhancementProfileStore.decode(try JSONEncoder().encode(smaller),fallbackName:"detail")!
     precondition(detail.lowLatencyProcessingPreset == 720, "Processing budget must survive saving")
@@ -856,8 +862,8 @@ private final class SourceSizeControls {
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
   precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
-  precondition(AppleSRSelection.ids == ["apple.low-sr", "apple.video-sr"] && AppleSRSelection.fromPopup(0) == "apple.low-sr" && AppleSRSelection.fromPopup(1) == "apple.video-sr")
-  for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "artcnn.c4f16", "anime4k", "realcugan", "unknown"] {
+  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
    var profile = EnhancementProfile()
    profile.scaleEngineID = legacy; profile.scaleEnabled = true
    profile.srInputPreset = 0; profile.sourceWindowPreset = 1080
@@ -882,7 +888,7 @@ private final class SourceSizeControls {
   }
   for source in ["window", "file"] {
    for engine in ["rife.metal", "apple.lowlatency", "apple.frc"] {
-    for scaler in AppleSRSelection.ids {
+    for scaler in ScalerSelection.ids {
      var combined = EnhancementProfile()
      combined.sourceKind = source; combined.interpolationEngineID = engine
      combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.scaleEngineID = scaler
@@ -991,6 +997,41 @@ private final class SourceSizeControls {
   next.outputHeight=900;try EnhancementProfileStore.saveCurrent(next)
   precondition(EnhancementProfileStore.load().configID=="preset:film" && EnhancementProfileStore.load().outputHeight==900)
   precondition(EnhancementProfileStore.loadNamed("自定义新名")==nil && EnhancementProfileStore.loadPreset("preset:game")?.outputWidth==1600)
+  // Choosing a preset once saved it. An untouched copy from before 0.22.0 must not hide the new one, a changed one stays.
+  func reload(_ id: String, old: Bool, _ change: (inout EnhancementProfile) -> Void) throws -> EnhancementProfile? {
+   var saved = EnhancementProfile(); saved.configID = id
+   saved.interpolationEngineID = "rife.metal"; saved.modelID = "rife-v4.25"; saved.interpolationQuality = "fast"
+   saved.rate = .multiplier(2); saved.scaleEnabled = true
+   change(&saved)
+   try EnhancementProfileStore.savePreset(saved, id: id)
+   if old {
+    let url = EnhancementProfileStore.presetDirectory().appendingPathComponent(String(id.dropFirst(7)) + ".json")
+    var object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+    object.removeValue(forKey: "presetRevision")
+    try JSONSerialization.data(withJSONObject: object).write(to: url)
+   }
+   return EnhancementProfileStore.loadPreset(id)
+  }
+  for id in ["preset:game", "preset:anime"] {
+   let untouched = try reload(id, old: true) { _ in }, chosenNow = try reload(id, old: false) { _ in }
+   precondition(untouched == nil && chosenNow != nil)
+   for change: (inout EnhancementProfile) -> Void in [{ $0.scaleEnabled = false }, { $0.outputWidth = 1920; $0.outputHeight = 1080 },
+                                                     { $0.interpolationEngineID = "apple.frc" }, { $0.srInputPreset = 1080 },
+                                                     { $0.interpolationQuality = "hq" }, { $0.sourceWindowPreset = 720 }, { $0.captureLimit = "60" },
+                                                     { $0.efficientScaling = true }] {
+    let changed = try reload(id, old: true, change)
+    precondition(changed != nil, "A preset someone changed must survive the update")
+   }
+  }
+  let other = try reload("preset:film", old: true) { _ in }
+  precondition(other != nil)
+  var animated = EnhancementProfile(); animated.scaleEngineID = ScalerSelection.animation; animated.srInputPreset = 1080
+  let animation = animated
+  for apply in [applyDefaultPreset, applyNativeQualityPreset] as [(inout EnhancementProfile) -> Void] {
+   animated = animation
+   apply(&animated)
+   precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720, "Animation upscaling must not follow into other presets")
+  }
   var gate=EnhancementCountdown();let first=gate.begin()!;precondition(gate.remaining==3 && gate.begin()==nil)
   precondition(gate.tick(first)==2);gate.cancel();precondition(gate.tick(first)==nil && !gate.active)
   let second=gate.begin()!;precondition(second != first && gate.tick(second)==2 && gate.tick(second)==1 && gate.tick(second)==0 && !gate.active)

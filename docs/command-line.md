@@ -4,7 +4,7 @@
 can interpolate frames, slow playback or save a short clip without opening the
 app window. Scripts and AI assistants can use it. It comes with the app from the
 website, starting with 0.19.0. Download links, network folders, load limits and
-background jobs need 0.20.0:
+background jobs need 0.20.0. HDR movies and `--content` need 0.22.0:
 
 ```bash
 /Applications/OpenDuckFrame.app/Contents/MacOS/odf --help
@@ -24,6 +24,7 @@ saves it in a folder of your choice, which is created when missing:
 | `--size` | `4k`, `1440p`, `original` | `4k`; a movie already that large keeps its size |
 | `--fps` | `60`, `120`, `2x`, `original` | `2x` up to 30.5 fps, otherwise `original` |
 | `--slow` | `2` or `4`, without sound or subtitles | Normal speed |
+| `--content` | `animation` spreads the motion of cartoons and anime evenly when one drawing stays for two or three pictures | `video` |
 | `--clean` | `noise`, to remove noise and film grain first, or `compression`, to remove the blocks and smears of strong compression | Off |
 | `--start` | Nonnegative source seconds, including fractions | 0 |
 | `--duration` | Nonnegative source seconds, including fractions | 0, through the end |
@@ -40,6 +41,9 @@ saves it in a folder of your choice, which is created when missing:
 | `--keep-download` | Save the downloaded original alongside the result | Delete the download when the movie is done or failed |
 | `--json` | One JSON object per line | Plain text |
 
+An export needs about 2 GB of memory, up to 4 GB for a 4K movie. Rendering always pauses while
+the Mac has run out of it (`reason` is `memory`), so close other apps if that lasts.
+
 Several movies can follow `export`. They run one at a time, and a failed movie does
 not stop the next one. Running the same command again skips what it already saved.
 Files are named like the app's own exports, for example `trip 4K 48fps.mp4`. Each saved
@@ -51,9 +55,31 @@ A result appears in the folder only when it is complete. Some network volumes sh
 name as an empty file for an instant before that. If another program saves a file
 under the same name during the export, both are kept and `done` reports the new name.
 
+## HDR
+
+Run `odf info MOVIE --json` before exporting. `dynamic_range` describes the
+output as `sdr`, `hdr10` (PQ) or `hlg`. When `drops_dynamic_metadata` is true,
+Dolby Vision 8.1 becomes HDR10, Dolby Vision 8.4 (including iPhone footage)
+becomes HLG, and HDR10+ becomes HDR10. The copy loses dynamic scene adjustments.
+
+Both HEVC Main 10 MP4 and ProRes 422 HQ MOV retain the BT.2020 primaries,
+PQ or HLG transfer function and BT.2020 non-constant luminance matrix. The
+export copies mastering display metadata and MaxCLL/MaxFALL when present.
+HDR is enlarged by the same model as other movies. Check
+`supports_denoise` and `supports_decompress` before selecting `--clean noise`
+or `--clean compression`. Both are false for HDR.
+
+The command refuses Dolby Vision without a supported base layer
+(`dolby_vision`), linear HDR (`linear_hdr`), or a decoder that cannot supply
+10-bit samples (`hdr_bit_depth`). `hdr_cleanup` means the selected cleanup
+is unavailable for HDR. `hdr_metadata` means color information is missing,
+changes during decoding or could not be preserved in the finished movie.
+Inspection checks the stream and first decoded picture. Dynamic metadata that
+first appears later is also left out, and `done` then reports it as dropped.
+
 ## Frame rate, slow motion and previews
 
-In 0.21.0, `odf info MOVIE --json` lists the normal-speed `--fps` choices in
+`odf info MOVIE --json` lists the normal-speed `--fps` choices in
 `available_fps`, alongside the source rate, duration and available sizes.
 For example, preview 10 seconds starting 90.5 seconds into a movie, then
 make a silent 20-second slow-motion copy of that section:
@@ -111,6 +137,7 @@ next run can recognize it.
 
 A missing volume under `/Volumes` is never created as a local folder. If a share
 is unavailable or a copy breaks, the command tries again every 10 seconds.
+The next export removes what a broken copy left on a share, also after a crash or a power cut.
 On timeout it reports `destination_unavailable`. If rendering finished, `kept`
 gives the path of the local movie. Run the same command again with the same
 source and work folder to resume delivery without rendering again. The movie
@@ -137,12 +164,19 @@ added by one command are cleared together, after the last of them.
 
 Job commands also take `--json`. Each line has `event` (`added` or `job`), `id`,
 `input`, `state` (`queued`, `running`, `completed` or `failed`), `fraction`,
-`seconds_remaining`, `output`, `error`, `phase`, `reason`, `download` and `kept`.
+`seconds_remaining`, `output`, `error`, `phase`, `reason`, `download`, `kept`,
+`dynamic_range` and `drops_dynamic_metadata`.
 Unavailable values are null. Download and render progress each run from 0 to 1.
 The worker stores records and `worker.log` in
 `~/Library/Application Support/OpenDuckFrame/Jobs`. If it exits unexpectedly,
 the next `odf` command restarts unfinished work from its saved segments.
 A running job can restart twice. After that, use `odf retry ID`.
+If the Mac itself went down during a job, the job goes on at a lower load: medium instead
+of high, otherwise half of what you set. The second time it ends with `mac_restarted`. After
+`odf retry ID` the lower load stays and the count starts again.
+After an update, the next `odf` command or opening the app hands unfinished work to the new
+version, which goes on from the saved segments. An export of a link goes on in the old version
+until you add another job.
 
 URLs in JSON and logs omit user names, passwords and query strings. The rest of the
 link stays readable, including an account name or key that is part of its path. For a
@@ -178,19 +212,20 @@ With `--json`, every line has `event` and `input`:
 | `event` | Other fields |
 | --- | --- |
 | `downloading` | `fraction` from 0 to 1, or `null` if unknown |
-| `paused` | `reason`: `battery` or `hot` |
+| `paused` | `reason`: `battery`, `hot` or `memory` |
 | `resumed` | Rendering has resumed |
 | `waiting` | `output` folder being retried |
-| `started` | `output`, `size`, `fps` |
+| `started` | `output`, `size`, `fps`, `dynamic_range`, `drops_dynamic_metadata` |
 | `progress` | `fraction` from 0 to 1, `seconds_remaining` or `null`; about every 10 seconds |
-| `done` | `output`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks` |
+| `done` | `output`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks`, `dynamic_range`, `drops_dynamic_metadata` |
 | `skipped` | `reason`: `exists` (with `output`) or `nothing_to_do` |
 | `failed` | `error`, `message`, `kept` if a local result is available, and `output` if the movie itself was saved but its download was not |
-| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `can_double_fps`, `available_fps`, `tracks` |
+| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `can_double_fps`, `available_fps`, `tracks`, `dynamic_range`, `drops_dynamic_metadata`, `supports_denoise`, `supports_decompress` |
 
 `error` is one of `not_found`, `name_taken`, `unreadable`, `protected`, `hdr`, `interlaced`,
+`dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_cleanup`, `hdr_metadata`,
 `unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
-`source_changed`, `incomplete_source`, `processing`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
+`source_changed`, `incomplete_source`, `processing`, `mac_restarted`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
 With `--keep-download`, `done` or `skipped` also gives the original's path in `download`.
 
 The exit status is 0 when everything was exported or skipped, 1 when something
@@ -199,7 +234,7 @@ Movies not reached yet get no line.
 
 ## What it can read
 
-The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, up to 1920×1080 when
+The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, HDR10 or HLG, up to 1920×1080 when
 upscaling. A larger movie that is still below the requested size fails with
 `unsupported_size`; use `--size original` to change its frame rate only. Frame interpolation,
 including slow motion, needs macOS 15.4 on a real Apple silicon Mac, and `--clean noise` needs

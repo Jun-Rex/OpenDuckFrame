@@ -9,6 +9,7 @@ extension Options {
         if let rate, let name = frameRates.first(where: { $0.1 == rate })?.0 { args += ["--fps", name] }
         if slowdown > 1 { args += ["--slow", String(slowdown)] }
         if let name = cleanups.first(where: { $0.1 == cleanup })?.0 { args += ["--clean", name] }
+        if animation { args += ["--content", "animation"] }
         if start > 0 { args += ["--start", String(start)] }
         if duration > 0 { args += ["--duration", String(duration)] }
         if let out { args += ["--out", out.path] }
@@ -27,7 +28,7 @@ extension JobStore {
     // Called under the store lock. Pass the locked open file description to the new
     // session so two simultaneous add commands cannot both launch a worker.
     func launchIfNeeded() throws {
-        guard try list().contains(where: { $0.exitCode == nil }), let lock = try workerLock() else { return }
+        guard try list().contains(where: { $0.exitCode == nil }), let lock = try workerLock() ?? replaceOlderWorker() else { return }
         defer { try? lock.close() }
         guard let executable = Bundle.main.executablePath else { throw CocoaError(.executableNotLoadable) }
         var actions: posix_spawn_file_actions_t?
@@ -52,6 +53,31 @@ extension JobStore {
         try check(posix_spawn(&pid, executable, &actions, &attributes, &argv, environ))
     }
 
+    /// A worker outlives the app, so after an update an older one may still be busy. It doesn't know every kind of
+    /// export this version adds. Its own export goes on from the last saved part. One of a link would have to start
+    /// over with a new download, so that one is left alone until this version has a job waiting behind it.
+    private func replaceOlderWorker() throws -> FileHandle? {
+        let jobs = try list()
+        guard var job = jobs.first(where: { $0.state == .running }), job.build ?? 0 < Job.build,
+              job.input.hasPrefix("/") || jobs.contains(where: { $0.state == .queued && $0.build == Job.build }) else { return nil }
+        var users = [pid_t](repeating: 0, count: 16)
+        let size = MemoryLayout<pid_t>.stride
+        let found = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, root.appendingPathComponent(".worker").path, 0, &users, Int32(size * users.count))
+        for pid in users.prefix(max(0, Int(found)) / size) where pid != getpid() {
+            var name = [CChar](repeating: 0, count: 64)
+            if proc_name(pid, &name, 64) > 0, String(cString: name) == "odf" { kill(pid, SIGTERM) }
+        }
+        for _ in 0..<100 {
+            if let lock = try workerLock() {
+                job.state = .queued
+                try save(job)
+                return lock
+            }
+            usleep(50_000)
+        }
+        return nil
+    }
+
     func enqueue(_ options: Options) throws -> [Job] {
         let batch = UUID()
         var jobs: [Job] = []
@@ -60,6 +86,7 @@ extension JobStore {
         defer { if !complete { jobs.forEach { try? remove($0) } } }
         for movie in options.movies {
             var job = Job(input: displayInput(movie), arguments: options.jobArguments)
+            job.build = Job.build
             job.batch = batch
             job.originals = options.originals.map(\.path)
             jobs.append(job)
@@ -77,12 +104,13 @@ extension JobStore {
     func next() throws -> (Job, Options)? {
         let jobs = try list()
         for var job in jobs where job.exitCode == nil {
-            job.start()
+            job.start(written: written(job))
             try save(job)
             if job.exitCode != nil { continue }
             let path = source(job.id)
             let input = FileManager.default.fileExists(atPath: path.path) ? try String(contentsOf: path, encoding: .utf8) : job.input
             var options = parse("add", job.arguments + ["--", input])
+            if job.eased == true { options.load = options.load > 60 ? 60 : max(10, options.load / 2) }
             options.originals = job.originals.map(file)
             options.reserved = Set(jobs.filter { $0.batch == job.batch && $0.id != job.id }
                 .flatMap { $0.delivered.union([$0.output, $0.download].compactMap { $0 }) }.map { $0.lowercased() })
@@ -103,6 +131,10 @@ extension JobStore {
             job.reason = values["reason"] as? String
             if let path = values["output"] as? String, event != "waiting" { job.output = path }
             if let path = values["download"] as? String { job.download = path }
+            if let range = values["dynamic_range"] as? String {
+                job.dynamicRange = range
+                job.dropsDynamicMetadata = values["drops_dynamic_metadata"] as? Bool
+            }
             if let fraction = values["fraction"] as? NSNumber { job.fraction = fraction.doubleValue }
             job.remaining = values["seconds_remaining"] as? Int
             switch event {
@@ -164,6 +196,7 @@ func printJob(_ job: Job, event: String, json: Bool) throws {
             "id": job.id, "event": event, "input": job.input, "state": job.state.rawValue,
             "fraction": decimal(job.fraction, places: 3), "seconds_remaining": job.remaining as Any,
             "output": job.output as Any, "error": job.error as Any, "kept": job.kept as Any,
+            "dynamic_range": job.dynamicRange as Any, "drops_dynamic_metadata": job.dropsDynamicMetadata as Any,
             "phase": job.phase as Any, "reason": job.reason as Any, "download": job.download as Any
         ]
         let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])

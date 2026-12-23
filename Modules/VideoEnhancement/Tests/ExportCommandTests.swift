@@ -88,6 +88,29 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(job.state == .failed && job.error == "processing")
         job.retry()
         precondition(job.state == .queued && job.restarts == 0 && job.error == nil)
+        // A restart of the Mac slows the job down once. The second one ends it.
+        job.start()
+        job.start()
+        precondition(job.restarts == 1 && job.eased == nil)
+        job.phase = "waiting"
+        job.start(written: .distantPast)
+        precondition(job.restarts == 2 && job.eased == nil, "Waiting for a share can't bring the Mac down")
+        job.restarts = 0
+        (job.phase, job.reason) = ("paused", "battery")
+        job.start(written: .distantPast)
+        precondition(job.restarts == 1 && job.eased == nil, "Waiting for the charger can't bring the Mac down")
+        job.retry()
+        job.start()
+        job.start(written: .distantPast)
+        precondition(job.state == .running && job.restarts == 1 && job.eased == true)
+        job.start(written: .distantPast)
+        precondition(job.state == .failed && job.error == "mac_restarted")
+        // Asking again starts the count anew, but the load stays down.
+        job.retry()
+        job.start()
+        job.start(written: .distantPast)
+        precondition(job.state == .running && job.eased == true)
+        job.retry()
         job.cancel()
         precondition(job.exitCode == 130)
         let store = JobStore(root: root)
@@ -135,11 +158,30 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
             preconditionFailure("HTML accepted")
         } catch TransferError.html {}
         let folder = try Destination(root.appendingPathComponent("out/nested", isDirectory: true))
+        // A copy cut off by a lost share, a crash or a power failure is removed as soon as its folder is back.
+        let work = root.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        func left(_ folder: URL) -> Int { (try? FileManager.default.contentsOfDirectory(atPath: folder.path).count) ?? -1 }
+        let copying = try PartialCopy(in: folder.folder, work: work)
+        try Data("half".utf8).write(to: copying.url)
+        PartialCopy.sweep(work)
+        precondition(FileManager.default.fileExists(atPath: copying.url.path), "A copy under way must stay")
+        copying.close()
+        let away = root.appendingPathComponent("away", isDirectory: true)
+        try FileManager.default.moveItem(at: folder.folder, to: away)
+        PartialCopy.sweep(work)
+        precondition(left(work) == 1, "The record must outlive a lost share")
+        try FileManager.default.moveItem(at: away, to: folder.folder)
+        try Data("mine".utf8).write(to: folder.folder.appendingPathComponent(".odf-other"))
+        PartialCopy.sweep(work)
+        precondition(left(work) == 0 && left(folder.folder) == 1, "Only the recorded copy may go")
         let target = folder.folder.appendingPathComponent("verified.mp4")
-        _ = try await folder.copy(movie) { temp in
-            precondition(temp.lastPathComponent.hasPrefix("."))
+        let partial = folder.folder.appendingPathComponent(".odf-partial")
+        _ = try await folder.copy(movie, through: partial) { temp in
+            precondition(temp == partial)
             return rename(temp.path, target.path) == 0 ? target : nil
         }
+        precondition(!FileManager.default.fileExists(atPath: partial.path))
         let verified = try Data(contentsOf: target)
         precondition(verified == Data(content.utf8))
         precondition(Origin.read(target) == nil)
@@ -171,7 +213,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         let (_, copies) = try await deliverMovie(path, subtitles: [subtitle], target: planned) { source, proposed in
             order.append(source.lastPathComponent)
             let final = source == path ? actual : proposed
-            return try await folder.copy(source) { temp in rename(temp.path, final.path) == 0 ? final : nil }
+            return try await folder.copy(source, through: root.appendingPathComponent(".odf-copy")) { temp in rename(temp.path, final.path) == 0 ? final : nil }
         }
         precondition(order == [path.lastPathComponent, subtitle.lastPathComponent] && copies.first?.lastPathComponent == "Trip 2.zh.ass")
         order = []
@@ -187,6 +229,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(Origin.movie(base, rate: 0, slow: 1, start: 0, duration: 0, cleanup: 0) == base)
         precondition(Origin.movie(base, rate: 60, slow: 1, start: 0, duration: 0, cleanup: 0) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 1) != base)
+        precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0, animation: true) != base)
         precondition(legacy)
         var interrupted = stage
         interrupted.deliver(path, as: actual)

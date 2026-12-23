@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// A single source frame may be in flight. Completion transfers a +1 NV12 frame.
 @interface SPArtCNNSR : NSObject
 + (BOOL)isPackagedForThisSystem;
+/// Measured while preparing. A display that shows more pictures than this allows needs a lighter upscaler.
+@property (nonatomic, readonly) double secondsPerFrame;
 - (instancetype)initWithResourceBundle:(NSBundle *)bundle;
 - (BOOL)prepareWidth:(int)width height:(int)height features:(int)features error:(NSError **)error;
 - (BOOL)submitSource:(CVPixelBufferRef)source pts:(CMTime)pts token:(uint64_t)token completion:(SPFRCEngineCompletion)completion;

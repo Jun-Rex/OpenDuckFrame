@@ -2,6 +2,7 @@
 #import "SPOfflinePolicy.hpp"
 #import "SPOfflineResample.hpp"
 #import "SPOfflineShaders.hpp"
+#import "SPOfflineColor.hpp"
 #import <CoreML/CoreML.h>
 #import <Metal/Metal.h>
 #include <atomic>
@@ -93,18 +94,6 @@ void dispatch(Encoder encoder, Pipeline pipeline, size_t width, size_t height) {
         threadsPerThreadgroup:MTLSizeMake(pipeline.threadExecutionWidth, 8, 1)];
 }
 
-struct Weights { double red, blue; };
-
-constexpr Weights rec709{0.2126, 0.0722};
-
-std::optional<Weights> weights(id matrix) {
-    if ([matrix isEqual:(id)kCVImageBufferYCbCrMatrix_ITU_R_709_2]) return rec709;
-    if ([matrix isEqual:(id)kCVImageBufferYCbCrMatrix_ITU_R_601_4]) return Weights{0.299, 0.114};
-    if ([matrix isEqual:(id)kCVImageBufferYCbCrMatrix_ITU_R_2020]) return Weights{0.2627, 0.0593};
-    if ([matrix isEqual:(id)kCVImageBufferYCbCrMatrix_SMPTE_240M_1995]) return Weights{0.212, 0.087};
-    return std::nullopt;
-}
-
 simd_float3 lumaWeights(NSDictionary *colors) {
     auto w = weights(colors[(id)kCVImageBufferYCbCrMatrixKey]).value_or(rec709);
     float r = w.red, b = w.blue;
@@ -118,16 +107,13 @@ bool convert(Encoder e, Texture rgba, CVPixelBufferRef result, CVPixelBufferRef 
     // Joined movies can change matrix halfway, so a decoded picture's own tag comes first.
     id matrix = CFBridgingRelease(CVBufferCopyAttachment(yuv, kCVImageBufferYCbCrMatrixKey, nullptr)) ?:
         CFBridgingRelease(CVBufferCopyAttachment(result, kCVImageBufferYCbCrMatrixKey, nullptr));
-    auto w = weights(matrix);
-    if (!w) return false;
-    auto [r, b] = *w;
-    simd_float3 rgb = {float(r), float(1-r-b), float(b)};
-    float cb = 448.0f / float(1-b), cr = 448.0f / float(1-r);
-    struct { simd_float3 weights, chroma; } m = {rgb, {cb*rgb.x, -cr*rgb.y, -cr*rgb.z}};
+    auto m = conversion(matrix, isHDRTransfer(CFBridgingRelease(CVBufferCopyAttachment(
+        yuv, kCVImageBufferTransferFunctionKey, nullptr))));
+    if (!m) return false;
     [e setTexture:rgba atIndex:0];
     [e setTexture:y atIndex:1];
     [e setTexture:uv atIndex:2];
-    [e setBytes:&m length:sizeof(m) atIndex:0];
+    [e setBytes:&*m length:sizeof(*m) atIndex:0];
     const auto &k = kernels();
     dispatch(e, input420 ? k.decode420 : k.encode420, uv.width, uv.height);
     return true;

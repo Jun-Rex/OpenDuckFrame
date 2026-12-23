@@ -7,7 +7,7 @@ static void target(double fps, double hz, double ratio, int64_t n, int64_t d) {
     const SPRational got = spDisplayTarget(fps, hz, ratio);
     if (spCmp(got, SPRational{n, d}) != 0) {
         std::printf("%.3f on %.2f Hz, ratio %.1f: got %lld/%lld, wanted %lld/%lld\n", fps, hz, ratio,
-                    got.num, got.den, n, d);
+                    (long long)got.num, (long long)got.den, (long long)n, (long long)d);
         assert(false);
     }
 }

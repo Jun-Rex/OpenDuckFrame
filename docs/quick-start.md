@@ -13,8 +13,8 @@ in a narrow window, at the top. To replay the three tips, choose
   The movie plays in a separate window. Drag the timeline to check the elapsed
   and remaining time, then release to jump to that point. You can also pause,
   skip five seconds in either direction or click **Show Player**.
-  For a movie already open in the player, choose
-  **Playback → Motion Boost → Quality Workbench…**.
+  For a movie already open in the player, click **Motion+** below the picture, or choose
+  **Playback → Motion Boost → Quality Workbench…** for more settings.
 - **Save an enhanced copy.** Open the **Input** page and choose **Export Enhanced Video**.
   See [Exporting an enhanced copy](features.md#exporting-an-enhanced-copy).
 - **Entire display.** Select **Display → Choose Display**.
@@ -81,17 +81,19 @@ Continuous caching is always on. Profiles saved with RIFE 4.25 use ODF-VFI.
    **Stop Enhancement** stays at the bottom as you scroll through settings.
    Click it to return to the original picture.
 
-For web video, try **Detect video frame rate** with Apple low latency. It
-estimates 24, 25 or 30 FPS even as the capture speed changes.
+With Apple low latency, **Content** says what the window shows. **Video** is the
+default and suits web video: it estimates 24, 25 or 30 FPS even as the capture speed changes.
 While **Detecting frame rate…** is visible,
 the app uses original frames. Once it detects a rate, check the bottom of the
 workbench to see whether frame generation and upscaling are both active.
 At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
-falls behind the sound, turn detection off.
+falls behind the sound, choose **Other**.
+For a game on macOS 26 or later, choose the **Game** configuration, or **Game** under **Content**. Pictures appear as early as
+this Mac can prepare them, without waiting for even video timing.
 Local videos already use the file's own timestamps.
 
 Leave **Interpolation detail** on **Automatic** for everyday viewing. With
-video detection on and no active upscaling, the app can reduce detail in
+**Content** set to **Video** or **Game** and no active upscaling, the app can reduce detail in
 intermediate frames under sustained load and try to restore it later. Your
 saved settings stay the same.
 

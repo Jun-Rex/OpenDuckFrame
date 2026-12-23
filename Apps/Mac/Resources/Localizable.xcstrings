@@ -11332,13 +11332,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "补帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "補幀"
           }
         }
       }
@@ -11767,6 +11767,112 @@
         }
       }
     },
+    "chrome.memc.title": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "補幀"
+          }
+        }
+      }
+    },
     "chrome.memc.tooltip.active": {
       "localizations": {
         "de": {
@@ -11862,13 +11968,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已开启，正在生成中间帧以提升画面流畅度"
+            "value": "补帧已开启，画面正在变流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已開啟，正在產生中間影格以提升畫面流暢度"
+            "value": "補幀已開啟，畫面正在變流暢"
           }
         }
       }
@@ -11968,13 +12074,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前屏幕刷新率不足以呈现增强后的目标帧率"
+            "value": "补帧开不了：这块屏幕的刷新率不够高"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前螢幕更新率不足以呈現增強後的目標影格率"
+            "value": "無法開啟補幀：這個螢幕的更新率不夠高"
           }
         }
       }
@@ -12074,13 +12180,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，画面增强功能启动失败"
+            "value": "补帧开不了：画面增强没有启动成功"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，畫面增強功能啟動失敗"
+            "value": "無法開啟補幀：畫面增強未能啟動"
           }
         }
       }
@@ -12180,13 +12286,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，恢复 1× 播放速度后可用"
+            "value": "倍速播放时不能补帧，恢复 1× 后可用"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，恢復 1× 播放速度後可用"
+            "value": "倍速播放時無法補幀，恢復 1× 後可用"
           }
         }
       }
@@ -12286,13 +12392,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前可用内存不足"
+            "value": "补帧开不了：可用内存不够"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前可用記憶體不足"
+            "value": "無法開啟補幀：可用記憶體不足"
           }
         }
       }
@@ -12392,13 +12498,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开视频后，可使用 Motion Boost 提升画面流畅度"
+            "value": "打开视频后，可以用补帧让画面更流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "開啟影片後，可使用 Motion Boost 提升畫面流暢度"
+            "value": "開啟影片後，可以用補幀讓畫面更流暢"
           }
         }
       }
@@ -12498,13 +12604,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "开启 Motion Boost，可通过生成中间帧提升画面流畅度"
+            "value": "点一下开启补帧，画面会更流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "開啟 Motion Boost，可透過產生中間影格提升畫面流暢度"
+            "value": "按一下開啟補幀，畫面會更流暢"
           }
         }
       }
@@ -12604,13 +12710,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 正在准备，完成后将增强画面流畅度"
+            "value": "正在准备补帧，稍等一下"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 正在準備，完成後將增強畫面流暢度"
+            "value": "正在準備補幀，請稍候"
           }
         }
       }
@@ -12710,13 +12816,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已开启，因设备性能等原因，仅部分画面获得流畅度增强"
+            "value": "补帧已开启，这台 Mac 有些吃力，只有一部分画面变流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已開啟，因裝置效能等原因，僅部分畫面獲得流暢度增強"
+            "value": "補幀已開啟，這部 Mac 有些吃力，只有部分畫面變流暢"
           }
         }
       }
@@ -12816,13 +12922,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前仅支持 4K 及以下分辨率的视频"
+            "value": "补帧开不了：目前最高支持 4K 视频"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前僅支援 4K 及以下解析度的影片"
+            "value": "無法開啟補幀：目前最高支援 4K 影片"
           }
         }
       }
@@ -12922,13 +13028,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前设备或系统不支持此功能"
+            "value": "补帧开不了：这台 Mac 或系统版本不支持"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前裝置或系統不支援此功能"
+            "value": "無法開啟補幀：這部 Mac 或系統版本不支援"
           }
         }
       }
@@ -13028,13 +13134,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 暂时无法开启，具体原因尚未确定"
+            "value": "补帧暂时开不了，原因还不清楚"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 暫時無法開啟，具體原因尚未確定"
+            "value": "暫時無法開啟補幀，原因尚不清楚"
           }
         }
       }
@@ -13134,13 +13240,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前视频暂不支持此功能"
+            "value": "补帧开不了：暂不支持这个视频"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前影片暫不支援此功能"
+            "value": "無法開啟補幀：暫不支援這部影片"
           }
         }
       }
@@ -29458,13 +29564,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "补帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "補幀"
           }
         }
       }
@@ -29564,13 +29670,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "2× Motion Boost"
+            "value": "2 倍补帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "2× Motion Boost"
+            "value": "2 倍補幀"
           }
         }
       }
@@ -39535,112 +39641,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "檔案所在位置目前無法使用"
-          }
-        }
-      }
-    },
-    "privacy.updateUsage.message": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Deine Medien und dein Wiedergabeverlauf bleiben auf diesem Mac. Bestehende Update-Prüfungen senden eine zufällige Installations-ID und die App-Version an openduckframe.app, um aktive Installationen zu zählen. Keine zusätzlichen Anfragen, Hardware-Kennungen oder Wiedergabedaten. Installationsbezogene Einträge umfassen die letzten 30 UTC-Kalendertage; zusammengefasste Zählwerte können länger gespeichert werden. Automatische Prüfungen lassen sich im App-Menü ausschalten. Manuelle Prüfungen senden diese Informationen weiterhin."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your media and playback history stay on this Mac. Existing update checks send a random installation ID and the app version to openduckframe.app to count active installations. No extra requests, hardware IDs, or playback data. Installation-level records cover the last 30 UTC dates; aggregate counts may be kept longer. Automatic checks can be turned off in the app menu. Manual checks still send this information."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tus archivos multimedia y tu historial de reproducción permanecen en este Mac. Las comprobaciones de actualizaciones existentes envían un ID de instalación aleatorio y la versión de la app a openduckframe.app para contar las instalaciones activas. Sin solicitudes adicionales, identificadores de hardware ni datos de reproducción. Los registros por instalación abarcan las últimas 30 fechas UTC; los recuentos agregados pueden conservarse más tiempo. Puedes desactivar las comprobaciones automáticas en el menú de la app. Las comprobaciones manuales siguen enviando esta información."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vos médias et votre historique de lecture restent sur ce Mac. Les vérifications de mise à jour existantes envoient un identifiant d’installation aléatoire et la version de l’app à openduckframe.app pour compter les installations actives. Aucune requête supplémentaire, aucun identifiant matériel ni aucune donnée de lecture. Les données par installation couvrent les 30 dernières dates UTC ; les totaux agrégés peuvent être conservés plus longtemps. Vous pouvez désactiver les vérifications automatiques dans le menu de l’app. Les vérifications manuelles continuent d’envoyer ces informations."
-          }
-        },
-        "id": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Media dan riwayat pemutaran Anda tetap di Mac ini. Pemeriksaan pembaruan yang sudah ada mengirim ID instalasi acak dan versi aplikasi ke openduckframe.app untuk menghitung instalasi aktif. Tanpa permintaan tambahan, pengenal perangkat keras, atau data pemutaran. Catatan per instalasi mencakup 30 tanggal UTC terakhir; jumlah agregat dapat disimpan lebih lama. Pemeriksaan otomatis dapat dimatikan di menu aplikasi. Pemeriksaan manual tetap mengirim informasi ini."
-          }
-        },
-        "it": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "I tuoi contenuti multimediali e la cronologia di riproduzione restano su questo Mac. I controlli degli aggiornamenti esistenti inviano un ID di installazione casuale e la versione dell’app a openduckframe.app per contare le installazioni attive. Nessuna richiesta aggiuntiva, nessun identificativo hardware o dato di riproduzione. I record per installazione coprono le ultime 30 date UTC; i conteggi aggregati possono essere conservati più a lungo. Puoi disattivare i controlli automatici nel menu dell’app. I controlli manuali continuano a inviare queste informazioni."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メディアと再生履歴はこの Mac に保存されます。既存のアップデート確認時に、ランダムなインストール ID とアプリのバージョンを openduckframe.app に送信し、利用中のインストール数を集計します。追加のリクエスト、ハードウェア識別子、再生データはありません。インストールごとの記録は直近30日分（UTCの日付）を対象とし、集計値はそれより長く保存される場合があります。自動確認はアプリのメニューでオフにできます。手動確認時には引き続きこの情報が送信されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "미디어와 재생 기록은 이 Mac에만 저장됩니다. 기존 업데이트 확인 시 무작위 설치 ID와 앱 버전이 openduckframe.app으로 전송되어 활성 설치 수를 집계합니다. 추가 요청, 하드웨어 식별자 또는 재생 데이터는 없습니다. 설치별 기록은 최근 30개 UTC 날짜를 포함하며 집계 수치는 더 오래 보관될 수 있습니다. 앱 메뉴에서 자동 확인을 끌 수 있습니다. 수동 확인 시에는 이 정보가 계속 전송됩니다."
-          }
-        },
-        "nl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Je media en afspeelgeschiedenis blijven op deze Mac. Bestaande updatecontroles sturen een willekeurige installatie-ID en de appversie naar openduckframe.app om actieve installaties te tellen. Geen extra verzoeken, hardware-ID’s of afspeelgegevens. Registraties per installatie beslaan de laatste 30 UTC-datums; samengevoegde aantallen kunnen langer worden bewaard. Je kunt automatische controles uitschakelen in het appmenu. Handmatige controles blijven deze informatie versturen."
-          }
-        },
-        "pl": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Multimedia i historia odtwarzania pozostają na tym Macu. Dotychczasowe sprawdzanie aktualizacji wysyła losowy identyfikator instalacji i wersję aplikacji do openduckframe.app w celu liczenia aktywnych instalacji. Bez dodatkowych żądań, identyfikatorów sprzętu ani danych odtwarzania. Rekordy poszczególnych instalacji obejmują ostatnie 30 dat UTC; zbiorcze wyniki mogą być przechowywane dłużej. Automatyczne sprawdzanie można wyłączyć w menu aplikacji. Ręczne sprawdzanie nadal wysyła te informacje."
-          }
-        },
-        "pt": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sua mídia e seu histórico de reprodução ficam neste Mac. As verificações de atualizações existentes enviam um ID de instalação aleatório e a versão do app para openduckframe.app para contar as instalações ativas. Sem solicitações adicionais, identificadores de hardware ou dados de reprodução. Os registros por instalação abrangem as últimas 30 datas UTC; as contagens agregadas podem ser mantidas por mais tempo. Você pode desativar as verificações automáticas no menu do app. As verificações manuais continuam enviando essas informações."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Медиафайлы и история воспроизведения остаются на этом Mac. Обычные проверки обновлений отправляют случайный идентификатор установки и версию приложения на openduckframe.app для подсчёта активных установок. Без дополнительных запросов, аппаратных идентификаторов и данных о воспроизведении. Записи по установкам охватывают последние 30 дат UTC; сводные показатели могут храниться дольше. Автоматические проверки можно отключить в меню приложения. При ручной проверке эти сведения по-прежнему отправляются."
-          }
-        },
-        "th": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "สื่อและประวัติการเล่นของคุณอยู่บน Mac เครื่องนี้ การตรวจหาอัปเดตที่มีอยู่จะส่งรหัสการติดตั้งแบบสุ่มและเวอร์ชันแอปไปยัง openduckframe.app เพื่อนับการติดตั้งที่ใช้งานอยู่ ไม่มีคำขอเพิ่มเติม รหัสฮาร์ดแวร์ หรือข้อมูลการเล่น บันทึกระดับการติดตั้งครอบคลุม 30 วันที่ผ่านมาตาม UTC ส่วนยอดรวมอาจเก็บไว้นานกว่านั้น คุณสามารถปิดการตรวจหาอัปเดตอัตโนมัติได้ในเมนูแอป การตรวจหาด้วยตนเองจะยังส่งข้อมูลนี้"
-          }
-        },
-        "tr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medyanız ve oynatma geçmişiniz bu Mac’te kalır. Mevcut güncelleme denetimleri, etkin kurulumları saymak için openduckframe.app adresine rastgele bir kurulum kimliği ve uygulama sürümünü gönderir. Ek istek, donanım kimliği veya oynatma verisi gönderilmez. Kurulum kayıtları son 30 UTC tarihini kapsar; toplu sayımlar daha uzun süre saklanabilir. Otomatik denetimleri uygulama menüsünden kapatabilirsiniz. Elle yapılan denetimler bu bilgileri göndermeye devam eder."
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nội dung đa phương tiện và lịch sử phát của bạn được giữ trên máy Mac này. Các lần kiểm tra cập nhật hiện có gửi mã cài đặt ngẫu nhiên và phiên bản ứng dụng đến openduckframe.app để đếm số bản cài đặt đang hoạt động. Không có yêu cầu bổ sung, mã định danh phần cứng hay dữ liệu phát. Bản ghi theo cài đặt bao gồm 30 ngày UTC gần nhất; số liệu tổng hợp có thể được lưu lâu hơn. Bạn có thể tắt kiểm tra tự động trong menu ứng dụng. Kiểm tra thủ công vẫn gửi thông tin này."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的媒体和播放历史只留在这台 Mac 上。现有的更新检查会向 openduckframe.app 发送一个随机生成的安装标识和 App 版本，用于统计活跃安装数。不会增加请求，也不发送硬件标识或播放数据。安装级记录保留最近 30 个 UTC 日期的数据，汇总数字可能保留更久。你可以在 App 菜单中关闭自动检查更新；手动检查更新时仍会发送这些信息。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的媒體與播放記錄只留在這部 Mac。現有的更新檢查會向 openduckframe.app 傳送一個隨機產生的安裝識別碼和 App 版本，用於統計活躍安裝數。不會增加請求，也不傳送硬體識別碼或播放資料。安裝層級的記錄保留最近 30 個 UTC 日期的資料，彙總數字可能保留更久。你可以在 App 選單中關閉自動檢查更新；手動檢查更新時仍會傳送這些資訊。"
           }
         }
       }

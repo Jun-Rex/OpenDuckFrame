@@ -10,6 +10,12 @@ struct Job: Codable {
     var originals: [String] = []
     var state = State.queued
     var restarts = 0
+    /// The build of the app that last added or ran this job.
+    var build: Int?
+    /// The Mac went down during this export, maybe because of it. It goes on with less load.
+    var eased: Bool?
+    /// It already went on after such a restart since someone last asked for it. Another one ends it.
+    var wentDown: Bool?
     var cancelRequested = false
     var fraction = 0.0
     var remaining: Int?
@@ -19,6 +25,8 @@ struct Job: Codable {
     var phase: String?
     var reason: String?
     var download: String?
+    var dynamicRange: String?
+    var dropsDynamicMetadata: Bool?
     /// Files this job has saved, also in earlier attempts. Other jobs of the command must not replace them.
     var delivered: Set<String> = []
 
@@ -30,19 +38,36 @@ struct Job: Codable {
         }
     }
 
-    mutating func start() {
+    /// `written` is when the record last changed, which is every second while a worker is busy with it.
+    mutating func start(written: Date = .now) {
         if cancelRequested { cancel(); return }
         if state == .running {
+            // Waiting for a share, a download or the charger can't bring the Mac down.
+            let idle = phase == "waiting" || phase == "downloading" || (phase == "paused" && reason == "battery")
+            let restarted = written < Self.booted && !idle
+            if restarted && wentDown == true { finish("mac_restarted"); return }
             guard restarts < 2 else { finish("processing"); return }
             restarts += 1
+            if restarted { (eased, wentDown) = (true, true) }
         }
         state = .running
+        build = Self.build
         fraction = 0
         remaining = nil
         phase = nil
+        dynamicRange = nil
+        dropsDynamicMetadata = nil
         reason = nil
         output = nil
     }
+
+    static let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String).flatMap { Int($0) } ?? 0
+
+    private static let booted: Date = {
+        var time = timeval(), size = MemoryLayout<timeval>.size
+        sysctlbyname("kern.boottime", &time, &size, nil, 0)
+        return Date(timeIntervalSince1970: Double(time.tv_sec))
+    }()
 
     mutating func finish(_ failure: String?) {
         state = failure == nil ? .completed : .failed
@@ -56,7 +81,9 @@ struct Job: Codable {
 
     mutating func retry() {
         state = .queued
+        build = Self.build
         restarts = 0
+        wentDown = nil
         cancelRequested = false
         fraction = 0
         remaining = nil
@@ -64,6 +91,8 @@ struct Job: Codable {
         output = nil
         kept = nil
         phase = nil
+        dynamicRange = nil
+        dropsDynamicMetadata = nil
         reason = nil
         download = nil
     }
@@ -99,6 +128,10 @@ struct JobStore {
 
     func save(_ job: Job) throws {
         try JSONEncoder().encode(job).write(to: path(job.id), options: .atomic)
+    }
+
+    func written(_ job: Job) -> Date {
+        (try? FileManager.default.attributesOfItem(atPath: path(job.id).path))?[.modificationDate] as? Date ?? .now
     }
 
     func load(_ id: String) throws -> Job {

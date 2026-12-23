@@ -1,5 +1,6 @@
 #import "SPOfflineInternal.hpp"
 #import "../SPFileColorTransfer.h"
+#include "../SPFRCLevels.hpp"
 #include <vector>
 
 using namespace sp::offline;
@@ -40,11 +41,12 @@ VTFrameProcessorFrame *wrap(Frame f) {
     return f.pixels ? [[VTFrameProcessorFrame alloc] initWithBuffer:f.buffer() presentationTimeStamp:f.pts] : nil;
 }
 
-// One interpolation session leaves most of the chip idle, so two take turns.
+// Several interpolation sessions take turns, see interpolationLanes().
 struct Lane {
     dispatch_queue_t queue;
     id session = nil;
-    id lastNext = nil; // the later picture of this lane's previous pair
+    id lastNext = nil;      // the later picture of this lane's previous pair
+    SPFRCPairLevels levels; // how bright that pair was
 };
 }
 
@@ -82,7 +84,7 @@ struct Lane {
     NSError *cause = nil;
     if (resize) {
         _detail = _upscale ? [[SPOfflineDetail alloc] initWithSource:source target:target colors:colors error:&cause]
-                                  : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
+                           : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
         if (!_detail) return failure(SPOfflineErrorProcessing, @"Frame scaling", cause);
     }
     if (request.rate != SPOfflineRateOriginal || request.slowdown > 1) {
@@ -222,7 +224,7 @@ static BOOL serviceStopped(NSError *error) {
         @autoreleasepool {
             auto start = Clock::now();
             NSError *error = nil;
-            middle->frames = [self interpolate:a next:b steps:steps lane:*lane error:&error];
+            middle->frames = [self interpolate:a next:b steps:steps lane:*lane remade:&middle->remade error:&error];
             middle->error = error;
             middle->seconds = elapsed(start);
         }
@@ -231,7 +233,7 @@ static BOOL serviceStopped(NSError *error) {
 }
 
 - (std::vector<Frame>)interpolate:(Frame)a next:(Frame)b steps:(const std::vector<Step> &)steps
-                            lane:(Lane &)lane error:(NSError **)error {
+                            lane:(Lane &)lane remade:(bool *)remade error:(NSError **)error {
     if (@available(macOS 15.4, *)) {
         if (!lane.session) {
             NSError *cause = nil;
@@ -250,16 +252,26 @@ static BOOL serviceStopped(NSError *error) {
             [destinations addObject:dst];
             [phases addObject:@(step.phase)];
         }
-        auto mode = VTFrameRateConversionParametersSubmissionModeRandom;
-        if (a.pixels == lane.lastNext) mode = VTFrameRateConversionParametersSubmissionModeSequential;
-        if (b.pixels == lane.lastNext) mode = VTFrameRateConversionParametersSubmissionModeSequentialReferencesUnchanged;
-        lane.lastNext = b.pixels;
-        if (![self process:&lane.session config:_frcConfig parameters:^id<VTFrameProcessorParameters>(BOOL restarted) {
-            return [[VTFrameRateConversionParameters alloc]
-                initWithSourceFrame:wrap(a) nextFrame:wrap(b) opticalFlow:nil interpolationPhase:phases
-                submissionMode:restarted ? VTFrameRateConversionParametersSubmissionModeRandom : mode
-                destinationFrames:destinations];
-        } error:error]) return {};
+        auto make = [&](bool again) {
+            auto mode = VTFrameRateConversionParametersSubmissionModeRandom;
+            if (!again && a.pixels == lane.lastNext) mode = VTFrameRateConversionParametersSubmissionModeSequential;
+            if (!again && b.pixels == lane.lastNext) mode = VTFrameRateConversionParametersSubmissionModeSequentialReferencesUnchanged;
+            lane.lastNext = b.pixels;
+            return [self process:&lane.session config:_frcConfig parameters:^id<VTFrameProcessorParameters>(BOOL restarted) {
+                return [[VTFrameRateConversionParameters alloc]
+                    initWithSourceFrame:wrap(a) nextFrame:wrap(b) opticalFlow:nil interpolationPhase:phases
+                    submissionMode:restarted ? VTFrameRateConversionParametersSubmissionModeRandom : mode
+                    destinationFrames:destinations];
+            } error:error];
+        };
+        const id session = lane.session;
+        if (!make(false)) return {};
+        const SPFRCPairLevels pair = {spFRCLevels(a.buffer()), spFRCLevels(b.buffer())};
+        const SPFRCPairLevels previous = lane.session == session ? lane.levels : SPFRCPairLevels{};
+        lane.levels = pair;
+        for (size_t i = 0; i < outputs.size() && !*remade; ++i)
+            *remade = spFRCTookPrevious(spFRCLevels(outputs[i].buffer()), steps[i].phase, pair, previous);
+        if (*remade && !make(true)) return {};
         for (Frame &output : outputs) {
             Frame sharp = _source.take(output.pts, _colors, 24);
             Frame encoded;

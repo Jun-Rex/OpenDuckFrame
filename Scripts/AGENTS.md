@@ -10,6 +10,8 @@ Build inputs and target configuration live in [Apps/Mac/project.yml](../Apps/Mac
 - [check_repo.py](check_repo.py) includes tracked and non-ignored new files in path/credential scans.
 - [l10n.py](l10n.py) provides status, export/merge and `check --full` for localized strings.
 - `test_*.sh` wrappers cover specific policies or integrations. Read the selected script for prerequisites and side effects.
+- [test_offline_hdr.sh](test_offline_hdr.sh) generates PQ, HLG and rejection fixtures with ffmpeg. Use `--cpu` for metadata, P010 samples and mux recovery. The full run needs a Mac with Metal, VT frame rate conversion and both encoders. It compares tagged and untagged half-float FRC samples, then checks decoded 10-bit patches, color metadata, frame counts, timestamps and resume.
+- [test_offline_animation.sh](test_offline_animation.sh) exports drawings held for two and three pictures on a real Mac and checks that every picture then moves equally far.
 - [test_offline_detail.sh](test_offline_detail.sh) runs the bundled ArtCNN model on small synthetic frames and checks that lost texture and tone come back.
 - [compile_detail_model.sh](compile_detail_model.sh) puts the compiled model next to a tool that upscales; the probe build and the test above call it.
 - [test_export_command.sh](test_export_command.sh) takes a built `odf` and a short local movie and checks exit codes, JSON output, a real export and the skip on a second run. It also runs [test_export_queue.sh](test_export_queue.sh), which drives the background worker without a GPU, server or share.
@@ -20,6 +22,7 @@ Build inputs and target configuration live in [Apps/Mac/project.yml](../Apps/Mac
 - [test_apple_live_size.sh](test_apple_live_size.sh) needs a built Debug app and Apple low-latency runtime support; it checks real inference and live activation without screen recording or physical presentation.
 - [test_static_tile_restore.sh](test_static_tile_restore.sh) needs a built Debug app and a Metal device; it checks static-tile restoration on synthetic buffers, not live capture or presentation.
 - `bash Scripts/test_low_latency_smoke_contract.sh` checks the low2k preparation predicate on CPU, including 720p and 1080p inference. The GPU smoke separately checks restored output and baseline geometry.
+- [test_portable.sh](test_portable.sh) runs every test that needs no Mac, on Linux too. The repository check runs it for every change. Add a new portable test to its list.
 - [test_live_display_queue.sh](test_live_display_queue.sh) checks live display queue selection on CPU. [probe_apple_live_presentation.sh](probe_apple_live_presentation.sh) needs a built Debug app, an active graphical session and Apple low-latency support; it opens an owned window for 23 seconds and records actual presentation. Run GPU comparisons sequentially, with the same source profile and display conditions.
 - [test_video_cadence.sh](test_video_cadence.sh) checks visible cadence estimation and rational retiming on CPU. The presentation probe's `auto24`/`auto25`/`auto30` profiles add a texture across sampling regions and corner animation, run for 26 seconds, and verify actual detection and pending-input release on stop. `source25` runs the same 25 FPS input with general timing.
 - [verify_app_bundle.sh](verify_app_bundle.sh) checks a supplied packaged app and its manifest/dependency closure.

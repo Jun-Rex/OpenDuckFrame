@@ -61,8 +61,10 @@ private struct Profile: Equatable {
     }
     var statusLabel = Label(), profile = Profile()
     var fileApplied: Profile? = Profile(scaleEnabled: false)
+    var fileRate: Int?, rematchHz = 0
     var filePrepareToken: UInt64 = 0, fileOutputToken: UInt64 = 0
     var filePreparing = false, applyingFileSettings = false, fileApplyError = ""
+    var startedFromPlayer = false
     var filePreparingPlayer: Player?, fileOutputPlayer: Player?, selection: Player?
     func selectedFilePlayer() -> Player? { selection }
     func outputScreen(for id: UInt32) -> Bool? { true }
@@ -76,6 +78,8 @@ private struct Profile: Equatable {
     func apply(_ player: Player) {
         selection = player
         let mode = 2, numerator: Int64 = 0, denominator: Int64 = 1
+        let request = profile, planned = 2, rematching: Int? = nil
+        func unchanged() -> Bool { rematching != nil || profile == request }
         // ACTUAL_FILE_REQUEST
     }
 }
@@ -85,6 +89,7 @@ private struct Profile: Equatable {
         for providerFirst in [true, false] {
             for failedStep in [0, 1, 2] {
                 let workbench = Workbench(), player = Player()
+                workbench.profile.scaleEngineID = providerFirst ? "apple.low-sr" : "artcnn.c4f16"
                 SPActivityPrivacy.shared?.count = 0
                 let previous = workbench.fileApplied
                 workbench.apply(player)

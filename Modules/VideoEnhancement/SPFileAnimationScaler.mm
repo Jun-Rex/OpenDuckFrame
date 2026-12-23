@@ -44,6 +44,7 @@ static NSError *SPFileAnimationError(NSInteger code, NSString *message) {
     _width=width;_height=height;return self;
 }
 - (void)dealloc { [_anime invalidate];[_cugan invalidate];[_artCNN invalidate];if(_toRGB)CFRelease(_toRGB);if(_toNV12)CFRelease(_toNV12); }
+- (double)secondsPerFrame { return _artCNN.secondsPerFrame; }
 - (int)outputWidth { return _width*2; }
 - (int)outputHeight { return _height*2; }
 - (BOOL)submit:(CVPixelBufferRef)source completion:(void (^)(CVPixelBufferRef, NSError *))completion {

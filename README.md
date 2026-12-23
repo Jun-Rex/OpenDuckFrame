@@ -31,7 +31,8 @@ your Mac, without an account or uploading your picture.
   with subtitles, HDR playback on compatible displays, playback resume, speed
   control, and Finder Quick Look previews.
 - **Export an enhanced copy.** Save an MP4, MOV, M4V, MKV or WebM at 1440p or 4K, at 60 or 120 FPS,
-  in slow motion or with noise or compression blocks removed. Try ten seconds first. Exports queue in the background. The original stays as it is.
+  in slow motion or with noise or compression blocks removed. HDR10 and HLG movies stay HDR.
+  Try ten seconds first. Exports queue in the background. The original stays as it is.
 - **On-device subtitles.** Generate, translate and export text subtitles on
   supported macOS versions. macOS may download its language models first.
 - **Private by design.** No account or ads. Community packages with usage statistics default to sharing installation-level activity. You can switch it off in Settings → Privacy Settings. Each error or frame rate report requires your approval. See [PRIVACY.md](PRIVACY.md).
@@ -93,7 +94,7 @@ In the workbench, open **Settings → Control bar** to keep the bar visible, aut
 
 While video cadence is being detected, the target shows the requested multiplier. Once the app detects 24 FPS, a 2× target reads 48 FPS. Actual output is shown separately.
 For windows and displays, leave **Interpolation detail** on **Automatic**.
-With video detection and Apple low latency, the app checks processing
+With **Content** set to **Video** or **Game**, the app checks processing
 time and queue space at startup when upscaling is off or skipped. It can
 reduce detail in intermediate frames if they repeatedly arrive late, then
 try higher detail again once playback is stable. Moving edges may look
@@ -141,7 +142,7 @@ See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 | Apple low-latency interpolation | macOS 26+ and runtime support; live X2/X4, file X2 |
 | Apple FRC | macOS 15.4+ and runtime support; quality-oriented, added delay and speed vary |
 | Apple super resolution | macOS 26+ and a supported Mac; sizes and factors depend on the processor; video SR may download an Apple model |
-| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; SDR MP4, MOV or M4V, up to 1920×1080 when upscaling |
+| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; MP4, MOV, M4V, MKV or WebM, SDR, HDR10 or HLG, up to 1920×1080 when upscaling |
 | ODF-VFI frame generation | Apple silicon; throughput depends on resolution, quality and display rate |
 | Subtitle generation and translation | macOS 26+ and an available system language model |
 | Experimental animation backends | Additional models / runtimes; see [features](docs/features.md) |
@@ -158,12 +159,13 @@ Live Apple low latency adjusts buffering gradually based on recent processing
 times, queued work and the Mac's thermal state. A burst of work can add a
 little delay. The buffer shrinks again when processing settles.
 
-For web video, **Detect video frame rate** is available with Apple low latency
-on window and display inputs. It tracks the movie when the capture speed varies.
+**Content** is available with Apple low latency on window and display inputs. For a game,
+choose **Game**: the buffer follows this Mac's measured processing time, so controls feel closer.
+**Video** suits web video. It tracks the movie when the capture speed varies.
 It estimates 24, 25 or 30 FPS and initially requests a 140 ms buffer, subject
 to limits. At 2×, and at 4× without upscaling, the app can shorten the buffer as processing settles,
 including when Apple real-time super resolution is active. Audio stays in the source app, so you may
-notice an audio/video offset. New and reset Apple low-latency profiles enable this option. You can turn it off at any time. While detecting the initial frame rate, the
+notice an audio/video offset. New and reset Apple low-latency profiles use this option. You can change it at any time. While detecting the initial frame rate, the
 window shortcut uses capture timestamps for interpolation. Manual starts show the original frames during detection. After
 detection, the status shows which enhancements are running. When you resume a
 video, the app can keep the previous rate if picture timing still matches.

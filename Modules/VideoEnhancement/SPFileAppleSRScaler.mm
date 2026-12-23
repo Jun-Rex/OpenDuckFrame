@@ -34,13 +34,16 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
             : [SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
         outputWidth = (int)output.width; outputHeight = (int)output.height;
     }
+    // Taking over from the animation model, before macOS 26 the picture keeps its size instead of failing.
+    const BOOL missing = automatic && [variant isEqualToString:@"optional"] && !SPAppleLowLatencySR.isSupported;
+    if (missing) { outputWidth = sourceWidth; outputHeight = sourceHeight; }
     if (sourceWidth < 2 || sourceHeight < 2 || outputWidth < 2 || outputHeight < 2 || (outputWidth & 1) || (outputHeight & 1) ||
         outputWidth > 3840 || outputHeight > 2160) {
         if (error) *error = SPFileSRError(1, @"苹果实时超分不支持当前视频尺寸或倍率。"); return nil;
     }
     // Compare the runtime-selected output, not the capped inference input.
     // Equal-size inference would discard native detail without adding pixels.
-    if (automatic && !efficient && outputWidth <= sourceWidth && outputHeight <= sourceHeight) {
+    if (missing || (automatic && !efficient && outputWidth <= sourceWidth && outputHeight <= sourceHeight)) {
         _usesNativePassthrough = YES;
         _outputWidth = _sourceWidth = sourceWidth;
         _outputHeight = _sourceHeight = sourceHeight;

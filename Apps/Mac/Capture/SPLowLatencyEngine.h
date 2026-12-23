@@ -15,6 +15,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) int height;
 @property (nonatomic, readonly, copy) NSString *modelID;
 @property (nonatomic, readonly, copy) NSString *preparationFallbackReason;
+/// Elapsed time of the inference that admitted this live size.
+@property (nonatomic, readonly) double liveVerificationSeconds;
 
 + (BOOL)supportsPhaseNumerator:(int64_t)numerator
                    denominator:(int64_t)denominator

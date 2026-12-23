@@ -58,7 +58,7 @@ import AppKit
             check(.source, kind: "window", text: ["⌘F", zh ? "允许访问…" : "Allow Access…"])
             check(.source, kind: "file", text: zh ? ["拖进工作台", "无需录屏权限"] : ["Drop a video", "no Screen Recording access"])
             check(.source, kind: "display", text: [zh ? "显示器" : "display"])
-            check(.frameGeneration, kind: "window", text: zh ? ["2× 补帧", "识别视频帧率", "缓冲"] : ["2× frame generation", "Detect video frame rate", "buffering"])
+            check(.frameGeneration, kind: "window", text: zh ? ["2× 补帧", "「内容」", "「游戏」"] : ["2× frame generation", "under Content", "Game"])
             check(.frameGeneration, kind: "file", text: ["24 FPS", "48 FPS", zh ? "显示帧率" : "Show FPS"])
             check(.frameGeneration, kind: "display", text: ["60 Hz"])
             check(.start, kind: "window", text: zh ? ["延迟增强", "增强所选窗口"] : ["Delayed Enhancement", "Enhance Selected Window"])

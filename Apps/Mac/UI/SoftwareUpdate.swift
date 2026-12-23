@@ -50,19 +50,9 @@ enum SPSoftwareUpdater {
 
     private static var controller: NSObject?
     private static var loadInFlight = false
-    private static let updateDelegate = SPUpdateUsageDelegate {
-        usageReportingConfigured
-    }
-
-    /// Distribution metadata, not a user setting. Unconfigured, third-party,
-    /// and App Store builds do not participate in the official feed statistics.
-    nonisolated static var usageReportingConfigured: Bool {
-        guard isConfigured,
-              Bundle.main.object(forInfoDictionaryKey: "SPUpdateUsageEnabled") as? Bool == true,
-              let value = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
-        else { return false }
-        return SPUpdateUsageDelegate.supports(feedURL: URL(string: value))
-    }
+    private static let delegate = UpdateDelegate()
+    /// A found update that Sparkle has not put on screen yet.
+    private static var waitingToShow = false
 
     private static var frameworkBundle: Bundle? {
         guard let fwDir = Bundle.main.privateFrameworksPath else { return nil }
@@ -127,7 +117,7 @@ enum SPSoftwareUpdater {
         typealias InitFn = @convention(c)
             (NSObject, Selector, ObjCBool, AnyObject?, AnyObject?) -> NSObject
         let initFn = unsafeBitCast(imp, to: InitFn.self)
-        controller = initFn(allocated, sel, true, updateDelegate, nil)
+        controller = initFn(allocated, sel, true, delegate, delegate)
         if spDebugEnabled {
             NSLog("[Updater] Sparkle update scheduling started")
         }
@@ -139,9 +129,31 @@ enum SPSoftwareUpdater {
             startController() // user action: synchronous, regardless of playback
         }
         guard let controller else { return }
+        waitingToShow = false
         controller.perform(NSSelectorFromString("checkForUpdates:"),
                            with: nil)
     }
+
+    /// Playing or enhancing something. An update window would cover it.
+    private static var busy: Bool {
+        OpenPanelWarmer.foregroundIOActive || EnhancementWorkbenchController.existing?.deferPrivacyPrompts == true
+    }
+
+    /// Sparkle opens the window by itself only within three seconds of its start. After that it
+    /// waits until the viewer leaves the app and returns, so a slow feed could hide an update for days.
+    fileprivate static func handled(byStandardWindow shown: Bool) {
+        let first = !waitingToShow
+        waitingToShow = !shown
+        if waitingToShow && first { showWhenFree() }
+    }
+
+    private static func showWhenFree() {
+        guard waitingToShow else { return }
+        if NSApp.isActive && !busy { return checkForUpdates() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { showWhenFree() }
+    }
+
+    fileprivate static func opensNow(_ suggested: Bool) -> Bool { suggested && !busy }
 
     // ── Automatic-check toggle (menu item; cadence = Sparkle default 86400s) ──
     // Storage is Sparkle's own user-defaults key. When unset, fall back to the
@@ -165,6 +177,33 @@ enum SPSoftwareUpdater {
         } else {
             UserDefaults.standard.set(on, forKey: "SUEnableAutomaticChecks")
         }
+    }
+}
+
+/// Sparkle finds these methods by name; the framework is not linked.
+@MainActor
+private final class UpdateDelegate: NSObject {
+    @objc(updater:didFindValidUpdate:)
+    func updater(_ updater: NSObject, didFindValidUpdate item: NSObject) {
+        guard let version = item.value(forKey: "versionString") as? String else { return }
+        SPSoftwareUpdater.setAvailableUpdate(version: version)
+    }
+
+    @objc(updaterDidNotFindUpdate:error:)
+    func updaterDidNotFindUpdate(_ updater: NSObject, error: NSError) {
+        SPSoftwareUpdater.setAvailableUpdate(version: nil)
+    }
+
+    @objc var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    @objc(standardUserDriverShouldHandleShowingScheduledUpdate:andInImmediateFocus:)
+    func shouldShow(_ item: NSObject, inImmediateFocus: Bool) -> Bool {
+        SPSoftwareUpdater.opensNow(inImmediateFocus)
+    }
+
+    @objc(standardUserDriverWillHandleShowingUpdate:forUpdate:state:)
+    func willShow(_ byStandardWindow: Bool, forUpdate item: NSObject, state: NSObject) {
+        SPSoftwareUpdater.handled(byStandardWindow: byStandardWindow)
     }
 }
 #endif

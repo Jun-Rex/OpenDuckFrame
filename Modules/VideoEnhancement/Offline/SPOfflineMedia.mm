@@ -29,6 +29,7 @@ NSError *sp::offline::failure(NSInteger code, NSString *detail, NSError *cause) 
     copy.keepsProgress = _keepsProgress;
     copy.additionalBytes = _additionalBytes;
     copy.cleanup = _cleanup;
+    copy.animation = _animation;
     copy.codec = _codec;
     copy.replaceableFile = _replaceableFile;
     copy.loadPercent = _loadPercent;
@@ -134,6 +135,14 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
     return target(_displaySize, upscale);
 }
 
+- (BOOL)hdr { return ![_dynamicRange isEqual:@"sdr"]; }
+
+- (BOOL)joined {
+    NSUInteger parts = 0;
+    for (AVAssetTrackSegment *segment in _video.segments) parts += !segment.empty;
+    return parts > 1;
+}
+
 - (NSError *)checkSource {
     auto url = _matroskaURL ?: _asset.URL;
     return [_sourceIdentity isEqual:sourceRecord(url)] ? nil : failure(SPOfflineErrorSourceChanged, @"Source movie changed");
@@ -145,6 +154,7 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         *error = failure(SPOfflineErrorUnreadable, @"Expected a local movie");
         return nil;
     }
+    _dynamicRange = @"sdr";
     _sourceIdentity = sourceRecord(url);
     if ([@[@"mkv", @"webm"] containsObject:url.pathExtension.lowercaseString]) {
         *error = inspectMatroska(self, url);
@@ -172,22 +182,30 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         *error = failure(SPOfflineErrorUnreadable, @"Cannot read video track");
         return nil;
     }
+    bool hdr = false, dolby = false, probe = false;
+    NSDictionary *previous = nil;
     for (id item in formats) {
         CMFormatDescriptionRef desc = (__bridge CMFormatDescriptionRef)item;
         NSDictionary *ext = (__bridge NSDictionary *)CMFormatDescriptionGetExtensions(desc);
         NSDictionary *atoms = ext[(id)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms];
         OSType codec = CMFormatDescriptionGetMediaSubType(desc);
         NSString *tf = ext[(id)kCVImageBufferTransferFunctionKey];
-        BOOL hdr = [tf isEqual:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ] ||
+        dolby |= codec == kCMVideoCodecType_DolbyVisionHEVC || codec == 'dvhe' || codec == 'dva1' || codec == 'dvav' ||
+            atoms[@"dvcC"] || atoms[@"dvvC"] || atoms[@"dvwC"];
+        hdr |= [tf isEqual:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ] ||
             [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_2100_HLG] ||
-            codec == kCMVideoCodecType_DolbyVisionHEVC || codec == 'dvhe' || codec == 'dva1' || codec == 'dvav' ||
-            atoms[@"dvcC"] || atoms[@"dvvC"] || atoms[@"dvwC"] ||
             [_video hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
+        if ([tf isEqual:(id)kCVImageBufferTransferFunction_Linear]) {
+            *error = failure(SPOfflineErrorLinearHDR, @"Linear HDR cannot be exported");
+            return nil;
+        }
+        probe |= codec == kCMVideoCodecType_HEVC || codec == 'hev1' || codec == 'av01' || codec == 'vp09' ||
+            codec == 'apch' || codec == 'apcn' || codec == 'apcs' || codec == 'apco' || codec == 'ap4h' || codec == 'ap4x';
         BOOL interlaced = [ext[(id)kCVImageBufferFieldCountKey] intValue] > 1 || ext[(id)kCVImageBufferFieldDetailKey] ||
             (codec == kCMVideoCodecType_H264 && fieldCodedAVC(desc));
-        NSInteger code = mediaError(false, hdr, interlaced);
+        NSInteger code = mediaError(false, false, interlaced);
         if (code) {
-            *error = failure(code, hdr ? @"HDR video" : @"Interlaced video");
+            *error = failure(code, @"Interlaced video");
             return nil;
         }
         CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(desc);
@@ -224,6 +242,11 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
             (id)kCVImageBufferYCbCrMatrixKey:ext[(id)kCVImageBufferYCbCrMatrixKey] ?:
                 (sd ? AVVideoYCbCrMatrix_ITU_R_601_4 : AVVideoYCbCrMatrix_ITU_R_709_2)
         };
+        if ((hdr || dolby) && previous && ![previous isEqual:_colors]) {
+            *error = failure(SPOfflineErrorHDRMetadata, @"Changing HDR color description");
+            return nil;
+        }
+        previous = _colors;
     }
     _transform = _video.preferredTransform;
     _movieEnd = _asset.duration;
@@ -233,6 +256,10 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
     for (AVAssetTrack *track in [audio arrayByAddingObjectsFromArray:subtitles])
         [tracks addObject:assetTrackInfo(track)];
     _tracks = tracks;
+    if (probe || hdr || dolby) {
+        *error = inspectHDR(self, hdr, dolby);
+        if (*error) return nil;
+    }
     return self;
 }
 @end

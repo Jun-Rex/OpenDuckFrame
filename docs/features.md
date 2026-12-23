@@ -6,7 +6,7 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.21.0 (86)**. An older installed version may have fewer features.
+This guide covers **0.22.0 (87)**. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
@@ -65,7 +65,7 @@ Continuous caching is always on.
 becomes 60 on a 60 Hz display, and up to 120 on a 120 Hz one. Every picture then stays
 on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac falls
 behind, the target drops to the next even rate instead of losing single pictures. For
-windows and displays it needs video frame rate detection; until a rate is detected, the
+windows and displays it needs **Content** set to **Video**; until a rate is detected, the
 target shows the multiplier. It waits for one more source picture than 2×, about 12 ms
 at 24 FPS. Choosing 2×, 4× or a fixed rate turns it off.
 
@@ -124,20 +124,21 @@ Motion behind the letters can still affect their edges. A later scaling step can
 and edges. The Fast X2 window optimization path uses its own processing.
 
 Apple low latency uses an adaptive buffer for enhanced windows and displays.
-With video detection off, it requests a starting allowance of 80 ms,
-subject to time and memory limits.
+With **Content** set to **Other**, it requests a starting allowance of 80 ms,
+subject to time and memory limits. **Game** has no such floor: the buffer follows
+the measured time from capture to a finished picture.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves
 already scheduled presentation times in place.
 
-With Apple low latency, **Detect video frame rate** is available for window
-and display capture. New and reset Apple low-latency profiles enable it.
+With Apple low latency, **Content** offers **Video**, **Game** and **Other** for window
+and display capture. New and reset Apple low-latency profiles use **Video**.
 Saved settings are preserved. The detector compares changes in
 several regions of the picture to estimate 24, 25 or 30 FPS. These are
 approximate rates. For example, 23.976 and 29.97 FPS video fall into the
 24 and 30 FPS groups. The option requests a 60 FPS capture ceiling and
-preserves the saved capture limit for use when detection is off.
+preserves the saved capture limit for the other choices.
 
 During initial detection, sessions started with the global window shortcut can
 interpolate using capture timestamps for up to 4.2 seconds or until the first lock,
@@ -155,7 +156,7 @@ When capture slows toward 30 Hz, a 24 or 25 FPS movie can appear to run at
 30 FPS. The detector checks the timing of changes across multiple regions
 to reduce false switches, including when page controls keep updating.
 If animations obscure most of the video or the app keeps detecting the wrong rate, try
-turning detection off. Changing the source, dimensions, enhancement plan or
+choosing **Other**. Changing the source, dimensions, enhancement plan or
 cadence can reset detection.
 
 #### Performance tiers
@@ -174,7 +175,7 @@ These are the limits of **Match display**. Where no even rate fits, the tier use
 4× on the high tier. Choosing a rate yourself changes the control to **Custom** and keeps that
 choice. The rate follows the display showing the picture. For a 1080p file at 120 FPS,
 motion is estimated at three quarters of the size. The low tier's
-smaller start needs video frame rate detection, which is on by default. A tier is a starting point: every tier still reduces detail when
+smaller start needs **Content** set to **Video**, the default. A tier is a starting point: every tier still reduces detail when
 generated frames repeatedly miss their time.
 
 Detection initially requests a 140 ms buffer within the 160 ms time cap and
@@ -194,8 +195,10 @@ for a second, the app stops generating frames until it is visible again. End-to-
 presentation. Audio stays in the source app, so the picture may lag behind
 the sound. File playback uses the file's own timestamps.
 
-In the player, **Playback → Motion Boost → Quality Workbench…** opens the
-workbench for the current video. Choose the engine and start enhancement there.
+In the player, click **Motion+** next to the playback speed to double the frame rate of
+the current video, and click it again to stop. It uses the choices last made in the
+workbench. **Playback → Motion Boost → Quality Workbench…** opens the workbench for that
+video, where you can choose the engine and start enhancement.
 RIFE 4.26 and DistilDRBA remain hidden experimental backends.
 
 On M3 MacBook Air (Mac15,12 and Mac15,13), live **window** capture with
@@ -231,6 +234,9 @@ to keep up with playback. Choose or drop several videos to give them the same se
   repeats a neighbouring picture instead.
 - **Speed.** 2× or 4× slow motion with new pictures in between. It is saved without sound
   or subtitles.
+- **Content.** Choose **Animation** for cartoons and anime. A drawing that stays for two
+  or three pictures no longer moves and stops in turn: the pictures in between are spread
+  over the whole time until the next drawing. A drawing that rests longer stays still.
 - **Clean up.** On macOS 26 or later, **Remove noise** compares each picture with its
   neighbours in the same scene before anything else. It suits night footage and heavy
   film grain; a clean movie doesn't need it. **Remove compression blocks** suits small
@@ -250,10 +256,19 @@ the whole video.
 Exports run one after another in the background, together with those added by the
 [`odf` command](command-line.md#background-jobs). They go on after you quit the app. After
 a restart or a power cut, opening the app continues from the last finished part, usually
-less than a minute back. **Stop** discards the unfinished copy.
+less than a minute back. It works more slowly then, in case the export was too much for
+the Mac, and gives up if the Mac goes down again. An export needs about 2 GB of memory, up
+to 4 GB for a 4K movie, and pauses while the Mac has run out of it. **Stop** discards the
+unfinished copy.
 
-HDR, interlaced and protected videos can't be exported yet. A file appears under its name
-only when it is complete.
+**HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
+including the source's static mastering and light-level metadata when available.
+Dolby Vision 8.1 and HDR10+ export as HDR10. Dolby Vision 8.4 exports as HLG.
+These copies lose dynamic metadata. Both cleanup options are unavailable for HDR. See the [HDR checks](command-line.md#hdr).
+
+Dolby Vision profile 5, linear HDR, HDR that cannot be decoded at 10 bits,
+interlaced video and protected video cannot be exported. A file appears under
+its name only when it is complete.
 
 Scripts and AI assistants can export without the app window. See
 [Exporting from the command line](command-line.md).
@@ -309,7 +324,7 @@ to retry the same pending frame, it can reuse the existing upscaled result.
 ## Scaling and super resolution
 
 The workbench offers Apple real-time and Apple video super resolution on
-supported macOS 26+ devices. Scaling is off by default. Apple video SR may need
+supported macOS 26+ devices, and [Animation upscaling](#animation). Scaling is off by default. Apple video SR may need
 the system model to be downloaded and live capture currently requires frame
 generation to be off. File playback uses the existing independent-frame video SR
 path; it is not a claim of temporal video history in file playback.
@@ -362,13 +377,27 @@ Scaled frames retain color information without inheriting the old crop or
 display dimensions. For live sources, the app can skip stale frames or work
 that cannot fit in the scaling queue before converting pixels.
 
+### Animation
+
+The **Animation** profile doubles the frame rate with Apple low latency and enlarges
+with **Animation upscaling**, a bundled ArtCNN model that keeps outlines and flat
+colors clean. It always enlarges to 2×, from at most 1920×1080. Before it starts, the
+app times the model on this Mac. If it would need more than half of the available time,
+a window or display is first reduced to 720p. If that is still too slow, or a movie file
+is, Apple real-time super resolution takes over, and the status line names the one at work.
+That one needs macOS 26. On earlier systems the picture keeps its size and still gets the added frames.
+
+Animation is often drawn at 12 or 8 pictures a second and repeats each drawing. Live
+enhancement adds pictures between the drawings it receives. An export with **Content**
+set to **Animation** goes further and spreads the motion evenly, see
+[Exporting](#exporting-an-enhanced-copy).
+
 ### Window sizing
 
 Window inputs can optionally resize the selected source window before capture;
 that requires Accessibility permission and a resizable window. The source video
-must fill the captured window. The repository retains ArtCNN, Lanczos/MetalFX,
-Anime4K and Real-CUGAN implementations but they are not selectable in the normal
-workbench.
+must fill the captured window. The repository retains Lanczos/MetalFX, Anime4K and
+Real-CUGAN implementations but they are not selectable in the normal workbench.
 
 ## Local playback and subtitles
 

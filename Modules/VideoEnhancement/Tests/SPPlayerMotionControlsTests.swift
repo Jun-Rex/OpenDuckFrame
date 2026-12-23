@@ -27,8 +27,11 @@ enum SPTimelineStyleSettings {
     func released(hovering: Bool) {}
 }
 
+nonisolated(unsafe) private var motionTitle = "Motion+"
+
 func L(_ key: String, _ args: CVarArg...) -> String {
     switch key {
+    case "chrome.memc.title": return motionTitle
     case "chrome.memc.a11y.preparing": return "Preparing"
     case "chrome.a11y.unavailable": return "Unavailable"
     default: return key
@@ -52,8 +55,8 @@ extension SPChromeView {
             if !xdrChip.isHidden { precondition(xdrChip.frame.maxX + SPM.gapIn <= chip.frame.minX) }
             precondition(chip.measuredTextWidth <= floor(chip.cell!.titleRect(forBounds: chip.bounds).width))
             let title = chip.attributedTitle.string
-            if width == 480 { precondition(title.contains("M+") && !title.contains("fps")) }
-            if width >= 540 { precondition(title.contains("Motion+")) }
+            if width == 480 { precondition(title.contains(motionTitle == "Motion+" ? "M+" : motionTitle) && !title.contains("fps")) }
+            if width >= 540 { precondition(title.contains(motionTitle)) }
             if width >= 960 {
                 switch presentation.visualState {
                 case .preparing: precondition(title.contains("Preparing") && !title.contains("fps"))
@@ -89,8 +92,11 @@ extension SPChromeView {
         let alternate = sample(requested: false, available: false, active: false)
         precondition(alternate.visualState == .off && alternate.isMenuItemEnabled(tag: 1))
         precondition(!MotionPresentation.idle.isMenuItemEnabled(tag: 1))
-        for presentation in [MotionPresentation.idle, alternate, preparing, measured, sample(fps: -1), bypassed] {
-            chrome.checkMotionLayout(presentation)
+        for name in ["Motion+", "补帧"] {
+            motionTitle = name
+            for presentation in [MotionPresentation.idle, alternate, preparing, measured, sample(fps: -1), bypassed] {
+                chrome.checkMotionLayout(presentation)
+            }
         }
         var playback = PlayerCommandContext.empty
         playback.hasMedia = true
