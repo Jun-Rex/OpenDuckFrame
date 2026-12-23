@@ -12,7 +12,7 @@ from pathlib import Path
 
 try:
     import PIL
-    from PIL import Image, PngImagePlugin
+    from PIL import Image, ImageChops, PngImagePlugin
 except ModuleNotFoundError as error:
     raise SystemExit(
         "Pillow is required. Install it with: python3 -m pip install Pillow"
@@ -159,19 +159,34 @@ def compare_file(expected: Path, actual: Path) -> list[str]:
     return []
 
 
+def compare_png(expected: Path, actual: Path) -> list[str]:
+    """Resampling rounds differently on Linux and macOS, by one level at most."""
+    if not actual.is_file():
+        return [f"missing: {actual}"]
+    with Image.open(expected) as wanted, Image.open(actual) as found:
+        if wanted.mode != found.mode or wanted.size != found.size:
+            return [f"out of date: {actual}"]
+        difference = max(high for _, high in ImageChops.difference(wanted, found).getextrema())
+    return [f"out of date by {difference} levels: {actual}"] if difference > 1 else []
+
+
 def check(master: Path, output: Path, manifest: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="odf-appicon-check.") as temporary:
         expected_master = Path(temporary) / "master.png"
         render_master(DEFAULT_ORIGINAL, expected_master)
-        errors: list[str] = compare_file(expected_master, master)
+        errors: list[str] = compare_png(expected_master, master)
         expected_output = Path(temporary) / "AppIcon.appiconset"
         expected_manifest = Path(temporary) / "export-manifest.json"
         manifest_value = render(master, expected_output)
+        # The manifest records the committed files, not this machine's export.
+        for entry in manifest_value["files"]:
+            if (output / entry["file"]).is_file():
+                entry["sha256"] = sha256(output / entry["file"])
         atomic_write(expected_manifest, stable_json(manifest_value))
 
         for size in SIZES:
             filename = f"AppIcon-{size}.png"
-            errors.extend(compare_file(expected_output / filename, output / filename))
+            errors.extend(compare_png(expected_output / filename, output / filename))
         errors.extend(compare_file(expected_output / "Contents.json", output / "Contents.json"))
         errors.extend(compare_file(expected_manifest, manifest))
 
