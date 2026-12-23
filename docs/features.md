@@ -253,8 +253,14 @@ Exports run one after another in the background, together with those added by th
 a restart or a power cut, opening the app continues from the last finished part, usually
 less than a minute back. **Stop** discards the unfinished copy.
 
-HDR, interlaced and protected videos can't be exported yet. A file appears under its name
-only when it is complete.
+**HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
+including the source's static mastering and light-level metadata when available.
+Dolby Vision 8.1 and HDR10+ export as HDR10. Dolby Vision 8.4 exports as HLG.
+These copies lose dynamic metadata. Both cleanup options are unavailable for HDR. See the [HDR checks](command-line.md#hdr).
+
+Dolby Vision profile 5, linear HDR, HDR that cannot be decoded at 10 bits,
+interlaced video and protected video cannot be exported. A file appears under
+its name only when it is complete.
 
 Scripts and AI assistants can export without the app window. See
 [Exporting from the command line](command-line.md).

@@ -82,7 +82,7 @@ struct Lane {
     NSError *cause = nil;
     if (resize) {
         _detail = _upscale ? [[SPOfflineDetail alloc] initWithSource:source target:target colors:colors error:&cause]
-                                  : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
+                           : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
         if (!_detail) return failure(SPOfflineErrorProcessing, @"Frame scaling", cause);
     }
     if (request.rate != SPOfflineRateOriginal || request.slowdown > 1) {

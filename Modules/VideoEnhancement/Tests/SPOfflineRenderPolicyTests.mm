@@ -3,12 +3,39 @@
 #import "../Offline/SPOfflineProgress.hpp"
 #include "SPOfflineResampleReference.hpp"
 #import "../SPFileSceneCut.hpp"
+#import "../Offline/SPOfflineColor.hpp"
+#import "../Offline/SPOfflineDrawing.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <thread>
 
 using namespace sp::offline;
+
+static void testHDRColor() {
+    auto m = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_2020, true).value();
+    auto decode = [&](int y, int u, int v) {
+        float l = (y - 64) / 876.f;
+        float r = 2 * (1 - m.weights.x) * (v - 512) / 896;
+        float b = 2 * (1 - m.weights.z) * (u - 512) / 896;
+        return simd_float3{l+r, l-(r*m.weights.x+b*m.weights.z)/m.weights.y, l+b};
+    };
+    // BT.2020 NCL red, rounded to the nearest video-range code.
+    auto red = decode(294, 387, 960);
+    assert(std::abs(red.x-1) < .001 && std::abs(red.y) < .001 && std::abs(red.z) < .001);
+    assert(decode(16*4, 128*4, 128*4).x == 0 && decode(235*4, 128*4, 128*4).z == 1);
+    assert(decode(16, 512, 512).x < 0 && decode(990, 512, 512).y > 1);
+    for (int y = 4; y <= 1019; ++y) {
+        auto half = __builtin_convertvector(decode(y, 600, 400), simd_half3);
+        auto rgb = __builtin_convertvector(half, simd_float3);
+        float l = std::clamp(roundf(simd_dot(rgb, m.weights)*876 + 64), m.limits.x, m.limits.y);
+        float cb = 512 + (rgb.z-rgb.y)*448 + (rgb.y-rgb.x)*m.chroma.x;
+        float cr = 512 + rgb.x*448 + rgb.y*m.chroma.y + rgb.z*m.chroma.z;
+        assert(std::abs(l-y) <= 1 && std::abs(cb-600) <= 1 && std::abs(cr-400) <= 1);
+    }
+    auto sdr = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_709_2, false).value();
+    assert(sdr.limits.x == 64 && sdr.limits.y == 940 && sdr.limits.z == 960);
+}
 
 static void testHandoff() {
     Handoff<int> items;
@@ -75,6 +102,47 @@ static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) 
         assert([read(dst) isEqual:@"other"]);
     if (scenario == Scenario::occupied) assert([read(second) isEqual:@"busy"]);
     assert(raced == (scenario == Scenario::lateCollision));
+}
+
+static void testHeldDrawings() {
+    // On threes at 24: the held grid emits the same times as three separate intervals.
+    for (SPOfflineRate rate : {SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120}) for (int first : {0, 5, 7}) {
+        Grid grid{24, rate, 1, kCMTimeZero};
+        auto at = [&](int i) { return CMTimeMake(first + i, 24); };
+        auto steps = grid.held(at(0), {at(1), at(2)}, at(3));
+        std::vector<Step> apart;
+        for (int i = 0; i < 3; ++i) for (auto step : grid.interval(at(i), at(i+1), false)) apart.push_back(step);
+        assert(steps.size() == apart.size());
+        for (size_t i = 0; i < steps.size(); ++i) {
+            assert(CMTimeCompare(steps[i].pts, apart[i].pts) == 0);
+            // The drawing itself appears once. Everything after it is on the way to the next one.
+            const double phase = (CMTimeGetSeconds(steps[i].pts) - first / 24.) * 8;
+            assert(std::abs(steps[i].phase - phase) < 1e-6 && steps[i].phase < 1);
+            assert(steps[i].mode == (phase < 1e-9 ? Mode::none : Mode::generate));
+        }
+    }
+    assert(withinHold(CMTimeMake(0, 24), CMTimeMake(3, 24)) && !withinHold(CMTimeMake(0, 24), CMTimeMake(4, 24)));
+
+    const int w = 320, h = 180;
+    auto picture = [&](int line, int noise) {
+        CVPixelBufferRef p = nullptr;
+        assert(!CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, nullptr, &p));
+        CVPixelBufferLockBaseAddress(p, 0);
+        auto y = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(p, 0);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(p, 0) / 2;
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+            const bool ink = j >= 80 && j < 96 && i >= line && i < line + 3; // a mouth, not a character
+            y[j*stride+i] = uint16_t((ink ? 120 : 760) + (noise ? ((i*7 + j*13) % (2*noise+1)) - noise : 0)) << 6;
+        }
+        CVPixelBufferUnlockBaseAddress(p, 0);
+        return p;
+    };
+    const CGRect all = CGRectMake(0, 0, w, h);
+    auto drawn = picture(160, 0), again = picture(160, 60), moved = picture(166, 0);
+    assert(sameDrawing(drawn, again, all) && !sameDrawing(drawn, moved, all));
+    // Outside the visible area nothing counts.
+    assert(sameDrawing(drawn, moved, CGRectMake(0, 0, w, 80)));
+    for (auto p : {drawn, again, moved}) CVPixelBufferRelease(p);
 }
 
 static void testGrid() {
@@ -215,7 +283,9 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     @autoreleasepool {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
+        testHDRColor();
         testGrid();
+        testHeldDrawings();
         testResume(root);
         for (auto scenario : {Scenario::empty, Scenario::occupied, Scenario::replaced, Scenario::original,
                               Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision})

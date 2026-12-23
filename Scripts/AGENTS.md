@@ -10,6 +10,7 @@ Build inputs and target configuration live in [Apps/Mac/project.yml](../Apps/Mac
 - [check_repo.py](check_repo.py) includes tracked and non-ignored new files in path/credential scans.
 - [l10n.py](l10n.py) provides status, export/merge and `check --full` for localized strings.
 - `test_*.sh` wrappers cover specific policies or integrations. Read the selected script for prerequisites and side effects.
+- [test_offline_hdr.sh](test_offline_hdr.sh) generates PQ, HLG and rejection fixtures with ffmpeg. Use `--cpu` for metadata, P010 samples and mux recovery. The full run needs a Mac with Metal, VT frame rate conversion and both encoders. It compares tagged and untagged half-float FRC samples, then checks decoded 10-bit patches, color metadata, frame counts, timestamps and resume.
 - [test_offline_detail.sh](test_offline_detail.sh) runs the bundled ArtCNN model on small synthetic frames and checks that lost texture and tone come back.
 - [compile_detail_model.sh](compile_detail_model.sh) puts the compiled model next to a tool that upscales; the probe build and the test above call it.
 - [test_export_command.sh](test_export_command.sh) takes a built `odf` and a short local movie and checks exit codes, JSON output, a real export and the skip on a second run. It also runs [test_export_queue.sh](test_export_queue.sh), which drives the background worker without a GPU, server or share.

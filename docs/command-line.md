@@ -51,9 +51,31 @@ A result appears in the folder only when it is complete. Some network volumes sh
 name as an empty file for an instant before that. If another program saves a file
 under the same name during the export, both are kept and `done` reports the new name.
 
+## HDR
+
+Run `odf info MOVIE --json` before exporting. `dynamic_range` describes the
+output as `sdr`, `hdr10` (PQ) or `hlg`. When `drops_dynamic_metadata` is true,
+Dolby Vision 8.1 becomes HDR10, Dolby Vision 8.4 (including iPhone footage)
+becomes HLG, and HDR10+ becomes HDR10. The copy loses dynamic scene adjustments.
+
+Both HEVC Main 10 MP4 and ProRes 422 HQ MOV retain the BT.2020 primaries,
+PQ or HLG transfer function and BT.2020 non-constant luminance matrix. The
+export copies mastering display metadata and MaxCLL/MaxFALL when present.
+HDR is enlarged by the same model as other movies. Check
+`supports_denoise` and `supports_decompress` before selecting `--clean noise`
+or `--clean compression`. Both are false for HDR.
+
+The command refuses Dolby Vision without a supported base layer
+(`dolby_vision`), linear HDR (`linear_hdr`), or a decoder that cannot supply
+10-bit samples (`hdr_bit_depth`). `hdr_cleanup` means the selected cleanup
+is unavailable for HDR. `hdr_metadata` means color information is missing,
+changes during decoding or could not be preserved in the finished movie.
+Inspection checks the stream and first decoded picture. Dynamic metadata that
+first appears later is also left out, and `done` then reports it as dropped.
+
 ## Frame rate, slow motion and previews
 
-In 0.21.0, `odf info MOVIE --json` lists the normal-speed `--fps` choices in
+`odf info MOVIE --json` lists the normal-speed `--fps` choices in
 `available_fps`, alongside the source rate, duration and available sizes.
 For example, preview 10 seconds starting 90.5 seconds into a movie, then
 make a silent 20-second slow-motion copy of that section:
@@ -137,7 +159,8 @@ added by one command are cleared together, after the last of them.
 
 Job commands also take `--json`. Each line has `event` (`added` or `job`), `id`,
 `input`, `state` (`queued`, `running`, `completed` or `failed`), `fraction`,
-`seconds_remaining`, `output`, `error`, `phase`, `reason`, `download` and `kept`.
+`seconds_remaining`, `output`, `error`, `phase`, `reason`, `download`, `kept`,
+`dynamic_range` and `drops_dynamic_metadata`.
 Unavailable values are null. Download and render progress each run from 0 to 1.
 The worker stores records and `worker.log` in
 `~/Library/Application Support/OpenDuckFrame/Jobs`. If it exits unexpectedly,
@@ -181,14 +204,15 @@ With `--json`, every line has `event` and `input`:
 | `paused` | `reason`: `battery` or `hot` |
 | `resumed` | Rendering has resumed |
 | `waiting` | `output` folder being retried |
-| `started` | `output`, `size`, `fps` |
+| `started` | `output`, `size`, `fps`, `dynamic_range`, `drops_dynamic_metadata` |
 | `progress` | `fraction` from 0 to 1, `seconds_remaining` or `null`; about every 10 seconds |
-| `done` | `output`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks` |
+| `done` | `output`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks`, `dynamic_range`, `drops_dynamic_metadata` |
 | `skipped` | `reason`: `exists` (with `output`) or `nothing_to_do` |
 | `failed` | `error`, `message`, `kept` if a local result is available, and `output` if the movie itself was saved but its download was not |
-| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `can_double_fps`, `available_fps`, `tracks` |
+| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `can_double_fps`, `available_fps`, `tracks`, `dynamic_range`, `drops_dynamic_metadata`, `supports_denoise`, `supports_decompress` |
 
 `error` is one of `not_found`, `name_taken`, `unreadable`, `protected`, `hdr`, `interlaced`,
+`dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_cleanup`, `hdr_metadata`,
 `unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
 `source_changed`, `incomplete_source`, `processing`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
 With `--keep-download`, `done` or `skipped` also gives the original's path in `download`.

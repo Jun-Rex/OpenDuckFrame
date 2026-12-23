@@ -96,6 +96,12 @@ inline CMTimeRange clipRange(CMTime total, double start, double seconds) {
     return CMTimeCompare(begin, end) < 0 ? CMTimeRangeFromTimeToTime(begin, end) : kCMTimeRangeInvalid;
 }
 
+// Drawings change on every second or third picture of 24, now and then the fourth.
+// Anything held longer rests, and its next movement starts when the source says so.
+inline bool withinHold(CMTime drawn, CMTime repeat) {
+    return CMTimeGetSeconds(CMTimeSubtract(repeat, drawn)) < 0.13;
+}
+
 inline bool fractionalRate(double fps) {
     for (int n : {24, 30, 48, 60, 120})
         if (std::abs(fps - n * 1000.0 / 1001) < 0.001) return true;
@@ -159,6 +165,22 @@ struct Grid {
                 add(CMTimeAdd(left, offset));
             }
         }
+        return steps;
+    }
+
+    // One drawing held from `a` over `repeats`, then the next one at `b`. Output times stay those
+    // of the separate intervals. A movement is spread over the whole hold instead of its last interval.
+    std::vector<Step> held(CMTime a, const std::vector<CMTime> &repeats, CMTime b) const {
+        const CMTime left = output(a);
+        const double span = CMTimeGetSeconds(CMTimeSubtract(output(b), left));
+        std::vector<Step> steps;
+        for (size_t i = 0; i <= repeats.size(); ++i)
+            for (Step step : interval(i ? repeats[i-1] : a, i < repeats.size() ? repeats[i] : b, false)) {
+                step.mode = CMTimeCompare(step.pts, left) == 0 ? Mode::none : Mode::generate;
+                step.phase = float(CMTimeGetSeconds(CMTimeSubtract(step.pts, left)) / span);
+                step.next = false;
+                steps.push_back(step);
+            }
         return steps;
     }
 };

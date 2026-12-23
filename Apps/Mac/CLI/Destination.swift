@@ -189,9 +189,9 @@ func deliverMovie(_ local: URL, subtitles: [URL], target: URL,
 }
 
 enum Origin {
-    static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int) -> String {
-        if (rate == 0 || rate == 2) && slow == 1 && start == 0 && duration == 0 && cleanup == 0 { return base }
-        return base + " \(rate) \(slow) \(start) \(duration) \(cleanup)"
+    static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int, animation: Bool = false) -> String {
+        if (rate == 0 || rate == 2) && slow == 1 && start == 0 && duration == 0 && cleanup == 0 && !animation { return base }
+        return base + " \(rate) \(slow) \(start) \(duration) \(cleanup)" + (animation ? " animation" : "")
     }
 
     static let key = "app.openduckframe.origin"
