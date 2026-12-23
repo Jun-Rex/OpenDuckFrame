@@ -336,8 +336,8 @@ reduced when needed. Reducing an input can lose detail; actual quality and speed
 must be assessed on the source and device. Unsupported sizes or factors are
 reported rather than silently switching to another engine. SDR 8-bit is required.
 Apple video SR needs tens of milliseconds for a picture even on the fastest Macs. With automatic
-output the app times it first. If it can't follow the source, Apple real-time super resolution
-takes over, and the status line names the one at work.
+output the app times it first. If it can't follow the source, added frames included, Apple
+real-time super resolution takes over, and the status line names the one at work.
 For file playback, Apple video SR currently requires a complete, uncropped NV12
 frame with supported 601 or 709 color metadata.
 
