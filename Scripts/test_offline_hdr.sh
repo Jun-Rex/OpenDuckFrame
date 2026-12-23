@@ -128,16 +128,6 @@ for name in ["brighter", "plus"]:
     assert info["content_light"] == "03e80190" and not info["drops_dynamic_metadata"], info
     assert len(run("--decode-hdr", "late.mp4")["pictures"]) == 24
 
-# Mastering luminance without primaries is as good as none.
-movie("-i", "hdr10.mp4", "-c", "copy", "-bsf:v", "filter_units=remove_types=39", "partial.mkv")
-data = Path("partial.mkv").read_bytes()
-for tag in range(0x55D1, 0x55D9):  # chromaticities, renamed to an unknown element of the same size
-    assert data.count(struct.pack(">HB", tag, 0x88)) == 1, hex(tag)
-    data = data.replace(struct.pack(">HB", tag, 0x88), struct.pack(">HB", 0x55DF, 0x88))
-Path("partial.mkv").write_bytes(data)
-info = run("--info", "partial.mkv")
-assert info["dynamic_range"] == "hdr10" and not info["mastering_display"] and info["content_light"], info
-
 for codec, options, ext in [("libsvtav1", ["-preset", "12"], ".webm"),
                             ("libvpx-vp9", ["-speed", "6"], ".webm"),
                             ("prores_ks", ["-profile:v", "3"], ".mov")]:

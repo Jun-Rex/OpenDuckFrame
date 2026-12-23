@@ -16,8 +16,10 @@ def movie(name, positions, crf):
                            "-c:v", "libx264", "-crf", str(crf), "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
                            "-color_trc", "bt709", name], stdin=subprocess.PIPE) as p:
         back = [bytes(60 + (x//40 + y//40) % 2*24 for x in range(W)) for y in range(H)]
+        # Blobs of different sizes. A repeating pattern would match itself at the wrong distance.
+        spots = [(18, 22, 9), (50, 14, 6), (80, 30, 12), (30, 56, 14), (66, 62, 8), (88, 82, 7), (14, 86, 10), (48, 88, 5)]
+        card = [bytes(170 if any((i-a)**2 + (j-b)**2 < r*r for a, b, r in spots) else 230 for i in range(100)) for j in range(100)]
         for x in positions:
-            card = [bytes(200 + ((i//10 + j//10) % 2)*40 for i in range(100)) for j in range(100)]
             p.stdin.write(b"".join(row[:x] + card[y-130] + row[x+100:] if 130 <= y < 230 else row for y, row in enumerate(back)))
         p.stdin.close()
         assert p.wait() == 0
