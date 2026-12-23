@@ -136,10 +136,14 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         } catch TransferError.html {}
         let folder = try Destination(root.appendingPathComponent("out/nested", isDirectory: true))
         let target = folder.folder.appendingPathComponent("verified.mp4")
-        _ = try await folder.copy(movie) { temp in
-            precondition(temp.lastPathComponent.hasPrefix("."))
+        // What an attempt leaves behind when the share goes away halfway.
+        let partial = folder.folder.appendingPathComponent(".odf-partial")
+        try Data("half".utf8).write(to: partial)
+        _ = try await folder.copy(movie, through: partial) { temp in
+            precondition(temp == partial)
             return rename(temp.path, target.path) == 0 ? target : nil
         }
+        precondition(!FileManager.default.fileExists(atPath: partial.path))
         let verified = try Data(contentsOf: target)
         precondition(verified == Data(content.utf8))
         precondition(Origin.read(target) == nil)
@@ -171,7 +175,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         let (_, copies) = try await deliverMovie(path, subtitles: [subtitle], target: planned) { source, proposed in
             order.append(source.lastPathComponent)
             let final = source == path ? actual : proposed
-            return try await folder.copy(source) { temp in rename(temp.path, final.path) == 0 ? final : nil }
+            return try await folder.copy(source, through: root.appendingPathComponent(".odf-copy")) { temp in rename(temp.path, final.path) == 0 ? final : nil }
         }
         precondition(order == [path.lastPathComponent, subtitle.lastPathComponent] && copies.first?.lastPathComponent == "Trip 2.zh.ass")
         order = []

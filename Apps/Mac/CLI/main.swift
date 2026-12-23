@@ -544,9 +544,10 @@ func describe(_ error: Error) -> (code: String, message: String) {
     }
 
     private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool) async throws -> URL {
-        try await atDestination(folder, source) { volume in
+        let temp = folder.appendingPathComponent(".odf-\(UUID().uuidString)")
+        return try await atDestination(folder, source) { volume in
             guard volume.network == network else { throw TransferError.unavailable }
-            do { return try await volume.copy(source) { placement.publishTemporaryFile($0) } }
+            do { return try await volume.copy(source, through: temp) { placement.publishTemporaryFile($0) } }
             catch is CancellationError { throw CancellationError() }
             catch let error as TransferError where [.space, .writing].contains(error) { throw error }
             catch CocoaError.fileWriteOutOfSpace { throw TransferError.space }

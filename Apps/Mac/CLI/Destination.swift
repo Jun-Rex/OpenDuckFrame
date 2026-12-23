@@ -72,8 +72,10 @@ struct Destination {
         return directory
     }
 
-    func copy(_ source: URL, publish: @Sendable (URL) -> URL?) async throws -> URL {
-        let temp = folder.appendingPathComponent(".odf-\(UUID().uuidString)")
+    /// Copies through the hidden file `temp`. Pass the same one when trying again: a lost share
+    /// keeps the partial copy, and nothing else would ever remove it.
+    func copy(_ source: URL, through temp: URL, publish: @Sendable (URL) -> URL?) async throws -> URL {
+        unlink(temp.path)
         let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else {
             switch errno {
