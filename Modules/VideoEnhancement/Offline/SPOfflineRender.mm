@@ -270,7 +270,7 @@ NSError *writingError(AVAssetWriter *writer) {
     return @{@"input_size":@[@(_stats.input.width), @(_stats.input.height)],
              @"output_size":@[@(_stats.output.width), @(_stats.output.height)],
              @"input_frames":@(_stats.read), @"output_frames":@(_stats.written),
-             @"generated_frames":@(_stats.generated), @"scene_cuts":@(_stats.cuts),
+             @"generated_frames":@(_stats.generated), @"remade_pairs":@(_stats.remade), @"scene_cuts":@(_stats.cuts),
              @"stages":@{@"decode":_stats.decode.summary(), @"clean":_stats.clean.summary(),
                 @"resize":_stats.resize.summary(), @"frc":_stats.frc.summary(),
                 @"write":_stats.write.summary(), @"audio":_stats.audio.summary(),
@@ -928,6 +928,7 @@ NSError *writingError(AVAssetWriter *writer) {
             _stats.frc.record(source.middle->seconds);
             frames = std::move(source.middle->frames);
             _stats.generated += frames.size();
+            _stats.remade += source.middle->remade;
         } else frames.push_back(source.original);
         for (Frame frame : frames) {
             if (!_throttle->begin()) return nil;

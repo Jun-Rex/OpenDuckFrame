@@ -3,6 +3,7 @@
 #import "SPMotionFrameCompatibility.hpp"
 #import "SPRuntimeGates.hpp"
 #import "SPFRCContinuity.hpp"
+#import "SPFRCLevels.hpp"
 
 #import <CoreMedia/CoreMedia.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -65,6 +66,8 @@ struct SPFRCSlot {
     uint64_t pendingID = 0, pendingGeneration = 0, pendingClockEpoch = 0;
     BOOL liveContinuity = NO;
     uint64_t token = 0;
+    SPFRCPairLevels levels; // how bright the last pair of this session was
+    BOOL remade = NO;
     int64_t startUs = 0;
     int64_t expectedFinishUs = 0;
     SPFRCEngineCompletion completion = nil;
@@ -453,6 +456,7 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
         s.liveContinuity = NO;
         s.busy = YES;
         s.token = token;
+        s.remade = NO;
         s.startUs = spNowUs();
         s.expectedFinishUs = s.startUs + (int64_t)(_latencyEwma * 1e6);
         s.completion = completion;
@@ -550,12 +554,30 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
                     }
                 }
                 if (err) [s completeToken:token output:nullptr error:err];
+                else if ([s shouldRemakeToken:token]) [s processToken:token];
                 else [s convertBackToken:token];
             });
         }];
         return;
     }
     [self completeToken:token output:nullptr error:SPFRCError(1, @"unavailable")];
+}
+
+// Once per pair, when a picture has the brightness of other pictures.
+- (BOOL)shouldRemakeToken:(uint64_t)token {
+    SPFRCSlot slot;
+    if (![self lookupToken:token slot:&slot]) return NO;
+    BOOL again = NO;
+    if (!slot.remade) {
+        const SPFRCPairLevels pair = {spFRCLevels(slot.rgbaA), spFRCLevels(slot.rgbaB)};
+        for (int i = 0; i < (slot.phaseMode ? slot.phaseCount : 1) && !again; ++i)
+            again = spFRCTookPrevious(spFRCLevels(slot.phaseMode ? slot.phaseRGBA[i] : slot.rgbaOut),
+                                      slot.phaseMode ? slot.phaseValues[i] : 0.5, pair, slot.levels);
+        slot.levels = pair;
+    }
+    std::lock_guard<std::mutex> lock(_mtx);
+    for (auto &s : _slots) if (s.busy && s.token == token) { s.levels = slot.levels; s.remade = again; break; }
+    return again;
 }
 
 - (void)convertBackToken:(uint64_t)token {
@@ -732,6 +754,7 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
         if (![self ensurePhaseBuffersLocked:s]) return NO;
         s.busy = YES;
         s.token = token;
+        s.remade = NO;
         s.startUs = spNowUs();
         s.r8InputDoneUs=0; s.r8ProcessQueueUs=0; s.r8VTDoneUs=0; s.r8OutputStartUs=0; s.r8OutputDoneUs=0;
         s.r8InputGPUms=0; s.r8OutputGPUms=0;
@@ -822,7 +845,7 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
             [destinations addObject:fo];
             [phases addObject:@(slot.phaseValues[i])];
         }
-        const VTFrameRateConversionParametersSubmissionMode mode = slot.sequential
+        const VTFrameRateConversionParametersSubmissionMode mode = slot.sequential && !slot.remade
             ? VTFrameRateConversionParametersSubmissionModeSequential
             : VTFrameRateConversionParametersSubmissionModeRandom;
         VTFrameRateConversionParameters *params = fa && fb ? [[VTFrameRateConversionParameters alloc]
@@ -861,6 +884,7 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
                     }
                 }
                 if (err) [s completeToken:token output:nullptr error:err];
+                else if ([s shouldRemakeToken:token]) [s processToken:token];
                 else [s convertPhaseToken:token];
             });
         }];

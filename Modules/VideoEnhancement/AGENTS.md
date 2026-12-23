@@ -13,6 +13,7 @@ Cancellation, seek and mode changes must reject stale work and retain valid sour
 Track actual generated and presented frames separately from scheduled holds and skipped work.
 For local playback, fixed FPS uses the rational grid anchored at the first decoded PTS after each reset. [SPFrameBudgetGeneratorRate.hpp](SPFrameBudgetGeneratorRate.hpp) admits up to 5×, including 23.976 → 120. Apple low latency rounds only the model phase to eighths, reusing A or B at the endpoints. FRC and ODF-VFI keep exact phases. Split a group on the same originals at four phases for low latency or three for the other engines. Under sustained measured overload, keep an even display divisor or return to source cadence. Actual presentation also depends on display and processing limits.
 The workbench exposes ODF-VFI (default), Apple low latency and Apple FRC; the internal `rife-v4.25` identifier remains for compatibility. Private comparison backends do not automatically become public choices.
+While other apps keep the GPU busy, Apple FRC now and then returns the first picture of a pair with the brightness and contrast of the pair that session made before. [SPFRCLevels.hpp](SPFRCLevels.hpp) compares every generated picture with its pair, and both the playback engine and the export ask once more when that happens. Apple low latency does not use the GPU and never showed it.
 Preserve model identity, quality tier, dimensions, padding, color metadata and cache semantics in comparisons.
 
 ## Offline export

@@ -5,6 +5,7 @@
 #import "../SPFileSceneCut.hpp"
 #import "../Offline/SPOfflineColor.hpp"
 #import "../Offline/SPOfflineDrawing.hpp"
+#import "../SPFRCLevels.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -35,6 +36,49 @@ static void testHDRColor() {
     }
     auto sdr = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_709_2, false).value();
     assert(sdr.limits.x == 64 && sdr.limits.y == 940 && sdr.limits.z == 960);
+}
+
+// Stripes around a color, as bright and as contrasty as asked.
+static SPFRCLevels striped(double red, double green, double blue, double spread) {
+    const simd_double3 mean = {red, green, blue};
+    CVPixelBufferRef picture = nullptr;
+    assert(!CVPixelBufferCreate(nullptr, 1920, 1080, kCVPixelFormatType_64RGBAHalf, nullptr, &picture));
+    CVPixelBufferLockBaseAddress(picture, 0);
+    for (int y = 0; y < 1080; ++y) {
+        auto row = (simd_half4 *)((char *)CVPixelBufferGetBaseAddress(picture) + y * CVPixelBufferGetBytesPerRow(picture));
+        for (int x = 0; x < 1920; ++x) {
+            simd_float3 value = simd_float(mean + (x / 32 % 2 ? spread : -spread));
+            row[x] = simd_half(simd_make_float4(value, 1));
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(picture, 0);
+    const SPFRCLevels levels = spFRCLevels(picture);
+    CVPixelBufferRelease(picture);
+    return levels;
+}
+
+static void testGeneratedLevels() {
+    const auto dark = striped(.2, .2, .2, .1), bright = striped(.6, .6, .6, .2), black = striped(0, 0, 0, 0);
+    assert(simd_reduce_max(simd_abs(bright.mean - .6)) < .001 && simd_reduce_max(simd_abs(bright.spread - .2)) < .001);
+    auto took = [](SPFRCLevels made, SPFRCPairLevels pair, SPFRCPairLevels previous, double phase = .5) {
+        return spFRCTookPrevious(made, phase, pair, previous);
+    };
+    // The pair before was another scene. The contrast can stay as it should be.
+    assert(!took(dark, {dark, dark}, {bright, bright}) && took(bright, {dark, dark}, {bright, bright}));
+    assert(took(striped(.6, .6, .6, .1), {dark, dark}, {bright, bright}));
+    assert(!took(black, {black, black}, {bright, bright}) && took(bright, {black, black}, {bright, bright}));
+    // A session's first pair has none before.
+    assert(!took(dark, {dark, dark}, {}) && took(black, {dark, dark}, {}));
+    // A fade: a third of the way to the next picture, or to the picture before.
+    const auto before = striped(.37, .37, .37, .1), from = striped(.40, .40, .40, .1), to = striped(.43, .43, .43, .1);
+    assert(!took(striped(.41, .41, .41, .1), {from, to}, {before, from}, 1 / 3.));
+    assert(took(striped(.38, .38, .38, .1), {from, to}, {before, from}, 1 / 3.));
+    // Equally bright in total, but of another color.
+    const auto red = striped(.5, .3, .1, .1), blue = striped(.1, .3, .5, .1);
+    assert(!took(blue, {blue, blue}, {red, red}) && took(red, {blue, blue}, {red, red}));
+    // A picture that differs from both, like a flash of light, stays. So does what is too small to see.
+    assert(!took(striped(.35, .35, .35, .1), {dark, bright}, {dark, dark}));
+    assert(!took(striped(.2005, .2005, .2005, .1), {dark, dark}, {striped(.2005, .2005, .2005, .1), striped(.2005, .2005, .2005, .1)}));
 }
 
 static void testHandoff() {
@@ -376,6 +420,7 @@ int main(int argc, char **argv) {
     assert([numberedName(@"cut.v2.mov", 13) isEqual:@"cut.v2 13.mov"]);
     assert([numberedName(@"movie", 3) isEqual:@"movie 3"]);
 
+    testGeneratedLevels();
     testHandoff();
     assert(validAperture({1920,1088}, {{0,4},{1920,1080}}));
     assert(validAperture({1920,1080}, {{12,6},{1888,1060}}));
