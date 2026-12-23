@@ -3932,6 +3932,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     BOOL _haveAnchor;
     sp::SPRational _anchorPts;
     int64_t _anchorHost;
+    sp::ArrivalSlack _arrivalSlack;
     uint64_t _clockEpoch, _clockRetiredJobs, _clockRetiredModelOutputs, _clockRetiredPhaseDrops;
     int64_t _delayHost;
     int64_t _intervalHost;
@@ -8276,11 +8277,16 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             _anchorPts = pts;
             _anchorHost = host;
             _haveLastPts = NO;
+            _arrivalSlack.reset();
+        } else {
+            _anchorHost += _arrivalSlack.observe(traceError, _haveInterval ? _intervalHost : 0,
+                                                 SPRationalToHost(sp::spMake(4, 1000)));
         }
-    } else if (!_haveAnchor) {
+    } else {
         _anchorPts = pts;
         _anchorHost = host;
         _haveAnchor = YES;
+        _arrivalSlack.reset();
     }
     int64_t resumedInterval = 0;
     if (_havePreviousSourcePts) {

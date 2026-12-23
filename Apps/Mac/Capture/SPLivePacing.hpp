@@ -55,6 +55,30 @@ struct VideoDetailMonitor {
     }
 };
 
+// The capture that starts a clock can arrive late, for example while an engine loads.
+// Every later picture would then wait that much longer, and a full queue drops the
+// generated ones. When all recent captures come in early, bring the clock forward
+// by what the latest of them leaves unused.
+struct ArrivalSlack {
+    // `late` is arrival minus the anchored clock. Returns the change for the anchor.
+    // An eighth of a source interval keeps the next target after the previous one.
+    int64_t observe(int64_t late, int64_t interval, int64_t tolerance) {
+        recent[count++ % recent.size()] = late;
+        if (count < recent.size() || interval <= 0) return 0;
+        const int64_t latest = *std::max_element(recent.begin(), recent.end());
+        if (latest >= -tolerance) return 0;
+        const int64_t step = std::max(latest, -interval / 8);
+        for (auto &value : recent) value -= step;
+        return step;
+    }
+
+    void reset() { *this = {}; }
+
+private:
+    std::array<int64_t, 16> recent{};
+    std::size_t count = 0;
+};
+
 // One controller per Apple low-latency playout timeline. Budgets are in ms.
 // Only the arrival of a new source changes the budget for subsequent work.
 // Completion callbacks cannot shift the other phases in an existing pair.

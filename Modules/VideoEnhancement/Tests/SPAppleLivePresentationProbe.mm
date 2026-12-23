@@ -59,6 +59,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     const int sourceW=option("ODF_PROBE_WIDTH",game ? 1920 : 2560), sourceH=option("ODF_PROBE_HEIGHT",game ? 1080 : 1410);
     const int multiplier=matchHz ? (matchHz==120 ? 4 : 2) : option("ODF_PROBE_MULTIPLIER",2);
     const int srInput=option("ODF_PROBE_SR_INPUT",0), maximumHz=matchHz ?: option("ODF_PROBE_HZ",game ? 120 : 60);
+    const int lateStart=option("ODF_PROBE_LATE_START_MS",0);
     // 0 leaves only the video changing, as in full-screen playback.
     const BOOL animated=option("ODF_PROBE_ANIMATION",matchHz ? 0 : 1)!=0;
     const BOOL automatic=matchHz || [profile hasPrefix:@"auto"];
@@ -125,6 +126,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     NSMutableSet *measuredHosts=[NSMutableSet set];
     NSTimer *feed=[NSTimer timerWithTimeInterval:1.0/(game?gameFPS:(jitter?60.0:30.0)) repeats:YES block:^(NSTimer *t) {
         int video=frame;
+        // The capture that starts the clock, held up as if an engine were still loading.
+        if(!frame && lateStart) usleep(lateStart*1000);
         if(jitter) {
             // A delayed timer skips a callback, not elapsed capture time.
             // Tick-count PTS drift behind the host clock under load and can

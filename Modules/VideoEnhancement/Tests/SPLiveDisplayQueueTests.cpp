@@ -320,6 +320,31 @@ static void testVideoBuffer() {
     }
 }
 
+// A late first capture must not delay the whole stream, and ordinary jitter must not move the clock.
+static void testLateStart() {
+    const int64_t ms = 1000000;
+    for (int rate : {24, 30, 60}) for (int first : {0, 3, 56, 140}) {
+        const int64_t interval = 1000 * ms / rate;
+        sp::ArrivalSlack slack;
+        int64_t anchor = first * ms, lastTarget = -1;
+        for (int i = 0; i < 400; ++i) {
+            const int64_t late = i ? (i * 7 % 5) * ms : first * ms;
+            const int64_t media = i * interval, before = anchor;
+            if (i) anchor += slack.observe(media + late - (media + anchor), interval, 4 * ms);
+            require(anchor <= before && before - anchor <= interval / 8, "the clock jumped");
+            require(media + anchor > lastTarget + interval / 2, "the clock crowded the previous picture");
+            lastTarget = media + anchor;
+        }
+        // Arrivals are 0 to 4 ms late, so nothing may end up before the latest of them.
+        require(anchor <= 8 * ms, "a late start left permanent latency");
+        require(first > 8 ? anchor >= 4 * ms : anchor == first * ms, "the clock left no room for jitter");
+    }
+    sp::ArrivalSlack slack;
+    for (int i = 0; i < 15; ++i) require(slack.observe(-50 * ms, 16 * ms, 4 * ms) == 0, "moved before a full window");
+    require(slack.observe(-50 * ms, 0, 4 * ms) == 0, "moved without a known interval");
+    require(slack.observe(0, 16 * ms, 4 * ms) == 0, "ignored an arrival that needs the delay");
+}
+
 static void testVideoArrivalLag() {
     sp::LivePacing p;
     int late = 0;
@@ -545,6 +570,7 @@ int main() {
     testGame();
     testMatchedLoad();
     testVideoBuffer();
+    testLateStart();
     testVideoArrivalLag();
     testVideoDetail();
     require(sp::videoQueueSeconds(4, 60) == 2.0/60, "small queue retains its safety margin");
