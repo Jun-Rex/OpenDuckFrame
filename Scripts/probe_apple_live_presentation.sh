@@ -26,8 +26,8 @@ TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 PROBE="$TEST_DIR/Probe.app/Contents"
 mkdir -p "$PROBE/MacOS" "$PROBE/Resources"
-# The production presenter loads its Metal library from the main bundle.
-cp "$PRODUCTS/OpenDuckFrame.app/Contents/Resources/default.metallib" "$PROBE/Resources/"
+# Production code loads its Metal library and the animation models from the main bundle.
+cp -R "$PRODUCTS/OpenDuckFrame.app/Contents/Resources/"{default.metallib,ArtCNN_C4F16.mlmodelc} "$PROBE/Resources/"
 xcrun clang++ -O2 -std=c++17 -fobjc-arc -I "$ROOT/Apps/Mac/Capture" -I "$ROOT/Modules/VideoEnhancement" \
   "$ROOT/Modules/VideoEnhancement/Tests/SPAppleLivePresentationProbe.mm" \
   -framework AppKit -framework CoreVideo -framework CoreMedia -framework QuartzCore \
