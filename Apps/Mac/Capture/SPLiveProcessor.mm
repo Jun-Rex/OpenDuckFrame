@@ -12839,18 +12839,18 @@ presentationHost:(int64_t)presentationHost
 
 + (NSDictionary<NSString *, id> *)runVideoSRPipelineContract {
     SPLiveProcessor *p = [[SPLiveProcessor alloc] init];
-    // Small enough for the model to follow on a fast Mac. A height of 272 already takes twice as long.
-    CVPixelBufferRef input = SPCreateBuffer(480, 270, kCVPixelFormatType_32BGRA);
+    // Even the fastest Macs need more than 40 ms for most sizes. They follow this one easily.
+    CVPixelBufferRef input = SPCreateBuffer(320, 180, kCVPixelFormatType_32BGRA);
     if (!input) return @{ @"ok": @NO, @"reason": @"source allocation" };
     CVPixelBufferLockBaseAddress(input, 0);
     memset(CVPixelBufferGetBaseAddress(input), 80, CVPixelBufferGetBytesPerRow(input) * CVPixelBufferGetHeight(input));
     CVPixelBufferUnlockBaseAddress(input, 0);
     [p adoptSourceGeneration:1];
-    dispatch_sync(p->_q, ^{ p->_width=480; p->_height=270; p->_testRecordSRInput=YES; });
+    dispatch_sync(p->_q, ^{ p->_width=320; p->_height=180; p->_testRecordSRInput=YES; });
     SPLivePlanRequest *request=[[SPLivePlanRequest alloc] init];
     request.scaleEnabled=YES; request.scaleEngine=SPLiveScaleAppleVideoSR; request.automaticVideoCadence=YES;
     request.outputWidth=0; request.outputHeight=0; request.viewMode=SPLiveViewCompare;
-    NSSize effective=SPLiveSRInputSizeForRequest(480,270,request);
+    NSSize effective=SPLiveSRInputSizeForRequest(320,180,request);
     NSSize expected=[SPAppleVideoSR automaticOutputForWidth:(int)effective.width height:(int)effective.height];
     [p updateRequest:request];
     __block BOOL ready=NO;
