@@ -195,8 +195,10 @@ for a second, the app stops generating frames until it is visible again. End-to-
 presentation. Audio stays in the source app, so the picture may lag behind
 the sound. File playback uses the file's own timestamps.
 
-In the player, **Playback → Motion Boost → Quality Workbench…** opens the
-workbench for the current video. Choose the engine and start enhancement there.
+In the player, click **Motion+** next to the playback speed to double the frame rate of
+the current video, and click it again to stop. It uses the choices last made in the
+workbench. **Playback → Motion Boost → Quality Workbench…** opens the workbench for that
+video, where you can choose the engine and start enhancement.
 RIFE 4.26 and DistilDRBA remain hidden experimental backends.
 
 On M3 MacBook Air (Mac15,12 and Mac15,13), live **window** capture with

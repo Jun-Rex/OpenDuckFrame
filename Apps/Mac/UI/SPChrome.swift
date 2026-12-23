@@ -3509,7 +3509,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         guard SPFeatures.enhancements else { return }
         let motionPresentation = turboFrozenMotion ?? self.motionPresentation
         let isOn = motionPresentation.visualState == .on
-        let title = shortMotionTitle ? "M+" : "Motion+"
+        // Two Chinese characters are as short as this gets, and need the space before them.
+        let full = L("chrome.memc.title"), latin = full == "Motion+"
+        let title = shortMotionTitle && latin ? "M+" : full
         let stateLabel: String?
         switch motionPresentation.visualState {
         case .bypassed: stateLabel = L("chrome.a11y.unavailable")
@@ -3553,7 +3555,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 
             lampColor = dotColor
             let rich = NSMutableAttributedString(attributedString: SPChipButton.lampSlot())
-            let name = (shortMotionTitle ? " " : "  ") + title
+            let name = (shortMotionTitle ? (latin ? " " : "") : "  ") + title
             rich.append(NSAttributedString(string: name, attributes: [.font: font, .foregroundColor: textColor]))
             // A narrow chip drops the status or measured FPS as one unit.
             compactRichTitle = NSAttributedString(attributedString: rich)

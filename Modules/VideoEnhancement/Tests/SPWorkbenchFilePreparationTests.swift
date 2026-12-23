@@ -64,6 +64,7 @@ private struct Profile: Equatable {
     var fileRate: Int?, rematchHz = 0
     var filePrepareToken: UInt64 = 0, fileOutputToken: UInt64 = 0
     var filePreparing = false, applyingFileSettings = false, fileApplyError = ""
+    var startedFromPlayer = false
     var filePreparingPlayer: Player?, fileOutputPlayer: Player?, selection: Player?
     func selectedFilePlayer() -> Player? { selection }
     func outputScreen(for id: UInt32) -> Bool? { true }

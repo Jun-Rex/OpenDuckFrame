@@ -13,8 +13,8 @@ in a narrow window, at the top. To replay the three tips, choose
   The movie plays in a separate window. Drag the timeline to check the elapsed
   and remaining time, then release to jump to that point. You can also pause,
   skip five seconds in either direction or click **Show Player**.
-  For a movie already open in the player, choose
-  **Playback → Motion Boost → Quality Workbench…**.
+  For a movie already open in the player, click **Motion+** below the picture, or choose
+  **Playback → Motion Boost → Quality Workbench…** for more settings.
 - **Save an enhanced copy.** Open the **Input** page and choose **Export Enhanced Video**.
   See [Exporting an enhanced copy](features.md#exporting-an-enhanced-copy).
 - **Entire display.** Select **Display → Choose Display**.

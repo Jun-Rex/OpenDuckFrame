@@ -754,7 +754,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.onFullscreen = { [weak self] in self?.perform(.toggleFullscreen) }
         c.onRateSelected = { [weak self] rate in self?.perform(.setPlaybackRate(rate)) }
         c.onMotionSmoothingToggle = { [weak self] in
-            self?.perform(.toggleFrameInterpolation)
+            guard let self, EnhancementWorkbenchController.existing?.isPreparing(self) != true else { return }
+            if currentMotionPresentation().requested { perform(.toggleFrameInterpolation) }
+            else if hasVideoSession { EnhancementWorkbenchController.shared.startFileEnhancement(for: self) }
         }
         c.onXDRToggle = { [weak self] in self?.perform(.toggleXDR) }
         c.durationProvider = { [weak self] in self?.core?.duration ?? 0 }
@@ -3811,7 +3813,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     var workbenchMotionPlusStatus: String { core?.frameInterpolationStatus ?? "" }
     var workbenchMotionPlusAwaitingScan: Bool { core?.frameInterpolationAwaitingScan ?? false }
 
-    private func refreshMotionSmoothingControl() {
+    func refreshMotionSmoothingControl() {
         guard let core else { return }
         transitionPresentation(.motionChanged(currentMotionPresentation(core: core)))
     }
@@ -3842,7 +3844,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         guard let core = core ?? self.core else { return .idle }
         return MotionPresentation(
             hasMedia: hasVideoSession,
-            requested: core.frameInterpolationMode.rawValue != 0,
+            requested: core.frameInterpolationMode.rawValue != 0
+                || EnhancementWorkbenchController.existing?.isPreparing(self) == true,
             available: core.frameInterpolationAvailable,
             active: core.frameInterpolationActive,
             contentBypassed: core.frameInterpolationContentBypassed,

@@ -11332,13 +11332,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "补帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "補幀"
           }
         }
       }
@@ -11767,6 +11767,112 @@
         }
       }
     },
+    "chrome.memc.title": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "pt": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Motion+"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "补帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "補幀"
+          }
+        }
+      }
+    },
     "chrome.memc.tooltip.active": {
       "localizations": {
         "de": {
@@ -11862,13 +11968,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已开启，正在生成中间帧以提升画面流畅度"
+            "value": "补帧已开启，画面正在变流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已開啟，正在產生中間影格以提升畫面流暢度"
+            "value": "補幀已開啟，畫面正在變流暢"
           }
         }
       }
@@ -11968,13 +12074,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前屏幕刷新率不足以呈现增强后的目标帧率"
+            "value": "补帧开不了：这块屏幕的刷新率不够高"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前螢幕更新率不足以呈現增強後的目標影格率"
+            "value": "無法開啟補幀：這個螢幕的更新率不夠高"
           }
         }
       }
@@ -12074,13 +12180,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，画面增强功能启动失败"
+            "value": "补帧开不了：画面增强没有启动成功"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，畫面增強功能啟動失敗"
+            "value": "無法開啟補幀：畫面增強未能啟動"
           }
         }
       }
@@ -12180,13 +12286,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，恢复 1× 播放速度后可用"
+            "value": "倍速播放时不能补帧，恢复 1× 后可用"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，恢復 1× 播放速度後可用"
+            "value": "倍速播放時無法補幀，恢復 1× 後可用"
           }
         }
       }
@@ -12286,13 +12392,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前可用内存不足"
+            "value": "补帧开不了：可用内存不够"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前可用記憶體不足"
+            "value": "無法開啟補幀：可用記憶體不足"
           }
         }
       }
@@ -12392,13 +12498,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "打开视频后，可使用 Motion Boost 提升画面流畅度"
+            "value": "打开视频后，可以用补帧让画面更流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "開啟影片後，可使用 Motion Boost 提升畫面流暢度"
+            "value": "開啟影片後，可以用補幀讓畫面更流暢"
           }
         }
       }
@@ -12498,13 +12604,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "开启 Motion Boost，可通过生成中间帧提升画面流畅度"
+            "value": "点一下开启补帧，画面会更流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "開啟 Motion Boost，可透過產生中間影格提升畫面流暢度"
+            "value": "按一下開啟補幀，畫面會更流暢"
           }
         }
       }
@@ -12604,13 +12710,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 正在准备，完成后将增强画面流畅度"
+            "value": "正在准备补帧，稍等一下"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 正在準備，完成後將增強畫面流暢度"
+            "value": "正在準備補幀，請稍候"
           }
         }
       }
@@ -12710,13 +12816,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已开启，因设备性能等原因，仅部分画面获得流畅度增强"
+            "value": "补帧已开启，这台 Mac 有些吃力，只有一部分画面变流畅"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 已開啟，因裝置效能等原因，僅部分畫面獲得流暢度增強"
+            "value": "補幀已開啟，這部 Mac 有些吃力，只有部分畫面變流暢"
           }
         }
       }
@@ -12816,13 +12922,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前仅支持 4K 及以下分辨率的视频"
+            "value": "补帧开不了：目前最高支持 4K 视频"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前僅支援 4K 及以下解析度的影片"
+            "value": "無法開啟補幀：目前最高支援 4K 影片"
           }
         }
       }
@@ -12922,13 +13028,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前设备或系统不支持此功能"
+            "value": "补帧开不了：这台 Mac 或系统版本不支持"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前裝置或系統不支援此功能"
+            "value": "無法開啟補幀：這部 Mac 或系統版本不支援"
           }
         }
       }
@@ -13028,13 +13134,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 暂时无法开启，具体原因尚未确定"
+            "value": "补帧暂时开不了，原因还不清楚"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 暫時無法開啟，具體原因尚未確定"
+            "value": "暫時無法開啟補幀，原因尚不清楚"
           }
         }
       }
@@ -13134,13 +13240,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 无法开启，当前视频暂不支持此功能"
+            "value": "补帧开不了：暂不支持这个视频"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost 無法開啟，目前影片暫不支援此功能"
+            "value": "無法開啟補幀：暫不支援這部影片"
           }
         }
       }
@@ -29458,13 +29564,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "补帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motion Boost"
+            "value": "補幀"
           }
         }
       }
@@ -29564,13 +29670,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "2× Motion Boost"
+            "value": "2 倍补帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "2× Motion Boost"
+            "value": "2 倍補幀"
           }
         }
       }

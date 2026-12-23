@@ -1702,7 +1702,14 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private weak var fileOutputPlayer: PlayerViewController?
     private var filePreparing = false
     private var filePrepareToken: UInt64 = 0
-    private weak var filePreparingPlayer: PlayerViewController?
+    private weak var filePreparingPlayer: PlayerViewController? {
+        didSet {
+            oldValue?.refreshMotionSmoothingControl()
+            filePreparingPlayer?.refreshMotionSmoothingControl()
+        }
+    }
+    /// The player's own button started this plan, so nobody is looking at the workbench.
+    private var startedFromPlayer = false
     private var lastStats: [String: Any] = [:]
     private var customRateRow: NSView?
     private var interpolationQualityRow: NSView?
@@ -1710,7 +1717,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private var contentRow: NSView?
     private var lowLatencySizeRow: NSView?
     private var applyingFileSettings = false
-    private var fileApplyError = ""
+    private var fileApplyError = "" {
+        didSet {
+            guard startedFromPlayer, !fileApplyError.isEmpty else { return }
+            startedFromPlayer = false
+            showWorkbench()
+        }
+    }
     /// The failure in the status line, in both languages, with the engine's own text for the tooltip.
     private var failure: (en: String, zh: String, detail: String)?
     private var lastFileStatsUpdate: TimeInterval = 0
@@ -1961,15 +1974,32 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
     }
 
+    func isPreparing(_ player: PlayerViewController) -> Bool { filePreparingPlayer === player }
+
+    /// One click in the player: enhance this movie with the current choices. The workbench opens only if that fails.
+    func startFileEnhancement(for player: PlayerViewController) {
+        guard !filePreparing, selectFile(of: player) else { return }
+        startedFromPlayer = true
+        applyFileRequest()
+    }
+
     func showFileEnhancement(for player: PlayerViewController) {
-        guard player.workbenchHasVideo, let path = player.openMediaPath else { return }
-        showPage(0)
         if profile.sourceKind == "file", selectedFilePlayer() === player,
            countdown.active || filePreparing || fileOutputPlayer != nil || isEnhancing {
+            showPage(0)
             showWorkbench()
             refreshActions()
             return
         }
+        guard selectFile(of: player) else { return }
+        showWorkbench()
+        showNotice(EnhancementText.t("Click Start Enhancement to apply the selected engine to this video.",
+                                    "点击开始增强，将所选引擎应用到此视频。"))
+    }
+
+    private func selectFile(of player: PlayerViewController) -> Bool {
+        guard player.workbenchHasVideo, let path = player.openMediaPath else { return false }
+        showPage(0)
         endPreviousSource()
         fileApplyError = ""
         statusLabel.textColor = .labelColor
@@ -1987,9 +2017,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         showSourceTitle(url.lastPathComponent)
         loadControls()
         persist()
-        showWorkbench()
-        showNotice(EnhancementText.t("Click Start Enhancement to apply the selected engine to this video.",
-                                    "点击开始增强，将所选引擎应用到此视频。"))
+        return true
     }
 
     func showPlaybackFailure(_ message: String) {
@@ -5871,6 +5899,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     private func applyAfterCountdown(snapshot: EnhancementProfile) {
         if snapshot.sourceKind == "file" {
+            startedFromPlayer = false
             applyFileRequest()
             return
         }
@@ -6692,6 +6721,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 }
 #endif
                 player.workbenchCancelFileLanczosPreparation(); player.workbenchCancelFileRifePreparation()
+                if failure.interrupted { self.startedFromPlayer = false }
                 self.fileApplyError = message.isEmpty ? EnhancementText.t("File settings changed; the previous plan remains.", "文件设置已改变，保留原方案。")
                     : self.explain(failure.interrupted
                         ? ("Preparation was interrupted. Click Start Enhancement again.", "准备被打断了，请再点一次「开始增强」。")
@@ -6735,6 +6765,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 guard let self, let player, self.fileOutputToken == outputToken, self.selectedFilePlayer() === player else { return }
                 self.fileOutputPlayer = nil
                 if ok {
+                    self.startedFromPlayer = false
                     self.fileApplied?.outputDisplayID = request.outputDisplayID
                     self.fileApplied?.outputFullscreen = request.outputFullscreen
                     self.fileApplyError = ""; self.statusLabel.stringValue = self.fileStatus(); self.statusLabel.textColor = .labelColor
