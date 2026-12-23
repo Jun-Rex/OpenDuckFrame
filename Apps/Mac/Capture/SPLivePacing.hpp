@@ -66,12 +66,27 @@ struct LivePacing {
 
     void reset() { *this = {}; }
 
+    // A capture pause is not a new frame rate. Use the same 50 ms horizon as playout.
+    static bool resumed(bool game, double intervalMs) { return game && intervalMs > 50; }
+
+    // At full display cadence a surplus startup tick cannot drain without a drop.
+    static double initialModelSeconds(bool game, double verifiedSeconds) {
+        return game ? verifiedSeconds : 0.025;
+    }
+
+    static bool sourceOnly(bool game, bool native, bool budgetPassthrough) {
+        return budgetPassthrough || (game && native);
+    }
+
     // The byte ceiling can fall by more than a phase (e.g. 4K, 24 -> 60 Hz).
     // Keep the previous source's frozen deadline, even if a newer source had
     // to be skipped. These values are host ticks on the anchored PTS clock.
-    void freezeSource(int64_t mediaHost, int64_t delayHost) {
+    void freezeSource(int64_t mediaHost, int64_t delayHost, int64_t resumedInterval = 0) {
         leftMedia = rightMedia;
         leftTarget = std::max(leftTarget, rightTarget);
+        // After a stall, fit the new phases just before B. The missing display
+        // slots during the pause are gone, but the original PTS stay intact.
+        resumedSpan = resumedInterval;
         rightMedia = mediaHost;
         rightTarget = mediaHost + delayHost;
     }
@@ -84,12 +99,12 @@ struct LivePacing {
         if (mediaHost == leftMedia) return leftTarget;
         // When shrinking, spread X2/X4 phases between the two source targets.
         // Never move B past the ceiling. Zero means no ordered slot exists.
-        const int64_t span = rightTarget - leftTarget;
+        const int64_t span = resumedSpan > 0 ? std::min(resumedSpan, rightTarget - leftTarget) : rightTarget - leftTarget;
         if (span < 4) return 0;
         const int64_t interval = rightMedia - leftMedia;
         if (span >= interval) return rightTarget - (rightMedia - mediaHost);
         const auto offset = (__int128)(mediaHost - leftMedia) * span;
-        return leftTarget + int64_t((offset + interval / 2) / interval);
+        return rightTarget - span + int64_t((offset + interval / 2) / interval);
     }
 
     // One readiness sample per capture, not three votes for the same X4 job.
@@ -127,7 +142,7 @@ struct LivePacing {
 
     double advance(double nowMs, double minimumMs, double limitMs, double leadMs,
                    double modelMs, double renderMs, double frameMs, int queued, int thermal,
-                   bool adaptiveVideo = false, double arrivalLagMs = 0) {
+                   bool adaptiveVideo = false, double arrivalLagMs = 0, bool favorsLatency = false) {
         if (needsThermalSample(nowMs)) {
             thermalState = thermal;
             thermalCheckMs = nowMs + 1000;
@@ -137,7 +152,7 @@ struct LivePacing {
         ceilingMs = limitMs;
         // Work samples start at capture, while presentation stays anchored
         // to media PTS. Allow for a late capture without moving that anchor.
-        const double lagMs = adaptiveVideo ? std::max(0.0, arrivalLagMs) : 0;
+        const double lagMs = adaptiveVideo || favorsLatency ? std::max(0.0, arrivalLagMs) : 0;
         sourceLeadMs = leadMs + lagMs;
         if (nowMs - lastSampleMs > 1000) sampleCount = 0;
         readyP90ms = -1;
@@ -152,6 +167,33 @@ struct LivePacing {
         // Capture-to-ready includes everything up to enqueue. Do not add
         // inference or SR time a second time. Heat alone never adds latency.
         const bool hot = thermalState >= 2;
+        if (favorsLatency) {
+            // The latest completed pair can expose a step before P90 moves.
+            // Keep the startup estimate until eight independent pairs finish.
+            const double last = sampleCount ? ready[(sampleCount - 1) % ready.size()] : 0;
+            const double work = std::max(last, sampleCount < 8 ? modelMs : readyP90ms);
+            const double cost = sourceLeadMs + work + renderMs;
+            const double slack = hot || backlog >= 2 ? 4 : 2;
+            neededMs = std::ceil(cost + slack);
+            const double goal = std::min(neededMs, limitMs);
+            if (!active || cost > delayMs || (backlog >= 2 && goal > delayMs)) {
+                active = true;
+                delayMs = goal;
+                quietSinceMs = nowMs;
+                state = "building";
+            } else if (goal >= delayMs - 1 || sampleCount < 8) {
+                quietSinceMs = nowMs;
+                state = "steady";
+            } else if (nowMs - quietSinceMs < (hot ? 1000 : 500)) {
+                state = "holding";
+            } else {
+                delayMs = std::max(goal, delayMs - std::min(1.5, frameMs / 6));
+                state = "recovering";
+            }
+            delayMs = std::min(delayMs, limitMs);
+            if (cost > limitMs) state = "limited";
+            return delayMs;
+        }
         const double workMs = std::max(modelMs, readyP90ms);
         neededMs = sourceLeadMs + workMs + renderMs;
         const double reserve = std::min(frameMs / 2, 8.0);
@@ -233,7 +275,7 @@ struct LivePacing {
     }
 
 private:
-    int64_t leftMedia = -1, rightMedia = -1, leftTarget = 0, rightTarget = 0;
+    int64_t leftMedia = -1, rightMedia = -1, leftTarget = 0, rightTarget = 0, resumedSpan = 0;
     std::array<double, 16> ready{};
     std::size_t sampleCount = 0;
     double previousLagMs = 0, pendingMediaAgeMs = 0, constrainedSinceMs = -1;

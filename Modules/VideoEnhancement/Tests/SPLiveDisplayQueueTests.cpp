@@ -1,5 +1,6 @@
 #include "SPLiveDisplayQueue.h"
 #include "SPLivePacing.hpp"
+#include "SPPresentationBudget.hpp"
 #include "SPAirDisplayPolicyB.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -403,7 +404,145 @@ static void testMatchedLoad() {
     require(sp::videoReductionPreset(1280 * 720) == 0, "must lower target at minimum detail");
 }
 
+struct GameTrace {
+    double delay = 0, peak = 0;
+    int sourceMisses = 0, phaseMisses = 0, uneven = 0, changes = 0;
+};
+
+// Run the same X2 pairs through scheduling, readiness, admission and display selection.
+// A 120 Hz display with a one-tick submission horizon selects 3 ms before that deadline.
+static GameTrace replayGame(int fps, bool game, bool pause, bool slower) {
+    using namespace sp;
+    SPRateScheduler scheduler;
+    SPRateRequest rate;
+    rate.multiplier = 2;
+    require(scheduler.reset(rate, 1, {1, 2}), "game schedule");
+    const double tick = 1000. / 120, selection = tick + presentationSelectionGuardNs(true, 0) / 1e6;
+    struct Picture { DisplayQueueFrame frame; double ready; bool source; };
+    std::vector<Picture> frames;
+    LivePacing pacing;
+    GameTrace result;
+    double interval = 1000. / fps, previous = 0, previousAge = 0, lastDelay = 0;
+    double model = LivePacing::initialModelSeconds(game, 0.006) * 1000;
+    int64_t lastTarget = 0;
+    for (int i = 1; i <= fps * 9; ++i) {
+        const bool after = i >= fps * 4;
+        const double jitter = fps == 40 ? (i % 4 - 1.5) * 0.8 : 0;
+        const double now = i * 1000. / fps + jitter + (pause && after ? 100 : 0);
+        const double delta = now - previous;
+        const bool resumed = LivePacing::resumed(game, delta);
+        if (i > 1 && !resumed) interval = (3 * interval + delta) / 4;
+        if (i > 2) {
+            pacing.recordReady(previous, previousAge);
+            model = (model + previousAge) / 2;
+        }
+        const double frame = interval / 2;
+        const double delay = pacing.advance(now, game ? 0 : 80, 90, std::min(25., frame), std::max(8., model),
+            game ? selection : 16, frame, 0, 0, false, 0, game);
+        if (now >= 2000) {
+            result.peak = std::max(result.peak, delay);
+            const bool ramp = slower && ((after && now < 5000) || (now >= 6000 && now < 7500));
+            if (delay != lastDelay && !ramp) ++result.changes;
+            if (slower && now >= 6000) require(delay <= lastDelay, "load recovery reversed");
+        }
+        if (game && slower && i == fps * 4 + 1)
+            require(delay >= frame + previousAge + selection, "slow completion did not rebuild game buffer");
+        lastDelay = result.delay = delay;
+        const double age = slower && after && i < fps * 6 ? 18 : 5 + (i * 7 % 5) * 0.5;
+        auto media = std::llround(now * 1e6), budget = std::llround(delay * 1e6);
+        pacing.freezeSource(media, budget, resumed ? std::llround(interval * 1e6) : 0);
+        auto batch = scheduler.push({spMake(media, 1000000000), uint64_t(i), 1});
+        require(batch.reject == SPScheduleReject::None, "game PTS rejected");
+        for (const auto &event : batch.events) {
+            auto pts = event.pts;
+            auto target = pacing.targetHost(int64_t((__int128)pts.num * 1000000000 / pts.den), budget);
+            require(target > lastTarget, "game target repeated or reversed");
+            lastTarget = target;
+            bool source = event.action == SPScheduleAction::PresentSource;
+            frames.push_back({{pts, target, frames.size()+1, true}, now + (source ? 1 : age), source});
+        }
+        previous = now;
+        previousAge = age;
+    }
+    std::vector<DisplayQueueFrame> pending;
+    spAirDisplayPolicyB::RefreshHistory history;
+    SPRational lastPTS{};
+    size_t next = 0;
+    int lastSlot = 0;
+    auto miss = [&](const Picture &p) {
+        if (p.source) ++result.sourceMisses; else ++result.phaseMisses;
+        require(!slower || p.ready < 5000, "miss more than a second after service step");
+    };
+    for (int slot = 1; slot <= 1150; ++slot) {
+        const double display = slot * tick;
+        const auto ns = std::llround(display * 1e6);
+        history.observe(ns);
+        while (next < frames.size()) {
+            const auto &p = frames[next];
+            if (std::max(p.ready, p.frame.logicalTargetNs / 1e6 - 16) > display - selection) break;
+            if ((p.source || p.ready <= p.frame.logicalTargetNs / 1e6 + 2) &&
+                admitDisplayFrame(pending, p.frame, lastSlot != 0, lastPTS) == DisplayAdmission::accepted)
+                pending.push_back(p.frame);
+            else miss(p);
+            ++next;
+        }
+        auto pick = spAirDisplayPolicyB::decide(pending, ns, history.intervals, history.count, true).selected;
+        if (pick == pending.size()) continue;
+        for (size_t k = 0; k < pick; ++k) miss(frames[pending[k].frameID-1]);
+        const auto &chosen = pending[pick];
+        require(!lastSlot || spCmp(chosen.pts, lastPTS) > 0, "game duplicate or reversed presentation");
+        if (lastSlot && (slot-lastSlot < 60/fps || slot-lastSlot > (60+fps-1)/fps)) ++result.uneven;
+        lastPTS = chosen.pts;
+        lastSlot = slot;
+        pending.erase(pending.begin(), pending.begin() + pick + 1);
+    }
+    require(next == frames.size() && pending.empty() && lastSlot, "game replay incomplete");
+    return result;
+}
+
+static void testGame() {
+    struct Scenario { int fps; bool pause, slower; };
+    for (auto [fps, pause, slower] : {Scenario{60,false,false}, {40,false,false}, {30,false,false},
+                                     {60,true,false}, {40,false,true}}) {
+        auto normal = replayGame(fps, false, pause, slower);
+        auto game = replayGame(fps, true, pause, slower);
+        std::printf("X2 %d%s: %.1f -> %.1f ms (peak %.1f), source/phase misses %d/%d, uneven %d -> %d\n",
+            fps, pause ? " pause" : slower ? " service step" : "", normal.delay, game.delay, game.peak,
+            game.sourceMisses, game.phaseMisses, normal.uneven, game.uneven);
+        require(game.delay < normal.delay / 2, "game buffer did not halve");
+        require(!game.changes, "game delay oscillated after settling");
+        require(game.sourceMisses <= normal.sourceMisses && game.phaseMisses <= normal.phaseMisses,
+                "game dropped more pictures");
+        require(game.uneven <= normal.uneven, "game added uneven intervals");
+    }
+}
+
+static void testGameNative() {
+    using namespace sp;
+    NativeCadenceGate gate;
+    gate.configure(120, 0);
+    int64_t now = 1000000000;
+    int entries = 0, exits = 0;
+    bool direct = false;
+    for (int fps : {60, 120, 60}) {
+        for (int i = 0; i < 2 * fps; ++i) {
+            now += 1000000000 / fps;
+            gate.observe(now, now, 1, 1920, 1080);
+            const bool native = gate.query(now).active;
+            const bool next = LivePacing::sourceOnly(true, native, false);
+            require(!LivePacing::sourceOnly(false, native, false), "ordinary delay changed");
+            if (next != direct) next ? ++entries : ++exits;
+            direct = next;
+        }
+        require(direct == (fps == 120), "game native bypass stuck or absent");
+    }
+    require(entries == 1 && exits == 1, "game toggled near native refresh");
+    std::puts("X2 60 -> 120 -> 60: one native bypass and one exit");
+}
+
 int main() {
+    testGameNative();
+    testGame();
     testMatchedLoad();
     testVideoBuffer();
     testVideoArrivalLag();
