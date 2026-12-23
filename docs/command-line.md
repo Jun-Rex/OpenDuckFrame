@@ -61,7 +61,7 @@ becomes HLG, and HDR10+ becomes HDR10. The copy loses dynamic scene adjustments.
 Both HEVC Main 10 MP4 and ProRes 422 HQ MOV retain the BT.2020 primaries,
 PQ or HLG transfer function and BT.2020 non-constant luminance matrix. The
 export copies mastering display metadata and MaxCLL/MaxFALL when present.
-HDR uses a floating-point resampling filter for enlargement. Check
+HDR is enlarged by the same model as other movies. Check
 `supports_denoise` and `supports_decompress` before selecting `--clean noise`
 or `--clean compression`. Both are false for HDR.
 

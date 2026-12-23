@@ -238,7 +238,8 @@ def verify(source, path, fps, height, slow=1):
         generated = i*30 % (fps*slow) != 0
         for j, (a, b) in enumerate(zip(reference[source_index], actual)):
             error = median(abs(x-y) for x, y in zip(a, b))
-            assert error <= 2, (path, i, "generated" if generated else "original", j, error)
+            # An 8-bit source moves in steps of four 10-bit codes.
+            assert error <= (4 if source.startswith("sdr") else 2), (path, i, "generated" if generated else "original", j, error)
         if not source.startswith("sdr"):
             assert median(actual[5]) >= median(reference[source_index][5]), (path, i, "peak", median(actual[5]))
     assert count == len(pts)
