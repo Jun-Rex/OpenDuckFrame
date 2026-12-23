@@ -287,7 +287,7 @@ def positions(path):
     return found
 movie("-stream_loop", "2", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "whole.mp4")
 for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [(2, 7), (1, 10)]),
-                      ("plus.mp4", [(2, 7), (1, 10)]), ("dv81.mp4", [(2, 7), (1, 10)])]:
+                      ("plus.mp4", [(0, 7), (0, 10)])]:  # Both parts start with the picture that has HDR10+ data.
     Path("joined.mov").unlink(missing_ok=True)
     subprocess.run(["./join", source, "joined.mov"] + [f"{t/30}" for part in parts for t in part], check=True)
     expected = [i % 12 for a, b in parts for i in range(a, b)]

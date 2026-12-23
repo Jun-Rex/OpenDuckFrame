@@ -776,9 +776,7 @@ NSError *writingError(AVAssetWriter *writer) {
     // A resumed export reads these again, so scene detection and cleaning see what they saw before.
     std::deque<CMTime> recent;
     sp::SPFileSceneTracker scenes;
-    // Pictures AVFoundation decodes bring HDR10+ or Dolby Vision data along, and the encoder would write it.
-    const bool tagged = info.joined && info.dropsDynamicMetadata;
-    const bool direct = !info.crop && !tagged && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
+    const bool direct = !info.crop && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
         CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output);
     // Animation only: the later pictures showing the same drawing as `previous`, and the last of them.
     const bool animation = _request.animation && (_request.rate != SPOfflineRateOriginal || _grid.slow > 1);
