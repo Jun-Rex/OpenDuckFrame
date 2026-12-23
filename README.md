@@ -158,12 +158,13 @@ Live Apple low latency adjusts buffering gradually based on recent processing
 times, queued work and the Mac's thermal state. A burst of work can add a
 little delay. The buffer shrinks again when processing settles.
 
-For web video, **Detect video frame rate** is available with Apple low latency
-on window and display inputs. It tracks the movie when the capture speed varies.
+**Content** is available with Apple low latency on window and display inputs. For a game,
+choose **Game**: the buffer follows this Mac's measured processing time, so controls feel closer.
+**Video** suits web video. It tracks the movie when the capture speed varies.
 It estimates 24, 25 or 30 FPS and initially requests a 140 ms buffer, subject
 to limits. At 2×, and at 4× without upscaling, the app can shorten the buffer as processing settles,
 including when Apple real-time super resolution is active. Audio stays in the source app, so you may
-notice an audio/video offset. New and reset Apple low-latency profiles enable this option. You can turn it off at any time. While detecting the initial frame rate, the
+notice an audio/video offset. New and reset Apple low-latency profiles use this option. You can change it at any time. While detecting the initial frame rate, the
 window shortcut uses capture timestamps for interpolation. Manual starts show the original frames during detection. After
 detection, the status shows which enhancements are running. When you resume a
 video, the app can keep the previous rate if picture timing still matches.

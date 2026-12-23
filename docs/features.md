@@ -124,20 +124,21 @@ Motion behind the letters can still affect their edges. A later scaling step can
 and edges. The Fast X2 window optimization path uses its own processing.
 
 Apple low latency uses an adaptive buffer for enhanced windows and displays.
-With video detection off, it requests a starting allowance of 80 ms,
-subject to time and memory limits.
+With **Content** set to **Other**, it requests a starting allowance of 80 ms,
+subject to time and memory limits. **Game** has no such floor: the buffer follows
+the measured time from capture to a finished picture.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves
 already scheduled presentation times in place.
 
-With Apple low latency, **Detect video frame rate** is available for window
-and display capture. New and reset Apple low-latency profiles enable it.
+With Apple low latency, **Content** offers **Video**, **Game** and **Other** for window
+and display capture. New and reset Apple low-latency profiles use **Video**.
 Saved settings are preserved. The detector compares changes in
 several regions of the picture to estimate 24, 25 or 30 FPS. These are
 approximate rates. For example, 23.976 and 29.97 FPS video fall into the
 24 and 30 FPS groups. The option requests a 60 FPS capture ceiling and
-preserves the saved capture limit for use when detection is off.
+preserves the saved capture limit for the other choices.
 
 During initial detection, sessions started with the global window shortcut can
 interpolate using capture timestamps for up to 4.2 seconds or until the first lock,
@@ -155,7 +156,7 @@ When capture slows toward 30 Hz, a 24 or 25 FPS movie can appear to run at
 30 FPS. The detector checks the timing of changes across multiple regions
 to reduce false switches, including when page controls keep updating.
 If animations obscure most of the video or the app keeps detecting the wrong rate, try
-turning detection off. Changing the source, dimensions, enhancement plan or
+choosing **Other**. Changing the source, dimensions, enhancement plan or
 cadence can reset detection.
 
 #### Performance tiers
@@ -174,7 +175,7 @@ These are the limits of **Match display**. Where no even rate fits, the tier use
 4× on the high tier. Choosing a rate yourself changes the control to **Custom** and keeps that
 choice. The rate follows the display showing the picture. For a 1080p file at 120 FPS,
 motion is estimated at three quarters of the size. The low tier's
-smaller start needs video frame rate detection, which is on by default. A tier is a starting point: every tier still reduces detail when
+smaller start needs **Content** set to **Video**, the default. A tier is a starting point: every tier still reduces detail when
 generated frames repeatedly miss their time.
 
 Detection initially requests a 140 ms buffer within the 160 ms time cap and

@@ -693,6 +693,12 @@ private final class SourceSizeControls {
     let changes=WorkbenchActionControls(); changes.profile=timing
     var baseline=timing; baseline.automaticVideoCadence=false
     precondition(changes.hasChanges(relativeTo:baseline) == active)
+    var game=timing; game.liveContent = .game
+    let savedGame=EnhancementProfileStore.decode(try JSONEncoder().encode(game),fallbackName:"game")!
+    precondition(savedGame.liveContent == .game && savedGame.usesLowestLatency == active)
+    precondition(!savedGame.usesAutomaticVideoCadence && !savedGame.matchesDisplay || source == "file")
+    precondition(savedGame.effectiveCaptureLimit == 30 && changes.hasChanges(relativeTo:game) == active)
+    precondition(baseline.liveContent == .other && !baseline.usesLowestLatency)
     var smaller=timing; smaller.lowLatencyProcessingPreset=720
     let detail=EnhancementProfileStore.decode(try JSONEncoder().encode(smaller),fallbackName:"detail")!
     precondition(detail.lowLatencyProcessingPreset == 720, "Processing budget must survive saving")

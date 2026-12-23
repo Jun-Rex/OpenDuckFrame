@@ -142,8 +142,8 @@ enum WorkbenchGuidePreference {
                 return EnhancementText.t("Try 2× first. A 60 Hz display can show up to 60 frames per second, even with a higher target.",
                                          "先选 2×。如果屏幕刷新率是 60 Hz，即使目标更高，每秒也最多显示 60 帧。")
             default:
-                return EnhancementText.t("With Apple low latency, try Detect video frame rate. It adds buffering. Your browser still plays the audio.",
-                                         "用 Apple 低延迟时，可打开「识别视频帧率」。这会增加缓冲，声音仍由浏览器播放。")
+                return EnhancementText.t("Choose what the window shows under Content. Video buffers for even motion, Game keeps the delay low. Your browser still plays the audio.",
+                                         "在「内容」里选窗口放的是什么：「视频」用缓冲换平稳，「游戏」把延迟压到最低。声音仍由浏览器播放。")
             }
         case .start:
             if alreadyRunning {

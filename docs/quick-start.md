@@ -81,13 +81,15 @@ Continuous caching is always on. Profiles saved with RIFE 4.25 use ODF-VFI.
    **Stop Enhancement** stays at the bottom as you scroll through settings.
    Click it to return to the original picture.
 
-For web video, try **Detect video frame rate** with Apple low latency. It
-estimates 24, 25 or 30 FPS even as the capture speed changes.
+With Apple low latency, **Content** says what the window shows. **Video** is the
+default and suits web video: it estimates 24, 25 or 30 FPS even as the capture speed changes.
 While **Detecting frame rate…** is visible,
 the app uses original frames. Once it detects a rate, check the bottom of the
 workbench to see whether frame generation and upscaling are both active.
 At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
-falls behind the sound, turn detection off.
+falls behind the sound, choose **Other**.
+For a game, choose the **Game** configuration, or **Game** under **Content**. Pictures appear as early as
+this Mac can prepare them, without waiting for even video timing.
 Local videos already use the file's own timestamps.
 
 Leave **Interpolation detail** on **Automatic** for everyday viewing. With

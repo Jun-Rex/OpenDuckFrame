@@ -815,6 +815,19 @@ struct LiveApplyTracker {
     mutating func cancel() { serial &+= 1; pending = nil }
 }
 
+/// What a captured window or display shows. It decides how long a picture may wait.
+enum LiveContent: String, CaseIterable {
+    case video, game, other
+
+    @MainActor var title: String {
+        switch self {
+        case .video: EnhancementText.t("Video", "视频")
+        case .game: EnhancementText.t("Game", "游戏")
+        case .other: EnhancementText.t("Other", "其他")
+        }
+    }
+}
+
 struct EnhancementProfile: Codable, Equatable {
     var schemaVersion = 1
     var sourceKind = "window"
@@ -844,6 +857,8 @@ struct EnhancementProfile: Codable, Equatable {
     var appearance = "system"
     var captureLimit = "auto"
     var automaticVideoCadence: Bool
+    // Absent on older profiles.
+    var favorsLatency: Bool?
     var lowLatencyProcessingPreset = 0
     // "auto" follows this Mac, "custom" keeps a frame rate chosen by hand.
     var tierID = "auto"
@@ -923,6 +938,18 @@ struct EnhancementProfile: Codable, Equatable {
         sourceKind == "window" && scaleEnabled && sourceWindowPreset != 0
     }
 
+    var liveContent: LiveContent {
+        get { automaticVideoCadence ? .video : (favorsLatency == true ? .game : .other) }
+        set {
+            automaticVideoCadence = newValue == .video
+            favorsLatency = newValue == .game ? true : nil
+        }
+    }
+
+    var usesLowestLatency: Bool {
+        liveContent == .game && interpolationEnabled && interpolationEngineID == "apple.lowlatency" && sourceKind != "file"
+    }
+
     var usesAutomaticVideoCadence: Bool {
         automaticVideoCadence && interpolationEnabled && interpolationEngineID == "apple.lowlatency" && sourceKind != "file"
     }
@@ -935,7 +962,7 @@ private func applyDefaultPreset(_ profile: inout EnhancementProfile) {
     profile.interpolationEngineID = defaults.interpolationEngineID
     profile.interpolationQuality = defaults.interpolationQuality
     profile.rifeStreamEnabled = defaults.rifeStreamEnabled
-    profile.automaticVideoCadence = defaults.automaticVideoCadence
+    profile.liveContent = defaults.liveContent
     profile.lowLatencyProcessingPreset = defaults.lowLatencyProcessingPreset
     profile.modelID = defaults.modelID
     profile.rate = defaults.rate
@@ -1472,7 +1499,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private let interpolationSwitch = NSSwitch()
     private let scaleSwitch = NSSwitch()
     private let qualityPopup = NSPopUpButton()
-    private let cadenceSwitch = NSSwitch()
+    private let contentPopup = NSPopUpButton()
     private let detailsToggle = NSButton()
     private let detailsValue = NSTextField(labelWithString: "")
     private let scrubber = WorkbenchScrubber(frame: .zero)
@@ -1670,7 +1697,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private var customRateRow: NSView?
     private var interpolationQualityRow: NSView?
     private var engineRow: NSView?
-    private var videoCadenceRow: NSView?
+    private var contentRow: NSView?
     private var lowLatencySizeRow: NSView?
     private var applyingFileSettings = false
     private var fileApplyError = ""
@@ -2995,8 +3022,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             multiplierControl.trackingMode = .selectOne
             let frameQuality = row(EnhancementText.t("Quality", "质量"), qualityPopup)
             interpolationQualityRow = frameQuality
-            let cadence = row(EnhancementText.t("Detect video frame rate", "识别视频帧率"), cadenceSwitch)
-            videoCadenceRow = cadence
+            let content = row(EnhancementText.t("Content", "内容"), contentPopup)
+            contentRow = content
             let processing = row(EnhancementText.t("Interpolation detail", "补帧细节"), lowLatencySizePopup)
             lowLatencySizeRow = processing
             let fixedRate = row(EnhancementText.t("Target FPS", "目标帧率"), fpsPopup)
@@ -3033,7 +3060,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             disclosure.alignment = .centerY
             let engine = row(EnhancementText.t("Engine", "引擎"), enginePopup)
             engineRow = engine
-            let frames = column([multiplier, fixedRate, customRate, cadence, phaseLabel, FormRow(disclosure),
+            let frames = column([multiplier, fixedRate, customRate, content, phaseLabel, FormRow(disclosure),
                                  engine, frameQuality, processing, compatibilityButton], spacing: 0)
             frames.setCustomSpacing(6, after: phaseLabel)
             framesBody = frames
@@ -3500,12 +3527,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         case "preset:native":
             applyNativeQualityPreset(&profile)
         case "preset:game":
-            profile.interpolationEnabled = true
-            profile.interpolationEngineID = "rife.metal"
-            profile.modelID = "rife-v4.25"
-            profile.rate = .multiplier(2)
-            profile.scaleEnabled = true
-            profile.scaleEngineID = "apple.low-sr"
+            applyDefaultPreset(&profile)
+            profile.liveContent = .game
             profile.outputWidth = 0
             profile.outputHeight = 0
         case "preset:film":
@@ -4264,10 +4287,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func localizeLiveInterpolation() {
-        cadenceSwitch.setAccessibilityLabel(EnhancementText.t("Detect video frame rate", "识别视频帧率"))
-        cadenceSwitch.toolTip = EnhancementText.t(
-            "Detects 24, 25 or 30 FPS and adjusts buffering for smoother playback. Audio stays in the source app. If video lags behind audio, turn this off.",
-            "自动识别 24、25 或 30 FPS，调整缓冲让播放更平稳。声音由原应用播放。如果画面跟不上声音，可关闭此项。")
+        contentPopup.setAccessibilityLabel(EnhancementText.t("Content", "内容"))
+        contentPopup.removeAllItems()
+        for content in LiveContent.allCases {
+            contentPopup.addItem(withTitle: content.title)
+            contentPopup.lastItem?.representedObject = content.rawValue
+        }
+        contentPopup.toolTip = EnhancementText.t(
+            "Video detects 24, 25 or 30 FPS and buffers for even motion. Game shows each picture as early as this Mac can. If video lags behind its audio, choose Other.",
+            "「视频」会识别 24、25 或 30 帧，用缓冲换平稳。「游戏」让每张画面尽早出现，操作更跟手。视频画面跟不上声音时，可以选「其他」。")
         lowLatencySizePopup.setAccessibilityLabel(EnhancementText.t("Interpolation detail", "补帧细节"))
         lowLatencySizePopup.removeAllItems()
         lowLatencySizePopup.addItems(withTitles: [
@@ -4275,8 +4303,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             EnhancementText.t("720p limit", "720p 上限")
         ])
         lowLatencySizePopup.toolTip = EnhancementText.t(
-            "With video frame rate detection on and no enlargement, Automatic can reduce detail in generated frames to keep up. The 720p limit caps processing for these frames. Neither setting changes the source or output size.",
-            "开启帧率识别且画面未放大时，自动档可按需降低补帧细节，优先保持流畅。720p 档限制补帧的处理尺寸。两档都不改变原图或输出尺寸。")
+            "Without enlargement, Automatic can reduce detail in generated frames to keep up. The 720p limit caps processing for these frames. Neither setting changes the source or output size.",
+            "画面未放大时，自动档可按需降低补帧细节，优先保持流畅。720p 档限制补帧的处理尺寸。两档都不改变原图或输出尺寸。")
     }
 
     private func configurePopups() {
@@ -4285,9 +4313,6 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         enginePopup.target = self
         enginePopup.action = #selector(engineChanged)
         qualityPopup.addItems(withTitles: ["fast", "balanced", "hq"])
-        cadenceSwitch.controlSize = .small
-        cadenceSwitch.target = self
-        cadenceSwitch.action = #selector(controlChanged)
         localizeLiveInterpolation()
         fpsPopup.addItems(withTitles: WorkbenchRate.presets.map(String.init) + [EnhancementText.t("Custom", "自定义")])
         fpsPopup.selectItem(withTitle: "60")
@@ -4307,7 +4332,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         tierPopup.action = #selector(tierChanged)
         appearanceControl.target = self
         appearanceControl.action = #selector(appearanceChanged)
-        for control in [qualityPopup, lowLatencySizePopup, fpsPopup, scalePopup, scaleQualityPopup, srInputPopup, sourceWindowPopup, sizePopup, displayPopup] {
+        for control in [contentPopup, qualityPopup, lowLatencySizePopup, fpsPopup, scalePopup, scaleQualityPopup, srInputPopup, sourceWindowPopup, sizePopup, displayPopup] {
             control.target = self
             control.action = #selector(controlChanged)
         }
@@ -6093,9 +6118,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     private func applyModeVisibility() {
         let liveLowLatency = profile.interpolationEngineID == "apple.lowlatency" && profile.sourceKind != "file"
-        videoCadenceRow?.isHidden = !liveLowLatency
+        contentRow?.isHidden = !liveLowLatency
         // Turning interpolation on goes through controlChanged, not reloadQualityItems.
-        cadenceSwitch.isEnabled = profile.interpolationEnabled
+        contentPopup.isEnabled = profile.interpolationEnabled
         lowLatencySizePopup.isEnabled = profile.interpolationEnabled
         captureCapPopup.isEnabled = !profile.usesAutomaticVideoCadence
         captureCapPopup.selectItem(at: profile.usesAutomaticVideoCadence ? 2 : (["auto": 0, "30": 1, "60": 2][profile.captureLimit] ?? 0))
@@ -6806,6 +6831,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         request.qualityID = profile.interpolationQuality
         request.rifeStreamEnabled = profile.rifeStreamEnabled
         request.automaticVideoCadence = profile.usesAutomaticVideoCadence
+        request.favorsLatency = profile.usesLowestLatency
         request.interpolateDuringStartup = quickWindow?.submitted == true
         request.lowLatencyProcessingPreset = profile.sourceKind != "file" ? Int32(profile.lowLatencyProcessingPreset) : 0
         request.interpolationEnabled = profile.interpolationEnabled && (engine == "apple.frc" || engine == "apple.lowlatency" || engine == "rife.metal" || engine == "distildrba.coreml")
@@ -6940,7 +6966,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let baseline = profile.sourceKind == "file" ? (fileApplied ?? EnhancementProfile()) : applied
         let formDiffers = profile.interpolationEngineID != baseline.interpolationEngineID
             || (profile.sourceKind != "file" && capture.running && profile.effectiveCaptureLimit != capture.captureCapFPS)
-            || (profile.interpolationEngineID == "apple.lowlatency" && profile.sourceKind != "file" && profile.automaticVideoCadence != baseline.automaticVideoCadence)
+            || (profile.interpolationEngineID == "apple.lowlatency" && profile.sourceKind != "file" && profile.liveContent != baseline.liveContent)
             || (profile.interpolationEngineID == "apple.lowlatency" && profile.sourceKind != "file" && profile.interpolationEnabled && profile.lowLatencyProcessingPreset != baseline.lowLatencyProcessingPreset)
             || profile.interpolationEnabled != baseline.interpolationEnabled
             || profile.modelID != baseline.modelID
@@ -7174,7 +7200,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         qualityPopup.selectItem(at: choices.firstIndex(of: profile.interpolationQuality) ?? 0)
         qualityPopup.isEnabled = choices.count > 1
-        cadenceSwitch.state = profile.automaticVideoCadence ? .on : .off
+        contentPopup.selectItem(at: LiveContent.allCases.firstIndex(of: profile.liveContent) ?? 0)
         lowLatencySizePopup.selectItem(at: profile.lowLatencyProcessingPreset == 720 ? 1 : 0)
         compatibilityButton.isHidden = true
     }
@@ -7219,7 +7245,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let wasAutomaticVideo = !captureCapPopup.isEnabled
         profile.interpolationEnabled = interpolationSwitch.state == .on
         readEngineSelection()
-        profile.automaticVideoCadence = cadenceSwitch.state == .on
+        profile.liveContent = (contentPopup.selectedItem?.representedObject as? String).flatMap(LiveContent.init) ?? .video
         profile.lowLatencyProcessingPreset = lowLatencySizePopup.indexOfSelectedItem == 1 ? 720 : 0
         profile.interpolationQuality = (qualityPopup.selectedItem?.representedObject as? String) ?? "fast"
         profile.sourceKind = Self.sourceKinds[max(0, sourceKindControl.selectedSegment)]
