@@ -19,6 +19,8 @@ struct Job: Codable {
     var phase: String?
     var reason: String?
     var download: String?
+    var dynamicRange: String?
+    var dropsDynamicMetadata: Bool?
     /// Files this job has saved, also in earlier attempts. Other jobs of the command must not replace them.
     var delivered: Set<String> = []
 
@@ -40,6 +42,8 @@ struct Job: Codable {
         fraction = 0
         remaining = nil
         phase = nil
+        dynamicRange = nil
+        dropsDynamicMetadata = nil
         reason = nil
         output = nil
     }
@@ -64,6 +68,8 @@ struct Job: Codable {
         output = nil
         kept = nil
         phase = nil
+        dynamicRange = nil
+        dropsDynamicMetadata = nil
         reason = nil
         download = nil
     }

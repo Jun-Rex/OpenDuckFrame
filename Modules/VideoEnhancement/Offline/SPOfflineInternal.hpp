@@ -1,5 +1,6 @@
 #pragma once
 #import "SPOfflinePolicy.hpp"
+#import "SPOfflineColor.hpp"
 #import "SPOfflineDetail.h"
 #include "SPOfflineHandoff.hpp"
 #import <AVFoundation/AVFoundation.h>
@@ -9,6 +10,10 @@
 #include <memory>
 
 namespace sp::offline {
+inline bool isHDR(NSDictionary *colors) {
+    return isHDRTransfer(colors[(id)kCVImageBufferTransferFunctionKey]);
+}
+
 using Clock = std::chrono::steady_clock;
 inline double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();

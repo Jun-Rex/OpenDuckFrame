@@ -103,6 +103,10 @@ extension JobStore {
             job.reason = values["reason"] as? String
             if let path = values["output"] as? String, event != "waiting" { job.output = path }
             if let path = values["download"] as? String { job.download = path }
+            if let range = values["dynamic_range"] as? String {
+                job.dynamicRange = range
+                job.dropsDynamicMetadata = values["drops_dynamic_metadata"] as? Bool
+            }
             if let fraction = values["fraction"] as? NSNumber { job.fraction = fraction.doubleValue }
             job.remaining = values["seconds_remaining"] as? Int
             switch event {
@@ -164,6 +168,7 @@ func printJob(_ job: Job, event: String, json: Bool) throws {
             "id": job.id, "event": event, "input": job.input, "state": job.state.rawValue,
             "fraction": decimal(job.fraction, places: 3), "seconds_remaining": job.remaining as Any,
             "output": job.output as Any, "error": job.error as Any, "kept": job.kept as Any,
+            "dynamic_range": job.dynamicRange as Any, "drops_dynamic_metadata": job.dropsDynamicMetadata as Any,
             "phase": job.phase as Any, "reason": job.reason as Any, "download": job.download as Any
         ]
         let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])

@@ -1,0 +1,249 @@
+#!/bin/bash
+# --cpu exercises inspection and decoder admission without Metal or a hardware encoder.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+PROBE="$(bash "$ROOT/Scripts/build_offline_probe.sh" "$WORK/probe" | tail -1)"
+xcrun clang++ -std=c++20 -fobjc-arc -mmacosx-version-min=14.0 "$ROOT/Modules/VideoEnhancement/Tests/SPOfflineResumeFixture.mm" \
+  -framework Foundation -framework CoreMedia -o "$WORK/fixture"
+if [[ "${1:-}" != --cpu ]]; then
+  xcrun clang++ -std=c++20 -fobjc-arc -mmacosx-version-min=15.4 -Wall -Wextra \
+    "$ROOT/Modules/VideoEnhancement/Tests/SPOfflineHDRFRCTests.mm" -framework Foundation -framework VideoToolbox \
+    -framework CoreVideo -framework CoreMedia -o "$WORK/frc"
+  "$WORK/frc"
+fi
+export SVT_LOG=1
+cd "$WORK"
+python3 - "$PROBE" "$@" <<'PY'
+import json, struct, subprocess, sys
+from pathlib import Path
+from statistics import median
+from fractions import Fraction
+
+probe = sys.argv[1]
+cpu = sys.argv[2:] == ["--cpu"]
+def movie(*args):
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], check=True)
+
+def run(*args, error=None):
+    result = subprocess.run([probe, *args], stdout=subprocess.PIPE, text=True)
+    data = json.loads(result.stdout)
+    print(*args, data.get("message", data.get("dynamic_range", "ok")), flush=True)
+    assert result.returncode == int(error is not None) and data.get("error") == error, data
+    return data
+
+def fixture(name, transfer, depth=10):
+    # Six constant patches, a full-width ramp and a moving bar in the lower half.
+    levels = [64, 152, 328, 509, 723, 940]
+    y = str(levels[-1])
+    for i in range(5, 0, -1):
+        y = f"if(lt(X,{i}*W/6),{levels[i-1]},{y})"
+    y = f"if(lt(Y,H/2),{y},if(lt(Y,3*H/4),64+876*X/W,if(lt(abs(X-100-N*24),48),810,180)))"
+    tags = f"setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
+    graph = ("nullsrc=s=1280x720:r=30,format=yuv420p10le,"
+             f"geq=lum='{y}':cb='if(between(X,W/3,W/2),600,512)':cr='if(between(X,W/3,W/2),400,512)',"
+             + ("format=yuv420p," if depth == 8 else "") + tags)
+    options = "log-level=error:lossless=1"
+    if name == "hdr10":
+        options += ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+    movie("-f", "lavfi", "-i", graph, "-frames:v", "12", "-c:v", "libx265", "-preset", "ultrafast",
+          "-x265-params", options, "-tag:v", "hvc1", name+".mp4")
+    movie("-i", name+".mp4", "-c", "copy", name+".mkv")
+
+for name, transfer in [("hdr10", "smpte2084"), ("hlg", "arib-std-b67")]:
+    fixture(name, transfer)
+    for ext in [".mp4", ".mkv"]:
+        data = run("--info", name+ext)
+        assert data["dynamic_range"] == name and not data["drops_dynamic_metadata"]
+        assert not data["supports_denoise"] and not data["supports_decompress"]
+        assert data["mastering_display"] == ("33c286c41d4c0bb884d03e803d1340420098968000000032" if name == "hdr10" else "")
+        assert data["content_light"] == ("03e80190" if name == "hdr10" else "")
+        pictures = run("--decode-hdr", name+ext)["pictures"]
+        assert len(pictures) == 12
+        for i, picture in enumerate(pictures):
+            assert picture["codes"] == [64, 152, 328, 509, 723, 940, 600, 400], picture
+            assert abs(picture["pts"] - i/30) < 1e-6, picture
+        for flag in ["--decompress", "--denoise"]:
+            run("--in", name+ext, "--out", "bad.mp4", flag, error=18)
+for name, transfer, depth, code in [("linear", "linear", 10, 16), ("eight", "smpte2084", 8, 17)]:
+    fixture(name, transfer, depth)
+    for ext in [".mp4", ".mkv"]:
+        run("--info", name+ext, error=code)
+
+movie("-f", "lavfi", "-i", "nullsrc=s=320x180:r=24,format=yuv420p10le,"
+      "geq=lum='if(lt(X,W/3),0,if(lt(X,2*W/3),512,1023))':cb=0:cr=1023,"
+      "setparams=range=full:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+      "-c:v", "libx265", "-x265-params", "log-level=error:lossless=1", "-tag:v", "hvc1", "-frames:v", "2", "full.mp4")
+movie("-i", "full.mp4", "-c", "copy", "full.mkv")
+for path in ["full.mp4", "full.mkv"]:
+    assert run("--decode-hdr", path)["pictures"][0]["codes"] == [64, 64, 502, 502, 940, 940, 64, 960]
+
+# Configuration records only. No Dolby Vision reconstruction or RPU generation.
+for name, profile, base in [("hdr10", 5, 0), ("hdr10", 8, 1), ("hlg", 8, 4)]:
+    data = bytearray(Path(name+".mp4").read_bytes())
+    end = data.index(b"hvcC")
+    record = struct.pack(">I4sBBHB19x", 32, b"dvcC" if profile == 5 else b"dvvC",
+                         1, 0, (profile << 9) | (6 << 3) | 5, base << 4)
+    for tag in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"hvc1"]:
+        pos = data.rindex(tag, 0, end) - 4
+        n = int.from_bytes(data[pos:pos+4], "big")
+        data[pos:pos+4] = (n + len(record)).to_bytes(4, "big")
+    data[pos+n:pos+n] = record
+    stem = f"dv{profile}{base}"
+    Path(stem+".mp4").write_bytes(data)
+    movie("-i", stem+".mp4", "-strict", "unofficial", "-c", "copy", stem+".mkv")
+    for ext in [".mp4", ".mkv"]:
+        if profile == 5:
+            run("--info", stem+ext, error=15)
+        else:
+            info = run("--info", stem+ext)
+            assert info["drops_dynamic_metadata"] and info["dynamic_range"] == name
+
+# Replace x265's unregistered SEI with a single-window ST 2094-40 message and filler.
+data = bytearray(Path("hdr10.mp4").read_bytes())
+pos = data.index(b"\x4e\x01\x05\xff\xff")
+size = int.from_bytes(data[pos-4:pos], "big")
+payload = bytes.fromhex("b5003c0001040144c4b4003e801f400fa001f4001400")
+sei = bytes([78, 1, 4, len(payload)]) + payload
+room = size - len(sei) - 1
+padding = room - 2 - (room-2)//256
+sei += bytes([3]) + b"\xff"*(padding//255) + bytes([padding%255]) + b"\xff"*padding + b"\x80"
+assert len(sei) == size
+data[pos:pos+size] = sei
+Path("plus.mp4").write_bytes(data)
+movie("-i", "plus.mp4", "-c", "copy", "plus.mkv")
+for path in ["plus.mp4", "plus.mkv"]:
+    assert run("--info", path)["drops_dynamic_metadata"]
+
+for codec, options, ext in [("libsvtav1", ["-preset", "12"], ".webm"),
+                            ("libvpx-vp9", ["-speed", "6"], ".webm"),
+                            ("prores_ks", ["-profile:v", "3"], ".mov")]:
+    fmt = "yuv422p10le" if ext == ".mov" else "yuv420p10le"
+    movie("-i", "hlg.mp4", "-vf", f"scale=320:180,format={fmt},setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+          "-frames:v", "3", "-c:v", codec, *options, codec+ext)
+    other = ".mkv" if ext == ".mov" else ".mp4"
+    movie("-i", codec+ext, "-c", "copy", codec+other)
+    for path in [codec+ext, codec+other]:
+        assert run("--info", path)["dynamic_range"] == "hlg"
+        assert len(run("--decode-hdr", path)["pictures"]) == 3
+
+movie("-i", "hlg.mp4", "-vf", "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+      "-c:v", "libx264", "-crf", "10", "sdr.mp4")
+info = run("--info", "sdr.mp4")
+assert info["dynamic_range"] == "sdr" and not info["drops_dynamic_metadata"]
+
+def inspect(path):
+    result = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-show_frames",
+                                                 "-select_streams", "v:0", "-of", "json", path]))
+    stream, frames = result["streams"][0], result["frames"]
+    metadata = {}
+    for item in [stream, *frames]:
+        for side in item.get("side_data_list", []):
+            kind = side["side_data_type"]
+            if kind in ("Mastering display metadata", "Content light level metadata"):
+                values = {k: Fraction(v) for k, v in side.items() if k != "side_data_type"}
+                assert metadata.setdefault(kind, values) == values, (path, side)
+            assert "DOVI" not in kind and "HDR10+" not in kind, (path, side)
+    return stream, [int(f["pts"])*Fraction(stream["time_base"]) for f in frames], metadata
+
+# Exercise the production mux and pre-publication checks without a hardware encoder.
+movie("-stream_loop", "9", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "long.mp4")
+for name in ["hdr10", "hlg"]:
+    movie("-stream_loop", "4", "-i", name+".mp4", "-c", "copy", "-tag:v", "hvc1", "part-"+name+".mov")
+    target = Path("recovered-"+name+".mp4").absolute()
+    segment = "part-"+name+".mov"
+    subprocess.run(["./fixture", Path("long.mp4").absolute(), target, segment, segment], check=True)
+    stats = run("--in", str(Path("long.mp4").absolute()), "--out", str(target), "--seconds", "4",
+                "--keep-progress", error=19 if name == "hlg" else None)
+    assert stats["input_frames"] == 0
+    if name == "hlg":
+        assert not target.exists()
+    else:
+        stream, pts, tags = inspect(target)
+        assert tags == inspect("hdr10.mp4")[2] and len(tags) == 2
+        assert pts == [Fraction(i, 30) for i in range(120)]
+movie("-i", "part-hdr10.mov", "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "part-prores.mov")
+target = Path("recovered-prores.mov").absolute()
+subprocess.run(["./fixture", Path("long.mp4").absolute(), target, "part-prores.mov", "part-prores.mov"], check=True)
+run("--in", str(Path("long.mp4").absolute()), "--out", str(target), "--seconds", "4", "--codec", "prores", "--keep-progress")
+stream, pts, tags = inspect(target)
+assert tags == inspect("hdr10.mp4")[2] and pts == [Fraction(i, 30) for i in range(120)]
+print("Offline HDR inspection, P010 decode and mux recovery passed.")
+if cpu:
+    sys.exit(0)
+
+def patches(path, width, height):
+    # Decode without RGB conversion. Sample the interior of each patch on every plane.
+    cmd = ["ffmpeg", "-v", "error", "-xerror", "-i", path, "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "-"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
+        while raw := child.stdout.read(width*height*3):
+            assert len(raw) == width*height*3
+            planes = memoryview(raw).cast("H")
+            values = []
+            for offset, w, h in [(0, width, height), (width*height, width//2, height//2),
+                                 (5*width*height//4, width//2, height//2)]:
+                for i in range(6):
+                    start = offset + h//4*w + (2*i+1)*w//12
+                    values.append([planes[start+y*w+x] for y in range(-8, 8) for x in range(-8, 8)])
+            yield values
+        assert child.wait() == 0
+
+def verify(source, path, fps, height, slow=1):
+    original, _, meta = inspect(source)
+    output, pts, tags = inspect(path)
+    assert output["pix_fmt"] == ("yuv422p10le" if path.endswith(".mov") else "yuv420p10le"), output
+    assert output["codec_name"] == ("prores" if path.endswith(".mov") else "hevc")
+    if path.endswith(".mov"):
+        assert output["profile"] == "HQ"
+    assert output["height"] == height and output["width"] == height*16//9
+    for key in ["color_primaries", "color_transfer", "color_space", "color_range"]:
+        assert output[key] == original[key], (path, key, output[key], original[key])
+    assert tags == meta, (path, tags, meta)
+    assert pts == [Fraction(i, fps) for i in range(12*slow*fps//30)], (path, pts)
+    reference = list(patches(source, 1280, 720))
+    assert len(reference) == 12
+    if not source.startswith("sdr"):
+        assert [median(v) for v in reference[0][:6]] == [64, 152, 328, 509, 723, 940]
+    count = 0
+    for i, actual in enumerate(patches(path, output["width"], height)):
+        count += 1
+        source_index = i*30//(fps*slow)
+        generated = i*30 % (fps*slow) != 0
+        for j, (a, b) in enumerate(zip(reference[source_index], actual)):
+            error = median(abs(x-y) for x, y in zip(a, b))
+            assert error <= 2, (path, i, "generated" if generated else "original", j, error)
+        if not source.startswith("sdr"):
+            assert median(actual[5]) >= median(reference[source_index][5]), (path, i, "peak", median(actual[5]))
+    assert count == len(pts)
+
+for name in ["hdr10", "hlg"]:
+    for ext in [".mp4", ".mkv"]:
+        src = name+ext
+        for mode, fps, height, args in [
+            ("frc", 60, 720, ["--fps", "60"]),
+            ("scale", 30, 1440, ["--height", "1440"]),
+            ("both", 120, 2160, ["--height", "2160", "--fps", "120", "--keep-progress"]),
+            ("prores", 60, 1440, ["--codec", "prores", "--height", "1440", "--fps2x", "--keep-progress"]),
+            ("slow", 30, 720, ["--slow", "2"])]:
+            path = src+"-"+mode+(".mov" if mode == "prores" else ".mp4")
+            stats = run("--in", src, "--out", path, *args)
+            if mode != "scale":
+                assert stats["generated_frames"] > 0 and stats["scene_cuts"] == 0, stats
+            verify(src, path, fps, height, 2 if mode == "slow" else 1)
+for src, base in [("dv81.mp4", "hdr10.mp4"), ("dv84.mkv", "hlg.mkv"), ("plus.mp4", "hdr10.mp4")]:
+    path = "base-"+src+".mp4"
+    run("--in", src, "--out", path, "--fps2x")
+    verify(base, path, 60, 720)
+run("--in", "sdr.mp4", "--out", "ordinary.mp4", "--fps2x")
+verify("sdr.mp4", "ordinary.mp4", 60, 720)
+movie("-stream_loop", "29", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "trial.mp4")
+args = ["--in", "trial.mp4", "--out", "resumed.mp4", "--start", "1", "--seconds", "10", "--fps", "60", "--keep-progress"]
+stopped = run(*args, "--suspend-at", "0.3", error=12)
+assert stopped["output_frames"] > 0 and not Path("resumed.mp4").exists()
+resumed = run(*args)
+assert stopped["output_frames"] + resumed["output_frames"] == 600
+stream, pts, tags = inspect("resumed.mp4")
+assert pts == [Fraction(i, 60) for i in range(600)] and tags == inspect("hdr10.mp4")[2]
+print("Offline HDR export, timing, static metadata and 10-bit patch checks passed.")
+PY

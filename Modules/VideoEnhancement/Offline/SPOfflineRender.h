@@ -52,6 +52,11 @@ typedef NS_ERROR_ENUM(SPOfflineErrorDomain, SPOfflineError) {
     SPOfflineErrorCancelled = 12,
     SPOfflineErrorSourceChanged = 13,
     SPOfflineErrorIncompleteSource = 14,
+    SPOfflineErrorDolbyVision = 15,
+    SPOfflineErrorLinearHDR = 16,
+    SPOfflineErrorHDRBitDepth = 17,
+    SPOfflineErrorHDRCleanup = 18,
+    SPOfflineErrorHDRMetadata = 19,
 };
 
 typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
@@ -82,6 +87,9 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 @property (nonatomic, readonly) double nominalFrameRate;
 @property (nonatomic, readonly) double duration;
 @property (nonatomic, readonly) BOOL hasAudio;
+/// The exported base layer: "sdr", "hdr10" or "hlg".
+@property (nonatomic, copy, readonly) NSString *dynamicRange;
+@property (nonatomic, readonly) BOOL dropsDynamicMetadata;
 - (BOOL)supportsRate:(SPOfflineRate)rate slowdown:(NSInteger)slowdown NS_SWIFT_NAME(supportsRate(_:slowdown:));
 - (double)outputFrameRateForRate:(SPOfflineRate)rate slowdown:(NSInteger)slowdown NS_SWIFT_NAME(outputFrameRate(for:slowdown:));
 /// Upright output dimensions for a choice; CGSizeZero when that choice does not apply.
@@ -123,6 +131,7 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 
 /// The same admission estimate and collision policy for copies staged on another volume.
 @interface SPOfflineMediaInfo (Space)
+- (BOOL)supportsCleanup:(SPOfflineCleanup)cleanup NS_SWIFT_NAME(supportsCleanup(_:));
 - (int64_t)estimatedBytesForRequest:(SPOfflineRequest *)request NS_SWIFT_NAME(estimatedBytes(for:));
 @end
 

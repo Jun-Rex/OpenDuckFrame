@@ -81,7 +81,8 @@ struct Lane {
     OSType half = kCVPixelFormatType_64RGBAHalf;
     NSError *cause = nil;
     if (resize) {
-        _detail = _upscale ? [[SPOfflineDetail alloc] initWithSource:source target:target colors:colors error:&cause]
+        // ArtCNN saturates its luma input. Keep PQ/HLG in unclipped R'G'B' through scaling.
+        _detail = _upscale && !isHDR(colors) ? [[SPOfflineDetail alloc] initWithSource:source target:target colors:colors error:&cause]
                                   : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
         if (!_detail) return failure(SPOfflineErrorProcessing, @"Frame scaling", cause);
     }

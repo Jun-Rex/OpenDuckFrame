@@ -3,12 +3,38 @@
 #import "../Offline/SPOfflineProgress.hpp"
 #include "SPOfflineResampleReference.hpp"
 #import "../SPFileSceneCut.hpp"
+#import "../Offline/SPOfflineColor.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <thread>
 
 using namespace sp::offline;
+
+static void testHDRColor() {
+    auto m = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_2020, true).value();
+    auto decode = [&](int y, int u, int v) {
+        float l = (y - 64) / 876.f;
+        float r = 2 * (1 - m.weights.x) * (v - 512) / 896;
+        float b = 2 * (1 - m.weights.z) * (u - 512) / 896;
+        return simd_float3{l+r, l-(r*m.weights.x+b*m.weights.z)/m.weights.y, l+b};
+    };
+    // BT.2020 NCL red, rounded to the nearest video-range code.
+    auto red = decode(294, 387, 960);
+    assert(std::abs(red.x-1) < .001 && std::abs(red.y) < .001 && std::abs(red.z) < .001);
+    assert(decode(16*4, 128*4, 128*4).x == 0 && decode(235*4, 128*4, 128*4).z == 1);
+    assert(decode(16, 512, 512).x < 0 && decode(990, 512, 512).y > 1);
+    for (int y = 4; y <= 1019; ++y) {
+        auto half = __builtin_convertvector(decode(y, 600, 400), simd_half3);
+        auto rgb = __builtin_convertvector(half, simd_float3);
+        float l = std::clamp(roundf(simd_dot(rgb, m.weights)*876 + 64), m.limits.x, m.limits.y);
+        float cb = 512 + (rgb.z-rgb.y)*448 + (rgb.y-rgb.x)*m.chroma.x;
+        float cr = 512 + rgb.x*448 + rgb.y*m.chroma.y + rgb.z*m.chroma.z;
+        assert(std::abs(l-y) <= 1 && std::abs(cb-600) <= 1 && std::abs(cr-400) <= 1);
+    }
+    auto sdr = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_709_2, false).value();
+    assert(sdr.limits.x == 64 && sdr.limits.y == 940 && sdr.limits.z == 960);
+}
 
 static void testHandoff() {
     Handoff<int> items;
@@ -215,6 +241,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     @autoreleasepool {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
+        testHDRColor();
         testGrid();
         testResume(root);
         for (auto scenario : {Scenario::empty, Scenario::occupied, Scenario::replaced, Scenario::original,
