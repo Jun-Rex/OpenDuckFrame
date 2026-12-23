@@ -39,6 +39,8 @@ jobs:
           sudo tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C /usr/local/bin gitleaks
       - name: Check public repository
         run: ./Scripts/check_public_repo.sh
+      - name: Run the tests that need no Mac
+        run: ./Scripts/test_portable.sh
       - name: Scan repository history for secrets
         run: gitleaks git . --log-opts='--all' --redact --no-banner
 
