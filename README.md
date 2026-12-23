@@ -1,11 +1,13 @@
-<p align="center"><img src="Design/AppIcon/AppIcon.appiconset/AppIcon-256.png" alt="OpenDuckFrame" width="128" height="128"></p>
+<p align="center"><a href="https://openduckframe.cn/en/"><img src="docs/images/banner.jpg" alt="OpenDuckFrame, visit the official website" width="900"></a></p>
 <h1 align="center">OpenDuckFrame</h1>
 <p align="center"><b>Real-time frame generation and upscaling for your Mac.</b></p>
 <p align="center">Choose a window, a display, or a video. Make it smoother. Make it clearer.</p>
-<p align="center"><a href="https://openduckframe.cn/en/">Official website</a> · <b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
-<p align="center">Apple silicon · macOS 14+ · <a href="LICENSE">MIT</a></p>
+<h3 align="center"><a href="https://openduckframe.cn/en/#download">Download free at openduckframe.cn</a></h3>
+<p align="center"><a href="https://openduckframe.cn/en/">Website</a> · <a href="https://openduckframe.cn/en/#guides">Guides</a> · <a href="https://openduckframe.cn/en/changelog/">Release notes</a> · <a href="https://openduckframe.cn/feedback/?lang=en">Feedback</a></p>
+<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">Apple silicon · macOS 14+ · <a href="LICENSE">Source available, commercial use by permission</a></p>
 
-First use and resetting the default preset select **Apple low latency, X2** on supported macOS 26+ devices, with ODF-VFI fast X2 as the fallback on other supported Macs. Saved engine choices are preserved. ODF-VFI remains selectable: it is a four-stage structural reduction of RIFE 4.25 using the upstream weights without retraining. Existing RIFE 4.25 profiles remain compatible and run ODF-VFI; the app validates the actual four-stage weights when loading. Visual results remain content-dependent.
+First use and resetting the default preset select **Apple low latency** on supported macOS 26+ devices, at X2 or, on [high-tier Macs](docs/features.md#performance-tiers), X4, with ODF-VFI fast X2 as the fallback on other supported Macs. Saved engine choices are preserved. ODF-VFI remains selectable: it is a four-stage structural reduction of RIFE 4.25 using the upstream weights without retraining. Existing RIFE 4.25 profiles remain compatible and run ODF-VFI; the app validates the actual four-stage weights when loading. Visual results remain content-dependent.
 
 ## About
 
@@ -15,30 +17,34 @@ control frame generation and upscaling from one workbench. Processing happens on
 your Mac, without an account or uploading your picture.
 
 - **Frame generation.** Choose Apple low latency (default where supported), ODF-VFI, or Apple FRC.
+  Matched to your display, a 24 FPS movie becomes an even 60 or 120.
   Available frame-rate and quality settings follow the selected engine and source;
   Apple options require runtime hardware/system support. Watch the actual output rate.
   Achieved performance depends on the source, settings and Mac.
 - **Upscaling.** Choose Apple real-time or Apple video super resolution on supported macOS 26+ systems. Larger inputs may be reduced before processing. Live Apple video SR currently requires frame generation to be off.
-- **A workbench for everyday use.** Save profiles for games, films and animation.
+- **See what it does.** Drag a line between the original and the enhanced picture, and watch the delay and missed pictures.
+- **A workbench for everyday use.** Save profiles for games, films and animation, enhance only part of a window, and let remembered apps start by themselves.
   Window and display output follow the
   source; video-file output can go fullscreen on a selected display.
 - **A local video player, too.** Open formats including MKV, MP4, MOV and WebM,
   with subtitles, HDR playback on compatible displays, playback resume, speed
   control, and Finder Quick Look previews.
+- **Export an enhanced copy.** Save an MP4, MOV, M4V, MKV or WebM at 1440p or 4K, at 60 or 120 FPS,
+  in slow motion or with noise or compression blocks removed. Try ten seconds first. Exports queue in the background. The original stays as it is.
 - **On-device subtitles.** Generate, translate and export text subtitles on
   supported macOS versions. macOS may download its language models first.
-- **Private by design.** No account, ads, or playback analytics. See [PRIVACY.md](PRIVACY.md).
+- **Private by design.** No account or ads. Community packages with usage statistics default to sharing installation-level activity. You can switch it off in Settings → Privacy Settings. Each error or frame rate report requires your approval. See [PRIVACY.md](PRIVACY.md).
 
 The player has 17 interface languages; the enhancement workbench supports Chinese
 and English. Experimental backends and constraints are described in [the feature guide](docs/features.md).
 
-<p align="center"><img src="Website/assets/openduckframe-library-v2.webp" alt="The OpenDuckFrame v0.1.0 technology library on macOS" width="900"></p>
-<p align="center"><sub>Earlier v0.1.0 interface. The current technology library lists ODF-VFI and two Apple interpolation options.</sub></p>
+<p align="center"><a href="https://openduckframe.cn/en/"><img src="docs/images/workbench.webp" alt="The OpenDuckFrame workbench with frame generation and upscaling on" width="800"></a></p>
+<p align="center"><sub>The workbench, shown in Chinese. See it in motion on the <a href="https://openduckframe.cn/en/">official website</a>.</sub></p>
 
 ## Get started
 
-Download the [Mac app](https://github.com/Jun-Rex/OpenDuckFrame/releases/latest/download/OpenDuckFrame.dmg)
-or [browse releases](https://github.com/Jun-Rex/OpenDuckFrame/releases).
+Download the [Mac app](https://openduckframe.cn/en/#download)
+or [browse archived releases](https://github.com/Jun-Rex/OpenDuckFrame/releases).
 The community download is self-signed and **not Apple notarized**, so macOS may
 block its first launch. Only allow it in System Settings → Privacy & Security if
 you trust the source. From 0.8.2 every community build uses the same signing
@@ -50,15 +56,78 @@ The app checks for signed updates and lets you choose when to install them.
 You can also use **OpenDuckFrame → Check for Updates**, or disable automatic
 checks from the same menu. Updating never uploads your media.
 
-1. Open **File → Quality Workbench** (⇧⌘E).
-2. Choose a window, display, or video file input. macOS asks for Screen Recording
-   permission when you capture a window or display.
-3. Choose frame generation, upscaling, or both. For a window, press **Delayed Enhancement**
-   and switch to the window you want before the countdown ends; that window is
-   selected and enhanced automatically. The countdown defaults to 3 seconds and can
-   be set from 1 to 20 seconds in the workbench **Settings**. For a display or
-   video file, press **Start Enhancement**.
-4. Watch the enhanced output and use the FPS display to observe the output rate.
+### Quality Workbench
+
+Starting with **0.13.1 (67)**, updates come from the official website. GitHub retains releases through 0.8.2.
+
+Open **File → Quality Workbench** (⇧⌘E). Choose a source on the left and
+adjust enhancement on the right. In a narrow window, the source moves above
+the controls. Start and stop stay at the bottom.
+
+- **Web video.** Choose **Window** and click **Allow Access…** if shown.
+  If access was denied, click **Open System Settings**, grant Screen Recording access
+  and restart the app if prompted. While OpenDuckFrame is running, press **⌃⇧A**
+  in your browser to start frame generation for the front window. Press again to
+  cancel or stop. Switching apps stops this session. Stop before switching tabs
+  in the same window. Change or disable the key in **Workbench → Window → Window shortcut**.
+  The duck in the menu bar offers the same action. Turn on **Settings → Open at login** to keep it ready after a restart. You can also hide the Dock icon while no window is open.
+  To choose manually, press ⌘F in the workbench to find your browser window, select it
+  and click **Enhance Selected Window**.
+  Alternatively, click **Delayed Enhancement** and switch to the video before
+  the countdown ends. The default is 3 seconds, adjustable from 1 to 20 in **Settings**.
+- **Local video.** Drop one video onto the workbench or use **Video File → Choose File**.
+  Click **Start Enhancement**. The movie plays in a separate window. Use the
+  workbench to pause, skip five seconds or drag the timeline to a scene.
+  Local playback doesn't need Screen Recording access.
+- **Entire display.** Use **Display → Choose Display**, then click **Start Enhancement**.
+- **Enhanced copy.** On the **Input** page, use **Export Enhanced Video → Choose Video…**.
+  Pick a size, frame rate, speed and format. **Try 10 Seconds** compares the result with the
+  original and estimates the whole video. Exports go on after you quit the app, and the
+  menu bar duck shows the progress.
+  An AI assistant or a script can do the same with [one command](docs/command-line.md),
+  from a movie file or a download link to a finished copy on a network drive, with a limit
+  on how busy it keeps this Mac.
+
+In the workbench, open **Settings → Control bar** to keep the bar visible, auto-hide it or hide it completely. By default, hover over the small arrow in the top right to reveal the controls. Press **⌃⌥⌘S** (US layout) to stop window or display enhancement. Change the shortcut in the same settings panel. If the shortcut is unavailable, the window keeps an exit tab. Interactive fullscreen retains its exit notice.
+
+While video cadence is being detected, the target shows the requested multiplier. Once the app detects 24 FPS, a 2× target reads 48 FPS. Actual output is shown separately.
+For windows and displays, leave **Interpolation detail** on **Automatic**.
+With video detection and Apple low latency, the app checks processing
+time and queue space at startup when upscaling is off or skipped. It can
+reduce detail in intermediate frames if they repeatedly arrive late, then
+try higher detail again once playback is stable. Moving edges may look
+softer. Original frames and output dimensions stay unchanged.
+
+#### Choose a profile
+
+On Macs with Apple low-latency interpolation, new and reset default profiles use automatic video timing with upscaling off. A performance tier picked from this Mac's GPU and memory limits how many pictures are made; you can also choose the tier. Existing profiles keep their saved settings.
+
+Open the menu next to **Enhancement**. Switching profiles keeps your source and
+restores any settings saved for that profile. Use the adjacent ellipsis menu to
+create, rename or delete a profile.
+
+| Profile | Starting settings |
+|---|---|
+| **Default** or **Film** | Frame generation matched to the display, with scaling off. [High-tier Macs](docs/features.md#performance-tiers) reach 120 FPS on a 120 Hz display. For 1080p or higher, try Film and compare with the original picture first. |
+| **Frames + Upscale** | 2× frame generation and Apple real-time super resolution with automatic output sizing. |
+| **Efficient Duo** | The same combination with upscaling input capped at 480p and the smallest supported scale factor. For windows and displays, Apple low-latency interpolation also has a separate 720p processing limit. |
+
+The two upscaling profiles require Apple real-time super resolution on
+macOS 26 or later. Both use Apple low latency for frame generation where
+supported.
+
+With **Frames + Upscale** at its initial settings, the app skips upscaling
+if neither target dimension exceeds the source. Output stays at the original
+size and frame generation can continue. **Efficient Duo** still uses its
+smaller input, so the result can lose detail or be smaller than the source.
+Manual output sizes and Apple video super resolution keep their own rules.
+
+To lift the 480p cap, choose **Scale → Output size → Automatic (supported factor)**.
+The separate 720p setting is under **Engine & quality → Interpolation detail**.
+
+With a source selected, press ⌘Return to start or apply changes immediately.
+Esc cancels the countdown. A 24 FPS movie at 2× targets 48 FPS. Use **Show FPS**
+to check the actual output. A dash means no measurement is available.
 
 See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 
@@ -71,6 +140,7 @@ See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 | Apple low-latency interpolation | macOS 26+ and runtime support; live X2/X4, file X2 |
 | Apple FRC | macOS 15.4+ and runtime support; quality-oriented, added delay and speed vary |
 | Apple super resolution | macOS 26+ and a supported Mac; sizes and factors depend on the processor; video SR may download an Apple model |
+| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; SDR MP4, MOV or M4V, up to 1920×1080 when upscaling |
 | ODF-VFI frame generation | Apple silicon; throughput depends on resolution, quality and display rate |
 | Subtitle generation and translation | macOS 26+ and an available system language model |
 | Experimental animation backends | Additional models / runtimes; see [features](docs/features.md) |
@@ -78,26 +148,46 @@ See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 Intel Macs, Windows, iPhone and iPad are not currently supported. A multiplier is
 a requested processing mode, not a guarantee of a particular displayed frame rate.
 
-Live Apple low latency fits inference to the device's supported size and restores
-generated frames to source dimensions. The workbench shows the inference size;
-reduced inference can soften generated detail. Parts of a live window away from motion keep the
-captured pixels; softening remains in and next to changing areas. File input retains its native size requirements.
-Enhanced live output also reserves at least 80 ms of adaptive buffering, subject to
-time/memory caps, and keeps eligible frames in order within a bounded lag window.
-This trades some input responsiveness for more consistent delivery; it does not guarantee 60 FPS.
-Version 0.5.0 adds optional **Automatic video** timing for live Apple
-low latency. It estimates common 24/25/30 FPS content and evens out its timeline,
-requesting extra buffering (140 ms, subject to limits). General window remains the
-default. Audio stays in the source app, so audio/video offset may be noticeable.
+For windows and displays, Apple low latency fits frame generation to the
+Mac's supported dimensions. Processing at a smaller size can soften moving
+detail. Where compatible, frame generation and real-time super resolution
+share the same input to avoid resizing it twice.
+
+Live Apple low latency adjusts buffering gradually based on recent processing
+times, queued work and the Mac's thermal state. A burst of work can add a
+little delay. The buffer shrinks again when processing settles.
+
+For web video, **Detect video frame rate** is available with Apple low latency
+on window and display inputs. It tracks the movie when the capture speed varies.
+It estimates 24, 25 or 30 FPS and initially requests a 140 ms buffer, subject
+to limits. At 2×, and at 4× without upscaling, the app can shorten the buffer as processing settles,
+including when Apple real-time super resolution is active. Audio stays in the source app, so you may
+notice an audio/video offset. New and reset Apple low-latency profiles enable this option. You can turn it off at any time. While detecting the initial frame rate, the
+window shortcut uses capture timestamps for interpolation. Manual starts show the original frames during detection. After
+detection, the status shows which enhancements are running. When you resume a
+video, the app can keep the previous rate if picture timing still matches.
 
 Fast X2 window optimization uses GPU capabilities, memory limits and measured
 preparation timing instead of a device-model whitelist. It keeps native dimensions
 when the preparation budget fits; otherwise it reduces the generated-frame
 processing size. Preparation timing is not a sustained-FPS guarantee.
 
-When local-video frame generation cannot keep up, the original picture is kept and
-late generated frames are discarded instead of delaying playback. This does not
-mean the selected multiplier is reached on a slower Mac.
+For some H.264 movies, turning on frame generation during playback can reuse
+recently read video data without seeking. When the data is incomplete,
+playback continues at the original rate while waiting for a keyframe.
+
+For local movies, Apple low latency requires uncropped 8-bit SDR BT.709 NV12
+frames. If the Mac reports that the source exceeds its dimension or pixel
+limit, the app tests a smaller processing size. Only the generated frames
+are resized back to the source dimensions. Moving edges can look softer.
+Original frames keep their resolution unless you separately enable scaling.
+
+For compatible local movies, Apple low latency and ODF-VFI can hold an
+original frame at a hard cut to avoid blending two shots. Apple low latency
+also checks camera pans and the edges of burned-in subtitles when refining
+intermediate frames. Under sustained load, 2× frame generation may skip
+a midpoint to keep the next original on time. Actual output can fall below
+the target.
 
 ## Build from source
 
@@ -150,6 +240,12 @@ Generated projects, apps, dependency builds, private keys, local logs and test m
 
 ## Community and contributing
 
+In community builds with reporting enabled (0.14.0+), choose **Report Quality…**
+in the workbench if frame generation for a window or display looks unchanged,
+stutters or introduces artifacts. Choose a symptom and review the summary before
+sending. If you confirm while enhancement is running, you can cancel the queued
+report before it sends. You can leave usage statistics off.
+
 Use [Issues](https://github.com/Jun-Rex/OpenDuckFrame/issues) for bugs and
 feature requests, and [Discussions](https://github.com/Jun-Rex/OpenDuckFrame/discussions)
 for questions and setup sharing. Include app and macOS versions, Mac model, source
@@ -161,8 +257,20 @@ See [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## License and acknowledgments
 
-OpenDuckFrame's own code is [MIT-licensed](LICENSE). It builds on
-[Khua Player](https://github.com/nake13/khuaplayer) and preserves its copyright notice.
+The source code is public under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+
+- **Free without asking.** Read, change and share the code for noncommercial purposes,
+  such as personal projects, study and research. The license also covers schools,
+  charities and public institutions.
+- **Free for everyone.** Run the official app from [openduckframe.cn](https://openduckframe.cn/en/)
+  in your own work, paid or unpaid, and publish the videos you make with it.
+- **Needs written permission first.** Any other commercial use, such as building a product
+  or service on the code or the app, or selling, bundling or hosting it. Ask through the
+  [contact form](https://openduckframe.cn/feedback/?lang=en) and leave an email address.
+
+Releases up to 0.8.2 were published under the MIT license and stay available on
+those terms. OpenDuckFrame builds on [Khua Player](https://github.com/nake13/khuaplayer);
+its MIT notice is preserved in [OpenDuckFrame-MIT.txt](Apps/Mac/Resources/Notices/OpenDuckFrame-MIT.txt).
 FFmpeg, RIFE, model weights and other dependencies retain their own licenses;
 see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 See [TRADEMARK.md](TRADEMARK.md) for the project name and icon.

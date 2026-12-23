@@ -88,6 +88,52 @@ static NSDictionary *runSize(int width, int height, NSInteger slots, int preset=
     [engine invalidate]; return report;
 }
 
+// Three successive X4 pairs hold nine outputs, more than the reusable pool.
+// The next pair can recycle released buffers without inheriting their metadata.
+static NSDictionary *runRetainedOutput(int width, int height) {
+    SPLowLatencyEngine *engine = [NSClassFromString(@"SPLowLatencyEngine") new];
+    NSError *error = nil;
+    if (![engine prepareLiveWidth:width height:height frames:2 processingPreset:720 error:&error])
+        return @{@"ok":@NO, @"error":error.localizedDescription ?: @"prepare"};
+    NSMutableArray<SPOwnedPixelBuffer *> *held = [NSMutableArray array];
+    const CFStringRef marker = CFSTR("SPAppleLiveSizeTests.output");
+    BOOL ok = YES;
+    for (int i = 0; i < 4 && ok; ++i) { @autoreleasepool {
+        CVPixelBufferRef a = source(width, height, i * 4);
+        CVPixelBufferRef b = source(width, height, (i + 1) * 4);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSArray<SPOwnedPixelBuffer *> *outputs = nil;
+        BOOL submitted = a && b && [engine submitPrevious:a current:b
+            previousPTS:CMTimeMake(i,24) currentPTS:CMTimeMake(i+1,24)
+            phases:@[@0.25,@0.5,@0.75] token:i+1
+            completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double, NSError *failure) {
+                if (!failure && token == (uint64_t)i + 1) outputs = frames;
+                dispatch_semaphore_signal(done);
+            }];
+        ok = submitted && dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC)) == 0
+            && outputs.count == 3;
+        if (a) CVPixelBufferRelease(a);
+        if (b) CVPixelBufferRelease(b);
+        if (!ok) break;
+        for (SPOwnedPixelBuffer *box in outputs) {
+            CVPixelBufferRef buffer = box.buffer;
+            CFTypeRef primaries = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, NULL);
+            ok = ok && primaries && CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+                && CVPixelBufferGetWidth(buffer) == width && CVPixelBufferGetHeight(buffer) == height
+                && !CVBufferHasAttachment(buffer, marker);
+            if (primaries) CFRelease(primaries);
+            for (SPOwnedPixelBuffer *other in held)
+                ok = ok && CVPixelBufferGetIOSurface(buffer) != CVPixelBufferGetIOSurface(other.buffer);
+            CVBufferSetAttachment(buffer, marker, kCFBooleanTrue, kCVAttachmentMode_ShouldNotPropagate);
+            [held addObject:box];
+        }
+        if (i == 2) [held removeAllObjects];
+    }}
+    [engine invalidate];
+    for (SPOwnedPixelBuffer *output in held) ok = ok && CVBufferHasAttachment(output.buffer, marker);
+    return @{@"ok":@(ok), @"input":@[@(width),@(height)]};
+}
+
 // A verification callback later than the one-second bound fails preparation after one
 // candidate instead of trying the next; one inside the bound is accepted.
 static NSDictionary *runSlowVerification(double delay, BOOL expectPrepared) {
@@ -101,6 +147,121 @@ static NSDictionary *runSlowVerification(double delay, BOOL expectPrepared) {
     NSDictionary *report=@{@"ok":@(ok), @"callbackDelayMS":@(delay*1000), @"prepared":@(prepared), @"prepareMS":@(ms),
         @"error":error.localizedDescription ?: @""};
     [engine invalidate]; return report;
+}
+
+static BOOL runVideoBudget() {
+    SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
+    NSError *error=nil;
+    if (![engine prepareLiveWidth:2880 height:1800 frames:1 processingPreset:0 error:&error]) return NO;
+    // Plenty of queue space must preserve the original. A tight queue with
+    // a deliberately slow warm sample must restore the same output geometry.
+    [engine setVerificationDelayForTesting:0.08];
+    if (engine != [engine fitVideoQueueForWidth:2880 height:1800 byteBudget:512ull<<20 refreshHz:60 error:&error]) return NO;
+    SPLowLatencyEngine *video=[engine fitVideoQueueForWidth:2880 height:1800 byteBudget:160ull<<20 refreshHz:60 error:&error];
+    BOOL ok=video && !error && (int64_t)video.width*video.height<=1280*720 &&
+        [video fitVideoQueueForWidth:2880 height:1800 byteBudget:160ull<<20 refreshHz:60 error:&error]==video;
+    [video invalidate];
+    return ok;
+}
+
+// Exercise the real fitted input cache. The same time is insufficient after a
+// source change, and the same held identity is insufficient after a surface write.
+static BOOL runLiveInputReuse() {
+    SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
+    if (![engine prepareLiveWidth:1600 height:900 frames:1 processingPreset:720 error:nullptr]) return NO;
+    CVPixelBufferRef a=source(1600,900,0), b=source(1600,900,48);
+    auto submit = [&](CVPixelBufferRef left, CVPixelBufferRef right, int t, uint64_t first, uint64_t second) {
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        __block BOOL ok=NO;
+        BOOL submitted=[engine submitPrevious:left current:right previousPTS:CMTimeMake(t,30)
+            currentPTS:CMTimeMake(t+1,30) previousIdentity:first currentIdentity:second
+            phases:@[@0.5] token:1 completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *frames, double, NSError *error) {
+                ok=!error && frames.count==1 && CVPixelBufferGetWidth(frames[0].buffer)==1600 &&
+                    CVPixelBufferGetHeight(frames[0].buffer)==900;
+                dispatch_semaphore_signal(done);
+            }];
+        return submitted && !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) && ok;
+    };
+    BOOL ok=a && b && submit(a,b,0,1,2) && submit(b,a,1,2,3) && engine.liveInputReuseCount==1 &&
+        submit(a,b,2,8,9) && engine.liveInputReuseCount==1;
+    if (ok) {
+        CVPixelBufferLockBaseAddress(b,0);
+        ((uint8_t *)CVPixelBufferGetBaseAddress(b))[0]^=255;
+        CVPixelBufferUnlockBaseAddress(b,0);
+        ok=submit(b,a,3,9,10) && engine.liveInputReuseCount==1 &&
+           submit(a,b,5,10,11) && engine.liveInputReuseCount==1;
+    }
+    [engine invalidate];
+    if (a) CVPixelBufferRelease(a);
+    if (b) CVPixelBufferRelease(b);
+    return ok && !engine.liveInputReuseCount;
+}
+
+// Automatic SR cannot add detail when its output is smaller than the source.
+// A checked toggle must not take buffer time away from X2 in this case.
+static NSDictionary *runPreservedPlan(BOOL scale) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.automaticVideoCadence=YES;
+    r.rateKind=SPLiveRateMultiplier; r.multiplier=2; r.displayRefreshHz=60;
+    r.scaleEnabled=scale; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=480;
+    [p updateRequest:r];
+    CVPixelBufferRef first=source(2880,1800,0);
+    if (!first) { [p stop]; return @{@"ok":@NO}; }
+    [p pushPixelBuffer:first ptsNum:0 ptsDen:30 host:mach_absolute_time() generation:1];
+    CVPixelBufferRelease(first);
+    for(int i=0;i<500 && !p.resolvedPlan.committed && !p.resolvedPlan.unavailableReason.length;++i) usleep(10000);
+    NSDictionary *s=p.stats;
+    BOOL ok=p.resolvedPlan.committed && !p.resolvedPlan.scaleActive &&
+        [s[@"sourceDetailPreserved"] boolValue]==scale && [s[@"livePacing"][@"active"] boolValue] &&
+        p.resolvedPlan.outputWidth==2880 && p.resolvedPlan.outputHeight==1800;
+    NSDictionary *result=@{@"ok":@(ok),@"scaleRequested":@(scale),@"delay":s[@"delayMs"] ?: @0,
+        @"error":p.resolvedPlan.unavailableReason ?: @""};
+    [p stop]; return result;
+}
+
+// The rate follows the display, including a move that also changes the capture size.
+static NSDictionary *runDisplayMoves(void) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.2";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.automaticVideoCadence=YES; r.followsDisplayRate=YES;
+    r.rateKind=SPLiveRateMultiplier; r.multiplier=4; r.displayRefreshHz=120;
+    [p setRawCadenceRefreshHz:120 captureLimit:60 displayID:1];
+    [p updateRequest:r];
+    __block int pts=0;
+    auto push=^(int width,int height) {
+        CVPixelBufferRef frame=source(width,height,pts%8*6);
+        [p pushPixelBuffer:frame ptsNum:pts++ ptsDen:30 host:mach_absolute_time() generation:1];
+        CVPixelBufferRelease(frame);
+    };
+    // The workbench always sends both.
+    auto display=^(double hz) { [p setRawCadenceRefreshHz:hz captureLimit:60 displayID:1]; [p updateDisplayRefreshHz:hz]; };
+    auto runs=^BOOL(NSString *model,int width,int height) {
+        for(int i=0;i<150;++i) {
+            push(width,height); usleep(33333);
+            NSDictionary *s=p.stats;
+            if(p.resolvedPlan.committed && p.resolvedPlan.interpolationActive && [s[@"modelID"] isEqual:model] &&
+               [s[@"sourceWidth"] intValue]==width && [s[@"processingWidth"] intValue]>0) return YES;
+        }
+        return NO;
+    };
+    NSString *two=@"vt.llfi.temporal.1", *four=@"vt.llfi.temporal.2";
+    BOOL began=runs(four,1280,720);
+    display(60);
+    BOOL slower=runs(two,1280,720);
+    push(1600,900); display(120);
+    BOOL resized=runs(four,1600,900);
+    r.multiplier=2; r.modelID=two; r.followsDisplayRate=NO; [p updateRequest:r];
+    BOOL chosen=runs(two,1600,900);
+    display(60); display(120);
+    for(int i=0;i<30;++i) { push(1600,900); usleep(33333); }
+    chosen=chosen && [p.stats[@"modelID"] isEqual:two];
+    [p stop];
+    return @{@"ok":@(began&&slower&&resized&&chosen),@"began":@(began),@"slower":@(slower),@"resized":@(resized),@"chosen":@(chosen)};
 }
 
 static NSDictionary *runLivePlan(void) {
@@ -156,10 +317,17 @@ int main(int argc,const char **argv) { @autoreleasepool {
         NSError *error=nil;
         BOOL oddRejected=![invalid prepareLiveWidth:1279 height:720 frames:1 error:&error] && error!=nil;
         NSArray *slow=@[runSlowVerification(3.0,NO), runSlowVerification(0.3,YES)];
-        NSDictionary *live=runLivePlan();
-        BOOL ok=oddRejected && [live[@"ok"] boolValue];
+        NSArray *retained = @[runRetainedOutput(640,360), runRetainedOutput(1440,810)];
+        NSDictionary *live=runLivePlan(), *moves=runDisplayMoves();
+        BOOL budget=runVideoBudget();
+        BOOL reuse=runLiveInputReuse();
+        NSDictionary *off=runPreservedPlan(NO), *preserved=runPreservedPlan(YES);
+        BOOL matching=[off[@"ok"] boolValue] && [preserved[@"ok"] boolValue] &&
+            [off[@"delay"] doubleValue]>100 && fabs([off[@"delay"] doubleValue]-[preserved[@"delay"] doubleValue])<0.1;
+        BOOL ok=budget && reuse && matching && oddRejected && [live[@"ok"] boolValue] && [moves[@"ok"] boolValue];
+        for (NSDictionary *item in retained) ok=ok && [item[@"ok"] boolValue];
         for(NSDictionary *item in [cases arrayByAddingObjectsFromArray:slow]) ok=ok && [item[@"ok"] boolValue];
-        NSDictionary *result=@{@"ok":@(ok), @"cases":cases, @"slowVerification":slow, @"oddRejected":@(oddRejected), @"livePlan":live,
+        NSDictionary *result=@{@"ok":@(ok), @"displayMoves":moves, @"cases":cases, @"videoBudget":@(budget), @"adjacentReuse":@(reuse), @"preservedPlans":@[off,preserved], @"retainedOutputs":retained, @"slowVerification":slow, @"oddRejected":@(oddRejected), @"livePlan":live,
             @"scope":@"Real Apple inference and live plan; synthetic inputs. No capture permission, window, drawable or physical FPS measurement."};
         NSData *json=[NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
         fwrite(json.bytes,1,json.length,stdout); putchar('\n'); exit(ok?0:1);

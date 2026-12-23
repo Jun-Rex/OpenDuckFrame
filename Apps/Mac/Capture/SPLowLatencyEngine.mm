@@ -4,10 +4,13 @@
 #import <VideoToolbox/VTFrameProcessor.h>
 #import <VideoToolbox/VTFrameProcessor_LowLatencyFrameInterpolation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <IOSurface/IOSurface.h>
 #import <ImageIO/ImageIO.h>
 #import <atomic>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include "SPLivePacing.hpp"
 
 static NSSize SPLLFitLiveSize(int width, int height, NSInteger maxDimension, NSInteger maxPixels) {
     double scale = std::min({1.0, (double)maxDimension / width, (double)maxDimension / height,
@@ -48,11 +51,74 @@ static void SPLLAttach709(CVPixelBufferRef buffer) {
     CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 }
 
-static CVPixelBufferRef SPLLCreateWithAttributes(size_t width, size_t height, OSType format, NSDictionary *required);
-
-static CVPixelBufferRef SPLLCreate(size_t width, size_t height, OSType format) {
-    return SPLLCreateWithAttributes(width, height, format, nil);
+static NSDictionary *SPLLAttributes(size_t width, size_t height, OSType format, NSDictionary *required) {
+    NSDictionary *ours = @{
+        (id)kCVPixelBufferWidthKey: @(width),
+        (id)kCVPixelBufferHeightKey: @(height),
+        (id)kCVPixelBufferPixelFormatTypeKey: @(format),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    if (!required) return ours;
+    CFDictionaryRef resolved = NULL;
+    CVPixelBufferCreateResolvedAttributesDictionary(kCFAllocatorDefault, (__bridge CFArrayRef)@[required, ours], &resolved);
+    return CFBridgingRelease(resolved) ?: ours;
 }
+
+static CVPixelBufferRef SPLLCreate(size_t width, size_t height, OSType format, NSDictionary *attributes = nil) {
+    if (!attributes) attributes = SPLLAttributes(width, height, format, nil);
+    CVPixelBufferRef buffer = NULL;
+    CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, (__bridge CFDictionaryRef)attributes, &buffer);
+    SPLLAttach709(buffer);
+    return buffer;
+}
+
+// Pools belong to one session and one role. VT and downstream consumers keep
+// their +1 references, so Core Video can recycle only fully released buffers.
+@interface SPLLBufferPool : NSObject
+- (instancetype)initWithWidth:(size_t)width height:(size_t)height format:(OSType)format
+                     required:(NSDictionary *)required limit:(size_t)limit;
+- (CVPixelBufferRef)newBuffer CF_RETURNS_RETAINED;
+@end
+
+@implementation SPLLBufferPool {
+    CVPixelBufferPoolRef _pool;
+    NSDictionary *_attributes, *_options;
+    size_t _width, _height;
+    OSType _format;
+}
+
+- (instancetype)initWithWidth:(size_t)width height:(size_t)height format:(OSType)format
+                     required:(NSDictionary *)required limit:(size_t)limit {
+    if (!(self = [super init])) return nil;
+    _width = width;
+    _height = height;
+    _format = format;
+    _attributes = SPLLAttributes(width, height, format, required);
+    if (limit) {
+        _options = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @(limit)};
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)_attributes, &_pool);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    CVPixelBufferPoolRelease(_pool);
+}
+
+- (CVPixelBufferRef)newBuffer {
+    CVPixelBufferRef buffer = NULL;
+    if (!_pool || CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, _pool,
+            (__bridge CFDictionaryRef)_options, &buffer) != kCVReturnSuccess) {
+        // Presentation can outlive inference. Fall back to a non-pooled buffer
+        // rather than waiting, dropping the phase or expanding the cache.
+        return SPLLCreate(_width, _height, _format, _attributes);
+    }
+    CVBufferRemoveAllAttachments(buffer);
+    SPLLAttach709(buffer);
+    return buffer;
+}
+@end
 
 // The optional probe accepts fixture paths from its caller; no developer path
 // is part of the application. Decode all three images to the same RGB space.
@@ -95,25 +161,6 @@ static double SPLLFixtureMAE(CVPixelBufferRef lhs, CVPixelBufferRef rhs) {
     CVPixelBufferUnlockBaseAddress(rhs, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(lhs, kCVPixelBufferLock_ReadOnly);
     return count ? sum / count : -1;
-}
-
-static CVPixelBufferRef SPLLCreateWithAttributes(size_t width, size_t height, OSType format, NSDictionary *required) {
-    NSMutableDictionary *ours = [@{
-        (id)kCVPixelBufferWidthKey: @(width),
-        (id)kCVPixelBufferHeightKey: @(height),
-        (id)kCVPixelBufferPixelFormatTypeKey: @(format),
-        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
-        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
-    } mutableCopy];
-    CFDictionaryRef resolved = NULL;
-    NSArray *sources = required ? @[required, ours] : @[ours];
-    CVPixelBufferCreateResolvedAttributesDictionary(kCFAllocatorDefault, (__bridge CFArrayRef)sources, &resolved);
-    CVPixelBufferRef buffer = NULL;
-    CVReturn result = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, resolved ?: (__bridge CFDictionaryRef)ours, &buffer);
-    if (resolved) CFRelease(resolved);
-    if (result != kCVReturnSuccess) return NULL;
-    SPLLAttach709(buffer);
-    return buffer;
 }
 
 static OSType SPLLFormat(NSDictionary *attrs, NSArray<NSNumber *> *supported) {
@@ -226,6 +273,8 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                         current:(CVPixelBufferRef)current
                     previousPTS:(CMTime)previousPTS
                      currentPTS:(CMTime)currentPTS
+               previousIdentity:(uint64_t)previousID
+                currentIdentity:(uint64_t)currentID
                          phases:(NSArray<NSNumber *> *)phases
                           token:(uint64_t)token
                      completion:(SPFRCPhasesCompletion)completion;
@@ -233,22 +282,31 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
 
 @implementation SPLowLatencyEngine {
     VTFrameProcessor *_processor;
+    SPLowLatencyEngine *_doubleRate, *_quadRate;
     VTLowLatencyFrameInterpolationConfiguration *_config;
     VTPixelTransferSessionRef _transfer;
     VTPixelTransferSessionRef _outputTransfer;
     dispatch_queue_t _queue;
     NSDictionary *_sourceAttributes;
-    NSDictionary *_destinationAttributes;
+    SPLLBufferPool *_inputPool, *_phasePool, *_restorePool;
     OSType _sourceFormat;
     OSType _destFormat;
     NSInteger _frames;
     int _width;
     int _height;
-    int _outputWidth;
-    int _outputHeight;
     NSString *_modelID;
     NSString *_preparationFallbackReason;
     double _verificationDelayForTesting;
+    BOOL _reuseFileInput;
+    SPOwnedPixelBuffer *_fileSource, *_fileInput;
+    CMTime _fileInputPTS;
+    uint32_t _fileInputSeed;
+    // Only the reduced, internally owned B survives until the next live submission.
+    SPOwnedPixelBuffer *_liveInput;
+    uint64_t _liveIdentity, _liveReuseCount;
+    uint32_t _liveSeed;
+    IOSurfaceID _liveSurface;
+    CMTime _livePTS;
     std::atomic<uint64_t> _epoch;
 }
 
@@ -264,6 +322,14 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     if (SPLLSame(numerator, denominator, 1, 2)) {
         if (outFloat) *outFloat = 0.5f;
         return YES;
+    }
+    if (frames == 3) {
+        for (int i = 1; i < 8; i += 2) {
+            if (SPLLSame(numerator, denominator, i, 8)) {
+                if (outFloat) *outFloat = i / 8.0f;
+                return YES;
+            }
+        }
     }
     if (frames < 2) return NO;
     if (SPLLSame(numerator, denominator, 1, 4)) {
@@ -302,8 +368,24 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     return [self prepareLiveWidth:width height:height frames:frames processingPreset:0 error:error];
 }
 
+- (BOOL)prepareFileWidth:(int)width height:(int)height error:(NSError **)error {
+    NSError *nativeError = nil;
+    if ([self prepareWidth:width height:height frames:1 error:&nativeError]) return YES;
+    if ([nativeError.domain isEqualToString:SPLLErrorDomain] &&
+        (nativeError.code == 4 || nativeError.code == 5)) {
+        return [self prepareFittedWidth:width height:height frames:1 processingPreset:0 restoreBGRA:NO error:error];
+    }
+    if (error) *error = nativeError;
+    return NO;
+}
+
 - (BOOL)prepareLiveWidth:(int)width height:(int)height frames:(NSInteger)frames processingPreset:(int)preset error:(NSError **)error {
-    if (width < 2 || height < 2 || (width & 1) || (height & 1) || (frames != 1 && frames != 2) || !self.class.isSupported)
+    return [self prepareFittedWidth:width height:height frames:frames processingPreset:preset restoreBGRA:YES error:error];
+}
+
+- (BOOL)prepareFittedWidth:(int)width height:(int)height frames:(NSInteger)frames processingPreset:(int)preset
+              restoreBGRA:(BOOL)restore error:(NSError **)error {
+    if (width < 2 || height < 2 || (width & 1) || (height & 1) || (frames < 1 || frames > 3) || !self.class.isSupported)
         return [self prepareWidth:width height:height frames:frames error:error];
     // macOS 26 does not expose per-device limits. Keep that path at 720p.
     NSInteger maxDimension = 1280, maxPixels = 1280 * 720;
@@ -313,7 +395,10 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         if (dimension > 0) maxDimension = dimension;
         if (pixels > 0) maxPixels = pixels;
     }
-    if (preset == 720) {
+    if (preset == 900) {
+        maxDimension = MIN(maxDimension, 1600);
+        maxPixels = MIN(maxPixels, 1600 * 900);
+    } else if (preset == 720) {
         maxDimension = MIN(maxDimension, 1280);
         maxPixels = MIN(maxPixels, 1280 * 720);
     }
@@ -332,11 +417,16 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         if ((i > 0 && NSEqualSizes(size, candidates[0])) || (i > 1 && NSEqualSizes(size, candidates[1]))) continue;
         NSError *candidateError = nil;
         if ([self prepareWidth:(int)size.width height:(int)size.height frames:frames error:&candidateError])
-            candidateError = [self verifyPreparedSession];
+            candidateError = [self verifyPreparedSession:nullptr];
         if (!candidateError) {
             _preparationFallbackReason = firstFailure ?: @"";
-            _outputWidth = width;
-            _outputHeight = height;
+            if (restore && (width != _width || height != _height)) {
+                // Original capture sizes can exceed the VT processing limits.
+                // Cache two phase batches within 64 MiB of BGRA pixels.
+                size_t cap = std::min<size_t>(frames == 3 ? 8 : 6, (64ull << 20) / ((size_t)width * height * 4));
+                _restorePool = [[SPLLBufferPool alloc] initWithWidth:width height:height
+                    format:kCVPixelFormatType_32BGRA required:nil limit:cap];
+            }
             return YES;
         }
         if (!firstFailure) firstFailure = [NSString stringWithFormat:@"%dx%d: %@", (int)size.width, (int)size.height,
@@ -351,11 +441,47 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     return NO;
 }
 
+- (SPLowLatencyEngine *)fitVideoQueueForWidth:(int)width height:(int)height
+                                  byteBudget:(uint64_t)bytes refreshHz:(double)hz error:(NSError **)error {
+    if (width <= 0 || height <= 0 || _frames != 1 || !std::isfinite(hz) || hz <= 0 ||
+        (int64_t)_width * _height <= 1280 * 720) return self;
+    // The video detector accepts up to 30 fps. Match the BGRA display queue.
+    const double fps = std::min(60.0, hz);
+    const double tick = 1.0 / fps;
+    const uint64_t slots = bytes / ((uint64_t)width * height * 4);
+    const double queue = sp::videoQueueSeconds(slots, fps);
+    if (queue >= 0.140) return self;
+
+    // Retest after cold startup, with output restoration enabled. Allow for
+    // midpoint lookahead, the input bucket and one display slot. Even with
+    // deeper buffering, reserve the second tick for conversion and composition.
+    const double available = std::min(tick, queue - 3 * tick - 0.003);
+    double warm = 0;
+    NSError *failure = [self verifyPreparedSession:&warm];
+    if (failure) {
+        [self invalidate];
+        if (error) *error = failure;
+        return nil;
+    }
+    if (warm <= available) return self;
+    // Decide once per configuration. A failed smaller session must not remove
+    // the working higher-resolution session or change the saved profile.
+    SPLowLatencyEngine *lighter = [SPLowLatencyEngine new];
+    if (![lighter prepareLiveWidth:width height:height frames:1 processingPreset:720 error:nullptr]) return self;
+    lighter->_preparationFallbackReason = @"Automatic video: reduced inference size for the display queue";
+    [self invalidate];
+    return lighter;
+}
+
 - (void)setVerificationDelayForTesting:(double)seconds { _verificationDelayForTesting = seconds; }
 
 // One inference at the prepared size, through the same adapt and submit path as live frames.
 // The wait is bounded at one second; a rejected size reports in milliseconds.
-- (nullable NSError *)verifyPreparedSession {
+- (nullable NSError *)verifyPreparedSession:(double *)elapsed {
+    return [self verifyPreparedSession:elapsed phaseCount:_frames == 3 ? 4 : (_frames == 2 ? 3 : 1)];
+}
+
+- (nullable NSError *)verifyPreparedSession:(double *)elapsed phaseCount:(int)count {
     CVPixelBufferRef a = SPLLCreate((size_t)_width, (size_t)_height, kCVPixelFormatType_32BGRA);
     CVPixelBufferRef b = SPLLCreate((size_t)_width, (size_t)_height, kCVPixelFormatType_32BGRA);
     if (!a || !b) {
@@ -365,11 +491,13 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     }
     SPLLPaintBar(a, _width / 3, _width / 3 + _width / 16);
     SPLLPaintBar(b, _width / 3 + _width / 32, _width / 3 + _width / 32 + _width / 16);
-    NSArray<NSNumber *> *phases = _frames >= 2 ? @[@0.25, @0.5, @0.75] : @[@0.5];
+    NSArray<NSNumber *> *phases = count == 4 ? @[@0.25, @0.375, @0.625, @0.75] :
+        (count == 3 ? @[@0.25, @0.5, @0.75] : (count == 2 ? @[@0.375, @0.75] : @[@0.5]));
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block NSError *failure = nil;
     const double delay = _verificationDelayForTesting;
-    BOOL submitted = [self submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30)
+    const auto start = std::chrono::steady_clock::now();
+    BOOL submitted = [self submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30) previousIdentity:0 currentIdentity:0
         phases:phases token:0 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
             (void)token; (void)seconds;
             failure = callError ?: (frames.count == phases.count ? nil : SPLLError(12, @"低延迟输出数量和相位不一致"));
@@ -383,6 +511,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     else result = failure;
     CVPixelBufferRelease(a);
     CVPixelBufferRelease(b);
+    if (elapsed && !result) *elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return result;
 }
 
@@ -391,8 +520,8 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
         if (error) *error = SPLLError(2, @"低延迟插帧要求偶数宽高");
         return NO;
     }
-    if (frames != 1 && frames != 2) {
-        if (error) *error = SPLLError(3, @"低延迟插帧只准备 1 个或 2 个插值点");
+    if (frames < 1 || frames > 3) {
+        if (error) *error = SPLLError(3, @"低延迟插帧只支持 1 至 3 级插值");
         return NO;
     }
     if (@available(macOS 26.0, *)) {
@@ -434,43 +563,89 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
             return NO;
         }
         if (_processor) {
+            _epoch += 1;
             VTFrameProcessor *previous = _processor;
             dispatch_async(_queue, ^{ [previous endSession]; });
         }
+        [self clearFileInput];
         _processor = processor;
         _config = config;
         _frames = frames;
         _width = width;
         _height = height;
-        _outputWidth = width;
-        _outputHeight = height;
         _preparationFallbackReason = @"";
         _modelID = frames >= 2 ? @"vt.llfi.temporal.2" : @"vt.llfi.temporal.1";
         _sourceAttributes = config.sourcePixelBufferAttributes;
-        _destinationAttributes = config.destinationPixelBufferAttributes;
+        NSDictionary *destinationAttributes = config.destinationPixelBufferAttributes;
         _sourceFormat = SPLLFormat(_sourceAttributes, config.frameSupportedPixelFormats);
-        _destFormat = SPLLFormat(_destinationAttributes, config.frameSupportedPixelFormats);
+        _destFormat = SPLLFormat(destinationAttributes, config.frameSupportedPixelFormats);
+        // Two pairs can be in flight, each with up to four display-matched phases.
+        _inputPool = [[SPLLBufferPool alloc] initWithWidth:width height:height
+            format:_sourceFormat required:_sourceAttributes limit:4];
+        _phasePool = [[SPLLBufferPool alloc] initWithWidth:width height:height
+            format:_destFormat required:destinationAttributes limit:frames == 3 ? 8 : 6];
+        _restorePool = nil;
         return YES;
     }
     if (error) *error = SPLLError(8, @"Apple 低延迟插帧需要 macOS 26");
     return NO;
 }
 
-- (CVPixelBufferRef)adapt:(CVPixelBufferRef)source format:(OSType)format {
-    if (!source) return NULL;
+// Higher temporal levels can cost more even for the same phases. Warm only
+// the integer modes this plan can select, before installing the session.
+- (BOOL)prepareIntegerRate:(int)multiplier followsDisplay:(BOOL)follows error:(NSError **)error {
+    for (int m : {2, 4}) {
+        if (!follows && m != multiplier) continue;
+        SPLowLatencyEngine *engine = [SPLowLatencyEngine new];
+        if (![engine prepareWidth:_width height:_height frames:m / 2 error:error]) return NO;
+        engine->_restorePool = _restorePool;
+        NSError *failure = [engine verifyPreparedSession:nullptr];
+        if (failure) {
+            [engine invalidate];
+            if (error) *error = failure;
+            return NO;
+        }
+        if (m == 2) _doubleRate = engine;
+        else _quadRate = engine;
+    }
+    return YES;
+}
+
+- (SPLowLatencyEngine *)engineForMultiplier:(int)multiplier {
+    return multiplier == 2 ? _doubleRate : _quadRate;
+}
+
+- (uint64_t)liveInputReuseCount {
+    return _liveReuseCount + _doubleRate.liveInputReuseCount + _quadRate.liveInputReuseCount;
+}
+
+- (void)enableAdjacentFileInputReuse { _reuseFileInput = YES; }
+
+- (void)clearFileInput {
+    _reuseFileInput = NO;
+    _fileSource = nil;
+    _fileInput = nil;
+}
+
+- (BOOL)canUseLiveInputDirectly:(CVPixelBufferRef)source {
     // Pass a frame through only if it already meets the session's buffer requirements.
     // Window captures arrive as unpadded 420v; when a dimension is not a multiple of 16
     // the session asks for extended pixels and rejects such a frame with
     // VTFrameProcessorProcessingError (-19740). Those frames are copied below.
-    if (CVPixelBufferGetPixelFormatType(source) == format &&
+    return source && CVPixelBufferGetPixelFormatType(source) == _sourceFormat &&
         (int)CVPixelBufferGetWidth(source) == _width &&
         (int)CVPixelBufferGetHeight(source) == _height &&
         CVPixelBufferGetIOSurface(source) != NULL &&
-        CVPixelBufferIsCompatibleWithAttributes(source, (__bridge CFDictionaryRef)_sourceAttributes)) {
+        CVPixelBufferIsCompatibleWithAttributes(source, (__bridge CFDictionaryRef)_sourceAttributes);
+}
+
+- (CVPixelBufferRef)adapt:(CVPixelBufferRef)source format:(OSType)format {
+    if (!source) return NULL;
+    if (format == _sourceFormat && [self canUseLiveInputDirectly:source]) {
         CVPixelBufferRetain(source);
         return source;
     }
-    CVPixelBufferRef destination = SPLLCreateWithAttributes((size_t)_width, (size_t)_height, format, _sourceAttributes);
+    CVPixelBufferRef destination = [_inputPool newBuffer];
     if (!destination) return NULL;
     if (!_transfer && VTPixelTransferSessionCreate(kCFAllocatorDefault, &_transfer) != noErr) {
         CVPixelBufferRelease(destination);
@@ -482,6 +657,27 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     }
     SPLLAttach709(destination);
     return destination;
+}
+
+// Private live dual-engine path. Selected only on the prepared session before
+// its first live submission. The scaler consumes the native phase format at
+// _width x _height instead of requiring a BGRA round trip at capture size.
+- (BOOL)useInferenceSizeForLiveSR {
+    if (!_restorePool || (_sourceFormat != kCVPixelFormatType_32BGRA &&
+        _sourceFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        _sourceFormat != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) return NO;
+    _restorePool = nil;
+    return YES;
+}
+
+- (CVPixelBufferRef)copyInputForLiveSR:(CVPixelBufferRef)source CF_RETURNS_RETAINED {
+    CVPixelBufferRef adapted = [self adapt:source format:_sourceFormat];
+    if (adapted && adapted != source) {
+        CVBufferRemoveAttachment(adapted, kCVImageBufferCleanApertureKey);
+        CVBufferRemoveAttachment(adapted, kCVImageBufferPreferredCleanApertureKey);
+        CVBufferRemoveAttachment(adapted, kCVImageBufferDisplayDimensionsKey);
+    }
+    return adapted;
 }
 
 - (BOOL)submitPrevious:(CVPixelBufferRef)previous
@@ -500,37 +696,89 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                 phases:(NSArray<NSNumber *> *)phases
                  token:(uint64_t)token
             completion:(SPFRCPhasesCompletion)completion {
+    return [self submitPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
+               previousIdentity:0 currentIdentity:0 phases:phases token:token completion:completion];
+}
+
+- (BOOL)submitPrevious:(CVPixelBufferRef)previous
+               current:(CVPixelBufferRef)current
+           previousPTS:(CMTime)previousPTS
+            currentPTS:(CMTime)currentPTS
+      previousIdentity:(uint64_t)previousID
+       currentIdentity:(uint64_t)currentID
+                phases:(NSArray<NSNumber *> *)phases
+                 token:(uint64_t)token
+            completion:(SPFRCPhasesCompletion)completion {
     if (!CMTIME_IS_NUMERIC(previousPTS) || !CMTIME_IS_NUMERIC(currentPTS) || CMTimeCompare(previousPTS, currentPTS) >= 0) return NO;
     for (NSNumber *phase in phases) {
         float value = phase.floatValue;
         BOOL known = fabsf(value - 0.5f) < 0.0001f || (_frames >= 2 && (fabsf(value - 0.25f) < 0.0001f || fabsf(value - 0.75f) < 0.0001f));
+        if (_frames == 3) {
+            const float eighth = roundf(value * 8);
+            known = eighth >= 1 && eighth <= 7 && fabsf(value - eighth / 8) < 0.0001f;
+        }
         if (!known) return NO;
     }
-    return [self submitUncheckedPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS phases:phases token:token completion:completion];
+    return [self submitUncheckedPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
+                        previousIdentity:previousID currentIdentity:currentID phases:phases token:token completion:completion];
 }
 
 - (BOOL)submitUncheckedPrevious:(CVPixelBufferRef)previous
                         current:(CVPixelBufferRef)current
                     previousPTS:(CMTime)previousPTS
                      currentPTS:(CMTime)currentPTS
+               previousIdentity:(uint64_t)previousID
+                currentIdentity:(uint64_t)currentID
                          phases:(NSArray<NSNumber *> *)phases
                           token:(uint64_t)token
                      completion:(SPFRCPhasesCompletion)completion {
-    if (!completion || !_processor || phases.count == 0 || phases.count > 3) return NO;
-    CVPixelBufferRef adaptedA = [self adapt:previous format:_sourceFormat];
+    if (!completion || !_processor || phases.count == 0 || phases.count > (_frames == 3 ? 4u : 3u)) return NO;
+    // A fitted movie is processed in order. Reuse B from the last pair as
+    // this A, but never infer identity solely from a repeated PTS or address.
+    const bool reuse = _reuseFileInput && _fileInput && _fileSource.buffer == previous &&
+        CMTimeCompare(_fileInputPTS, previousPTS) == 0 &&
+        IOSurfaceGetSeed(CVPixelBufferGetIOSurface(previous)) == _fileInputSeed;
+    // Capture identities are unique for the lifetime of the processor. Never
+    // retain a ScreenCaptureKit surface or assume equal PTS implies equal pixels.
+    IOSurfaceRef last = _liveInput && previousID && _liveIdentity == previousID && previous
+        ? CVPixelBufferGetIOSurface(previous) : nullptr;
+    const bool adjacent = last && IOSurfaceGetID(last) == _liveSurface && IOSurfaceGetSeed(last) == _liveSeed &&
+        CMTimeCompare(_livePTS, previousPTS) == 0;
+    if (adjacent) ++_liveReuseCount;
+    CVPixelBufferRef cached = adjacent ? _liveInput.buffer : (reuse ? _fileInput.buffer : nullptr);
+    CVPixelBufferRef adaptedA = cached ? CVPixelBufferRetain(cached) : [self adapt:previous format:_sourceFormat];
+    _liveInput = nil;
+    if (_reuseFileInput) { _fileSource = nil; _fileInput = nil; }
     CVPixelBufferRef adaptedB = [self adapt:current format:_sourceFormat];
     if (!adaptedA || !adaptedB) {
         if (adaptedA) CVPixelBufferRelease(adaptedA);
         if (adaptedB) CVPixelBufferRelease(adaptedB);
         return NO;
     }
+    if (currentID && _restorePool && adaptedB != current && !_reuseFileInput) {
+        if (IOSurfaceRef surface = CVPixelBufferGetIOSurface(current)) {
+            _liveInput = [[SPOwnedPixelBuffer alloc] initRetainingBuffer:adaptedB];
+            _liveIdentity = currentID;
+            _liveSurface = IOSurfaceGetID(surface);
+            _liveSeed = IOSurfaceGetSeed(surface);
+            _livePTS = currentPTS;
+        }
+    }
+    if (_reuseFileInput && adaptedB != current) {
+        constexpr size_t limit = 16ULL << 20;
+        IOSurfaceRef surface = CVPixelBufferGetIOSurface(current);
+        const size_t decoded = CVPixelBufferGetDataSize(current), fitted = CVPixelBufferGetDataSize(adaptedB);
+        if (surface && decoded && fitted && decoded < limit && fitted <= limit - decoded) {
+            _fileSource = [[SPOwnedPixelBuffer alloc] initRetainingBuffer:current];
+            _fileInput = [[SPOwnedPixelBuffer alloc] initRetainingBuffer:adaptedB];
+            _fileInputSeed = IOSurfaceGetSeed(surface);
+            _fileInputPTS = currentPTS;
+        }
+    }
     uint64_t seen = _epoch;
     VTFrameProcessor *processor = _processor;
-    OSType destFormat = _destFormat;
-    int width = _width;
-    int height = _height;
-    int outputWidth = _outputWidth;
-    int outputHeight = _outputHeight;
+    SPLLBufferPool *phasePool = _phasePool;
+    SPLLBufferPool *restorePool = _restorePool;
     NSArray<NSNumber *> *phaseCopy = [phases copy];
     dispatch_async(_queue, ^{
         if (seen != self->_epoch || !processor) {
@@ -546,7 +794,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
             NSMutableArray<SPOwnedPixelBuffer *> *owned = [NSMutableArray array];
             BOOL built = frameA && frameB;
             for (NSUInteger i = 0; built && i < phaseCopy.count; ++i) {
-                CVPixelBufferRef dst = SPLLCreateWithAttributes((size_t)width, (size_t)height, destFormat, self->_destinationAttributes);
+                CVPixelBufferRef dst = [phasePool newBuffer];
                 float phase = phaseCopy[i].floatValue;
                 CMTime delta = CMTimeConvertScale(CMTimeSubtract(currentPTS, previousPTS), 1000000000,
                                                    kCMTimeRoundingMethod_RoundHalfAwayFromZero);
@@ -593,7 +841,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                     completion(token, nil, seconds, SPLLError(12, @"低延迟输出数量和相位不一致"));
                     return;
                 }
-                if (outputWidth == width && outputHeight == height) {
+                if (!restorePool) {
                     completion(token, owned, seconds, nil);
                     return;
                 }
@@ -607,7 +855,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                     NSMutableArray<SPOwnedPixelBuffer *> *restored = [NSMutableArray array];
                     if (!self->_outputTransfer) VTPixelTransferSessionCreate(kCFAllocatorDefault, &self->_outputTransfer);
                     for (SPOwnedPixelBuffer *output in owned) {
-                        CVPixelBufferRef dst = SPLLCreate(outputWidth, outputHeight, kCVPixelFormatType_32BGRA);
+                        CVPixelBufferRef dst = [restorePool newBuffer];
                         if (!dst || !self->_outputTransfer ||
                             VTPixelTransferSessionTransferImage(self->_outputTransfer, output.buffer, dst) != noErr) {
                             if (dst) CVPixelBufferRelease(dst);
@@ -631,10 +879,18 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
 }
 
 - (void)invalidate {
+    [_doubleRate invalidate]; _doubleRate = nil;
+    [_quadRate invalidate]; _quadRate = nil;
     _epoch += 1;
+    [self clearFileInput];
+    _liveInput = nil;
+    _liveReuseCount = 0;
     VTFrameProcessor *processor = _processor;
     _processor = nil;
     _config = nil;
+    _inputPool = nil;
+    _phasePool = nil;
+    _restorePool = nil;
     if (!processor) return;
     dispatch_async(_queue, ^{ [processor endSession]; });
 }
@@ -660,7 +916,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     __block NSError *error = nil;
     __block double latency = 0;
     BOOL submitted = unchecked
-        ? [engine submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30) phases:phases token:1 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
+        ? [engine submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30) previousIdentity:0 currentIdentity:0 phases:phases token:1 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
         (void)token;
         outputs = frames;
         error = callError;

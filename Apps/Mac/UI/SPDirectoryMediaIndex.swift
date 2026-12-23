@@ -173,6 +173,7 @@ struct SPDirectoryMediaSnapshot: Sendable {
     /// Already sorted/filtered on the listing queue. Keeping only playback and
     /// subtitle entries avoids retaining a giant photo/document directory in
     /// every live window, and makes cached Previous/Next publication O(1).
+    let mediaExtensions: Set<String>
     let mediaFiles: [URL]
     let subtitleFileNames: [String]
     let capturedAt: TimeInterval
@@ -187,10 +188,12 @@ struct SPDirectoryMediaSnapshot: Sendable {
     }
 
     fileprivate init(directory: URL,
+                     mediaExtensions: Set<String>,
                      mediaFiles: [URL],
                      subtitleFileNames: [String],
                      capturedAt: TimeInterval) {
         self.directory = directory
+        self.mediaExtensions = mediaExtensions
         self.mediaFiles = mediaFiles
         self.subtitleFileNames = subtitleFileNames
         self.capturedAt = capturedAt
@@ -404,7 +407,7 @@ final class SPDirectoryMediaIndex {
             }
             if name == "." || name == ".." { continue }
             let ext = (name as NSString).pathExtension.lowercased()
-            if mediaExtensions.contains(ext) {
+            if !name.hasPrefix("."), entry.pointee.d_type != DT_DIR, mediaExtensions.contains(ext) {
                 mediaFiles.append(directory.appendingPathComponent(name))
             }
             if SPSubtitleAutoload.subtitleExtensions.contains(ext) {
@@ -419,6 +422,7 @@ final class SPDirectoryMediaIndex {
         }
         return SPDirectoryMediaSnapshot(
             directory: directory,
+            mediaExtensions: mediaExtensions,
             mediaFiles: mediaFiles,
             subtitleFileNames: subtitleFileNames,
             capturedAt: ProcessInfo.processInfo.systemUptime)

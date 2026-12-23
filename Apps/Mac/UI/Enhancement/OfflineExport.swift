@@ -1,0 +1,794 @@
+import AVFoundation
+import AppKit
+import UniformTypeIdentifiers
+
+/// Text shared by the export window and the status menu.
+@MainActor enum OfflineExportText {
+    /// Names used by the `odf` command, so a job's record and a trial in this window read the same.
+    static func error(_ name: String?) -> String {
+        switch name {
+        case "unsupported_system": return EnhancementText.t("This Mac can't do that yet. Update macOS and try again.", "这台 Mac 暂时做不了，请升级系统后再试。")
+        case "unreadable": return EnhancementText.t("This file can't be exported. Try another video.", "这个文件没法导出，请换一个视频。")
+        case "not_found": return EnhancementText.t("The original was moved or deleted.", "原片被移走或删除了。")
+        case "protected": return EnhancementText.t("Protected videos can't be exported.", "受版权保护的视频不能导出。")
+        case "hdr": return EnhancementText.t("HDR videos can't be exported yet.", "暂时不能导出 HDR 视频。")
+        case "interlaced": return EnhancementText.t("Interlaced videos can't be exported yet.", "暂时不能导出隔行扫描的视频。")
+        case "unsupported_size": return EnhancementText.t("This picture size can't be upscaled. Keep the original size and try again.", "这个画面尺寸不能放大，请选「原尺寸」再试。")
+        case "unsupported_rate": return EnhancementText.t("This video doesn't suit that frame rate. Choose another.", "这个视频不适合所选的帧率，请换一个。")
+        case "disk_space": return EnhancementText.t("Not enough disk space. Free some space or save to another disk.", "磁盘空间不够，请腾出空间或换个位置保存。")
+        case "writing": return EnhancementText.t("Couldn't save the video here. Choose another folder.", "没法存到这里，请换个文件夹。")
+        case "destination_unavailable": return EnhancementText.t("The folder to save in isn't connected.", "要存的文件夹没有连上。")
+        case "download": return EnhancementText.t("The download didn't finish. Try again.", "下载没有完成，请再试一次。")
+        case "name_taken": return EnhancementText.t("Another file already has this name. Move it and try again.", "这个名字已经有别的文件了，请移开它再试。")
+        case "not_a_movie": return EnhancementText.t("This link doesn't lead to a video file.", "这个链接不是视频文件。")
+        case "stopped": return EnhancementText.t("Stopped", "已停止")
+        default: return EnhancementText.t("Export stopped before finishing. Try again.", "导出没有完成，请再试一次。")
+        }
+    }
+
+    static func error(_ error: Error) -> String {
+        let error = error as NSError
+        let names = [1: "unsupported_system", 2: "unreadable", 3: "protected", 4: "hdr", 5: "interlaced", 6: "unsupported_size",
+                     8: "unsupported_rate", 9: "disk_space", 11: "writing"]
+        return self.error(error.domain == SPOfflineErrorDomain ? names[error.code] : nil)
+    }
+
+    static func time(_ seconds: Double) -> String {
+        let minutes = Int((seconds / 60).rounded(.up))
+        if minutes <= 1 { return EnhancementText.t("a minute", "1 分钟") }
+        if minutes < 60 { return EnhancementText.t("\(minutes) min", "\(minutes) 分钟") }
+        return EnhancementText.t("\(minutes / 60) h \(minutes % 60) min", "\(minutes / 60) 小时 \(minutes % 60) 分钟")
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        Duration.seconds(seconds).formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+
+    static func status(_ job: Job) -> String {
+        switch job.state {
+        case .queued: return EnhancementText.t("Waiting", "排队中")
+        case .completed: return job.output == nil ? EnhancementText.t("Nothing to change, so no file was made", "没有要改的，没有生成文件") : EnhancementText.t("Saved", "已保存")
+        case .failed: return error(job.error)
+        case .running: break
+        }
+        if job.cancelRequested { return EnhancementText.t("Stopping…", "正在停止…") }
+        switch job.phase {
+        case "waiting": return EnhancementText.t("Waiting for the folder to reconnect", "等文件夹重新连上")
+        case "paused": return EnhancementText.t("Paused until the Mac cools down or is plugged in", "已暂停，等电脑降温或接上电源")
+        case "downloading": return EnhancementText.t("Downloading \(Int(job.fraction * 100))%", "正在下载 \(Int(job.fraction * 100))%")
+        case "progress":
+            let percent = "\(Int(job.fraction * 100))%"
+            guard let left = job.remaining else { return percent }
+            return EnhancementText.t("\(percent) · about \(time(Double(left))) left", "\(percent) · 剩余约 \(time(Double(left)))")
+        default: return EnhancementText.t("Preparing…", "正在准备…")
+        }
+    }
+}
+
+/// Chooses how to export local movies, tries ten seconds first, and lists the exports on this Mac.
+@MainActor final class OfflineExportController: NSWindowController, NSWindowDelegate {
+    static let shared = OfflineExportController()
+    /// Nil until the first export, so launching and quitting never build the window.
+    private(set) static var existing: OfflineExportController?
+    static var appearance = EnhancementProfileStore.load().windowAppearance { didSet { existing?.window?.appearance = appearance } }
+    static let contentTypes = ["mp4", "mov", "m4v", "mkv", "webm"].compactMap { UTType(filenameExtension: $0) }
+
+    private struct Movie {
+        let url: URL
+        let info: SPOfflineMediaInfo
+    }
+
+    private struct Trial {
+        var job: SPOfflineRender?
+        /// AVFoundation can't play every container, so the original side may need its own clip.
+        var original: SPOfflineRender?
+        let folder: URL
+        var comparable = false
+        var began = ProcessInfo.processInfo.systemUptime
+    }
+
+    private var movies: [Movie] = []
+    private var inspection = 0
+    private var inspecting = false
+    private var trial: Trial?
+    /// Built on demand, so they follow the workbench language.
+    private var problem: (() -> String)?
+    private var verdict: (() -> String)?
+    /// Exports that ended while the window was closed.
+    private var unseen: Job?
+    private var rows: [String: ExportJobRow] = [:]
+    private let queue = ExportQueue.shared
+
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let sizePopup = NSPopUpButton()
+    private let ratePopup = NSPopUpButton()
+    private let speedPopup = NSPopUpButton()
+    private let codecPopup = NSPopUpButton()
+    private let cleanPopup = NSPopUpButton()
+    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, cleanPopup, codecPopup] }
+    private let options = NSGridView()
+    private let trialButton = NSButton(title: "", target: nil, action: nil)
+    private let trialStart = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let trialTime = NSTextField(labelWithString: "")
+    private let trialRow = NSStackView()
+    private let bar = NSProgressIndicator()
+    private let preview = ExportPreview()
+    private let message = NSTextField(wrappingLabelWithString: "")
+    private let choose = NSButton(title: "", target: nil, action: nil)
+    private let primary = NSButton(title: "", target: nil, action: nil)
+    private let separator = NSBox()
+    private let queueTitle = NSTextField(labelWithString: "")
+    private let clearButton = NSButton(title: "", target: nil, action: nil)
+    private let queueHeader = NSStackView()
+    private let list = NSStackView()
+    private let scroll = NSScrollView()
+    private var listHeight: NSLayoutConstraint?
+
+    private static let width: CGFloat = 520
+    private static let inset: CGFloat = 24
+    private static let trialSeconds = 10.0
+
+    /// Shown in the status menu while the window may be closed.
+    var statusTitle: String? {
+        let active = queue.active
+        if let job = active.first(where: { $0.state == .running }) ?? active.first {
+            let percent = Int(job.fraction * 100)
+            return active.count == 1 ? EnhancementText.t("Exporting · \(percent)%", "正在导出 · \(percent)%")
+                : EnhancementText.t("Exporting · \(percent)% · \(active.count - 1) waiting", "正在导出 · \(percent)% · 还有 \(active.count - 1) 个")
+        }
+        guard let unseen else { return nil }
+        return unseen.state == .completed ? EnhancementText.t("Export finished", "导出完成") : EnhancementText.t("Export didn't finish", "导出没有完成")
+    }
+
+    /// The command is always in the File menu, whether or not the workbench has been opened.
+    static func installMenuCommand() {
+        guard !SPRifeExperiments.airBeta, ExportQueue.tool != nil,
+              let file = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.identifier?.rawValue == "sp.fileMenu" }) else { return }
+        let id = NSUserInterfaceItemIdentifier("workbench.export")
+        let item = file.items.first { $0.identifier == id } ?? NSMenuItem()
+        if item.menu == nil { file.insertItem(item, at: min(2, file.numberOfItems)) }
+        item.title = EnhancementText.t("Export Enhanced Video…", "导出增强视频…")
+        item.identifier = id
+        item.action = #selector(AppDelegate.exportEnhancedVideoAction(_:))
+    }
+
+    /// After a restart of the Mac, unfinished exports go on once the app opens.
+    static func resumeUnfinished() {
+        ExportQueue.shared.refresh()
+        guard !ExportQueue.shared.active.isEmpty else { return }
+        _ = shared
+        ExportQueue.shared.resume()
+    }
+
+    private init() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 250),
+                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = Self.appearance
+        super.init(window: window)
+        Self.existing = self
+        window.delegate = self
+        build()
+        window.center()
+        queue.changed = { [weak self] in self?.refreshQueue() }
+        queue.ended = { [weak self] in self?.exportEnded() }
+        queue.refresh()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func chooseVideo() {
+        guard window?.attachedSheet == nil else { showCurrent(); return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = Self.contentTypes
+        panel.allowsMultipleSelection = true
+        panel.begin { [weak self] response in
+            guard response == .OK, let self else { return }
+            inspect(panel.urls)
+            showCurrent()
+        }
+    }
+
+    func showCurrent() {
+        queue.watching = true
+        refresh()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { unseen = nil }
+    func windowWillClose(_ notification: Notification) {
+        endTrial()
+        queue.watching = false
+    }
+
+    /// Update the menu command and the window after the workbench language changes.
+    static func relocalize() {
+        installMenuCommand()
+        guard let existing else { return }
+        existing.preview.localize()
+        existing.fillChoices(keeping: true)
+        existing.refresh()
+        existing.refreshQueue()
+    }
+
+    /// Exports run in their own process, so quitting only needs to say so.
+    func confirmQuit() -> NSApplication.TerminateReply {
+        queue.refresh()
+        guard !queue.active.isEmpty else { endTrial(quitting: true); return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = EnhancementText.t("Exports will go on in the background", "导出会在后台继续")
+        alert.informativeText = EnhancementText.t("Open OpenDuckFrame again to follow or stop them.", "重新打开小黄鸭就能看进度，或让它停下。")
+        alert.addButton(withTitle: EnhancementText.t("Quit", "退出"))
+        alert.addButton(withTitle: EnhancementText.t("Cancel", "取消"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        endTrial(quitting: true)
+        return .terminateNow
+    }
+
+    private func build() {
+        nameLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.allowsExpansionToolTips = true
+        detailLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        detailLabel.textColor = .secondaryLabelColor
+        for label in [nameLabel, detailLabel] { label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+        message.font = .systemFont(ofSize: 12)
+        message.textColor = .secondaryLabelColor
+        message.isSelectable = false
+        bar.isIndeterminate = false
+        bar.maxValue = 1
+        for popup in popups {
+            popup.target = self
+            popup.action = #selector(choiceChanged)
+            options.addRow(with: [NSTextField(labelWithString: ""), popup])
+            popup.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        }
+        options.column(at: 0).xPlacement = .trailing
+        options.rowAlignment = .firstBaseline
+        options.rowSpacing = 10
+        options.columnSpacing = 12
+        options.setContentHuggingPriority(.required, for: .horizontal)
+
+        trialButton.target = self
+        trialButton.action = #selector(tryClip)
+        trialStart.target = self
+        trialStart.action = #selector(trialStartChanged)
+        trialStart.isContinuous = true
+        trialTime.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        trialTime.textColor = .secondaryLabelColor
+        trialTime.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for view in [trialButton, trialStart, trialTime] as [NSView] { trialRow.addArrangedSubview(view) }
+        trialRow.spacing = 10
+        choose.target = self
+        choose.action = #selector(choosePressed)
+        primary.target = self
+        primary.action = #selector(exportPressed)
+        primary.keyEquivalent = "\r"
+        clearButton.target = self
+        clearButton.action = #selector(clearFinished)
+        clearButton.controlSize = .small
+        for button in [trialButton, choose, primary, clearButton] { button.bezelStyle = .rounded }
+        let spacer = NSView(), queueSpacer = NSView()
+        for view in [spacer, queueSpacer] { view.setContentHuggingPriority(.init(1), for: .horizontal) }
+        let buttons = NSStackView(views: [choose, spacer, primary])
+        buttons.spacing = 10
+
+        separator.boxType = .separator
+        queueTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        for view in [queueTitle, queueSpacer, clearButton] as [NSView] { queueHeader.addArrangedSubview(view) }
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 0
+        list.translatesAutoresizingMaskIntoConstraints = false
+        let clip = ExportFlippedView()
+        clip.translatesAutoresizingMaskIntoConstraints = false
+        clip.addSubview(list)
+        scroll.documentView = clip
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        listHeight = scroll.heightAnchor.constraint(equalToConstant: 0)
+
+        let stack = NSStackView(views: [nameLabel, detailLabel, options, trialRow, bar, preview, message, buttons, separator, queueHeader, scroll])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.setCustomSpacing(4, after: nameLabel)
+        stack.setCustomSpacing(18, after: detailLabel)
+        stack.setCustomSpacing(18, after: options)
+        stack.setCustomSpacing(18, after: buttons)
+        stack.setCustomSpacing(6, after: queueHeader)
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = ExportDropView()
+        content.accept = { [weak self] urls in self?.inspect(urls); self?.refresh() }
+        window?.contentView = content
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.inset),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.inset),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            content.widthAnchor.constraint(equalToConstant: Self.width),
+            preview.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 9 / 16),
+            clip.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+            list.topAnchor.constraint(equalTo: clip.topAnchor),
+            list.bottomAnchor.constraint(equalTo: clip.bottomAnchor),
+            list.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            list.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+            listHeight!,
+        ])
+        for view in [nameLabel, detailLabel, trialRow, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+    }
+
+    // MARK: Choosing
+
+    private func inspect(_ urls: [URL]) {
+        endTrial()
+        movies = []
+        problem = nil
+        inspecting = true
+        inspection += 1
+        let ticket = inspection
+        Task { @MainActor in
+            var found: [Movie] = [], failures: [(URL, Error)] = []
+            for url in urls {
+                let (info, error) = await withCheckedContinuation { done in
+                    SPOfflineMediaInfo.inspectURL(url) { info, error in done.resume(returning: (info, error)) }
+                }
+                guard inspection == ticket else { return }
+                if let info { found.append(Movie(url: url, info: info)) }
+                else { failures.append((url, error ?? CocoaError(.fileReadUnknown))) }
+            }
+            movies = found
+            inspecting = false
+            if let (url, error) = failures.first {
+                let count = failures.count
+                problem = {
+                    let text = "\(url.lastPathComponent)\n" + OfflineExportText.error(error)
+                    return count == 1 ? text : EnhancementText.t("\(count) videos can't be exported, including \(text)", "有 \(count) 个视频不能导出，包括 \(text)")
+                }
+            }
+            fillChoices(keeping: false)
+            refresh()
+        }
+    }
+
+    private func fillChoices(keeping: Bool) {
+        guard let info = movies.first?.info else { return }
+        let single = movies.count == 1
+        let chosen = popups.map { $0.selectedItem?.tag }
+        func fill(_ popup: NSPopUpButton, _ items: [(String, Int)], fallback: Int?) {
+            let index = popups.firstIndex(of: popup) ?? 0
+            popup.removeAllItems()
+            for (title, tag) in items {
+                popup.addItem(withTitle: title)
+                popup.lastItem?.tag = tag
+            }
+            let wanted = keeping ? chosen[index] : fallback
+            popup.selectItem(at: max(0, items.firstIndex { $0.1 == wanted } ?? 0))
+        }
+        func sized(_ title: String, _ size: CGSize) -> String { single ? "\(title)  \(Int(size.width))×\(Int(size.height))" : title }
+        var sizes = [(sized(EnhancementText.t("Original", "原尺寸"), info.displaySize), 0)]
+        for (title, choice) in [("1440p", 1440), ("4K", 2160)] {
+            guard let upscale = SPOfflineUpscale(rawValue: choice),
+                  // One already that large keeps its size.
+                  movies.allSatisfy({ $0.info.reaches(upscale) || $0.info.outputSize(for: upscale).width > 0 }),
+                  let size = movies.map({ $0.info.outputSize(for: upscale) }).first(where: { $0.width > 0 }) else { continue }
+            sizes.append((sized(title, size), choice))
+        }
+        fill(sizePopup, sizes, fallback: sizes.last?.1)
+        fill(speedPopup, [(EnhancementText.t("Normal", "正常"), 1), (EnhancementText.t("2× slow motion", "2 倍慢放"), 2),
+                          (EnhancementText.t("4× slow motion", "4 倍慢放"), 4)].filter { $0.1 == 1 || SPOfflineRender.supportsFrameDoubling }, fallback: 1)
+        fill(cleanPopup, [(EnhancementText.t("Off", "不处理"), 0), (EnhancementText.t("Remove noise", "去噪点"), 1),
+                          (EnhancementText.t("Remove compression blocks", "去压缩痕迹"), 2)]
+            .filter { SPOfflineRender.supportsCleanup(SPOfflineCleanup(rawValue: $0.1) ?? .none) }, fallback: 0)
+        fill(codecPopup, [(EnhancementText.t("HEVC, smaller file", "HEVC，文件较小"), 0),
+                          (EnhancementText.t("ProRes, for editing, very large", "ProRes，适合剪辑，文件很大"), 1)], fallback: 0)
+        fillRates(chosen: keeping ? chosen[1] : (info.nominalFrameRate <= 30.5 ? 2 : 0))
+    }
+
+    /// Which rates fit depends on the source and on the chosen speed.
+    private func fillRates(chosen: Int?) {
+        guard let info = movies.first?.info else { return }
+        let slowdown = speedPopup.selectedItem?.tag ?? 1
+        ratePopup.removeAllItems()
+        var seen: [Double] = []
+        for rate in [SPOfflineRate.rateOriginal, .rateTwice, .rate60, .rate120] {
+            guard rate == .rateOriginal || SPOfflineRender.supportsFrameDoubling,
+                  movies.allSatisfy({ $0.info.supportsRate(rate, slowdown: slowdown) }) else { continue }
+            let value = info.outputFrameRate(for: rate, slowdown: slowdown)
+            let title: String
+            if movies.count == 1 || rate.rawValue >= 60 {
+                // Doubling 30 gives 60, so one entry is enough for one movie.
+                guard movies.count > 1 || !seen.contains(where: { abs($0 - value) < 0.1 }) else { continue }
+                title = "\(OfflineExportName.rate(value)) FPS" + (rate == .rateOriginal ? EnhancementText.t(" · unchanged", " · 不变") : "")
+            } else {
+                title = rate == .rateOriginal ? EnhancementText.t("Unchanged", "不变") : EnhancementText.t("Doubled", "翻倍")
+            }
+            seen.append(value)
+            ratePopup.addItem(withTitle: title)
+            ratePopup.lastItem?.tag = rate.rawValue
+        }
+        ratePopup.selectItem(withTag: chosen ?? 0)
+        if ratePopup.selectedItem == nil { ratePopup.selectItem(at: ratePopup.numberOfItems - 1) }
+    }
+
+    private var upscale: SPOfflineUpscale { SPOfflineUpscale(rawValue: sizePopup.selectedItem?.tag ?? 0) ?? .upscaleNone }
+    private var rate: SPOfflineRate { SPOfflineRate(rawValue: ratePopup.selectedItem?.tag ?? 0) ?? .rateOriginal }
+    private var slowdown: Int { max(1, speedPopup.selectedItem?.tag ?? 1) }
+    private var cleanup: SPOfflineCleanup { SPOfflineCleanup(rawValue: cleanPopup.selectedItem?.tag ?? 0) ?? .none }
+    private var codec: SPOfflineCodec { SPOfflineCodec(rawValue: codecPopup.selectedItem?.tag ?? 0) ?? .HEVC10 }
+    private var hasWork: Bool { !movies.isEmpty && (upscale != .upscaleNone || rate != .rateOriginal || slowdown > 1 || cleanup != .none) }
+
+    // MARK: Window
+
+    private func refresh() {
+        window?.title = EnhancementText.t("Export Enhanced Video", "导出增强视频")
+        let info = movies.first?.info
+        nameLabel.stringValue = movies.count > 1 ? EnhancementText.t("\(movies.count) videos", "\(movies.count) 个视频")
+            : movies.first?.url.lastPathComponent ?? (inspecting ? EnhancementText.t("Checking the video…", "正在检查视频…")
+                : EnhancementText.t("Drop videos here", "把视频拖到这里"))
+        if movies.count > 1 {
+            detailLabel.stringValue = movies.map(\.url.lastPathComponent).joined(separator: EnhancementText.t(", ", "、"))
+        } else if let info {
+            detailLabel.stringValue = "\(Int(info.displaySize.width))×\(Int(info.displaySize.height))  ·  \(OfflineExportName.rate(info.nominalFrameRate)) FPS  ·  \(OfflineExportText.clock(info.duration))"
+        }
+        detailLabel.isHidden = movies.isEmpty
+        let titles = [EnhancementText.t("Size", "画面大小"), EnhancementText.t("Frame rate", "帧率"),
+                      EnhancementText.t("Speed", "速度"), EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式")]
+        for (index, control) in popups.enumerated() {
+            (options.cell(atColumnIndex: 0, rowIndex: index).contentView as? NSTextField)?.stringValue = titles[index]
+            control.setAccessibilityLabel(titles[index])
+        }
+        options.isHidden = movies.isEmpty
+        options.row(at: 3).isHidden = cleanPopup.numberOfItems < 2
+        trialRow.isHidden = movies.isEmpty
+        trialStart.maxValue = max(0, (info?.duration ?? 0) - Self.trialSeconds)
+        trialStart.isEnabled = trialStart.maxValue > 0
+        trialStart.setAccessibilityLabel(EnhancementText.t("Start of the trial", "试导出的起点"))
+        trialTime.stringValue = EnhancementText.t("from \(OfflineExportText.clock(trialStart.doubleValue))", "从 \(OfflineExportText.clock(trialStart.doubleValue)) 开始")
+        let trying = trial?.job != nil || trial?.original != nil
+        trialButton.title = trying ? EnhancementText.t("Stop", "停止") : EnhancementText.t("Try 10 Seconds", "先试 10 秒")
+        trialButton.isEnabled = trying || hasWork
+        bar.isHidden = !trying
+        preview.isHidden = trial?.comparable != true || trying
+        message.stringValue = if let problem { problem() }
+            else if !movies.isEmpty, !hasWork { EnhancementText.t("Choose something to change.", "请至少选一项要改的。") }
+            else if trying { bar.doubleValue > 0.1 ? EnhancementText.t("Trying 10 seconds…", "正在试导出…") : EnhancementText.t("Preparing…", "正在准备…") }
+            else if let verdict { verdict() }
+            else if slowdown > 1 { EnhancementText.t("Slow motion is saved without sound or subtitles.", "慢放的视频不带声音和字幕。") }
+            else { "" }
+        message.isHidden = message.stringValue.isEmpty
+        choose.title = movies.isEmpty ? EnhancementText.t("Choose Videos…", "选择视频…") : EnhancementText.t("Change Videos…", "更换视频…")
+        primary.title = EnhancementText.t("Export…", "导出…")
+        primary.isHidden = movies.isEmpty
+        primary.isEnabled = hasWork
+        fitWindow()
+    }
+
+    private func refreshQueue() {
+        let jobs = queue.jobs.reversed()
+        for (id, row) in rows where !jobs.contains(where: { $0.id == id }) {
+            row.removeFromSuperview()
+            rows[id] = nil
+        }
+        for (index, job) in jobs.enumerated() {
+            let row = rows[job.id] ?? {
+                let row = ExportJobRow()
+                rows[job.id] = row
+                return row
+            }()
+            if index >= list.arrangedSubviews.count || list.arrangedSubviews[index] !== row {
+                list.insertArrangedSubview(row, at: min(index, list.arrangedSubviews.count))
+                row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
+            }
+            row.show(job) { [weak self] in self?.act(on: job) }
+        }
+        let empty = jobs.isEmpty
+        separator.isHidden = empty
+        queueHeader.isHidden = empty
+        scroll.isHidden = empty
+        queueTitle.stringValue = EnhancementText.t("Exports", "导出任务")
+        clearButton.title = EnhancementText.t("Clear Finished", "清除已结束的")
+        clearButton.isEnabled = jobs.contains { $0.exitCode != nil }
+        let height = min(4, CGFloat(jobs.count)) * ExportJobRow.height
+        if listHeight?.constant != height { listHeight?.constant = height; fitWindow() }
+    }
+
+    private func act(on job: Job) {
+        switch job.state {
+        case .queued, .running: queue.cancel(job)
+        case .completed:
+            guard let output = job.output else { return }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: output)])
+        case .failed: queue.retry(job)
+        }
+    }
+
+    private func exportEnded() {
+        guard window?.isKeyWindow != true else { return }
+        unseen = queue.jobs.last { $0.exitCode != nil }
+        NSApp.requestUserAttention(.informationalRequest)
+    }
+
+    /// Each state shows different rows; keep the title bar where it is and let the bottom move.
+    private func fitWindow() {
+        guard let window, let content = window.contentView else { return }
+        message.preferredMaxLayoutWidth = Self.width - 2 * Self.inset
+        let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: content.fittingSize)).size
+        guard size != window.frame.size else { return }
+        window.setFrame(NSRect(x: window.frame.minX, y: window.frame.maxY - size.height, width: size.width, height: size.height), display: true)
+    }
+
+    @objc private func choiceChanged(_ sender: NSPopUpButton) {
+        if sender === speedPopup { fillRates(chosen: ratePopup.selectedItem?.tag) }
+        problem = nil
+        endTrial()
+        refresh()
+    }
+    @objc private func choosePressed() { chooseVideo() }
+    @objc private func clearFinished() { queue.clear() }
+
+    // MARK: Trial
+
+    @objc private func trialStartChanged() {
+        if trial != nil { endTrial() }
+        refresh()
+    }
+
+    /// Stops a running trial and removes its files.
+    private func endTrial(quitting: Bool = false) {
+        preview.stop()
+        verdict = nil
+        guard let ended = trial else { return }
+        trial = nil
+        ended.job?.cancel()
+        ended.original?.cancel()
+        // The renderer removes its own working files first, unless the app is about to go.
+        if quitting { try? FileManager.default.removeItem(at: ended.folder) }
+        else { SPOfflineRender.afterCleanup { try? FileManager.default.removeItem(at: ended.folder) } }
+    }
+
+    @objc private func tryClip() {
+        if trial?.job != nil || trial?.original != nil { endTrial(); refresh(); return }
+        guard let movie = movies.first, hasWork else { return }
+        endTrial()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("OpenDuckFrame-Trial-\(UUID().uuidString)", isDirectory: true)
+        guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else { return }
+        let begin = trialStart.doubleValue, slowdown = slowdown
+        let request = SPOfflineRequest()
+        request.sourceURL = movie.url
+        // Players accept either codec, so a trial never needs ProRes on disk.
+        request.destinationURL = folder.appendingPathComponent("trial.\(codec == .HEVC10 ? "mp4" : "mov")")
+        request.upscale = movie.info.reaches(upscale) ? .upscaleNone : upscale
+        request.rate = rate
+        request.slowdown = slowdown
+        request.cleanup = cleanup
+        request.startTime = begin
+        request.duration = Self.trialSeconds
+        request.codec = codec
+        let job = SPOfflineRender(request: request)
+        trial = Trial(job: job, folder: folder)
+        problem = nil
+        bar.doubleValue = 0
+        let current: () -> Bool = { [weak self] in self?.trial?.folder == folder }
+        job.start(progress: { [weak self] progress in
+            guard let self, current() else { return }
+            let working = bar.doubleValue > 0.1
+            bar.doubleValue = progress.fraction
+            if working != (progress.fraction > 0.1) { refresh() }
+        }, completion: { [weak self] error in
+            guard let self, current() else { return }
+            trial?.job = nil
+            guard error == nil, let clip = job.outputURL else {
+                endTrial()
+                problem = { OfflineExportText.error(error ?? CocoaError(.fileReadUnknown)) }
+                refresh()
+                return
+            }
+            verdict = describeWhole(movie.info, job)
+            if ["mp4", "mov", "m4v"].contains(movie.url.pathExtension.lowercased()) {
+                trial?.comparable = true
+                preview.play(movie.url, from: begin, against: clip, slowdown: slowdown)
+            } else { copyOriginal(movie, from: begin, against: clip, slowdown: slowdown) }
+            refresh()
+        })
+        refresh()
+    }
+
+    private func copyOriginal(_ movie: Movie, from begin: Double, against clip: URL, slowdown: Int) {
+        guard let folder = trial?.folder else { return }
+        let request = SPOfflineRequest()
+        request.sourceURL = movie.url
+        request.destinationURL = folder.appendingPathComponent("original.mp4")
+        request.startTime = begin
+        request.duration = Self.trialSeconds
+        let job = SPOfflineRender(request: request)
+        trial?.original = job
+        job.start(progress: { _ in }, completion: { [weak self] _ in
+            guard let self, trial?.folder == folder else { return }
+            trial?.original = nil
+            if let url = job.outputURL {
+                trial?.comparable = true
+                preview.play(url, from: 0, against: clip, slowdown: slowdown)
+            } else {
+                let whole = verdict
+                verdict = { (whole?() ?? "") + "\n" + EnhancementText.t("The original can't be played here for comparison.", "这部原片放不出来，没法在这里对比。") }
+            }
+            refresh()
+        })
+    }
+
+    /// What the trial says about exporting the whole movie.
+    private func describeWhole(_ info: SPOfflineMediaInfo, _ job: SPOfflineRender) -> () -> String {
+        let elapsed = ProcessInfo.processInfo.systemUptime - (trial?.began ?? 0)
+        let speed = job.processingRate > 0 ? job.processingRate : min(Self.trialSeconds, info.duration) / max(elapsed, 0.1)
+        let size = ByteCountFormatter.string(fromByteCount: job.estimatedBytesForWholeMovie(), countStyle: .file), seconds = info.duration / speed
+        return {
+            let time = OfflineExportText.time(seconds)
+            return EnhancementText.t("The whole video takes about \(time) and \(size).", "整片大约要 \(time)，文件约 \(size)。")
+        }
+    }
+
+    // MARK: Export
+
+    @objc private func exportPressed() {
+        guard let window, hasWork, let first = movies.first else { return }
+        let chosen = movies.map(\.url)
+        var arguments = ["--size", upscale == .upscaleNone ? "original" : "\(upscale.rawValue)p",
+                         "--fps", [0: "original", 2: "2x"][rate.rawValue] ?? "\(rate.rawValue)",
+                         "--format", codec == .HEVC10 ? "hevc" : "prores"]
+        if slowdown > 1 { arguments += ["--slow", "\(slowdown)"] }
+        if let clean = [SPOfflineCleanup.noise: "noise", .compression: "compression"][cleanup] { arguments += ["--clean", clean] }
+        func add(_ extra: [String]) {
+            queue.add(chosen, arguments + extra) { [weak self] added in
+                guard let self else { return }
+                if added {
+                    endTrial()
+                    movies = []
+                } else { problem = { OfflineExportText.error(nil) } }
+                refresh()
+            }
+        }
+        if chosen.count > 1 {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.directoryURL = first.url.deletingLastPathComponent()
+            panel.prompt = EnhancementText.t("Export Here", "导出到这里")
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK, let folder = panel.url else { return }
+                add(["--out-dir", folder.path])
+            }
+            return
+        }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [codec == .HEVC10 ? .mpeg4Movie : .quickTimeMovie]
+        panel.directoryURL = first.url.deletingLastPathComponent()
+        let changed = rate != .rateOriginal || slowdown > 1
+        panel.nameFieldStringValue = OfflineExportName.copy(of: first.url, upscale: upscale,
+            rate: changed ? first.info.outputFrameRate(for: rate, slowdown: slowdown) : nil, slowdown: slowdown, cleanup: cleanup)
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self, let url = panel.url else { return }
+            guard url.standardizedFileURL != first.url.standardizedFileURL else {
+                problem = { EnhancementText.t("Choose a different name so the original isn't replaced.", "请换个名字，别盖掉原片。") }
+                refresh()
+                return
+            }
+            // The panel asked about replacing a file it saw. One that appears later was never agreed to.
+            add(["--out", url.path] + (OfflineExportName.mark(url).map { ["--overwrite", "--replacing", $0] } ?? []))
+        }
+    }
+}
+
+/// One export: its name, how far it is, and the one thing to do with it.
+@MainActor private final class ExportJobRow: NSView {
+    static let height: CGFloat = 50
+    private let name = NSTextField(labelWithString: ""), status = NSTextField(labelWithString: "")
+    private let bar = NSProgressIndicator()
+    private let button = NSButton(title: "", target: nil, action: nil)
+    private var action: (() -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        name.lineBreakMode = .byTruncatingMiddle
+        name.allowsExpansionToolTips = true
+        status.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        status.textColor = .secondaryLabelColor
+        status.lineBreakMode = .byTruncatingTail
+        bar.isIndeterminate = false
+        bar.maxValue = 1
+        bar.controlSize = .small
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.target = self
+        button.action = #selector(pressed)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for label in [name, status] { label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
+        for view in [name, status, bar, button] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: Self.height),
+            name.leadingAnchor.constraint(equalTo: leadingAnchor),
+            name.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+            name.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -12),
+            status.leadingAnchor.constraint(equalTo: leadingAnchor),
+            status.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 3),
+            status.trailingAnchor.constraint(lessThanOrEqualTo: bar.leadingAnchor, constant: -12),
+            bar.trailingAnchor.constraint(equalTo: button.leadingAnchor, constant: -12),
+            bar.centerYAnchor.constraint(equalTo: status.centerYAnchor),
+            bar.widthAnchor.constraint(equalToConstant: 150),
+            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ job: Job, action: @escaping () -> Void) {
+        self.action = action
+        // The finished file has the name to look for.
+        let title = URL(fileURLWithPath: job.output ?? job.input).lastPathComponent
+        if name.stringValue != title { name.stringValue = title }
+        let text = OfflineExportText.status(job)
+        if status.stringValue != text { status.stringValue = text; status.toolTip = text }
+        status.textColor = job.state == .failed && job.error != "stopped" ? .systemRed : .secondaryLabelColor
+        bar.isHidden = job.state != .running
+        bar.doubleValue = job.fraction
+        button.title = switch job.state {
+        case .queued, .running: EnhancementText.t("Stop", "停止")
+        case .completed: EnhancementText.t("Show in Finder", "在访达中显示")
+        case .failed: EnhancementText.t("Try Again", "再试一次")
+        }
+        button.isEnabled = !(job.state == .running && job.cancelRequested)
+        button.isHidden = job.state == .completed && job.output == nil
+    }
+
+    @objc private func pressed() { action?() }
+}
+
+private final class ExportFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Takes movies dropped anywhere on the window.
+@MainActor private final class ExportDropView: NSView {
+    var accept: (([URL]) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    private func movies(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [
+            .urlReadingFileURLsOnly: true,
+            .urlReadingContentsConformToTypes: OfflineExportController.contentTypes.map(\.identifier)]) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { movies(sender).isEmpty ? [] : .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = movies(sender)
+        guard !urls.isEmpty else { return false }
+        accept?(urls)
+        return true
+    }
+}
+
+extension EnhancementProfile {
+    /// Workbench windows follow the saved choice, or the system setting.
+    var windowAppearance: NSAppearance? {
+        let dark = appearance == "dark" || (appearance != "light" && UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")
+        return NSAppearance(named: dark ? .darkAqua : .aqua)
+    }
+}

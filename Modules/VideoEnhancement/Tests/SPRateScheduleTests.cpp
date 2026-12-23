@@ -360,6 +360,37 @@ static void testSceneSamples() {
     if (sp::spDetectSceneCut(sameA, sameB, 64)) fail("identical samples called a cut");
     if (sp::spDetectSceneCut(motionA, motionB, 64)) fail("small motion called a cut");
     if (!sp::spDetectSceneCut(cutA, cutB, 64)) fail("hard cut missed");
+    // Same mean luma. A high-contrast scene cuts to a lower-contrast one.
+    // Either pair of black bars covers 16 of the live 8x8 sample positions.
+    for (bool pillarbox : {false, true}) {
+        for (int i = 0; i < 64; ++i) {
+            int x = i % 8, y = i / 8;
+            int edge = pillarbox ? x : y;
+            bool bar = edge == 0 || edge == 7;
+            cutA[i] = bar ? 16 : (x < 4 ? 60 : 180);
+            cutB[i] = bar ? 16 : (y < 4 ? 110 : 130);
+            motionA[i] = bar ? 16 : 64;
+            motionB[i] = bar ? 16 : 124;
+        }
+        if (!sp::spDetectSceneCut(cutA, cutB, 64)) fail("black bars hid a hard cut");
+        if (sp::spDetectSceneCut(motionA, motionB, 64)) fail("boxed exposure step called a cut");
+        cutA[0] = cutB[0] = 120;
+        if (sp::spDetectSceneCut(cutA, cutB, 64)) fail("partial black border treated as bars");
+
+        // A one-cell pan across repeating stripes changes almost every
+        // active sample, but leaves the overall mix of light and dark intact.
+        for (int i = 0; i < 64; ++i) {
+            int axis = pillarbox ? i % 8 : i / 8;
+            bool bar = axis == 0 || axis == 7;
+            motionA[i] = bar ? 16 : (i % 2 ? 90 : 150);
+            motionB[i] = bar ? 16 : (i % 2 ? 150 : 90);
+        }
+        if (sp::spDetectSceneCut(motionA, motionB, 64)) fail("boxed periodic pan called a cut");
+    }
+    memset(cutA, 16, 64); memset(cutB, 16, 64);
+    memset(cutA + 8, 80, 48); memset(cutB + 8, 80, 48);
+    memset(cutB + 40, 235, 16);
+    if (sp::spDetectSceneCut(cutA, cutB, 64)) fail("new subtitle band called a cut");
 }
 
 static void testFixedGridFourPhases() {

@@ -52,8 +52,8 @@ REQUIRED_ARTIFACTS = REQUIRED_METALLIBS + (
     Path("Contents/Frameworks/libass.9.dylib"),
     Path("Contents/Frameworks/OpenDuckFrameCaptionsUI.framework/Versions/A/OpenDuckFrameCaptionsUI"),
 ) + tuple(
-    Path("Contents/Resources") / ("ArtCNN_C4F" + str(features) + ".mlmodelc") / name
-    for features in (16, 32)
+    Path("Contents/Resources") / (model + ".mlmodelc") / name
+    for model in ("ArtCNN_C4F16", "ArtCNN_C4F32", "ODFCompression")
     for name in ("model.mil", "coremldata.bin", "weights/weight.bin")
 ) + tuple(_MEDIACORE_RESOURCES / "Licenses" / name for name in THIRD_PARTY_LICENSES)
 

@@ -7,10 +7,12 @@
 
 @interface HeadlessFileProvider : NSObject <SPFileFrameProvider>
 @property BOOL shouldFail;
+@property (atomic, copy) NSArray<NSNumber *> *firstPair;
 @end
 @implementation HeadlessFileProvider
 - (void)prepareWithSample:(CVPixelBufferRef)sample completion:(void (^)(BOOL,NSString *))completion {(void)sample;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{completion(!self.shouldFail,self.shouldFail?@"test failure":@"");});}
 - (BOOL)submitPrevious:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current previousPTSUs:(int64_t)previousPTSUs currentPTSUs:(int64_t)currentPTSUs phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)completion {
+    if (!self.firstPair) self.firstPair=@[@(previousPTSUs),@(currentPTSUs)];
     (void)current;CVPixelBufferRetain(previous);dispatch_after(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{NSMutableArray *outputs=[NSMutableArray array];for(NSNumber *phase in phases){(void)phase;[outputs addObject:[[SPOwnedPixelBuffer alloc] initRetainingBuffer:previous]];}CVPixelBufferRelease(previous);completion(token,outputs,0.020,nil);});return YES;
 }
 - (void)invalidate {}
@@ -18,6 +20,7 @@
 
 @interface SPPlayerCore (FileResourceTest)
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant resourceBundle:(NSBundle *)bundle completion:(void (^)(BOOL, NSString *))completion;
+- (void)displayLinkTick:(CADisplayLink *)link;
 @end
 
 static bool awaitCondition(BOOL (^condition)(void), NSTimeInterval seconds) {
@@ -63,6 +66,11 @@ int main(int argc,const char **argv) { @autoreleasepool {
     bool cancelDone=awaitCondition(^BOOL{return cancelFinished;},15);
     bool cancelKept=cancelDone && !cancelAccepted && core.fileLanczosActive && core.fileLanczosWidth==outputWidth;
     bool fakeRequested=getenv("ODF_TEST_FAKE_FILE_PROVIDER")!=nullptr, realRequested=getenv("ODF_TEST_REAL_FILE_RIFE")!=nullptr, lowRequested=getenv("ODF_TEST_REAL_FILE_LOW_LATENCY")!=nullptr, distilRequested=getenv("ODF_TEST_REAL_FILE_DISTIL")!=nullptr;
+    const bool scanTest=getenv("ODF_TEST_SCAN_WAIT") && !strcmp(getenv("ODF_TEST_SCAN_WAIT"),"1");
+    const bool scanReplay=getenv("ODF_TEST_SCAN_REPLAY") && !strcmp(getenv("ODF_TEST_SCAN_REPLAY"),"1");
+    // The fake provider exercises the real decoder and scheduling path without
+    // requiring a particular interpolation model. Preserve explicit choices.
+    if ((scanTest || scanReplay) && !realRequested && !lowRequested && !distilRequested) fakeRequested=true;
     bool providerRequested=fakeRequested||realRequested||lowRequested||distilRequested;
     id<SPFileFrameProvider> provider=nil;
     if(fakeRequested) provider=[[HeadlessFileProvider alloc] init];
@@ -88,15 +96,61 @@ int main(int argc,const char **argv) { @autoreleasepool {
     __block BOOL scaleDone=NO,scaleReady=NO;
     if(providerRequested) [core prepareFileScalerWidth:outputWidth height:outputHeight engine:engine variant:@"none" resourceBundle:resources completion:^(BOOL ready,NSString *message){(void)message;scaleReady=ready;scaleDone=YES;}];
     bool scalePrepared=!providerRequested || (awaitCondition(^BOOL{return scaleDone;},10)&&scaleReady);
+    NSTimer *headlessTicks=nil;
+    if (scanReplay || scanTest) {
+        // A windowless view has no display callbacks. Drain the real player
+        // queue against its media clock on main, with no predicted vsync.
+        headlessTicks=[NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) {
+            [core displayLinkTick:nil];
+        }];
+    }
+    if (scanReplay) {
+        // A software decoder already has frame-local scan information and
+        // would pass without exercising compressed VideoToolbox scan replay.
+        NSString *decoder=core.mediaInfo[NSLocalizedString(@"media.decoder",nil)];
+        const bool vt=[decoder isEqualToString:NSLocalizedString(@"renderer.decoder.vtHW",nil)] || [decoder isEqualToString:@"VideoToolbox"];
+        if (!vt || !awaitCondition(^BOOL{return core.position>=2.5;},6) || core.position>4.0 ||
+            core.frameInterpolationMode!=SPFrameInterpolationModeOff) {
+            fprintf(stderr,"scan replay prerequisite failed: decoder=%s position=%.3f mode=%ld\n",
+                    decoder.UTF8String?:"unknown",core.position,(long)core.frameInterpolationMode);
+            [headlessTicks invalidate];[core stop];return 8;
+        }
+    }
+    const double scanStartPosition=core.position;
+    const double scanStartTime=CACurrentMediaTime();
     bool transaction=!providerRequested || (providerPrepared && scalePrepared && [core commitFilePlanWithInterpolation:YES usePreparedProvider:YES cadence:((lowRequested||distilRequested)?2:3) numerator:0 denominator:1 usePreparedScaler:YES] && core.fileLanczosActive);
     NSDictionary *videoDiagnostics=core.fileScalerDiagnostics;
     bool videoRandomOK=!videoSR || ([videoDiagnostics[@"random"] unsignedIntegerValue]>=1 && [videoDiagnostics[@"sequential"] unsignedIntegerValue]==0 && [videoDiagnostics[@"history"] unsignedIntegerValue]==0 && ![videoDiagnostics[@"temporal"] boolValue] && [videoDiagnostics[@"mode"] isEqualToString:@"Random"]);
     bool rejectedAndKept=!providerRequested || (![core commitFilePlanWithInterpolation:YES usePreparedProvider:YES cadence:((lowRequested||distilRequested)?2:3) numerator:0 denominator:1 usePreparedScaler:NO] && core.fileLanczosActive);
-    // Keep unknown scan fail-closed; test same-file recovery by seeking to its initial keyframe.
-    bool scanTest=getenv("ODF_TEST_SCAN_WAIT")!=nullptr;
+    // avc3 must wait for scan evidence, then recover on the initial keyframe.
+    // The avc1 replay case must activate without any seek or second keyframe.
     bool sawScanWait=!scanTest || (providerRequested && awaitCondition(^BOOL{return core.frameInterpolationAwaitingScan;},5));
-    if(providerRequested)[core seekTo:scanTest?0.0:0.5];
-    bool providerActive=!providerRequested || awaitCondition(^BOOL{return core.frameInterpolationActive;},8);
+    HeadlessFileProvider *probe=[provider isKindOfClass:HeadlessFileProvider.class] ? (HeadlessFileProvider *)provider : nil;
+    if (scanTest) {
+        const double start=CACurrentMediaTime();
+        sawScanWait=sawScanWait && !awaitCondition(^BOOL{
+            return !core.frameInterpolationAwaitingScan || core.frameInterpolationActive || probe.firstPair!=nil;
+        },0.4);
+        [headlessTicks invalidate];
+        fprintf(stderr,"scan fallback: awaiting scan before seek=%d, observed for %.1fms\n",
+                sawScanWait,(CACurrentMediaTime()-start)*1000);
+    }
+    if(providerRequested && !scanReplay)[core seekTo:scanTest?0.0:0.5];
+    bool providerActive=!providerRequested || awaitCondition(^BOOL{return core.frameInterpolationActive;},scanReplay?2:8);
+    if (scanReplay) {
+        const double elapsed=CACurrentMediaTime()-scanStartTime;
+        [headlessTicks invalidate];
+        NSArray<NSNumber *> *pair=probe.firstPair;
+        const long long a=pair.firstObject.longLongValue, b=pair.lastObject.longLongValue;
+        const bool validPair=!probe || (pair.count==2 && a>=2500000 && a<b && b<10000000);
+        if (pair) fprintf(stderr,"first provider pair (us): %lld, %lld\n",a,b);
+        else if (probe) fprintf(stderr,"no provider pair submitted\n");
+        fprintf(stderr,"scan replay: requested at %.3fs, observed at %.3fs after %.1fms, active=%d, next keyframe at 10s\n",
+                scanStartPosition,core.position,elapsed*1000,providerActive);
+        if (!transaction || !providerActive || !validPair || elapsed>2.0 || core.position<scanStartPosition || core.position>=10.0) {
+            [core stop];return 8;
+        }
+    }
     if(providerRequested&&!providerActive)fprintf(stderr,"provider did not become active: %s\n",core.frameInterpolationStatus.UTF8String);
     __block BOOL providerCancelDone=NO,providerCancelReady=YES;
     if(providerRequested){

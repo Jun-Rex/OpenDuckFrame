@@ -12,6 +12,7 @@ struct GeometrySource {
     int bufferWidth=0, bufferHeight=0;
     GeometryRect screenRect{}, contentRect{};
     double scaleFactor=0, contentScale=0;
+    bool region=false;
 };
 // SCK contentRect is expressed in surface points; scaleFactor maps those
 // points to surface pixels. This validates visual sampling only, not input routing.
@@ -58,7 +59,7 @@ inline OutputGeometry visualOutputGeometry(const GeometrySource *source, uint64_
 }
 
 inline bool operator==(const GeometrySource &a, const GeometrySource &b) {
-    return a.generation==b.generation && a.windowID==b.windowID && a.pid==b.pid &&
+    return a.generation==b.generation && a.windowID==b.windowID && a.pid==b.pid && a.region==b.region &&
         a.bufferWidth==b.bufferWidth && a.bufferHeight==b.bufferHeight &&
         sameRect(a.screenRect,b.screenRect) && sameRect(a.contentRect,b.contentRect) &&
         a.scaleFactor==b.scaleFactor && a.contentScale==b.contentScale;
@@ -69,6 +70,17 @@ struct GeometryTarget {
     double backingScale=0;
     bool verified=false;
 };
+// Warmup must check the actual panel before a visible presentation can issue an input ticket.
+inline bool regionMatchesPanel(GeometryRect r, const GeometryTarget &target, int drawableWidth, int drawableHeight) {
+    const auto &q=target.displayBoundsQuartz, &d=target.displayFrame, &p=target.panelFrame;
+    if (!validRect(r) || !validRect(q) || !validRect(d) || !validRect(p)) return false;
+    const double sx=d.width/q.width, sy=d.height/q.height;
+    return std::abs(p.x-(d.x+(r.x-q.x)*sx))<1e-6 &&
+           std::abs(p.y-(d.y+d.height-(r.y+r.height-q.y)*sy))<1e-6 &&
+           std::abs(p.width-r.width*sx)<1e-6 && std::abs(p.height-r.height*sy)<1e-6 &&
+           std::abs(p.width*target.backingScale-drawableWidth)<1e-6 &&
+           std::abs(p.height*target.backingScale-drawableHeight)<1e-6;
+}
 inline bool operator==(const GeometryTarget &a, const GeometryTarget &b) {
     return a.generation==b.generation && a.windowID==b.windowID && a.pid==b.pid &&
         a.config==b.config && a.epoch==b.epoch && a.displayID==b.displayID &&
@@ -126,6 +138,9 @@ public:
             source_.screenRect.x < target_.windowBounds.x-4 || source_.screenRect.y < target_.windowBounds.y-4 ||
             source_.screenRect.x+source_.screenRect.width > target_.windowBounds.x+target_.windowBounds.width+4 ||
             source_.screenRect.y+source_.screenRect.height > target_.windowBounds.y+target_.windowBounds.height+4) { revoke(); return {}; }
+        if (source_.region && (!fill || !regionMatchesPanel(source_.screenRect,target_,drawableWidth,drawableHeight))) {
+            revoke(); return {};
+        }
         // Until a crop/coordinate convention is independently validated, only
         // full-buffer content is routable. Never assume titlebar dimensions.
         if (!nearly(source_.contentRect.x,0,.01,0) || !nearly(source_.contentRect.y,0,.01,0) ||

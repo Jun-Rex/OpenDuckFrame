@@ -7,6 +7,34 @@
 
 namespace sp {
 
+// Only waiting phases can be displaced. Drop the synthetic image nearest
+// the incoming original, without removing anything when it still won't fit.
+// pendingBytes also counts the active request, which is never a candidate.
+template<class Queue>
+inline std::ptrdiff_t replaceableSRPhase(const Queue &pending, SPRational sourcePTS,
+                                         uint64_t pendingBytes, uint64_t cost, uint64_t limit) {
+    if (cost > limit) return -1;
+    for (size_t i = pending.size(); i > 0; --i) {
+        const auto *phase = pending[i - 1];
+        if (!phase->synthetic || spCmp(phase->pts, sourcePTS) >= 0) continue;
+        if (phase->bytes <= pendingBytes && pendingBytes - phase->bytes <= limit - cost)
+            return static_cast<std::ptrdiff_t>(i - 1);
+    }
+    return -1;
+}
+
+// A cut holds A until B. Retry an unsubmitted A only if it can enter
+// now and the next same-size source will still fit. A stateless scaler
+// may also let B displace an older synthetic phase when B arrives.
+template<class Queue>
+inline bool admitVideoScaleHold(const Queue &pending, SPRational pts, bool busy, size_t limit,
+                                uint64_t pendingBytes, uint64_t cost, uint64_t budget, bool mayReplace) {
+    if (pending.size() >= limit || pendingBytes > budget || cost > budget - pendingBytes) return false;
+    if ((!busy || pending.size()+1 < limit) && cost <= (budget - pendingBytes)/2) return true;
+    return mayReplace && cost <= budget/2 &&
+           replaceableSRPhase(pending, pts, pendingBytes, 2*cost, budget) >= 0;
+}
+
 struct DisplayQueueFrame {
     SPRational pts{};
     int64_t logicalTargetNs = 0;
@@ -16,6 +44,12 @@ struct DisplayQueueFrame {
 };
 
 constexpr std::size_t displayQueueCapacity = 4;
+
+// Preparation can wake early. Only an already due successor may displace
+// an Apple low-latency frame before the display link sees it.
+inline bool mergeReadyFrame(int64_t successor, int64_t now, int64_t slop, bool paced) {
+    return successor <= now + (paced ? 0 : slop);
+}
 
 inline int64_t presentationSelectionGuardNs(bool lowLatency, int64_t existingGuardNs) {
     // Texture mapping and command encoding must finish before CA's submission

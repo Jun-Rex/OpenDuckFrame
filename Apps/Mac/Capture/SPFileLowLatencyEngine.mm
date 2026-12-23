@@ -1,9 +1,15 @@
 #import "SPFileLowLatencyEngine.h"
 #import "SPLowLatencyEngine.h"
 #import "SPFileColorTransfer.h"
+#import <Accelerate/Accelerate.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <atomic>
 #include <cmath>
+#include <algorithm>
+#include <cstring>
+#include <vector>
+#include "SPFileMotionRefinement.hpp"
+#include "SPFileOutputPool.hpp"
 
 static NSError *SPFileLLError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"OpenDuckFrame.FileLowLatency" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
@@ -22,49 +28,141 @@ static BOOL SPFileLLCompatible(CVPixelBufferRef b, int width, int height, OSType
     if(matrix)CFRelease(matrix); if(primaries)CFRelease(primaries); if(transfer)CFRelease(transfer);
     return valid;
 }
-static CVPixelBufferRef SPFileLLTo709(VTPixelTransferSessionRef transfer, CVPixelBufferRef source, int width, int height) {
-    if (!transfer || !source ||
-        VTSessionSetProperty(transfer,kVTPixelTransferPropertyKey_DestinationColorPrimaries,kCVImageBufferColorPrimaries_ITU_R_709_2)!=noErr ||
-        VTSessionSetProperty(transfer,kVTPixelTransferPropertyKey_DestinationTransferFunction,kCVImageBufferTransferFunction_ITU_R_709_2)!=noErr) return NULL;
-    NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
-    CVPixelBufferRef rgb=NULL;
-    if (CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&rgb)!=kCVReturnSuccess) return NULL;
-    CVBufferSetAttachment(rgb,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(rgb,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-    if (VTPixelTransferSessionTransferImage(transfer,source,rgb)!=noErr) { CVPixelBufferRelease(rgb); return NULL; }
-    CVBufferSetAttachment(rgb,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(rgb,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-    CVBufferRemoveAttachment(rgb,kCVImageBufferYCbCrMatrixKey);
-    return rgb;
-}
-static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, CVPixelBufferRef generated, CVPixelBufferRef original, int width, int height, OSType format) {
-    if (!generated || CVPixelBufferGetWidth(generated)!=(size_t)width || CVPixelBufferGetHeight(generated)!=(size_t)height) return NULL;
-    CVPixelBufferRef result=NULL;
-    NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
-    if(CVPixelBufferCreate(NULL,width,height,format,(__bridge CFDictionaryRef)attrs,&result)!=kCVReturnSuccess) return NULL;
-    CVBufferPropagateAttachments(original,result);
-    if (!SPConfigureFileColorTransfer(transfer,original,YES) || VTPixelTransferSessionTransferImage(transfer,generated,result)!=noErr) {
-        CVPixelBufferRelease(result); return NULL;
+static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFileOutputPool &pool,
+                                        CVPixelBufferRef generated, CVPixelBufferRef original,
+                                        int inferenceWidth, int inferenceHeight) {
+    if (!generated || CVPixelBufferGetWidth(generated) != (size_t)inferenceWidth ||
+        CVPixelBufferGetHeight(generated) != (size_t)inferenceHeight) return NULL;
+    const int width = (int)CVPixelBufferGetWidth(original), height = (int)CVPixelBufferGetHeight(original);
+    if (inferenceWidth == width && inferenceHeight == height &&
+        CVPixelBufferGetPixelFormatType(generated) == CVPixelBufferGetPixelFormatType(original)) {
+        CVBufferPropagateAttachments(original,generated);
+        return CVPixelBufferRetain(generated);
     }
-    CVBufferPropagateAttachments(original,result);
+    // Fit only the generated frame. Resize and restore the source range in
+    // one VT pass, without a full-size BGRA intermediate or changing A and B.
+    if (!transfer || !SPConfigureFileColorTransfer(transfer, original, YES)) return NULL;
+    CVPixelBufferRef result = pool.create(original, width, height);
+    if (!result) return NULL;
+    if (VTPixelTransferSessionTransferImage(transfer, generated, result) != noErr) {
+        CVPixelBufferRelease(result);
+        return NULL;
+    }
+    CVBufferPropagateAttachments(original, result);
     return result;
 }
+
+// Interpolation softens moving detail, so generated pictures would alternate with sharper
+// originals. Add back what a small blur removes, more when inference ran at a smaller size.
+// This runs before the repairs below, which copy original pixels and need no help.
+static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth, std::vector<uint8_t> &scratch) {
+    if (inferenceWidth <= 0 || CVPixelBufferLockBaseAddress(generated, 0) != kCVReturnSuccess) return;
+    const size_t width = CVPixelBufferGetWidthOfPlane(generated, 0), height = CVPixelBufferGetHeightOfPlane(generated, 0);
+    vImage_Buffer luma = {CVPixelBufferGetBaseAddressOfPlane(generated, 0), height, width, CVPixelBufferGetBytesPerRowOfPlane(generated, 0)};
+    scratch.resize(width * height);
+    vImage_Buffer copy = {scratch.data(), height, width, width};
+    const double reduction = double(width) / inferenceWidth;
+    // Strength 16 / divisor: 0.4 at the original size.
+    const int divisor = std::max(16, (int)lround(40 / (reduction * reduction)));
+    const int16_t kernel[9] = {-1, -2, -1, -2, (int16_t)(divisor + 12), -2, -1, -2, -1};
+    if (vImageCopyBuffer(&luma, &copy, 1, kvImageNoFlags) == kvImageNoError)
+        vImageConvolve_Planar8(&copy, &luma, NULL, 0, 0, kernel, 3, 3, divisor, 0, kvImageEdgeExtend);
+    CVPixelBufferUnlockBaseAddress(generated, 0);
+}
+
 @implementation SPFileLowLatencyEngine {
     dispatch_queue_t _queue;
     SPLowLatencyEngine *_engine;
-    VTPixelTransferSessionRef _toNV12, _toRGB;
+    VTPixelTransferSessionRef _toNV12;
+    SPFileOutputPool _restored;
+    std::vector<uint8_t> _scratch;
     std::atomic<bool> _busy;
     uint64_t _epoch;
     int _width,_height;
     OSType _format;
     BOOL _ready;
 }
+
+// Both inputs and the owned output are 8-bit NV12 at the same even dimensions.
+// Preserve unchanged detail (e.g. hardcoded subtitles). Protect a one-tile halo around every changed pixel.
++ (void)restoreStillFrom:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
+                midpoint:(CVPixelBufferRef)output {
+    const int width=(int)CVPixelBufferGetWidth(output), height=(int)CVPixelBufferGetHeight(output);
+    struct Lock {
+        CVPixelBufferRef buffer;
+        CVPixelBufferLockFlags flags;
+        uint8_t *data[2];
+        size_t stride[2];
+        Lock(CVPixelBufferRef b, CVPixelBufferLockFlags f) : buffer(b), flags(f) {
+            if (CVPixelBufferLockBaseAddress(b,f)!=kCVReturnSuccess) { buffer=NULL; return; }
+            for (int p=0;p<2;p++) {
+                data[p]=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b,p);
+                stride[p]=CVPixelBufferGetBytesPerRowOfPlane(b,p);
+            }
+        }
+        ~Lock() { if (buffer) CVPixelBufferUnlockBaseAddress(buffer,flags); }
+        bool valid() const { return buffer && data[0] && data[1]; }
+    };
+    // Ignore extended pixels and row padding. A UV row has half as many
+    // samples as a Y row, each sample containing two interleaved bytes.
+    Lock a(previous,kCVPixelBufferLock_ReadOnly), b(current,kCVPixelBufferLock_ReadOnly);
+    if (!a.valid() || !b.valid()) return;
+    constexpr int tile=32;
+    int left=width, right=0, top=height, bottom=0;
+    auto differs=[&](int x,int y){
+        int bytes=std::min(tile,width-x), end=std::min(y+tile,height);
+        for (int p=0;p<2;p++) {
+            for (int r=y>>p;r<(end>>p);r++) {
+                if (memcmp(a.data[p]+r*a.stride[p]+x,b.data[p]+r*b.stride[p]+x,bytes)) return true;
+            }
+        }
+        return false;
+    };
+    // A fast object can cross identical background between its endpoints.
+    // Only the outer strips qualify for unconditional restoration. Inside
+    // the bounds, keep the model output unless both inputs support a repair.
+    for (int y=0;y<height;y+=tile) for (int x=0;x<width;x+=tile) {
+        if (!differs(x,y)) continue;
+        left=std::min(left,std::max(0,x-tile));
+        right=std::max(right,std::min(width,x+2*tile));
+        top=std::min(top,std::max(0,y-tile));
+        bottom=std::max(bottom,std::min(height,y+2*tile));
+    }
+    Lock dst(output,0);
+    if (!dst.valid()) return;
+    if (left<right && top<bottom) {
+        auto frame=[](const Lock &l) -> SPFileMotion::Frame {
+            return {{l.data[0],l.stride[0]}, {l.data[1],l.stride[1]}};
+        };
+        SPFileMotion::refine(frame(a),frame(b),frame(dst),width,height,{left,top,right,bottom});
+        if (!left && !top && right==width && bottom==height) return;
+    }
+    for (int p=0;p<2;p++) {
+        for (int r=0;r<(height>>p);r++) {
+            auto *to=dst.data[p]+r*dst.stride[p];
+            const auto *from=b.data[p]+r*b.stride[p];
+            if (r<(top>>p) || r>=(bottom>>p)) {
+                memcpy(to,from,width);
+            } else {
+                if (left) memcpy(to,from,left);
+                if (right<width) memcpy(to+right,from+right,width-right);
+            }
+        }
+    }
+}
+
 - (instancetype)init {
     if (!(self=[super init])) return nil;
     _queue=dispatch_queue_create("app.openduckframe.file-lowlatency",DISPATCH_QUEUE_SERIAL);
     _busy.store(false); return self;
 }
-- (void)dealloc { if (_toNV12) CFRelease(_toNV12); if (_toRGB) CFRelease(_toRGB); }
+- (BOOL)usesFileEighthPhases { return YES; }
+- (CGSize)fileInferenceSize {
+    @synchronized(self) {
+        return _ready ? CGSizeMake(_engine.width, _engine.height) : CGSizeZero;
+    }
+}
+- (void)dealloc { if (_toNV12) CFRelease(_toNV12); }
 - (void)invalidate {
     @synchronized(self) { _epoch++; _ready=NO; }
     dispatch_async(_queue, ^{ [self->_engine invalidate]; self->_engine=nil; });
@@ -84,42 +182,53 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, CVPi
     CVPixelBufferRetain(sample); uint64_t seen; @synchronized(self) { seen=_epoch; }
     dispatch_async(_queue, ^{
         NSError *error=nil; SPLowLatencyEngine *probe=[SPLowLatencyEngine new];
-        if (![probe prepareWidth:w height:h frames:1 error:&error]) {
+        if (![probe prepareFileWidth:w height:h error:&error]) {
             CVPixelBufferRelease(sample); completion(NO,error.localizedDescription?:@"低延迟模型准备失败。"); return;
         }
-        if (!self->_toRGB && VTPixelTransferSessionCreate(NULL,&self->_toRGB)!=noErr) {
-            [probe invalidate]; CVPixelBufferRelease(sample); completion(NO,@"低延迟色彩转换准备失败。"); return;
-        }
-        CVPixelBufferRef input=SPFileLLTo709(self->_toRGB,sample,w,h);
-        if (!input) { [probe invalidate]; CVPixelBufferRelease(sample); completion(NO,@"低延迟预检输入转换失败。"); return; }
-        BOOL accepted=[probe submitPrevious:input current:input previousPTS:CMTimeMake(0,1000000)
+        // File inputs are already validated as SDR BT.709 NV12. Let the
+        // engine check its actual session attributes and adapt only when
+        // required (range, IOSurface, extended pixels). Preflight the same path.
+        BOOL accepted=[probe submitPrevious:sample current:sample previousPTS:CMTimeMake(0,1000000)
             currentPTS:CMTimeMake(33333,1000000) phases:@[@0.5] token:0 completion:^(uint64_t token,NSArray<SPOwnedPixelBuffer *> *outputs,double seconds,NSError *failure){
             (void)token;(void)seconds; dispatch_async(self->_queue, ^{
-                BOOL valid=!failure && outputs.count==1 && CVPixelBufferGetWidth(outputs[0].buffer)==(size_t)w && CVPixelBufferGetHeight(outputs[0].buffer)==(size_t)h;
-                if (valid && !self->_toNV12) valid=VTPixelTransferSessionCreate(NULL,&self->_toNV12)==noErr;
-                CVPixelBufferRef checked=valid ? SPFileLLConvert(self->_toNV12,outputs[0].buffer,sample,w,h,format) : NULL;
+                const int iw = probe.width, ih = probe.height;
+                BOOL valid = !failure && outputs.count == 1 && iw > 0 && ih > 0 && iw <= w && ih <= h;
+                if (valid && (iw != w || ih != h || CVPixelBufferGetPixelFormatType(outputs[0].buffer) != format) && !self->_toNV12)
+                    valid = VTPixelTransferSessionCreate(NULL, &self->_toNV12) == noErr;
+                CVPixelBufferRef checked = valid ? SPFileLLConvert(self->_toNV12, self->_restored, outputs[0].buffer, sample, iw, ih) : NULL;
                 valid=valid && checked && SPFileLLCompatible(checked,w,h,format);
                 if(checked)CVPixelBufferRelease(checked);
                 [probe invalidate]; NSError *nextError=nil; SPLowLatencyEngine *next=nil;
                 BOOL stale; @synchronized(self) { stale=seen!=self->_epoch; }
-                if (valid && !stale) { next=[SPLowLatencyEngine new]; valid=[next prepareWidth:w height:h frames:1 error:&nextError]; }
+                if (valid && !stale) {
+                    next = [SPLowLatencyEngine new];
+                    valid = [next prepareWidth:iw height:ih frames:1 error:&nextError];
+                    if (valid && (iw != w || ih != h)) [next enableAdjacentFileInputReuse];
+                }
                 @synchronized(self) {
                     stale=seen!=self->_epoch;
                     if(valid && !stale) { self->_engine=next; self->_width=w; self->_height=h; self->_format=format; self->_ready=YES; }
                 }
                 if (stale || !valid) [next invalidate];
                 CVPixelBufferRelease(sample);
-                completion(valid&&!stale, stale?@"准备已取消，原设置保持不变。":(failure.localizedDescription?:nextError.localizedDescription?:@"低延迟预检失败。"));
+                NSString *reason = stale ? @"准备已取消，原设置保持不变。" :
+                    (failure.localizedDescription ?: nextError.localizedDescription ?: @"低延迟预检失败。");
+                completion(valid && !stale, valid && !stale ? @"" : reason);
             });
         }];
-        CVPixelBufferRelease(input);
         if (!accepted) { [probe invalidate]; CVPixelBufferRelease(sample); completion(NO,@"低延迟预检无法提交。"); }
     });
 }
 - (BOOL)submitPrevious:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
         previousPTSUs:(int64_t)previousPTSUs currentPTSUs:(int64_t)currentPTSUs
                phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)completion {
-    if (!previous || !current || !completion || currentPTSUs<=previousPTSUs || phases.count!=1 || fabs(phases[0].doubleValue-0.5)>0.0001) return NO;
+    if (!previous || !current || !completion || currentPTSUs<=previousPTSUs || !phases.count || phases.count>4) return NO;
+    double last = 0;
+    for (NSNumber *phase in phases) {
+        const double p = phase.doubleValue;
+        if (!(p > last && p < 1 && p * 8 == round(p * 8))) return NO;
+        last = p;
+    }
     uint64_t seen; int w,h; OSType format;
     @synchronized(self) { if(!_ready)return NO; seen=_epoch; w=_width;h=_height;format=_format; }
     if (!SPFileLLCompatible(previous,w,h,format) || !SPFileLLCompatible(current,w,h,format) || _busy.exchange(true)) return NO;
@@ -130,23 +239,54 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, CVPi
             CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
             completion(token,nil,0,SPFileLLError(1,@"低延迟结果属于旧会话。")); return;
         }
-        CVPixelBufferRef a=SPFileLLTo709(self->_toRGB,previous,w,h),b=SPFileLLTo709(self->_toRGB,current,w,h);
-        if (!a || !b) { if(a)CVPixelBufferRelease(a); if(b)CVPixelBufferRelease(b); CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false); completion(token,nil,0,SPFileLLError(4,@"低延迟输入色彩转换失败。")); return; }
-        BOOL accepted=[self->_engine submitPrevious:a current:b previousPTS:CMTimeMake(previousPTSUs,1000000)
+        // The player preflights before it commits a rate. Keep X2 on the cheaper midpoint session.
+        int width = self->_engine.width, height = self->_engine.height;
+        // 24 to 120 FPS at 1080p takes 46 ms for each 42 ms pair on an M5 Max, and 31 ms at three quarters.
+        const bool shrink = phases.count > 1 && phases.count * 1000000 > 80 * uint64_t(currentPTSUs - previousPTSUs) && int64_t(width) * height > 1600 * 1000;
+        if (shrink || (self->_engine.frames == 1 && (phases.count > 1 || phases.firstObject.doubleValue != 0.5))) {
+            SPLowLatencyEngine *next = [SPLowLatencyEngine new];
+            NSError *error = nil;
+            if (shrink) {
+                width = width * 3 / 4 & ~1;
+                height = height * 3 / 4 & ~1;
+            }
+            BOOL ok = [next prepareWidth:width height:height frames:3 error:&error];
+            const BOOL scaled = next.width != w || next.height != h;
+            if (ok && scaled && !self->_toNV12) ok = VTPixelTransferSessionCreate(NULL, &self->_toNV12) == noErr;
+            if (!ok) {
+                [next invalidate];
+                CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
+                completion(token,nil,0,error ?: SPFileLLError(2,@"低延迟输出格式转换失败。")); return;
+            }
+            if (scaled) [next enableAdjacentFileInputReuse];
+            [self->_engine invalidate];
+            @synchronized(self) { self->_engine = next; }
+        }
+        BOOL accepted=[self->_engine submitPrevious:previous current:current previousPTS:CMTimeMake(previousPTSUs,1000000)
             currentPTS:CMTimeMake(currentPTSUs,1000000) phases:phases token:token completion:^(uint64_t returned,NSArray<SPOwnedPixelBuffer *> *outputs,double seconds,NSError *error){
             dispatch_async(self->_queue, ^{
                 BOOL stale; @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
-                NSError *failure=error; CVPixelBufferRef result=NULL;
-                if (!stale && !failure && outputs.count==1)
-                    result=SPFileLLConvert(self->_toNV12,outputs[0].buffer,previous,w,h,format);
+                NSError *failure=error;
+                NSMutableArray<SPOwnedPixelBuffer *> *boxes = [NSMutableArray arrayWithCapacity:phases.count];
+                if (!stale && !failure && outputs.count == phases.count) {
+                    for (NSUInteger i = 0; i < outputs.count; ++i) {
+                        CVPixelBufferRef result = SPFileLLConvert(self->_toNV12, self->_restored, outputs[i].buffer,
+                            previous, self->_engine.width, self->_engine.height);
+                        if (!result) break;
+                        SPFileLLRestoreDetail(result, self->_engine.width, self->_scratch);
+                        // Motion repair projects both originals to half time only.
+                        if (phases[i].doubleValue == 0.5)
+                            [SPFileLowLatencyEngine restoreStillFrom:previous current:current midpoint:result];
+                        [boxes addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:result]];
+                    }
+                    @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
+                }
                 if (stale) failure=SPFileLLError(1,@"低延迟结果属于旧会话。");
-                else if (!failure && !result) failure=SPFileLLError(2,@"低延迟输出格式转换失败。");
-                NSArray *boxes=result ? @[[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:result]] : nil;
+                else if (!failure && boxes.count != phases.count) failure=SPFileLLError(2,@"低延迟输出格式转换失败。");
                 CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
-                completion(returned,boxes,seconds,failure);
+                completion(returned,failure ? nil : boxes,seconds,failure);
             });
         }];
-        CVPixelBufferRelease(a); CVPixelBufferRelease(b);
         if (!accepted) { CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false); completion(token,nil,0,SPFileLLError(3,@"低延迟引擎无法接收文件帧。")); }
     }); return YES;
 }

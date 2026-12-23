@@ -1,0 +1,17 @@
+<h2>OpenDuckFrame 0.10.0</h2>
+<ul lang="zh-Hans">
+  <li>工作台左侧选画面来源，右侧调画质。缩窄窗口会自动切回单栏。滚动设置时，开始和停止按钮始终留在底部。</li>
+  <li>打开“画质增强”右侧的菜单即可切换“默认”“电影”和自定义方案。切换时保留当前来源。点旁边的省略号可新增、重命名或删除配置。</li>
+  <li>看网页视频时，按 ⌘F 搜索浏览器窗口。选好来源后，按 ⌘回车跳过倒计时。录屏权限不足时，可直接从窗口列表打开系统设置。</li>
+  <li>把本地视频拖进工作台，影片在独立窗口播放。拖动进度条查看时间，松手跳转。也可以暂停、快进或快退 5 秒。</li>
+  <li>修复同名窗口可能选错、换源后旧采集未停止，以及本地视频按固定帧率补帧时重复处理部分原帧的问题。Apple 低延迟引擎会复用转换结果和像素缓冲区。</li>
+</ul>
+<ul lang="en">
+  <li>Choose a source on the left and adjust enhancement on the right. The workbench switches to one column in narrow windows. Start and stop stay at the bottom as you scroll.</li>
+  <li>Use the menu next to Enhancement to switch between Default, Film and your own profiles without changing the source. Open the adjacent ellipsis menu to create, rename or delete profiles.</li>
+  <li>Press ⌘F to find a browser window. With a source selected, press ⌘Return to skip the countdown. If Screen Recording access is missing, open System Settings directly from the window list.</li>
+  <li>Drop a local movie onto the workbench to play it in a separate window. Drag the timeline to check the time and release to jump there. You can also pause or skip five seconds in either direction.</li>
+  <li>The workbench now distinguishes windows with identical names and ends the previous capture when you switch sources. Fixed-rate file playback skips redundant interpolation at original frame times. Apple low latency reuses frame conversions and pixel buffers.</li>
+</ul>
+<p lang="zh-Hans">实际输出帧率取决于设备、片源和设置。社区版使用自签名证书，未经过 Apple 公证。从 0.8.1 或更早版本升级时，macOS 可能要求重新授予录屏权限。</p>
+<p lang="en">Actual output depends on the Mac, source and settings. Community builds are self-signed and have no Apple notarization. When upgrading from 0.8.1 or earlier, macOS may ask for Screen Recording access again.</p>

@@ -72,6 +72,35 @@ versions or build numbers, and the app does not currently embed its source
 commit. Automatic allocation and in-app source identification remain separate
 future work.
 
+## User-facing update copy
+
+Gemini is the required author for all languages and release channels. This applies
+to changelogs, Sparkle notes, store and download-page summaries, and public
+release announcements. It covers titles, bullet points, translations and edits.
+Internal engineering records and test results remain factual inputs.
+
+1. Give Gemini only the verified changes since the last public release, exact UI
+   labels, steps, defaults, limitations and relevant test results. Omit personal
+   data, credentials, private links and raw feedback. Leave drafting to Gemini.
+2. Ask Gemini to write for someone watching a video. Lead with the problem they
+   will recognize, what changes for them and any action they need to take. Use
+   everyday language and short sentences. Keep implementation details out. For
+   the website and Sparkle, follow the website's bilingual length and format rules.
+3. Check the output against the product and tests. Return unclear text, factual
+   errors, unsupported claims and translation differences to Gemini for revision.
+   Codex must not write replacements, polish the prose or translate it.
+4. Keep the final Gemini response and model name in the private release record.
+   Place its wording in `Distribution/release-notes/<version>.html`. Only add
+   markup, escaping and version metadata. Compare rendered titles and points in
+   each language with the Gemini response before signing. Verify that the feed,
+   website homepage and changelog reproduce the same text. Have Gemini write
+   any channel-specific variant and verify that variant against its own response.
+
+If the response is missing, unavailable or does not match, stop the affected
+signing or publication step and report why. Do not substitute self-written copy
+or publish an empty entry. This workflow does not authorize a release or changes
+to signed history.
+
 ## Motion+ packaging
 
 Motion+ is enabled at compile time in Debug, Release, and AppStore configurations
@@ -109,43 +138,30 @@ users from accepting future updates. Keep control of that Keychain and the GitHu
 account. Forks should override both update settings with their own values or
 explicitly set both to empty strings.
 
-First compile and validate the desired Release app. Then package it using the
-checkout that has its matching dependency stamps and Sparkle tools:
+Compile and validate a Release build. Download the current signed appcast
+from the feed in `Distribution/sparkle.json` (for build 67 only, use the live
+GitHub Pages feed from 0.13.0 instead) and pass the unmodified file
+to the packager. The script checks the signature and build sequence, retains
+release history, and only prepares local artifacts.
 
 ```sh
 python3 Scripts/community_release.py \
-  --app /path/to/OpenDuckFrame.app \
-  --verification-root /path/to/matching-build-checkout \
-  --version 0.1.0 --build-number 2 \
+  --app /path/to/OpenDuckFrame.app --app-activity \
+  --version 0.21.0 --build-number 86 \
   --binary-source-commit FULL_40_CHARACTER_COMMIT \
-  --notes Distribution/release-notes/0.1.0.html \
+  --notes Distribution/release-notes/0.21.0.html \
+  --previous-feed /path/to/current-appcast.xml \
   --signing-keychain /path/to/community-signing.keychain-db \
-  --output .build/releases/0.1.0-2
+  --output .build/releases/0.21.0-86
 ```
 
-This preserves the supplied app, verifies it, configures a separate copy, aligns
-the Quick Look build, re-signs the changed bundles with the community certificate, validates a ZIP round
-trip, creates a DMG, and generates and verifies a signed appcast. Its release
-record distinguishes the compiled binary's source from the packaging commit.
-It does not claim a new compilation. Inspect and test these artifacts before
-running the command with a fresh output path and `--publish`.
-
-`--publish` publishes immutable assets under `v<version>` in GitHub Releases,
-then commits the signed feed to `gh-pages`. Existing releases are never replaced;
-the current feed is retrieved, its signature checked and its history preserved.
-Build numbers must increase. GitHub Pages must serve the root of `gh-pages`.
-For a first-time setup, enable that source in repository Pages settings.
-
-The separate `publish_github_release.sh` tool is for the notarized Developer ID
-lane and only publishes its download assets. It does not update the community
-Sparkle feed. Use `community_release.py --publish` for the current no-account
-community lane so that downloads and in-app update information are published together.
-
-Each subsequent version needs a new application build and notes. Follow the
-version/build policy above. The fixed `OpenDuckFrame.dmg` asset name supports the
-website's latest-download link; Sparkle uses the versioned ZIP URL from its signed
-feed. Existing 0.1.0 local builds without update configuration must first be
-replaced manually with an update-enabled download.
+Stage the versioned ZIP and DMG with their SHA-256 files, applicable relinking
+materials, and the signed `feed/appcast.xml` in the website's release process.
+Keep older artifacts available. Verify anonymous HTTPS downloads, signatures,
+and update discovery before considering publication complete. This
+repository is public. Tag a release on its public commit, never on a commit from
+the earlier private history. Never publish release records. Only the one-time bridge to 67 goes on the old Pages feed. Keep that feed stable for late upgrades.
+The community lane no longer creates GitHub releases or deploys on its own.
 
 ### Developer ID lane
 
@@ -168,7 +184,14 @@ the repository.
 
 OpenDuckFrame builds never attach installation identifiers or other statistics
 to update checks. `bundle_libs.sh` always ships the neutral privacy manifest.
-The website in `Website/` is a static page with no build step.
+Official community packages from 0.13.0 can pass `--app-activity` to
+`Scripts/community_release.py` to enable opt-out activity statistics and
+individually approved issue reports. The packager writes the enabled privacy
+manifest before signing. Omitting the option leaves both features unavailable.
+Before distributing, verify that both write-only routes are operating and the
+public policy matches [PRIVACY.md](PRIVACY.md). Test the opt-out and error
+prompts using an isolated test service. Do not send synthetic activity to
+production. The website in `Website/` is a static page with no build step.
 
 The ordinary local lane remains ad-hoc signed and is not a publishable updater
 artifact. Developer ID releases use the separate workflow below, which signs
@@ -264,9 +287,8 @@ Release apps, DMGs, ZIPs, dSYMs, and notarization records remain under
 storage; do not commit binary artifacts to the source repository.
 
 To publish a notarized Developer ID build on GitHub Releases, verify and upload
-the final DMG with the command below. Community builds use
-`Scripts/community_release.py --publish` instead; both lanes share the `v<version>`
-tag namespace, so publish each version through only one of them.
+the final DMG with the command below. Community packages follow the website
+distribution lane described above. Do not use this command for community builds.
 
 ```sh
 Scripts/publish_github_release.sh \

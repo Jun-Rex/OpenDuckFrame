@@ -9,6 +9,7 @@ The source ownership and compilation map is in [REPOSITORY_LAYOUT.md](../../REPO
 - [project.sparkle.yml](project.sparkle.yml) adds the direct-distribution updater.
 - [Info.plist](Info.plist), entitlements and [QuickLook/Info.plist](QuickLook/Info.plist) define app and extension identity.
 - [UI/AGENTS.md](UI/AGENTS.md) covers AppKit interaction. [Capture/AGENTS.md](Capture/AGENTS.md) covers live input and processing.
+- `CLI/` is the `odf` command, embedded at `Contents/MacOS/odf` by direct distribution only. [docs/command-line.md](../../docs/command-line.md) is its public contract; scripts depend on its JSON fields, error names and exit codes.
 - `CaptionsHost/` connects caption tasks to the Mac app; `CaptionsUI/` is the lazily loaded download UI framework.
 - `QuickLook/Preview/` hosts Finder previews with the shared media framework.
 

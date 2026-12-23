@@ -1,0 +1,15 @@
+<h2>OpenDuckFrame 0.12.2</h2>
+<ul lang="zh-Hans">
+  <li>网页视频暂停一段时间后，如果播放节奏没变，继续播放时可沿用之前识别的帧率，减少补帧中断。换到高帧率内容时，应用也能更快恢复原帧播放。</li>
+  <li>使用 Apple 低延迟的「识别视频帧率」时，改善网页视频在静景、字幕和动作镜头之间切换时补帧反复中断的问题。网页控件短暂出现时，视频节奏也更稳定。</li>
+  <li>工作台会区分正在识别帧率、正在补帧和超分等状态。启动采集的提示不再覆盖已生效的增强状态。</li>
+  <li>本版包含 0.12 系列的改进。补帧与实时超分可在条件允许时复用输入，负载过高时优先显示原帧。高分辨率本地影片可在较小尺寸生成中间帧，并保留原帧分辨率。</li>
+</ul>
+<ul lang="en">
+  <li>When web video resumes at the same rate after a pause, frame generation can continue without waiting for detection to start over. If faster content takes over, the player can return to the original frames sooner.</li>
+  <li>With Detect video frame rate enabled in Apple low latency, frame generation is less likely to pause as web videos switch between quiet shots, subtitles and action. Brief animations in page controls have less influence on video timing.</li>
+  <li>The workbench shows when it is detecting the frame rate and when frame generation and upscaling are running. A late capture notification no longer replaces the active status.</li>
+  <li>This build includes 0.12 improvements. Compatible frame generation and real-time upscaling can share inputs. Original frames take priority under load. For high-resolution local movies the player can generate intermediate frames at a smaller size while preserving the original frames at full resolution.</li>
+</ul>
+<p lang="zh-Hans">实际输出帧率取决于设备、片源和设置。社区版使用自签名证书，未经过 Apple 公证。从 0.8.1 或更早版本升级时，macOS 可能要求重新授予录屏权限。</p>
+<p lang="en">Actual output depends on the Mac, source and settings. Community builds are self-signed and have no Apple notarization. When upgrading from 0.8.1 or earlier, macOS may ask for Screen Recording access again.</p>

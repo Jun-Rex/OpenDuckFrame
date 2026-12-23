@@ -5,6 +5,7 @@
 #import "SPMetalRenderer.h"
 #import "SPFrameBudgetGenerator.h"
 #include "SPVideoFrameQueueSizing.hpp"
+#include "SPFilePacing.hpp"
 #include "SPFrameSelectionPolicy.hpp"
 #include "SPInterpolationRoutingPolicy.hpp"
 #include "SPMotionFrameCompatibility.hpp"
@@ -715,6 +716,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     int64_t _edrPollAtUs;
     CGFloat _edrLastPushed;
 
+    sp::FilePresentationClock _fileClock;
     int64_t _paceDropped;
     int64_t _paceStarved;
     int64_t _pacePresented;
@@ -740,6 +742,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     int64_t _lastFramePTSUs;
     std::shared_ptr<SPFrameOriginal> _lastFrameOriginal;
     std::atomic<int> _fileViewMode;
+    std::atomic<double> _compareSplit;
     BOOL _lastFrameSynthetic;
     BOOL _lastFrameGenerated;
     uint64_t _lastFrameInterpolationEpoch;
@@ -784,6 +787,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     SPFileLanczosScaler *_preparedFileLanczos;
     int64_t _preparedFileGeneration;
     BOOL _fileLanczosActive;
+    BOOL _fileSourceDetailPreserved;
     int _fileLanczosWidth, _fileLanczosHeight;
     BOOL _interpolationDynamicHDRUnsafe;
     BOOL _interpolationInterlaced;
@@ -1389,6 +1393,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         _lastFrameGeneration = -1;
         _lastFramePTSUs = INT64_MIN;
         _fileViewMode.store(-1);
+        _compareSplit.store(0.5);
         _lastFrameSynthetic = NO;
         _lastFrameGenerated = NO;
         _frameStepAheadUs = 0;
@@ -3422,6 +3427,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         return;
     }
     _paused = true;
+    _fileClock.reset();
     _rebufferHold = NO;
     {
         std::lock_guard<std::mutex> lock(_stateMtx);
@@ -3950,6 +3956,7 @@ static BOOL spThumbsEnabled(void) {
 }
 
 - (void)resetPresentedFrameRate {
+    _fileClock.reset();
     _fpsWindowStartUs = 0;
     _fpsWindowCount = 0;
     _fpsWindowGen = -1;
@@ -4019,11 +4026,9 @@ static BOOL spThumbsEnabled(void) {
             _frameInterpolationModeValue.store(interpolation?SPFrameInterpolationModeDoubleRate:SPFrameInterpolationModeOff);
             _interpolationPolicyEpoch.fetch_add(1);
             [_renderer discardPendingSubmits];
-            [_renderer setFileLanczosScaler:useScaler?_preparedFileLanczos:nil];
+            [self installFileScaler:useScaler ? _preparedFileLanczos : nil];
         }
-        if(useScaler){_fileLanczosWidth=_preparedFileLanczos.outputWidth;_fileLanczosHeight=_preparedFileLanczos.outputHeight;_preparedFileLanczos=nil;_preparedFileGeneration=-1;}
-        else {_fileLanczosWidth=0;_fileLanczosHeight=0;}
-        _fileLanczosActive=useScaler;
+        if(useScaler){_preparedFileLanczos=nil;_preparedFileGeneration=-1;}
         _interpolationResetRequested.store(true);
     }
     _frameInterpolationActiveValue.store(false);
@@ -4078,7 +4083,7 @@ static BOOL spThumbsEnabled(void) {
         NSError *error = nil;
         SPFileLanczosScaler *candidate = nil;
         if ([engine isEqualToString:@"apple.low-sr"]) {
-            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
+            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
             candidate=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
@@ -4121,14 +4126,20 @@ static BOOL spThumbsEnabled(void) {
     });
 }
 
+- (void)installFileScaler:(SPFileLanczosScaler *)scaler {
+    _fileSourceDetailPreserved = [scaler isKindOfClass:SPFileAppleSRScaler.class] &&
+                                 ((SPFileAppleSRScaler *)scaler).usesNativePassthrough;
+    _fileLanczosActive = scaler && !_fileSourceDetailPreserved;
+    _fileLanczosWidth = scaler.outputWidth;
+    _fileLanczosHeight = scaler.outputHeight;
+    [_renderer setFileLanczosScaler:_fileLanczosActive ? scaler : nil];
+}
+
 - (BOOL)activatePreparedFileLanczos {
     if (!_preparedFileLanczos || _preparedFileGeneration != _generation.load() || !_running.load()) return NO;
-    [_renderer setFileLanczosScaler:_preparedFileLanczos];
-    _fileLanczosWidth = _preparedFileLanczos.outputWidth;
-    _fileLanczosHeight = _preparedFileLanczos.outputHeight;
+    [self installFileScaler:_preparedFileLanczos];
     _preparedFileLanczos = nil;
     _preparedFileGeneration = -1;
-    _fileLanczosActive = YES;
     [self resetPresentedFrameRate];
     return YES;
 }
@@ -4141,12 +4152,15 @@ static BOOL spThumbsEnabled(void) {
 
 - (void)disableFileLanczos {
     [self cancelPreparedFileLanczos];
-    if (_fileLanczosActive) [_renderer setFileLanczosScaler:nil];
-    _fileLanczosActive = NO;
-    _fileLanczosWidth = 0; _fileLanczosHeight = 0;
+    if (_fileLanczosActive || _fileSourceDetailPreserved) [self installFileScaler:nil];
     [self resetPresentedFrameRate];
 }
 - (BOOL)fileLanczosActive { return _fileLanczosActive; }
+- (BOOL)fileSourceDetailPreserved { return _fileSourceDetailPreserved; }
+- (CGSize)fileInferenceSize {
+    id<SPFileFrameProvider> provider = _selectedFileProvider;
+    return [provider respondsToSelector:@selector(fileInferenceSize)] ? [provider fileInferenceSize] : CGSizeZero;
+}
 - (int)fileLanczosWidth { return _fileLanczosWidth; }
 - (int)fileLanczosHeight { return _fileLanczosHeight; }
 - (NSString *)fileLanczosStatus { return _renderer.fileScaleStatus ?: @""; }
@@ -4177,6 +4191,18 @@ static BOOL spThumbsEnabled(void) {
     return _physicalFPSMeter.outputRate((int64_t)(CACurrentMediaTime() * 1e9));
 }
 
+- (NSDictionary<NSString *, NSNumber *> *)observedFrameIntervals {
+    if (!_physicalFPSObserving.load() || _paused.load()) return @{};
+    sp::FrameIntervals result;
+    {
+        std::lock_guard<std::mutex> lock(_physicalFPSMutex);
+        if (_physicalFPSGeneration != _generation.load()) return @{};
+        result = _physicalFPSMeter.intervals((int64_t)(CACurrentMediaTime() * 1e9));
+    }
+    if (!result.count) return @{};
+    return @{@"intervalP95Ms": @(result.p95Ms), @"intervalMaxMs": @(result.maxMs)};
+}
+
 - (double)observedVideoDelayMs {
     if (!_physicalFPSObserving.load() || _paused.load()) return -1;
     std::lock_guard<std::mutex> lock(_physicalFPSMutex);
@@ -4191,6 +4217,11 @@ static BOOL spThumbsEnabled(void) {
 
     if (_frameInterpolationModeValue.load() == (int)SPFrameInterpolationModeOff) return 0.0;
     return _generator ? [_generator coverageRatio] : 0.0;
+}
+
+- (double)frameInterpolationMissed {
+    if (_frameInterpolationModeValue.load() == (int)SPFrameInterpolationModeOff) return -1;
+    return _generator ? [_generator missedRatio] : -1;
 }
 
 - (BOOL)frameInterpolationActive {
@@ -6535,7 +6566,7 @@ static void spApplyDecodeQoS() {
 
     if (mode == SPFrameInterpolationModeDoubleRate && !_motionFramesPublished.load()) {
 
-        const double mult = 2.0;
+        const double mult = _generator.fileCadenceMultiplier;
         size_t cap = spVideoFrameQueueCapacity(_videoWidth, _videoHeight, _videoFps, mult);
         const size_t fb = (size_t)MAX(_videoWidth, 1) * (size_t)MAX(_videoHeight, 1) * 3;
         cap = spFrameQueueClaim(cap, fb, spVideoFrameQueueFloor(_videoFps, mult),
@@ -7564,7 +7595,7 @@ static void spApplyDecodeQoS() {
 }
 
 - (void)setFileViewMode:(int)mode {
-    if(mode<0 || mode>2)return;
+    if(mode < -1 || mode>2)return;
     if(_fileViewMode.exchange(mode)==mode)return;
     {
         std::lock_guard<std::mutex> submitFence(_frameSubmitGenerationMtx);
@@ -7573,6 +7604,15 @@ static void spApplyDecodeQoS() {
             [_renderer renderPixelBuffer:_lastFrameBuffer original:_lastFrameOriginal ? _lastFrameOriginal->buffer : NULL ptsUs:_lastFramePTSUs presented:nil];
     }
     [self resetPresentedFrameRate];
+}
+
+- (void)setCompareSplit:(double)split {
+    if (_compareSplit.exchange(split) == split) return;
+    [_renderer setCompareSplit:split];
+    if (_state == SPPlayerStatePlaying) return;
+    std::lock_guard<std::mutex> submitFence(_frameSubmitGenerationMtx);
+    if (_lastFrameBuffer && _lastFrameGeneration == _generation.load())
+        [_renderer renderPixelBuffer:_lastFrameBuffer original:_lastFrameOriginal ? _lastFrameOriginal->buffer : NULL ptsUs:_lastFramePTSUs presented:nil];
 }
 
 - (void)setMotionCompareEnabled:(BOOL)enabled {
@@ -8755,8 +8795,9 @@ static void spApplyDecodeQoS() {
     BOOL got = NO;
     DecodedFrame selectedFrame = {};
 
-    const int64_t lateReplaceUs =
-        (int64_t)(1e6 / MAX(30.0, _displayMaximumFPS.load()));
+    const double refreshUs = 1e6 / MAX(30.0, _displayMaximumFPS.load());
+    const int64_t lateReplaceUs = (int64_t)refreshUs;
+    const int64_t mediaRefreshUs = (int64_t)llround(refreshUs * _playbackRate.load());
     {
         DecodedFrame f;
         while (frames->peek(f)) {
@@ -8766,6 +8807,24 @@ static void spApplyDecodeQoS() {
             context.seekTargetUs = _seekDisplayTargetUs.us();
             context.hasSelectedFrame = got;
             context.lateReplaceThresholdUs = lateReplaceUs;
+            if (got && selectedFrame.synthetic) {
+                context.selectedSyntheticPtsUs = selectedFrame.ptsUs;
+                context.mediaRefreshUs = mediaRefreshUs;
+                if (enforceSynthetic && selectedFrame.generated && f.generated &&
+                    _fileClock.canCatchUpGenerated(selectedFrame.ptsUs, f.ptsUs)) {
+                    // Prefer the normal recovery point when an original or
+                    // a hold (including a scene cut) is already in the queue.
+                    frames->peekEach(frames->capacity(), [&](const DecodedFrame &queued) {
+                        if (!queued.generated || queued.gen != curGen ||
+                            queued.interpolationEpoch != selectedFrame.interpolationEpoch) {
+                            context.generatedCatchUpDepth = 0;
+                            return false;
+                        }
+                        ++context.generatedCatchUpDepth;
+                        return true;
+                    });
+                }
+            }
             if (enforceSynthetic) {
                 context.syntheticPolicy = {
                     true,
@@ -9187,6 +9246,7 @@ static void spApplyDecodeQoS() {
             : (frameDepth == 0 && q < MIN((size_t)4, cap34));
         if (enterHold) {
             _rebufferHold = YES;
+            _fileClock.reset();
             _rebufferHoldStartUs = spNowUs();
 
             _presentStarveWallUs.store(spNowUs());
@@ -9261,12 +9321,19 @@ static void spApplyDecodeQoS() {
 
     int64_t presentUs = mediaNowUs;
     {
-        double ahead = link.targetTimestamp - CACurrentMediaTime();
-        if (ahead > 0) {
-            if (ahead > 0.1) ahead = 0.1;
-            presentUs += (int64_t)(ahead * 1e6 * _playbackRate.load());
+        const double target = link.targetTimestamp;
+        const double ahead = target - CACurrentMediaTime();
+        const double rate = _playbackRate.load();
+        if (ahead > 0) presentUs += (int64_t)(std::min(ahead, 0.1) * 1e6 * rate);
+        if ((motionPath || _fileLanczosActive) && ahead > 0 && ahead < 0.1 &&
+            !_firstFramePending.load() && !_seekPending.load() && !_seekFramePending.load() &&
+            !_seekDisplayTargetUs.valid() && _coarseAnchorPendingGen < 0) {
+            presentUs = _fileClock.align((int64_t)llround(target * 1e6), presentUs,
+                                         rate, _displayMaximumFPS.load(), _generation.load(),
+                                         _interpolationPolicyEpoch.load(), useAudioClock);
+        } else {
+            _fileClock.reset();
         }
-
         presentUs += MIN((int64_t)3000, _frameIntervalUs / 8);
     }
     if (vstatsOn && _pacePrevPresentUs > 0) {
@@ -9324,6 +9391,7 @@ static void spApplyDecodeQoS() {
         _needsOutputModeRedraw.store(false);
 
         BOOL submitted = [self presentDecodedFrame:selected];
+        _fileClock.noteGenerated(submitted && selected.generated ? selected.ptsUs : -1);
         if (submitted) { _pacePresented++; [self notePresentedFrameForRate]; }
         if (vstatsOn) {
             int64_t tickT1 = spNowUs();
@@ -9395,10 +9463,13 @@ static void spApplyDecodeQoS() {
             }
         }
     } else {
+        _fileClock.noteGenerated(-1);
         if (!_seekPending.load()) {
             size_t activeQueueSize = steadyQueue ? steadyQueue->size() : 0;
             if (activeQueueSize == 0 && !_demuxer->eof()) {
                 _paceStarved++;
+                if (motionPath && steadyQueue && !_firstFramePending.load() && !_seekFramePending.load())
+                    _fileClock.noteStarved(curGen, _interpolationPolicyEpoch.load());
 
                 _presentStarveWallUs.store(spNowUs());
             }

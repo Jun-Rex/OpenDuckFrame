@@ -5,16 +5,34 @@
 #import "SPAppleVideoSR.h"
 #import "SPFileAppleVideoSRScaler.h"
 
-static CVPixelBufferRef fullHDFrame(void) {
+// Exercise factor ordering even if the current machine only offers one scale.
+@interface TestScaleChoices : SPAppleLowLatencySR
+@end
+@implementation TestScaleChoices
++ (NSArray<NSNumber *> *)supportedFactorsForWidth:(int)width height:(int)height {
+    return @[@2, @1, @1.25, @1.5, @8]; // 852 × 1.25 is odd. 8× exceeds the budget.
+}
+@end
+
+static unsigned char detailSample(int plane, int x, int y) {
+    if (plane) return (x%2 ? 170 : 100) + (y + x/2)%11;
+    return ((x^y)&1 ? 180 : 60) + (x + 2*y)%31;
+}
+
+static CVPixelBufferRef detailFrame(int width, int height) {
     NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
     CVPixelBufferRef buffer=NULL;
-    if (CVPixelBufferCreate(NULL,1920,1080,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,(__bridge CFDictionaryRef)attrs,&buffer)!=kCVReturnSuccess) return NULL;
+    if (CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,(__bridge CFDictionaryRef)attrs,&buffer)!=kCVReturnSuccess) return NULL;
     CVBufferSetAttachment(buffer,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(buffer,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(buffer,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
     CVPixelBufferLockBaseAddress(buffer,0);
-    memset(CVPixelBufferGetBaseAddressOfPlane(buffer,0),100,CVPixelBufferGetBytesPerRowOfPlane(buffer,0)*1080);
-    memset(CVPixelBufferGetBaseAddressOfPlane(buffer,1),128,CVPixelBufferGetBytesPerRowOfPlane(buffer,1)*540);
+    for (int plane=0; plane<2; ++plane) {
+        auto *bytes=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,plane);
+        size_t stride=CVPixelBufferGetBytesPerRowOfPlane(buffer,plane);
+        for (int y=0; y<(height>>plane); ++y)
+            for (int x=0; x<width; ++x) bytes[y*stride+x]=detailSample(plane,x,y);
+    }
     CVPixelBufferUnlockBaseAddress(buffer,0);
     return buffer;
 }
@@ -28,6 +46,46 @@ static BOOL runAutomatic(SPFileLanczosScaler *scaler, CVPixelBufferRef input, in
         if(output) CVPixelBufferRelease(output); dispatch_semaphore_signal(done);
     }];
     return accepted && dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,45*NSEC_PER_SEC))==0 && valid;
+}
+
+static BOOL checkAutomaticDetail(int width, int height) {
+    NSSize input=[SPAppleLowLatencySR inputSizeForWidth:width height:height preset:720];
+    NSSize output=[SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
+    BOOL native=output.width<=width && output.height<=height;
+    SPFileAppleSRScaler *scale=[[SPFileAppleSRScaler alloc] initWithSourceWidth:width sourceHeight:height outputWidth:0 outputHeight:0 error:NULL];
+    if (!scale || scale.usesNativePassthrough!=native || scale.outputWidth!=(native?width:output.width) ||
+        scale.outputHeight!=(native?height:output.height)) return NO;
+    CVPixelBufferRef source=detailFrame(width,height);
+    if (!source) return NO;
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block CVPixelBufferRef result=NULL;
+    BOOL accepted=[scale submit:source ptsUs:123456 completion:^(CVPixelBufferRef frame,NSError *error){
+        result=frame;
+        dispatch_semaphore_signal(done);
+    }];
+    BOOL ok=accepted && !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)) && result &&
+        (result==source)==native && CVPixelBufferGetWidth(result)==(size_t)scale.outputWidth &&
+        CVPixelBufferGetHeight(result)==(size_t)scale.outputHeight && CVPixelBufferGetPixelFormatType(result)==CVPixelBufferGetPixelFormatType(source);
+    CVPixelBufferRelease(source);
+    if (ok && native) {
+        // Compare with the independent pattern, not the aliased source pointer.
+        int maxError[2]={};
+        CVPixelBufferLockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+        for (int plane=0; plane<2; ++plane) {
+            auto *bytes=(const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(result,plane);
+            size_t stride=CVPixelBufferGetBytesPerRowOfPlane(result,plane);
+            for (int y=0; y<(height>>plane); ++y)
+                for (int x=0; x<width; ++x) {
+                    int delta=abs(bytes[y*stride+x]-detailSample(plane,x,y));
+                    if (delta>maxError[plane]) maxError[plane]=delta;
+                }
+        }
+        CVPixelBufferUnlockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+        printf("{\"nativeWidth\":%d,\"maxLumaError\":%d,\"maxChromaError\":%d}\n",width,maxError[0],maxError[1]);
+        ok=maxError[0]==0 && maxError[1]==0;
+    }
+    if (result) CVPixelBufferRelease(result);
+    return ok;
 }
 
 int main(int argc,const char **argv) { @autoreleasepool {
@@ -54,15 +112,27 @@ int main(int argc,const char **argv) { @autoreleasepool {
     }];
     BOOL completed=accepted && dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC))==0;
     if(!completed||!valid) fprintf(stderr,"SR: %s\n",reason.UTF8String);
-    CVPixelBufferRef fullHD=fullHDFrame();
-    SPFileAppleSRScaler *autoLow=[[SPFileAppleSRScaler alloc] initWithSourceWidth:1920 sourceHeight:1080 outputWidth:0 outputHeight:0 error:&error];
-    BOOL lowAuto=runAutomatic(autoLow,fullHD,1920,1080);
+    NSSize input=[SPAppleLowLatencySR inputSizeForWidth:1280 height:720 preset:480];
+    NSSize reduced=[SPAppleLowLatencySR efficientOutputForWidth:(int)input.width height:(int)input.height];
+    BOOL ordering=NSEqualSizes(input,NSMakeSize(852,480)) &&
+        NSEqualSizes([TestScaleChoices efficientOutputForWidth:852 height:480],NSMakeSize(1278,720)) &&
+        NSEqualSizes([TestScaleChoices automaticOutputForWidth:852 height:480],NSMakeSize(1704,960));
+    SPFileAppleSRScaler *light=[[SPFileAppleSRScaler alloc] initWithSourceWidth:1280 sourceHeight:720 outputWidth:0 outputHeight:0 variant:@"efficient" error:&error];
+    BOOL efficient=!light.usesNativePassthrough && runAutomatic(light,source,(int)reduced.width,(int)reduced.height);
+    SPFileAppleSRScaler *explicitSize=[[SPFileAppleSRScaler alloc] initWithSourceWidth:1280 sourceHeight:720 outputWidth:1920 outputHeight:1080 variant:@"efficient" error:&error];
+    BOOL manual=!explicitSize.usesNativePassthrough && runAutomatic(explicitSize,source,1920,1080);
+    printf("{\"factorOrder\":%s,\"efficient\":%s,\"efficientOutput\":\"%dx%d\",\"manualUnchanged\":%s}\n",
+           ordering?"true":"false",efficient?"true":"false",light.outputWidth,light.outputHeight,manual?"true":"false");
+    BOOL lowAuto=checkAutomaticDetail(1920,1080);
+    BOOL detail4K=checkAutomaticDetail(3840,2160);
+    BOOL upscaled720=checkAutomaticDetail(1280,720);
+    CVPixelBufferRef fullHD=detailFrame(1920,1080);
     NSSize videoInput=[SPAppleVideoSR automaticInputForWidth:1920 height:1080];
     NSSize videoOutput=[SPAppleVideoSR automaticOutputForWidth:(int)videoInput.width height:(int)videoInput.height];
     BOOL videoReady=videoInput.width>0 && videoOutput.width>0 && [SPAppleVideoSR isReadyForWidth:(int)videoInput.width height:(int)videoInput.height scale:(int)(videoOutput.width/videoInput.width)];
     SPFileAppleVideoSRScaler *autoVideo=videoReady ? [[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:1920 sourceHeight:1080 outputWidth:0 outputHeight:0 error:&error] : nil;
     BOOL videoAuto=videoReady && runAutomatic(autoVideo,fullHD,(int)videoOutput.width,(int)videoOutput.height);
     if(fullHD) CVPixelBufferRelease(fullHD);
-    CFRelease(sample); BOOL ok=completed&&valid&&invalidRejected&&lowAuto&&videoAuto;
+    CFRelease(sample); BOOL ok=completed&&valid&&invalidRejected&&lowAuto&&detail4K&&upscaled720&&videoAuto&&ordering&&efficient&&manual;
     printf("{\"ok\":%s,\"supported\":%s,\"decodedNV12\":true,\"output\":\"1920x1080 NV12\",\"invalidPTSRejected\":%s,\"automaticLowFrom1080\":%s,\"automaticVideoFrom1080\":%s,\"videoModelReady\":%s,\"scope\":\"actual Apple SR frames and NV12 conversion; no UI, drawable, sustained playback or A/V sync\"}\n",ok?"true":"false",supported?"true":"false",invalidRejected?"true":"false",lowAuto?"true":"false",videoAuto?"true":"false",videoReady?"true":"false"); return ok?0:6;
 } }

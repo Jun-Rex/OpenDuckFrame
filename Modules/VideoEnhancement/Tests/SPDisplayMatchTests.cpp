@@ -1,0 +1,146 @@
+#include "../SPDisplayMatch.hpp"
+#include "../SPVideoCadence.hpp"
+#include <cassert>
+#include <cstdio>
+using namespace sp;
+static void target(double fps, double hz, double ratio, int64_t n, int64_t d) {
+    const SPRational got = spDisplayTarget(fps, hz, ratio);
+    if (spCmp(got, SPRational{n, d}) != 0) {
+        std::printf("%.3f on %.2f Hz, ratio %.1f: got %lld/%lld, wanted %lld/%lld\n", fps, hz, ratio,
+                    got.num, got.den, n, d);
+        assert(false);
+    }
+}
+static void timeline(int source, int hz, double limit, int expected) {
+    VideoCadenceClock clock;
+    clock.start(source, 123456789000LL, 123456789000LL);
+    SPRateScheduler scheduler;
+    const auto rate = spLiveDisplayRate(source, hz, limit, 2);
+    assert((rate.kind == SPRateKind::FixedFPS) == (expected != source * 2));
+    assert(scheduler.reset(rate, 7, {1, 2}));
+    int tick = 0;
+    for (int i = 0; i <= source; ++i) {
+        SPScheduleInput input{clock.pts(i), uint64_t(i + 1), 7};
+        auto result = rate.kind == SPRateKind::FixedFPS
+            ? spPushDisplayFrame(scheduler, rate, input, false) : scheduler.push(input);
+        assert(result.reject == SPScheduleReject::None);
+        int previous = 0, phases = 0, originals = 0;
+        for (const auto &event : result.events) {
+            SPRational offset;
+            assert(spSub(event.pts, clock.pts(0), offset));
+            assert(spCmp(offset, {tick++, expected}) == 0);
+            if (event.action == SPScheduleAction::Interpolate) {
+                const auto phase = spNearestEighth(event.phase);
+                assert(spCmp(event.phase, {phase, 8}) == 0);
+                SPRational into;
+                assert(spSub(event.pts, clock.pts(i-1), into));
+                assert(phase == spNearestEighth({into.num * source, into.den}));
+                ++phases;
+                assert(phase > previous && phase < 8);
+                assert(event.frameA == input.identity - 1 && event.frameB == input.identity);
+                previous = phase;
+            } else {
+                ++originals;
+                assert(event.action == SPScheduleAction::PresentSource && event.sourceIdentity == input.identity);
+            }
+        }
+        assert(originals == 1 && phases <= 4);
+    }
+    assert(tick == expected + 1);
+}
+
+static void transitions() {
+    SPRateScheduler scheduler;
+    auto rate = spLiveDisplayRate(0, 60, 5, 2);
+    assert(rate.kind == SPRateKind::Multiplier && rate.multiplier == 2);
+    assert(scheduler.reset(rate, 7, {1, 2}));
+    scheduler.push({{0, 1}, 1, 7});
+    assert(scheduler.push({{1, 60}, 2, 7}).events.size() == 2);
+    rate = spLiveDisplayRate(24, 60, 5, 2);
+    assert(scheduler.reset(rate, 7, {1, 2}));
+    scheduler.push({{1, 24}, 3, 7});
+    auto cut = spPushDisplayFrame(scheduler, rate, {{2, 24}, 4, 7, false, true}, false);
+    assert(cut.events.size() == 2 && cut.events.front().skipReason == SPScheduleSkipReason::SceneCut);
+    assert(cut.events.back().sourceIdentity == 4);
+    auto resume = spPushDisplayFrame(scheduler, rate, {{180, 1}, 5, 7}, true);
+    assert(resume.events.size() == 1 && resume.events.front().sourceIdentity == 5);
+    auto next = spPushDisplayFrame(scheduler, rate, {{4321, 24}, 6, 7}, false);
+    assert(next.events.size() == 2 && next.events.front().phase.num == 3);
+    const auto last = next.events.back().pts;
+    rate = spLiveDisplayRate(24, 120, 5, 4);
+    scheduler.retargetLive(rate);
+    auto moved = spPushDisplayFrame(scheduler, rate, {{4322, 24}, 7, 7}, false);
+    assert(moved.events.size() == 5 && spCmp(moved.events.front().pts, last) > 0);
+    const auto lower = spLiveDisplayRate(24, 120, 5, 4, rate.fps);
+    assert(lower.kind == SPRateKind::FixedFPS && spCmp(lower.fps, {60, 1}) == 0);
+    scheduler.retargetLive(lower);
+    auto reduced = spPushDisplayFrame(scheduler, lower, {{4323, 24}, 8, 7}, false);
+    SPRational step;
+    assert(reduced.events.size() == 2 && spSub(reduced.events.front().pts, moved.events.back().pts, step));
+    assert(spCmp(step, {1,60}) == 0);
+    assert(spLiveDisplayRate(30, 120, 5, 4).kind == SPRateKind::Multiplier);
+    // An even multiple that this Mac can't carry still drops to a rate below it.
+    assert(spCmp(spDisplayTarget(30, 120, 5), {120, 1}) == 0 && spCmp(spLiveDisplayRate(30, 120, 5, 4, {120, 1}).fps, {60, 1}) == 0);
+    assert(spLiveDisplayRate(0, 120, 5, 4).multiplier == 4);
+    assert(spLiveDisplayRate(60, 120, 5, 4).kind == SPRateKind::Multiplier);
+
+    // At 7/24 the 50 Hz schedule has already assigned the original to 300 ms.
+    rate = spLiveDisplayRate(24, 100, 2.5, 2);
+    assert(scheduler.reset(rate, 7, {1, 2}));
+    SPSchedulePushResult old;
+    for (int i = 0; i <= 7; ++i)
+        old = spPushDisplayFrame(scheduler, rate, {{i,24}, uint64_t(i+1), 7}, false);
+    rate = spLiveDisplayRate(24, 120, 5, 4);
+    scheduler.retargetLive(rate);
+    moved = spPushDisplayFrame(scheduler, rate, {{8,24}, 9, 7}, false);
+    assert(moved.reject == SPScheduleReject::None && moved.events.size() == 4);
+    assert(spCmp(moved.events.front().pts, old.events.back().pts) > 0);
+    rate = spLiveDisplayRate(0, 120, 5, 4);
+    assert(scheduler.reset(rate, 7, {1, 2}));
+    scheduler.push({{1,1}, 10, 7});
+    auto lost = scheduler.push({{61,60}, 11, 7});
+    assert(lost.events.size() == 4 && spCmp(lost.events.front().pts, {241,240}) == 0);
+    rate = spLiveDisplayRate(25, 120, 5, 4);
+    assert(scheduler.reset(rate, 7, {1, 2}));
+    scheduler.push({{2,1}, 12, 7});
+    auto relocked = spPushDisplayFrame(scheduler, rate, {{51,25}, 13, 7}, false);
+    assert(relocked.events.size() == 5 && spCmp(relocked.events.front().pts, {241,120}) == 0);
+}
+
+int main() {
+    transitions();
+    const int expected[3][4][2] = {
+        {{60,60}, {50,100}, {60,120}, {48,72}},
+        {{60,60}, {50,100}, {60,120}, {50,72}},
+        {{60,60}, {60,100}, {60,120}, {72,144}}
+    };
+    const int sources[] = {24,25,30}, displays[] = {60,100,120,144};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 2; ++k)
+                timeline(sources[i], displays[j], k ? 5 : 2.5, expected[i][j][k]);
+    target(24, 60, 2.5, 60, 1);
+    target(24000.0 / 1001, 60, 2.5, 60, 1);
+    target(25, 60, 2.5, 60, 1);
+    target(30, 60, 2.5, 60, 1);
+    target(24, 120, 2.5, 60, 1);
+    target(24, 120, 5, 120, 1);
+    target(25, 120, 5, 120, 1);
+    target(30, 120, 5, 120, 1);
+    target(24, 144, 2.5, 48, 1);
+    target(24, 144, 5, 72, 1);
+    target(25, 100, 2.5, 50, 1);
+    target(24000.0 / 1001, 59.94, 2.5, 60000, 1001);
+    target(60, 120, 2.5, 120, 1);
+    target(60, 60, 2.5, 0, 1);
+    target(50, 60, 5, 0, 1);
+    target(0, 60, 5, 0, 1);
+    assert(spNearestEighth({1, 5}) == 2 && spNearestEighth({2, 5}) == 3);
+    assert(spNearestEighth({3, 5}) == 5 && spNearestEighth({4, 5}) == 6);
+    assert(spNearestEighth({0, 1}) == 0 && spNearestEighth({1, 1}) == 8);
+    for (int k = 0; k < 60; ++k) { // never further than a sixteenth
+        const SPRational phase{k, 60};
+        assert(std::abs(spNearestEighth(phase) / 8.0 - k / 60.0) <= 1.0 / 16 + 1e-9);
+    }
+    std::puts("display match: ok");
+}

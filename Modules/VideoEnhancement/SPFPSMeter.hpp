@@ -1,18 +1,26 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <deque>
 
 // A short rolling estimate: input uses unique stream PTS; output uses actual
 // drawable presentation time and ignores redraws, holds and duplicate PTS.
 namespace sp {
+struct FrameIntervals {
+    double p95Ms = -1;
+    double maxMs = -1;
+    size_t count = 0;
+};
+
 class FPSMeter {
     struct Point { int64_t pts = 0, host = 0; uint64_t id = 0; };
     std::deque<Point> input_, output_;
+    static constexpr size_t maxSamples = 512;
     static constexpr int64_t window = 2000000000LL, stale = 1500000000LL;
     static void trim(std::deque<Point> &q, int64_t now) {
         while (!q.empty() && now - q.front().host > window) q.pop_front();
-        while (q.size() > 512) q.pop_front();
+        while (q.size() > maxSamples) q.pop_front();
     }
 public:
     void reset() { input_.clear(); output_.clear(); }
@@ -67,6 +75,25 @@ public:
         int64_t elapsed = input_.back().host - input_.front().host;
         return elapsed >= 500000000LL ? (double)(input_.size()-1)*1e9/(double)elapsed : -1;
     }
+    // Only sampled by the stats UI. Measure distinct, physically timed
+    // pictures in display order. A repeated/held image extends the next gap.
+    FrameIntervals intervals(int64_t now) {
+        trim(output_, now);
+        if (output_.size() < 13 || now < output_.back().host ||
+            now - output_.back().host > 500000000LL ||
+            output_.back().host - output_.front().host < 500000000LL) return {};
+        const size_t n = output_.size() - 1;
+        std::array<int64_t, maxSamples - 1> gaps;
+        int64_t longest = 0;
+        for (size_t i = 0; i < n; ++i) {
+            gaps[i] = output_[i + 1].host - output_[i].host;
+            longest = std::max(longest, gaps[i]);
+        }
+        const size_t p95 = n - 1 - n / 20; // nearest rank, zero based
+        std::nth_element(gaps.begin(), gaps.begin() + p95, gaps.begin() + n);
+        return {gaps[p95] / 1e6, longest / 1e6, n};
+    }
+
     double outputRate(int64_t now) {
         trim(output_,now);
         if (output_.size()<2 || now<output_.back().host || now-output_.back().host>stale) return -1;

@@ -18,10 +18,11 @@ scrolls=between('        let sourceScroll = scrolled(', '        NSLayoutConstra
 constraints=between('            sourceHost.topAnchor', '            source.topAnchor')
 layout='\n'.join([
     between('    private func column(_ views: [NSView], spacing: CGFloat = 8)', '    private func divider()'),
+    between('    private func formGroup(', '    private func stageBand('),
     between('    private func readableColumn(', '    private func inspectorColumn()'),
     between('    private final class TopDownDocument: NSView {', '    @objc private func showStage()'),
     between('    private func heading(_ text: String)', '    private func showSourceTitle('),
-    between('    private func rebuildShareList()', '    @objc private func pickShareable('),
+    between('    private func rebuildShareList()', '    private func rememberRunningSource()'),
     between('    private func reloadRecents()', '    @objc private func start()'),
 ])
 for marker, actual in (('ACTUAL_PAGE_STATE', state), ('ACTUAL_PAGE_SCROLLS', scrolls),
@@ -29,5 +30,5 @@ for marker, actual in (('ACTUAL_PAGE_STATE', state), ('ACTUAL_PAGE_SCROLLS', scr
     test=test.replace('// '+marker, actual.replace('private ', ''))
 pathlib.Path(sys.argv[2]).write_text(prefix+'\n'+test)
 PY
-xcrun swiftc -parse-as-library "$ROOT/Apps/Mac/UI/Enhancement/LiveFPSOverlay.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
+xcrun swiftc -parse-as-library "$ROOT/Apps/Mac/UI/Enhancement/LiveFPSOverlay.swift" "$ROOT/Apps/Mac/UI/Enhancement/PerformanceTier.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
 "$TEST_DIR/test"

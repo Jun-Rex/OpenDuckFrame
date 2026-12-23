@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package and optionally publish a self-signed Mac build with signed Sparkle updates.
+"""Prepare a website distribution of a self-signed Mac build with signed Sparkle updates.
 
 Every community build is signed with the same self-signed code-signing
 certificate (Distribution/community-signing.json). macOS privacy permissions
@@ -12,22 +12,28 @@ login Keychain and the code-signing identity in a separate Keychain supplied wit
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+
+if __package__:
+    from .lib.verify_app_bundle import BundleError, activity_diagnostics, verify_activity_source
+else:
+    from lib.verify_app_bundle import BundleError, activity_diagnostics, verify_activity_source
 
 ROOT = Path(__file__).resolve().parents[1]
 SPARKLE = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
 APP_ID = 'app.openduckframe.OpenDuckFrame'
 EXTENSION = 'OpenDuckFrameQuickLook.appex'
 EXTENSION_ID = APP_ID + '.QuickLook'
+COMMAND = 'Contents/MacOS/odf'
+COMMAND_ID = APP_ID + '.CLI'
 EXTENSION_ENTITLEMENTS = ('com.apple.security.app-sandbox', 'com.apple.security.files.user-selected.read-only')
 
 
@@ -47,6 +53,30 @@ def write_plist(path, value):
     path.write_bytes(plistlib.dumps(value))
 
 
+def configure_activity(staged, info, enabled):
+    """Only the staged main app gets the opt-out setting and collection declarations."""
+    inherited = info.pop('ODFAppActivityEnabled', False)
+    if not enabled and not inherited and not info.get('SPUpdateUsageEnabled'):
+        return
+    path = staged / 'Contents/Resources/PrivacyInfo.xcprivacy'
+    manifest = plist(path)
+    declarations = []
+    if enabled:
+        info['ODFAppActivityEnabled'] = True
+        diagnostics = activity_diagnostics(info)
+        for category in ('DeviceID', 'ProductInteraction', 'OtherDataTypes', *diagnostics):
+            usage = category not in diagnostics
+            purpose = 'Analytics' if usage else 'AppFunctionality'
+            declarations.append({
+                'NSPrivacyCollectedDataType': 'NSPrivacyCollectedDataType' + category,
+                'NSPrivacyCollectedDataTypeLinked': usage,
+                'NSPrivacyCollectedDataTypeTracking': False,
+                'NSPrivacyCollectedDataTypePurposes': ['NSPrivacyCollectedDataTypePurpose' + purpose],
+            })
+    manifest['NSPrivacyCollectedDataTypes'] = declarations
+    write_plist(path, manifest)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, required=True, help='existing verified Release app; never modified')
@@ -60,7 +90,8 @@ def main():
     parser.add_argument('--previous-feed', type=Path, help='existing signed appcast, to preserve earlier releases')
     parser.add_argument('--signing-keychain', type=Path, required=True,
                         help='unlocked Keychain holding the community code-signing identity')
-    parser.add_argument('--publish', action='store_true', help='publish GitHub release assets, then update the gh-pages feed')
+    parser.add_argument('--app-activity', action='store_true',
+                        help='enable opt-out usage statistics and manual diagnostic reports in official community builds (0.13.0+)')
     args = parser.parse_args()
     if not re.fullmatch(r'\d+\.\d+\.\d+', args.version) or args.build_number < 1:
         parser.error('use a semantic version and a positive build number')
@@ -95,8 +126,8 @@ def main():
         if extensions != [EXTENSION]:
             raise SystemExit(f'expected exactly {EXTENSION} in PlugIns, found {extensions}')
         extension = bundle / 'Contents/PlugIns' / EXTENSION
-        for code, bundle_id in ((bundle, APP_ID), (extension, EXTENSION_ID)):
-            if plist(code / 'Contents/Info.plist').get('CFBundleIdentifier') != bundle_id:
+        for code, bundle_id in ((bundle, APP_ID), (extension, EXTENSION_ID), (bundle / COMMAND, COMMAND_ID)):
+            if code.is_dir() and plist(code / 'Contents/Info.plist').get('CFBundleIdentifier') != bundle_id:
                 raise SystemExit(f'unexpected bundle identifier in {code.name}')
             actual = [line for line in run(['codesign', '-d', '-r-', code]).splitlines() if line.startswith('designated => ')]
             if actual != ['designated => ' + designated(bundle_id)]:
@@ -116,20 +147,18 @@ def main():
         raise SystemExit('unexpected source application identity')
     if source.get('CFBundleShortVersionString') != args.version:
         raise SystemExit('source app version differs from requested release; compile that version first')
+    if args.app_activity:
+        # Validate the input before replacing any custom updater configuration.
+        try:
+            verify_activity_source(source)
+        except BundleError as exc:
+            parser.error(str(exc))
     run([verification / 'Scripts/verify_app_bundle.sh', app])
     run(['git', '-C', ROOT, 'cat-file', '-e', args.binary_source_commit + '^{commit}'])
-    tag = 'v' + args.version
-    published_feed = None
-    if args.publish:
-        current_repo = json.loads(run(['gh', 'api', 'repos/' + repo]))
-        if not current_repo['permissions']['push'] or current_repo['private']:
-            raise SystemExit('release repository must be public and writable')
-        prior = json.loads(run(['gh', 'api', 'repos/' + repo + '/releases?per_page=100']))
-        if any(r['tag_name'] == tag for r in prior):
-            raise SystemExit('release tag already exists; never replace published artifacts')
-        if run(['git', 'ls-remote', f'https://github.com/{repo}.git', 'refs/heads/gh-pages']):
-            remote = json.loads(run(['gh', 'api', f'repos/{repo}/contents/appcast.xml?ref=gh-pages']))
-            published_feed = base64.b64decode(remote['content'])
+    if not args.previous_feed:
+        parser.error('provide the currently published signed appcast with --previous-feed')
+    if feed != 'https://openduckframe.cn/updates/appcast.xml':
+        parser.error('expected the official website update channel')
     output.mkdir(parents=True)
     stage = output / 'staging'
     stage.mkdir()
@@ -137,6 +166,7 @@ def main():
     run(['ditto', app, staged])
     info = staged / 'Contents/Info.plist'
     value = plist(info)
+    configure_activity(staged, value, args.app_activity)
     for k in list(value):
         if k.startswith('SU') or k == 'SPUpdateUsageEnabled':
             del value[k]
@@ -154,11 +184,17 @@ def main():
     v = plist(p)
     v.update(CFBundleVersion=str(args.build_number), CFBundleShortVersionString=args.version)
     write_plist(p, v)
+    for path in staged.rglob('*'):
+        if path.is_file() and not path.is_symlink() and b'/Users/' in path.read_bytes():
+            raise SystemExit(f'{path.relative_to(staged)} records a folder on the build Mac; remove the path before packaging')
+    if not (staged / COMMAND).is_file():
+        raise SystemExit(f'source app lacks {COMMAND}')
+    sign(staged / COMMAND, COMMAND_ID, '--identifier', COMMAND_ID)
     sign(extension, EXTENSION_ID, '--preserve-metadata=entitlements')
     sign(staged, APP_ID)
     check_signed(staged)
     run([verification / 'Scripts/verify_app_bundle.sh', staged])
-    archive = output / f'OpenDuckFrame-{args.version}.zip'
+    archive = output / f'OpenDuckFrame-{args.version}-{args.build_number}.zip'
     run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', staged, archive])
     with tempfile.TemporaryDirectory(prefix='odf-release-roundtrip-') as temporary:
         restored = Path(temporary) / 'OpenDuckFrame.app'
@@ -171,7 +207,7 @@ def main():
     dmgtree.mkdir()
     run(['ditto', staged, dmgtree / staged.name])
     (dmgtree / 'Applications').symlink_to('/Applications')
-    dmg = output / 'OpenDuckFrame.dmg'
+    dmg = output / f'OpenDuckFrame-{args.version}-{args.build_number}.dmg'
     run(['hdiutil', 'create', '-ov', '-format', 'UDZO', '-volname', 'OpenDuckFrame', '-srcfolder', dmgtree, dmg])
     run(['hdiutil', 'verify', dmg])
     feeds = output / 'feed'
@@ -179,20 +215,32 @@ def main():
     feedzip = feeds / archive.name
     run(['ditto', archive, feedzip])
     (feeds / (archive.stem + '.html')).write_bytes(notes.read_bytes())
-    if published_feed is not None or args.previous_feed:
-        previous = output / 'previous-appcast.xml'
-        previous.write_bytes(published_feed if published_feed is not None else args.previous_feed.read_bytes())
-        run([tools / 'sign_update', '--account', account, '--verify', previous])
-        versions = [int(n.text) for n in ET.parse(previous).findall('.//' + SPARKLE + 'version') if n.text and n.text.isdigit()]
-        if versions and args.build_number <= max(versions):
-            raise SystemExit('build number must exceed the published feed')
-        (feeds / 'appcast.xml').write_bytes(previous.read_bytes())
-    run([tools / 'generate_appcast', '--account', account, '--maximum-deltas', '0',
-         '--download-url-prefix', f'https://github.com/{repo}/releases/download/{tag}/',
-         '--embed-release-notes', '--link', f'https://github.com/{repo}', feeds])
+    previous = output / 'previous-appcast.xml'
+    shutil.copyfile(args.previous_feed, previous)
+    run([tools / 'sign_update', '--account', account, '--verify', previous])
+    versions = [int(n.text) for n in ET.parse(previous).iter(SPARKLE + 'version')]
+    if not versions or args.build_number <= max(versions):
+        raise SystemExit('build number must exceed the published feed')
+    shutil.copyfile(previous, feeds / 'appcast.xml')
+    prefix = 'https://openduckframe.cn/downloads/'
+    run([tools / 'generate_appcast', '--account', account, '--maximum-deltas', '0', '--maximum-versions', '0',
+         '--download-url-prefix', prefix, '--embed-release-notes',
+         '--link', 'https://openduckframe.cn/', feeds])
     feedfile = feeds / 'appcast.xml'
     run([tools / 'sign_update', '--account', account, '--verify', feedfile])
+    channel = ET.parse(feedfile)
+    retained = {int(n.text) for n in channel.iter(SPARKLE + 'version')}
+    if not retained.issuperset(versions):
+        raise SystemExit('published update history missing from generated feed')
+    item = channel.find('./channel/item')
+    entry = item.find('enclosure')
+    if (item.findtext(SPARKLE + 'version') != str(args.build_number)
+            or entry.get('url') != prefix + archive.name
+            or entry.get('length') != str(archive.stat().st_size)
+            or not entry.get(SPARKLE + 'edSignature')):
+        raise SystemExit('unexpected website enclosure or build')
     record = {'version': args.version, 'build': args.build_number, 'bundleIdentifier': value['CFBundleIdentifier'],
+              'appActivity': args.app_activity,
               'binarySourceCommit': args.binary_source_commit, 'packagingCommit': run(['git', '-C', ROOT, 'rev-parse', 'HEAD']),
               'codeSigning': 'self-signed', 'codeSigningCertificateSHA1': identity, 'appleNotarized': False, 'updateFeed': feed, 'updatePublicKey': key,
               'sourceExecutableSHA256': digest(app / 'Contents/MacOS/OpenDuckFrame'),
@@ -201,27 +249,9 @@ def main():
     sums = output / 'SHA256SUMS.txt'
     sums.write_text(''.join(f'{digest(p)}  {p.name}\n' for p in (archive, dmg)))
     print(f'Prepared {args.version} ({args.build_number}); app, archive round-trip and signed feed verified.')
-    if args.publish:
-        run(['gh', 'release', 'create', tag, '--repo', repo, '--draft', '--target', run(['git', '-C', ROOT, 'rev-parse', 'HEAD']),
-             '--title', 'OpenDuckFrame ' + args.version, '--notes-file', notes,
-             archive, dmg, sums, output / 'release-record.json'])
-        run(['gh', 'release', 'edit', tag, '--repo', repo, '--draft=false', '--latest'])
-        with tempfile.TemporaryDirectory(prefix='odf-feed-publish-') as temporary:
-            folder = Path(temporary)
-            exists = bool(run(['git', 'ls-remote', f'https://github.com/{repo}.git', 'refs/heads/gh-pages']))
-            if exists:
-                run(['git', 'clone', '--quiet', '--single-branch', '--branch', 'gh-pages', f'https://github.com/{repo}.git', folder])
-            else:
-                run(['git', 'init', '-b', 'gh-pages', folder])
-                run(['git', '-C', folder, 'remote', 'add', 'origin', f'https://github.com/{repo}.git'])
-            for setting in ('user.name', 'user.email'):
-                run(['git', '-C', folder, 'config', setting, run(['git', '-C', ROOT, 'config', setting])])
-            (folder / 'appcast.xml').write_bytes(feedfile.read_bytes())
-            (folder / '.nojekyll').touch()
-            run(['git', '-C', folder, 'add', 'appcast.xml', '.nojekyll'])
-            run(['git', '-C', folder, '-c', 'commit.gpgsign=false', 'commit', '-m', f'Publish updates for {args.version} ({args.build_number})'])
-            run(['git', '-C', folder, 'push', 'origin', 'HEAD:gh-pages'])
-        print(f'Published https://github.com/{repo}/releases/tag/{tag}; feed branch updated.')
+    for asset in (archive, dmg):
+        (output / (asset.name + '.sha256')).write_text(f'{digest(asset)}  {asset.name}\n')
+    print('Stage both artifacts, their checksums and feed/appcast.xml with the website release.')
 
 
 if __name__ == '__main__':

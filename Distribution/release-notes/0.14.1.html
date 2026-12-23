@@ -1,0 +1,13 @@
+<h2>OpenDuckFrame 0.14.1</h2>
+<h3 lang="zh-Hans">大窗口看视频，补帧更稳定</h3>
+<ul lang="zh-Hans">
+  <li>修复了开启自动超分后，大窗口播放有时几乎看不到 2× 补帧效果的问题。画面已经足够清晰时，小黄鸭会保留原图，并为补帧留出合适的处理时间。</li>
+  <li>使用 Apple 低延迟 2× 补帧时，相邻画面会复用已完成的缩放。配合 Apple 实时超分时，会跳过赶不上显示的补帧，减少后续卡顿。</li>
+  <li>升级保留原有设置。自动模式在负载较高时可能降低补帧的内部处理分辨率，原始画面尺寸不变。</li>
+</ul>
+<h3 lang="en">Smoother video in large windows</h3>
+<ul lang="en">
+  <li>Fixed a problem that could make 2× interpolation barely visible with automatic upscaling on. When the source is already sharp enough, OpenDuckFrame keeps the original picture and gives generated frames time to reach the display.</li>
+  <li>Apple low-latency 2× interpolation now reuses resized frames between adjacent pairs. With Apple low-latency upscaling, it skips work on frames that have already missed their display time.</li>
+  <li>Your settings stay the same. Under load, automatic mode may use a lower internal resolution to generate frames. Original frames keep their dimensions.</li>
+</ul>

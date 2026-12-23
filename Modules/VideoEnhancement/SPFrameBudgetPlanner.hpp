@@ -280,6 +280,24 @@ inline SPBudgetMemoryPlan spBudgetAllocate(uint64_t physicalBytes, uint64_t byte
     return plan;
 }
 
+// The fitted file provider has one inference session and owns full-resolution
+// NV12 originals plus midpoints. Charge each at its actual geometry rather
+// than pricing several full-size model sessions. Bound speculative lookahead
+// to 1/16 of memory or 768 MiB, subject to the existing one-second floor.
+inline SPBudgetMemoryPlan spFileNV12Plan(uint64_t physicalBytes, uint32_t width, uint32_t height,
+                                         uint64_t inferencePixels, double fps,
+                                         SPBudgetMemoryPressure pressure, SPBudgetMemoryPolicy policy) {
+    const uint64_t pitch = (uint64_t(width) + 255) & ~uint64_t(255);
+    const uint64_t rows = (uint64_t(height) + 31) & ~uint64_t(31);
+    const uint64_t frameBytes = pitch * rows * 3 / 2;
+    const uint64_t targetBytes = std::min<uint64_t>(physicalBytes / 16, 768ULL << 20);
+    const double rate = fps > 1 ? fps : 24;
+    const uint64_t pairs = targetBytes / (2 * std::max<uint64_t>(1, frameBytes));
+    policy.requestedSeconds = std::min(policy.requestedSeconds, std::max(policy.minSeconds, pairs / rate));
+    policy.baseBytes += 16ULL << 20; // upper bound for the retained adjacent-frame input
+    return spBudgetAllocate(physicalBytes, frameBytes, inferencePixels, rate, 1, pressure, policy);
+}
+
 struct SPBudgetCalibSample { unsigned sessions = 0; double pairsPerSec = 0.0; };
 
 // Add a session for at least 10% more throughput; prefer one fewer if throughput

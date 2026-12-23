@@ -379,14 +379,20 @@ struct CaptureSelection {
     let target: CaptureTarget
     let title: String
     let bundle: String
+    let region: CGRect?
+    let windowFrame: CGRect?
 
-    init(window: SCWindow) {
+    init(window: SCWindow, region: CGRect? = nil) {
+        self.region = region
+        windowFrame = window.frame
         target = .window(id: window.windowID, owner: window.owningApplication?.processID ?? 0)
         title = window.title ?? window.owningApplication?.applicationName ?? "窗口"
         bundle = window.owningApplication?.bundleIdentifier ?? ""
     }
 
-    init(display: SCDisplay) {
+    init(display: SCDisplay, region: CGRect? = nil) {
+        self.region = region
+        windowFrame = nil
         target = .display(id: display.displayID)
         title = "显示器 \(display.displayID)"
         bundle = ""
@@ -406,6 +412,17 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     var onGeometry: (@Sendable ([String: Any]?, UInt64) -> Void)?
     var onRawFrame: (@Sendable (Int64, Int64, Int64, Int32, Int32, UInt64) -> Void)?
     var onStatus: (@Sendable (String, Bool) -> Void)?
+#if !SP_APP_STORE
+    var onStreamFailure: (@Sendable (_ display: Bool, _ streamCode: Int) -> Void)?
+    private func reportStreamFailure(_ error: Error) {
+        let error = error as NSError
+        guard error.domain == SCStreamErrorDomain, let target else { return }
+        switch target {
+        case .display: onStreamFailure?(true, error.code)
+        case .window: onStreamFailure?(false, error.code)
+        }
+    }
+#endif
     var onNote: (@Sendable (Int) -> Void)?
     var onSource: (@Sendable (String, String, String) -> Void)?
     var onGeneration: (@Sendable (UInt64) -> Void)?
@@ -570,6 +587,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                     "seedSource": "AppKit", "seedPixelSize": [seed.width, seed.height],
                     "seedBackingRectPixels": [backing.minX, backing.minY, backing.width, backing.height]]
                 self.diagnosticHookLock.unlock()
+                self.region = nil
                 self.commit(filter: SCContentFilter(desktopIndependentWindow: window), restartSize: seed)
             }
         }
@@ -598,6 +616,9 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     private(set) var running = false
     private(set) var currentGeneration: UInt64 = 0
     private(set) var target: CaptureTarget?
+    private(set) var region: CGRect?
+    private var regionPlan: CaptureRegion?
+    private var regionScale: CGFloat?
     /// 0 is automatic. 30 and 60 set SCStream.minimumFrameInterval and do not change the output rate.
     var captureCapFPS: Int = 0
     var canRestart: Bool { filter != nil }
@@ -611,7 +632,12 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     private var displaysAtPicker: Set<CGDirectDisplayID>?
     private var pickerRequest: UInt64 = 0
     private var filterRectAtStart: CGRect?
-    private var selectionRevision: UInt64 = 0
+    private(set) var selectionRevision: UInt64 = 0
+    private var pickerPending = false
+    private var resolvingDisplay = false
+    @MainActor var idleForShortcut: Bool {
+        !pickerPending && !resolvingDisplay && stream == nil && !running && !paused
+    }
     private var streamUsesBiplanar = true
     private var confirmedResizeSize: CaptureResizePolicy.Size?
     private var resizePolicy: CaptureResizePolicy?
@@ -699,6 +725,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             pickerArmed = true
         }
         pickerRequest &+= 1
+        pickerPending = true
         displaysAtPicker = nil
         if #unavailable(macOS 15.2), !windows {
             // Snapshot the displays before the user can pick one.
@@ -708,6 +735,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                 DispatchQueue.main.async {
                     guard let self, self.pickerRequest == request else { return }
                     guard let ids else {
+                        self.pickerPending = false
                         self.onStatus?("无法读取显示器列表，请检查屏幕录制权限后重试。", true)
                         return
                     }
@@ -744,15 +772,18 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             return
         }
         target = nil
+        region = selection?.region
         if #available(macOS 15.2, *), filter.style == .display,
            let selected = filter.includedDisplays.first {
             // The system picker chooses a display, but its returned filter may
             // include our new panels. Rebuild it with our application excluded.
             let displayID = selected.displayID
+            resolvingDisplay = true
             SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
                 let result = ShareableResult(content.map { .success($0) } ?? .failure(error ?? NSError(domain: "app.openduckframe.capture", code: 1)))
                 DispatchQueue.main.async {
                     guard let self, self.selectionRevision == revision else { return }
+                    self.resolvingDisplay = false
                     guard case let .success(content) = result.value, let bundle = Bundle.main.bundleIdentifier,
                           let display = content.displays.first(where: { $0.displayID == displayID }) else {
                         self.onStatus?("无法安全排除本应用，请重新选择显示器。", true)
@@ -763,13 +794,14 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                         self.onStatus?("无法排除本应用画面，请重新选择显示器。", true)
                         return
                     }
-                    self.commit(filter: SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []))
+                    self.commit(filter: SCContentFilter(display: display, excludingApplications: own, exceptingWindows: []), selection: selection)
                 }
             }
             return
         }
         if #unavailable(macOS 15.2) {
             if selection == nil, filter.style == .display {
+                resolvingDisplay = true
                 resolvePickedDisplay(filter, revision: revision)
                 return
             }
@@ -786,7 +818,9 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] content, error in
             let result = ShareableResult(content.map { .success($0) } ?? .failure(error ?? NSError(domain: "app.openduckframe.capture", code: 1)))
             DispatchQueue.main.async {
-                guard let self, self.selectionRevision == revision, self.pickerRequest == request else { return }
+                guard let self, self.selectionRevision == revision else { return }
+                self.resolvingDisplay = false
+                guard self.pickerRequest == request else { return }
                 guard case let .success(content) = result.value, let bundle = Bundle.main.bundleIdentifier else {
                     self.onStatus?("无法安全排除本应用，请重新选择显示器。", true)
                     return
@@ -811,10 +845,41 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
     }
 
-    private func commit(filter: SCContentFilter, selection: CaptureSelection? = nil, restartSize: CaptureResizePolicy.Size? = nil) {
+    // A new stream binds even same-sized crops to distinct source generations.
+    func setRegion(_ region: CGRect?) {
+        guard self.region != region else { return }
+        self.region = region
+        confirmedResizeSize = nil
+        guard stream != nil else { return }
+        _ = restart()
+    }
+
+    /// The whole picture of the source on screen, also while only a region of it is captured.
+    func sourceContentBounds() -> CGRect? {
+        switch target {
+        case let .display(id):
+            return CGDisplayIsActive(id) != 0 ? CGDisplayBounds(id) : nil
+        case let .window(id, owner):
+            guard let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+                  let row = rows.first(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }),
+                  (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == owner,
+                  let dict = row[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                  let content = filterRectAtStart else { return nil }
+            let frame: CGRect?
+            if #available(macOS 15.2, *) { frame = filter?.includedWindows.first?.frame }
+            else { frame = selection?.windowFrame }
+            guard let frame else { return nil }
+            return CaptureRegion.contentBounds(window: bounds, selectedWindow: frame, selectedContent: content)
+        case nil: return nil
+        }
+    }
+
+    private func commit(filter: SCContentFilter, selection: CaptureSelection? = nil, restartSize: CaptureResizePolicy.Size? = nil, scale: CGFloat? = nil) {
 #if ODF_AIR_BETA_DIAGNOSTIC
         guard airBetaSessionCanCommitSource() else { return }
 #endif
+        let previous = target
         self.filter = filter
         self.selection = selection
         filterRectAtStart = filter.contentRect
@@ -825,6 +890,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                 target = .window(id: window.windowID, owner: app.processID)
             } else { target = nil }
         } else { target = selection?.target }
+        if target != previous { region = nil }
         issuedGeneration += 1
         let generation = issuedGeneration
         currentGeneration = generation
@@ -837,6 +903,8 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         screenRectHost = 0
         frameGeometryReceipt = nil
         geometryTarget = target
+        regionPlan = nil
+        regionScale = nil
         geometryLock.unlock()
         completeCount = 0
         idleCount = 0
@@ -862,8 +930,21 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         onGeneration?(generation)
         onDiagnostic?("start generation \(generation)")
         describe(filter)
-        let pixelSize = pixelSize(of: filter)
-        let chosen = restartSize ?? CaptureResizePolicy.Size(width: pixelSize.width, height: pixelSize.height)
+        let chosen: CaptureResizePolicy.Size
+        if let region {
+            do {
+                guard let bounds = sourceContentBounds() else { throw CaptureRegion.Failure.unverified }
+                let plan = try CaptureRegion(region, contentSize: bounds.size, scale: scale ?? CGFloat(filter.pointPixelScale))
+                geometryLock.lock(); regionPlan = plan; geometryLock.unlock()
+                chosen = plan.pixels
+            } catch {
+                onStatus?(error.localizedDescription, true)
+                return
+            }
+        } else {
+            let pixelSize = pixelSize(of: filter)
+            chosen = restartSize ?? CaptureResizePolicy.Size(width: pixelSize.width, height: pixelSize.height)
+        }
         confirmedResizeSize = chosen
         startStream(filter: filter, width: chosen.width, height: chosen.height, biplanar: true, generation: generation)
     }
@@ -877,9 +958,10 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
         selectionRevision &+= 1
         let remembered = confirmedResizeSize
+        geometryLock.lock(); let scale = regionScale; geometryLock.unlock()
         stopStream()
-        commit(filter: filter, selection: selection, restartSize: remembered)
-        return true
+        commit(filter: filter, selection: selection, restartSize: remembered, scale: scale)
+        return region == nil || regionPlan != nil
     }
 
     func stop() {
@@ -888,7 +970,33 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         stopStream()
     }
 
+    /// A shortcut may temporarily replace a stopped manual selection. It
+    /// cannot borrow a stream that is live or still waiting for startCapture.
+    @MainActor func preserveIdleSelection() -> (@MainActor () -> Void)? {
+        guard idleForShortcut else { return nil }
+        let size = confirmedResizeSize
+        return { [weak self, filter, selection, target, region] in
+            guard let self, self.stream == nil else { return }
+            self.filter = filter
+            self.selection = selection
+            self.target = target
+            self.region = region
+            self.confirmedResizeSize = size
+            self.filterRectAtStart = filter?.contentRect
+        }
+    }
+
+    /// An automatically acquired or closed window must not be restartable.
+    @MainActor func discardStoppedWindow() {
+        guard !running, case .window = target else { return }
+        target = nil
+        filter = nil
+        selection = nil
+        region = nil
+    }
+
     private func stopStream() {
+        resolvingDisplay = false
         stopResizeMonitoring(note: "stream stopped")
         let current = stream
 #if ODF_AIR_BETA_DIAGNOSTIC
@@ -977,7 +1085,8 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     private func startStream(filter: SCContentFilter, width: Int, height: Int, biplanar: Bool, generation: UInt64) {
         requestedCaptureFPS = captureCapFPS == 30 || captureCapFPS == 60 ? captureCapFPS : 0
         let isWindow = filter.style == .window
-        let configuration = CaptureStreamConfiguration.make(width: width, height: height, biplanar: biplanar, capFPS: captureCapFPS, window: isWindow)
+        let configuration = CaptureStreamConfiguration.make(width: width, height: height, biplanar: biplanar,
+            capFPS: captureCapFPS, window: isWindow, sourceRect: regionPlan?.sourceRect)
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
 #if ODF_AIR_BETA_DIAGNOSTIC
         diagnosticHookLock.lock()
@@ -1007,12 +1116,17 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                     // must not restart it or change the current session state.
                     guard self.stream === stream, self.currentGeneration == generation else { return }
                     if let error {
+                        self.streamBinding.retire()
+                        self.stream = nil
                         if biplanar, let current = self.filter {
                             self.onDiagnostic?("biplanar start failed: \(error.localizedDescription); retry BGRA")
                             self.startStream(filter: current, width: width, height: height, biplanar: false, generation: generation)
                         } else {
                             self.running = false
                             self.geometryLock.lock(); self.frameGeometryReceipt = nil; self.geometryLock.unlock()
+#if !SP_APP_STORE
+                            self.reportStreamFailure(error)
+#endif
                             self.onDiagnostic?("start failed: \(error.localizedDescription)")
                             self.onStatus?("捕获没有开始：\(error.localizedDescription)", true)
                         }
@@ -1033,6 +1147,9 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                 startStream(filter: filter, width: width, height: height, biplanar: false, generation: generation)
             } else {
                 geometryLock.lock(); frameGeometryReceipt = nil; geometryLock.unlock()
+#if !SP_APP_STORE
+                reportStreamFailure(error)
+#endif
                 onDiagnostic?("addStreamOutput failed: \(error.localizedDescription)")
                 onStatus?("捕获没有开始：\(error.localizedDescription)", true)
             }
@@ -1045,11 +1162,12 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         let childWindowsRequested: Any
         if #available(macOS 14.2, *), isWindow { childWindowsRequested = false }
         else { childWindowsRequested = NSNull() }
+        let configured = resizePolicy?.configured ?? regionPlan?.pixels
         let value: [String: Any] = ["includeChildWindowsRequested": childWindowsRequested,
             "requested": resizeCounters.requested, "completed": resizeCounters.completed,
             "failed": resizeCounters.failed, "confirmed": resizeCounters.confirmed,
             "lastTarget": resizeLastTarget.map { [$0.width, $0.height] } as Any? ?? NSNull(),
-            "configured": resizePolicy.map { [$0.configured.width, $0.configured.height] } as Any? ?? NSNull(),
+            "configured": configured.map { [$0.width, $0.height] } as Any? ?? NSNull(),
             "filterContentAtStart": rectArray(filterRectAtStart), "filterContentCurrent": rectArray(filter?.contentRect),
             "filterPointPixelScale": filter.map { Double($0.pointPixelScale) } as Any? ?? NSNull(),
             "confirmationScope": "buffer dimensions only; content geometry not independently confirmed",
@@ -1058,6 +1176,23 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     }
     private func startResizeMonitoringIfNeeded(stream: SCStream, generation: UInt64) {
         stopResizeMonitoring(note: "new stream")
+        if let plan = regionPlan {
+            // Cropped attachments alone cannot tell us that the parent resized.
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            let interval = DispatchTimeInterval.nanoseconds(Int(CaptureResizePolicy.quietNs))
+            timer.schedule(deadline: .now() + interval, repeating: interval)
+            timer.setEventHandler { [weak self, weak stream] in
+                guard let self, let stream, self.stream === stream, self.currentGeneration == generation,
+                      let filter = self.filter, let bounds = self.sourceContentBounds() else { return }
+                self.geometryLock.lock(); let scale = self.regionScale ?? plan.scale; self.geometryLock.unlock()
+                guard bounds.size != plan.contentSize || scale != plan.scale else { return }
+                self.stopStream()
+                self.commit(filter: filter, selection: self.selection, scale: scale)
+            }
+            resizeTimer = timer; timer.resume()
+            publishResizeDiagnostics()
+            return
+        }
         guard self.stream === stream, currentGeneration == generation, case .window = target,
               let size = confirmedResizeSize else { publishResizeDiagnostics(); return }
         resizePolicy = CaptureResizePolicy(generation: generation, configured: size)
@@ -1196,15 +1331,24 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
 #if ODF_AIR_BETA_DIAGNOSTIC
         recordAirBetaCaptureEvent("source-picker-failed", error: error)
 #endif
-        DispatchQueue.main.async { [weak self] in self?.onStatus?("选择器没有打开：\(error.localizedDescription)", true) }
+        DispatchQueue.main.async { [weak self] in
+            self?.pickerPending = false
+            self?.onStatus?("选择器没有打开：\(error.localizedDescription)", true)
+        }
     }
 
     func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
-        DispatchQueue.main.async { [weak self] in self?.onStatus?("已取消选择", false) }
+        DispatchQueue.main.async { [weak self] in
+            self?.pickerPending = false
+            self?.onStatus?("已取消选择", false)
+        }
     }
 
     func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
-        DispatchQueue.main.async { [weak self] in self?.start(filter: filter) }
+        DispatchQueue.main.async { [weak self] in
+            self?.pickerPending = false
+            self?.start(filter: filter)
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -1226,6 +1370,11 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
                 self.onDiagnostic?("retired stream stopped: \(error.localizedDescription)")
                 return
             }
+#if !SP_APP_STORE
+            if self.running { self.reportStreamFailure(error) }
+#endif
+            self.streamBinding.retire()
+            self.stream = nil
             self.running = false
             self.stopResizeMonitoring(note: "stream delegate stopped")
             self.queue.async { self.stoppedCount += 1; self.contentFrameGate.releaseSnapshot() }
@@ -1251,16 +1400,23 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             onDiagnosticSample?(sampleBuffer, generation, streamGeneration, lastReceivedHost)
         }
 #endif
-        if #available(macOS 13.1, *),
+        geometryLock.lock()
+        let plan = screenRectGeneration == generation ? regionPlan : nil
+        geometryLock.unlock()
+        let observedStatus = frameStatus(sampleBuffer)
+        if plan == nil || observedStatus == .idle, #available(macOS 13.1, *),
            let items = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let dictionary = items.first?[.screenRect] as? NSDictionary,
            let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
            rect.width > 1, rect.height > 1, rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite {
             geometryLock.lock()
-            if screenRectGeneration == generation { screenRectValue = rect; screenRectHost = lastReceivedHost }
+            if screenRectGeneration == generation {
+                if let plan { screenRectValue = plan.screenRect(reported: rect) }
+                else { screenRectValue = rect }
+                screenRectHost = lastReceivedHost
+            }
             geometryLock.unlock()
         }
-        let observedStatus = frameStatus(sampleBuffer)
         lastFrameStatus = observedStatus?.rawValue ?? -1
         if let items = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]], let info = items.first {
             lastDisplayTime = (info[.displayTime] as? NSNumber)?.uint64Value ?? 0
@@ -1313,7 +1469,9 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             return
         }
         let captureHost = lastReceivedHost
-        let frameGeometry = geometryMetadata(sampleBuffer, width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image), generation: generation)
+        let complete = observedStatus == .complete && CMSampleBufferIsValid(sampleBuffer) && CMSampleBufferDataIsReady(sampleBuffer)
+        let frameGeometry = plan == nil || complete ? geometryMetadata(sampleBuffer, width: CVPixelBufferGetWidth(image),
+            height: CVPixelBufferGetHeight(image), generation: generation, plan: plan) : nil
 #if ODF_AIR_BETA_DIAGNOSTIC
         airSessionObserverLock.lock()
         let sessionObserving = airSessionObserver != nil
@@ -1334,13 +1492,20 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         guard streamBinding.withCurrent(stream, generation: generation, {
             geometryLock.lock()
             if screenRectGeneration == generation {
-                frameGeometryReceipt = observedStatus == .complete && !paused && CMSampleBufferIsValid(sampleBuffer) && CMSampleBufferDataIsReady(sampleBuffer)
+                frameGeometryReceipt = complete && !paused
                     ? CompleteFrameGeometryReceipt(geometry: frameGeometry, host: captureHost) : nil
+                if plan != nil {
+                    if let rect = frameGeometryReceipt?.geometry["screenRect"] as? [CGFloat] {
+                        screenRectValue = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+                        screenRectHost = captureHost
+                    } else { screenRectValue = nil }
+                }
             }
             geometryLock.unlock()
             onGeometry?(frameGeometry, generation)
         }) else { retiredDrops += 1; return }
-        if let frameGeometry { observeResizeGeometry(frameGeometry, image: image, stream: stream, generation: generation, host: captureHost) }
+        if plan != nil && frameGeometry == nil { return }
+        if plan == nil, let frameGeometry { observeResizeGeometry(frameGeometry, image: image, stream: stream, generation: generation, host: captureHost) }
         // Geometry remains current even for a duplicate, but duplicate pixels do
         // not become native-cadence evidence or enter the processor queue.
         if contentFrameGate.evaluate(buffer: image, generation: generation, hostNs: contentHostNs(captureHost)) == .duplicate { return }
@@ -1592,7 +1757,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
 
     // A missing/invalid attachment is deliberately not reconstructed from a
     // previous frame; the receiving geometry authority must invalidate it.
-    private func geometryMetadata(_ sample: CMSampleBuffer, width: Int, height: Int, generation: UInt64) -> [String: Any]? {
+    private func geometryMetadata(_ sample: CMSampleBuffer, width: Int, height: Int, generation: UInt64, plan: CaptureRegion?) -> [String: Any]? {
         guard let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
               let screenDictionary = info[.screenRect] as? NSDictionary,
               let contentDictionary = info[.contentRect] as? NSDictionary,
@@ -1605,13 +1770,28 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
               factor.doubleValue > 0, contentScale.doubleValue > 0 else { return nil }
         geometryLock.lock()
         let selected = screenRectGeneration == generation ? geometryTarget : nil
+        if selected != nil { regionScale = CGFloat(factor.doubleValue) }
         geometryLock.unlock()
-        guard case let .window(id, owner) = selected, id != 0, owner > 0 else { return nil }
-        let value: [String: Any] = ["generation": generation, "windowID": id, "pid": owner,
+        var output = screen
+        if let plan {
+            guard let verified = plan.verifiedScreenRect(reported: screen, content: content,
+                scaleFactor: factor.doubleValue, contentScale: contentScale.doubleValue,
+                buffer: .init(width: width, height: height)) else { return nil }
+            output = verified
+        }
+        var value: [String: Any] = ["generation": generation,
             "bufferWidth": width, "bufferHeight": height,
-            "screenRect": [screen.minX, screen.minY, screen.width, screen.height],
+            "screenRect": [output.minX, output.minY, output.width, output.height],
             "contentRect": [content.minX, content.minY, content.width, content.height],
             "scaleFactor": factor, "contentScale": contentScale]
+        if plan != nil { value["region"] = true }
+        switch selected {
+        case let .window(id, owner) where id != 0 && owner > 0:
+            value["windowID"] = id; value["pid"] = owner
+        case let .display(id) where plan != nil:
+            value["displayID"] = id
+        default: return nil
+        }
         return value
     }
 
@@ -1622,16 +1802,20 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     }
 
     func latestScreenRect() -> CGRect? {
-        geometryLock.lock()
-        defer { geometryLock.unlock() }
-        return screenRectGeneration == currentGeneration ? screenRectValue : nil
+        latestScreenRectSnapshot()?.rect
     }
 
     func latestScreenRectSnapshot() -> (rect: CGRect, host: UInt64)? {
         geometryLock.lock()
-        defer { geometryLock.unlock() }
-        guard screenRectGeneration == currentGeneration, let rect = screenRectValue, screenRectHost > 0 else { return nil }
-        return (rect, screenRectHost)
+        let plan = regionPlan, host = screenRectHost
+        let rect = screenRectGeneration == currentGeneration ? screenRectValue : nil
+        let complete = frameGeometryReceipt != nil
+        geometryLock.unlock()
+        guard let rect, host > 0 else { return nil }
+        if let plan {
+            guard complete, let bounds = sourceContentBounds(), plan.matches(rect, in: bounds) else { return nil }
+        }
+        return (rect, host)
     }
 }
 

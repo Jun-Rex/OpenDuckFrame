@@ -1,6 +1,11 @@
 enum AppLanguage { static var current: String? { nil }; static func effectiveLanguage(for code: String?) -> String? { "en" } }
 // Simulate runtime API availability without depending on the test Mac's GPU.
 enum VTLowLatencyFrameInterpolationConfiguration { static var isSupported = false }
+// The shared rule has its own test (test_display_match.sh). This stands in for it here.
+func SPDisplayMatchRate(_ fps: Double, _ hz: Double, _ ratio: Double, _ n: inout Int64, _ d: inout Int64) -> Bool {
+ guard let divisor = (1...8).first(where: { hz / Double($0) / fps <= ratio * 1.01 }), hz / Double(divisor) / fps >= 1.98 else { return false }
+ n = Int64(hz); d = Int64(divisor); return true
+}
 
 // Execute the production handler's size-selection section with control values,
 // without opening windows or writing a live profile.
@@ -24,6 +29,9 @@ private final class SourceSizeControls {
 // Exercise the production action-state logic without creating an app window.
 @MainActor private final class WorkbenchActionControls {
  final class Button {
+  var keyEquivalent = ""
+  var bezelColor: NSColor?
+  var contentTintColor: NSColor?
   var isHidden = false
   var isEnabled = true
   var title = ""
@@ -31,12 +39,15 @@ private final class SourceSizeControls {
  }
  struct Capture {
   var running = false
+  var paused = false
+  var captureCapFPS = 0
   var target: Int?
   var currentGeneration: UInt64 = 1
  }
  struct Plan {
   var interpolationActive = false
   var scaleActive = false
+  var sourceDetailPreserved = false
   var committed = false
   var unavailableReason: String? = ""
   var engineID: String? = "rife.metal", modelID: String? = "rife-v4.25", scaleEngineID: String? = "apple.low-sr"
@@ -48,13 +59,18 @@ private final class SourceSizeControls {
  }
  final class Player {
   var workbenchMotionPlusActive = false
+  var workbenchSourceFPS: Double = 24
+  var workbenchIsPlaying = true
+  var workbenchPlaybackEnded = false
   var workbenchMotionPlusRequested = false
   var workbenchFileLanczosActive = false
+  var workbenchSourceDetailPreserved = false
  }
  final class Label {
   var stringValue = ""
   var textColor: NSColor?
   var toolTip: String?
+  var isHidden = false
  }
  var profile = EnhancementProfile()
  var applied = EnhancementProfile()
@@ -62,12 +78,18 @@ private final class SourceSizeControls {
  var processor = Processor()
  var activeSourceKind = ""
  var filePlayer: Player?
+ var fileOutputPlayer: Player?
+ var fileApplyError = ""
+ let statusIcon = NSImageView()
+ var windowSelectionList: (hasWindowAccess: Bool, unused: Bool)?
  var filePreparing = false
  var hasPendingFormChanges = false
  var pendingApply: EnhancementProfile?
  var fileApplied: EnhancementProfile?
  var liveApplyFailure = ""
+ var failure: (en: String, zh: String, detail: String)?
  var lastStats: [String: Any] = [:]
+ var lastStatsReceipt: TimeInterval = 0
  var countdown = EnhancementCountdown()
  var sourceWindowPreparing = false
  var delayedWindowSelection = false
@@ -75,7 +97,11 @@ private final class SourceSizeControls {
  var startButton: Button? = Button()
  var delayedStartButton: Button? = Button()
  var stopButton: Button? = Button()
+ var qualityReportButton: Button? = Button()
+ var quickWindowKey: String?
  var statusLabel = Label()
+ let rateSummary = Label()
+ let footerStack = NSStackView()
  var planLabel = Label(), sizeChainLabel = Label(), fileLimitLabel = Label()
  var selectedStarts = 0
  var delayedStarts = 0
@@ -84,7 +110,10 @@ private final class SourceSizeControls {
  var sourceChoices = 0
 
  func selectedFilePlayer() -> Player? { filePlayer }
- func selectedScreen() -> NSScreen? { nil }
+ var outputHz = 60
+ func updateRateSummary() {
+  // ACTUAL_RATE_SUMMARY
+ }
  func fileStatus() -> String { "" }
  func updateAirBetaStatus(_ stats: [String: Any]) {}
  func updateWindowOptimizationStatus(_ stats: [String: Any]) {}
@@ -99,6 +128,9 @@ private final class SourceSizeControls {
  }
  var isEnhancing: Bool {
   // ACTUAL_IS_ENHANCING
+ }
+ func presentActions(selected: Bool, running: Bool) {
+  // ACTUAL_WORKBENCH_PRESENTATION
  }
  func refreshActions() {
   // ACTUAL_WORKBENCH_ACTIONS
@@ -122,25 +154,118 @@ private final class SourceSizeControls {
 
 
 @main struct TestRunner {
+ /// The frame rate follows the tier until it is chosen by hand, and both survive saving.
+ @MainActor static func tiers() throws {
+  func saved(_ profile: EnhancementProfile, without key: String? = nil) throws -> EnhancementProfile {
+   var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as! [String: Any]
+   if let key { object.removeValue(forKey: key) }
+   return EnhancementProfileStore.decode(try JSONSerialization.data(withJSONObject: object), fallbackName: "tier")!
+  }
+  func mac(_ cores: Int, _ family: Int, _ memory: Int) -> PerformanceTier { .init(MacCapability(gpuCores: cores, gpuFamily: family, memoryGB: memory)) }
+  precondition([mac(8, 7, 8), mac(10, 8, 16), mac(10, 9, 16), mac(0, 0, 64)] == Array(repeating: .low, count: 4), "Base M1 to M4 and unknown graphics are low")
+  precondition([mac(14, 7, 16), mac(10, 10, 16), mac(20, 9, 48), mac(32, 7, 64), mac(40, 10, 16)] == Array(repeating: .medium, count: 5))
+  precondition([mac(30, 8, 32), mac(40, 9, 48), mac(40, 10, 128), mac(80, 11, 256)] == Array(repeating: .high, count: 4))
+  for (tier, hz, rate) in [(PerformanceTier.low, 120.0, 2), (.medium, 120, 2), (.high, 60, 2), (.high, 120, 4)] {
+   PerformanceTier.testTier = tier
+   let fresh = EnhancementProfile(), shown = fresh.rate(onDisplayHz: hz)
+   precondition(fresh.tierID == "auto" && shown == .multiplier(rate) && fresh.startsLight == (tier == .low))
+   var same = fresh
+   same.pickRate(shown, shown: shown); LiveEngineSelection.normalize(&same)
+   precondition(same == fresh, "Reading the controls back is not a choice")
+   var hand = fresh
+   hand.pickRate(.multiplier(rate == 4 ? 2 : 4), shown: shown); LiveEngineSelection.normalize(&hand)
+   let reopened = try saved(hand)
+   precondition(hand.tierID == "custom" && reopened == hand, "A rate chosen by hand must survive on any Mac")
+   precondition(hand.rate(onDisplayHz: 60) == .multiplier(rate == 4 ? 2 : 4), "A rate chosen by hand is not reinterpreted")
+   var scaled = fresh
+   scaled.scaleEnabled = true
+   precondition(scaled.rate(onDisplayHz: hz) == .multiplier(2), "4× is for unscaled output, wherever scaling is turned on")
+   precondition(fresh.followsDisplayRate == (tier == .high) && !scaled.followsDisplayRate && !hand.followsDisplayRate)
+   precondition(fresh.rate(onDisplayHz: 60) == .multiplier(2), "A tier never asks for more than the display shows")
+   var file = fresh
+   file.sourceKind = "file"; LiveEngineSelection.normalize(&file)
+   precondition(file.tierID == "auto" && file.rate(onDisplayHz: hz) == .multiplier(2) && !file.startsLight, "Local movies keep their own limit")
+  }
+  PerformanceTier.testTier = .high
+  var old = EnhancementProfile()
+  let updated = try saved(old, without: "tierID")
+  precondition(updated.tierID == "auto" && updated.rate(onDisplayHz: 120) == .multiplier(4), "An untouched older profile starts to follow this Mac")
+  PerformanceTier.testTier = .medium
+  old.rate = .multiplier(4)
+  let kept = try saved(old, without: "tierID")
+  precondition(kept.tierID == "custom" && kept.rate(onDisplayHz: 60) == .multiplier(4), "An older 4× choice stays")
+  var light = EnhancementProfile(); light.applyDualPreset(efficient: true)
+  precondition(light.lowLatencyProcessingPreset == 720 && light.effectiveSRInput == 480 && light.tierID == "auto")
+ }
+
  @MainActor static func main() throws {
+  PerformanceTier.testTier = .medium
   if #available(macOS 26.0, *) {
    VTLowLatencyFrameInterpolationConfiguration.isSupported = true
+   try tiers()
    let appleDefault = EnhancementProfile()
    precondition(appleDefault.interpolationEngineID == "apple.lowlatency" && appleDefault.modelID == "vt.llfi.temporal.1"
      && appleDefault.interpolationQuality == "normal" && appleDefault.rate == .multiplier(2)
-     && !appleDefault.scaleEnabled && !appleDefault.automaticVideoCadence)
+     && !appleDefault.scaleEnabled && appleDefault.usesAutomaticVideoCadence
+     && appleDefault.effectiveCaptureLimit == 60 && appleDefault.lowLatencyProcessingPreset == 0)
    var reset = EnhancementProfile()
    reset.interpolationEngineID = "rife.metal"; reset.modelID = "rife-v4.25"; reset.interpolationQuality = "hq"
+   reset.automaticVideoCadence = false; reset.lowLatencyProcessingPreset = 720
+   reset.rate = .multiplier(4); reset.sourceKind = "display"; reset.captureLimit = "30"
    applyDefaultPreset(&reset)
-   precondition(reset.interpolationEngineID == "apple.lowlatency" && reset.interpolationQuality == "normal")
+   precondition(reset.interpolationEngineID == "apple.lowlatency" && reset.interpolationQuality == "normal"
+     && reset.usesAutomaticVideoCadence && reset.rate == .multiplier(2) && reset.lowLatencyProcessingPreset == 0
+     && reset.effectiveCaptureLimit == 60 && reset.captureLimit == "30")
+   reset.sourceKind = "file"
+   precondition(!reset.usesAutomaticVideoCadence && reset.effectiveCaptureLimit == 30)
+   reset.sourceKind = "window"; reset.interpolationEnabled = false
+   precondition(!reset.usesAutomaticVideoCadence && reset.effectiveCaptureLimit == 30)
    var savedODF = appleDefault
    savedODF.interpolationEngineID = "rife.metal"; savedODF.modelID = "rife-v4.25"; savedODF.interpolationQuality = "fast"
    let restoredODF = EnhancementProfileStore.decode(try JSONEncoder().encode(savedODF), fallbackName: "saved")!
    precondition(restoredODF.interpolationEngineID == "rife.metal" && restoredODF.modelID == "rife-v4.25",
      "Changing factory defaults must preserve an explicit saved ODF engine")
   }
+  precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: false) == [2] &&
+               WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: true) == [WorkbenchRate.displayTag, 2])
+  for source in ["display", "window"] {
+   precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: false) == [2,4] &&
+                WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: true) == [WorkbenchRate.displayTag, 2, 4])
+  }
+  for engine in ["rife.metal", "apple.frc"] {
+   precondition(WorkbenchRate.segments(engine: engine, source: "file", matching: false) == [2,3,4,WorkbenchRate.fixedTag])
+  }
+  let film: [String: Any] = ["automaticVideoCadence": true, "detectedVideoFPS": NSNumber(value: 24), "overlayInputEstimateFPS": 3.89]
+  precondition(WorkbenchRate.target(.multiplier(2), input: WorkbenchRate.liveInput(film, automatic: true)) == 48)
+  precondition(WorkbenchRate.liveInput(film, automatic: false) == 3.89)
+  precondition(WorkbenchRate.liveInput(["automaticVideoCadence": true,"detectedVideoFPS": 0, "overlayInputEstimateFPS": 59.73], automatic: true) == nil)
+  // A snapshot without cadence metadata is a desktop estimate, even close to a film frame rate.
+  precondition(WorkbenchRate.liveInput(["overlayInputEstimateFPS": 23.976], automatic: true) == nil)
+  precondition(WorkbenchRate.liveInput(["overlayInputEstimateFPS": 23.976], automatic: false) == 23.976)
+  precondition(WorkbenchRate.liveInput(["automaticVideoCadence": false, "detectedVideoFPS": 24,
+      "overlayInputEstimateFPS": 60.0], automatic: true) == nil)
+  precondition(WorkbenchRate.target(.multiplier(2), input: 23.976) == 47.952)
+  precondition(WorkbenchRate.target(.multiplier(4), input: .nan) == nil)
+  precondition(WorkbenchRate.target(.multiplier(2), input: nil) == nil)
+  precondition(WorkbenchRate.target(.fixedFPS(numerator: 60000, denominator: 1001), input: nil) == 60000.0/1001.0)
+  precondition(WorkbenchRate.fileAllows(.fixedFPS(numerator: 120, denominator: 1), input: 24))
+  precondition(!WorkbenchRate.fileAllows(.fixedFPS(numerator: 144, denominator: 1), input: 24))
+  precondition(WorkbenchRate.fileAllows(.fixedFPS(numerator: 120, denominator: 1), input: 24000.0 / 1001))
+  // Work the engine turns away counts as missed. Pictures passed through on purpose do not.
+  var picture = LiveHealth()
+  picture.observe(["epochScheduled": 0], now: 1)
+  picture.observe(["epochScheduled": 100, "epochTurnedAway": 15, "epochDeadline": 10, "pendingExpiredDrops": 10, "epochQueueDrops": 40], now: 4)
+  precondition(picture.cause == .compute && picture.missed == 0.25)
+  picture.reset()
+  picture.observe(["epochScheduled": 0], now: 1)
+  picture.observe(["epochScheduled": 100, "nativeBudgetSkippedPhases": 50], now: 4)
+  precondition(picture.cause == .smooth && LiveHealth(missed: 0.1, latencyMs: 80).cause != .smooth)
+  precondition(LiveHealth(missed: -1, latencyMs: 80).text(chinese: false) == "Latency 80 ms")
+  precondition(WorkbenchRate.fileAllows(.multiplier(4), input: 24))
   VTLowLatencyFrameInterpolationConfiguration.isSupported = false
-  precondition(EnhancementProfile().interpolationEngineID == "rife.metal",
+  let unsupported = EnhancementProfile()
+  precondition(unsupported.interpolationEngineID == "rife.metal" && unsupported.interpolationQuality == "fast"
+    && unsupported.rate == .multiplier(2) && !unsupported.automaticVideoCadence && unsupported.effectiveCaptureLimit == 0,
     "Unsupported OS/device must retain the available ODF-VFI factory default")
   for color in [NSColor.systemRed, NSColor.systemOrange] {
    let failedPreview = WorkbenchActionControls()
@@ -151,6 +276,9 @@ private final class SourceSizeControls {
    precondition(failedPreview.statusLabel.stringValue == "Source preparation failed: permission required"
      && failedPreview.statusLabel.textColor == color,
      "Periodic plan refresh must preserve source/preparation errors and warnings")
+   failedPreview.failure = ("Source preparation failed", "来源没有准备好", "engine message")
+   failedPreview.refreshPlanLabel()
+   precondition(failedPreview.statusLabel.toolTip == "engine message", "Keep the engine message while its failure is showing")
    failedPreview.statusLabel.textColor = .labelColor
    failedPreview.statusLabel.stringValue = "Original preview"
    failedPreview.refreshPlanLabel()
@@ -194,7 +322,37 @@ private final class SourceSizeControls {
   precondition(unselectedWindow.startButton?.title == "Enhance Selected Window")
   precondition(unselectedWindow.delayedStartButton?.isEnabled == true && unselectedWindow.delayedStartButton?.isHidden == false,
     "Delayed enhancement must remain available before a source is chosen")
-  precondition(unselectedWindow.delayedStartButton?.title == "Delayed Enhancement")
+  precondition(unselectedWindow.delayedStartButton?.title == "Delayed Enhancement · \(EnhancementDelayPreference.seconds(in: .standard))s")
+  precondition(unselectedWindow.startButton?.bezelColor == nil && unselectedWindow.startButton?.keyEquivalent == "")
+  precondition(unselectedWindow.delayedStartButton?.bezelColor == nil)
+  unselectedWindow.windowSelectionList = (true, false)
+  unselectedWindow.refreshActions()
+  precondition(unselectedWindow.delayedStartButton?.bezelColor == .controlAccentColor)
+  unselectedWindow.quickWindowKey = "⌃⇧A"
+  unselectedWindow.refreshActions()
+  precondition(unselectedWindow.statusLabel.stringValue.contains("⌃⇧A"))
+  unselectedWindow.quickWindowKey = nil
+  unselectedWindow.refreshActions()
+  precondition(!unselectedWindow.statusLabel.stringValue.contains("⌃⇧A"))
+  let idleFile = WorkbenchActionControls()
+  idleFile.profile.sourceKind = "file"
+  idleFile.filePlayer = WorkbenchActionControls.Player()
+  idleFile.profile.rate = .fixedFPS(numerator: 144, denominator: 1)
+  idleFile.refreshActions()
+  precondition(idleFile.startButton?.isEnabled == false && idleFile.statusLabel.stringValue.contains("5×"))
+  idleFile.profile.rate = .fixedFPS(numerator: 60, denominator: 1)
+  idleFile.refreshActions()
+  precondition(idleFile.startButton?.isEnabled == true && idleFile.startButton?.keyEquivalent == "\r")
+  precondition(idleFile.statusLabel.stringValue == "Playing · Original")
+  idleFile.filePlayer?.workbenchIsPlaying = false
+  idleFile.refreshActions()
+  precondition(idleFile.statusLabel.stringValue == "Paused · Original")
+  idleFile.filePlayer?.workbenchPlaybackEnded = true
+  idleFile.refreshActions()
+  precondition(idleFile.statusLabel.stringValue == "Playback finished")
+  idleFile.profile.interpolationEnabled = false
+  idleFile.refreshActions()
+  precondition(idleFile.startButton?.isEnabled == false && idleFile.startButton?.keyEquivalent == "")
   unselectedWindow.triggerStart()
   precondition(unselectedWindow.sourceChoices == 1 && unselectedWindow.delayedStarts == 0,
     "The specified-window action must not silently switch to delayed selection")
@@ -298,6 +456,95 @@ private final class SourceSizeControls {
      "Stopping a preview must retain the source for restart")
   }
 
+  let summary = WorkbenchActionControls()
+  summary.profile.sourceKind = "window"
+  summary.profile.interpolationEnabled = true
+  summary.profile.interpolationEngineID = "apple.lowlatency"
+  summary.profile.automaticVideoCadence = true
+  summary.profile.rate = .multiplier(2)
+  summary.updateRateSummary()
+  precondition(!summary.rateSummary.isHidden && summary.rateSummary.stringValue == "Target Match display")
+  summary.activeSourceKind = "window"
+  summary.capture.running = true
+  summary.processor.resolvedPlan.committed = true
+  summary.processor.resolvedPlan.interpolationActive = true
+  summary.lastStats = ["sourceGeneration": UInt64(1), "configVersion": UInt64(1), "automaticVideoCadence": true,
+                       "detectedVideoFPS": 0, "overlayInputEstimateFPS": 60.0]
+  summary.lastStatsReceipt = ProcessInfo.processInfo.systemUptime
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue == "Target Match display · Detecting…")
+  summary.lastStats["detectedVideoFPS"] = 24
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("≈24 → 60 FPS"), "A movie follows the display's own rhythm")
+  summary.profile.tierID = "custom"
+  summary.profile.rate = .multiplier(4)
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("≈24 → 96 FPS"))
+  summary.capture.currentGeneration = 2
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue == "Target 4×")
+  summary.profile.interpolationEngineID = "apple.frc"
+  summary.profile.rate = .fixedFPS(numerator: 60, denominator: 1)
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("60 FPS"))
+  summary.profile.interpolationEnabled = false
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.isHidden)
+
+  let live = WorkbenchActionControls()
+  live.profile.sourceKind = "window"
+  live.profile.interpolationEngineID = "apple.lowlatency"
+  live.profile.automaticVideoCadence = true
+  live.profile.scaleEnabled = true
+  live.applied = live.profile
+  live.activeSourceKind = "window"
+  live.capture.target = 1
+  live.capture.running = true
+  live.capture.captureCapFPS = live.profile.effectiveCaptureLimit
+  live.processor.resolvedPlan.committed = true
+  live.processor.resolvedPlan.engineID = "apple.lowlatency"
+  live.processor.resolvedPlan.interpolationActive = true
+  live.processor.resolvedPlan.scaleActive = true
+  live.lastStats = ["sourceGeneration": UInt64(1), "configVersion": UInt64(1), "pumpedInputSequence": UInt64(1),
+                    "automaticVideoCadence": true, "detectedVideoFPS": 24]
+  live.lastStatsReceipt = ProcessInfo.processInfo.systemUptime
+  live.statusLabel.stringValue = "Capturing"
+  live.refreshPlanLabel()
+  precondition(live.statusLabel.stringValue == "Generating frames and upscaling",
+               "A late capture callback must not describe an active plan as preview")
+  live.lastStats["detectedVideoFPS"] = 0
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Detecting frame rate…")
+  live.lastStats["detectedVideoFPS"] = 24
+  live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.lastStats["nativeBudgetActive"] = true
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Native frame rate")
+  live.processor.resolvedPlan.interpolationActive = false
+  live.processor.resolvedPlan.scaleActive = true
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Upscaling")
+  live.statusLabel.stringValue = "Waiting for a new frame"
+  live.capture.currentGeneration = 2
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Waiting for a new frame")
+  live.capture.currentGeneration = 1
+  live.capture.paused = true
+  live.statusLabel.stringValue = "Paused"
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Paused")
+  live.capture.paused = false
+  live.statusLabel.stringValue = "Preparation failed"
+  live.statusLabel.textColor = .systemRed
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Preparation failed")
+  live.statusLabel.textColor = .labelColor
+  live.hasPendingFormChanges = true
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Changes not applied yet")
+
   let activeWindow = WorkbenchActionControls()
   activeWindow.activeSourceKind = "window"
   activeWindow.capture.target = 1
@@ -312,6 +559,7 @@ private final class SourceSizeControls {
   activeWindow.refreshActions()
   precondition(activeWindow.startButton?.isHidden == false && activeWindow.stopButton?.isHidden == false)
   precondition(activeWindow.startButton?.title == "Apply Changes" && activeWindow.stopButton?.title == "Stop Enhancement")
+  precondition(activeWindow.footerStack.orientation == .vertical && activeWindow.delayedStartButton?.isHidden == false)
 
   let activeDisplay = WorkbenchActionControls()
   activeDisplay.profile.sourceKind = "display"
@@ -321,9 +569,34 @@ private final class SourceSizeControls {
   precondition(activeDisplay.startButton?.isHidden == true && activeDisplay.stopButton?.title == "Stop Enhancement")
   precondition(activeDisplay.delayedStartButton?.isHidden == true)
 
+  let protectedDisplay = WorkbenchActionControls()
+  protectedDisplay.capture.running = true
+  protectedDisplay.profile.sourceKind = "display"
+  protectedDisplay.profile.scaleEnabled = true
+  protectedDisplay.profile.interpolationEnabled = false
+  protectedDisplay.applied = protectedDisplay.profile
+  protectedDisplay.processor.resolvedPlan.sourceDetailPreserved = true
+  protectedDisplay.refreshPlanLabel()
+  precondition(!protectedDisplay.isEnhancing && protectedDisplay.planLabel.stringValue.contains("Pending"))
+  protectedDisplay.processor.resolvedPlan.committed = true
+  protectedDisplay.refreshPlanLabel()
+  precondition(protectedDisplay.isEnhancing && !protectedDisplay.planLabel.stringValue.contains("Pending"))
+  precondition(protectedDisplay.statusLabel.stringValue == "Original size · Upscaling skipped")
+  precondition(protectedDisplay.startButton?.isHidden == true && protectedDisplay.stopButton?.title == "Stop Capture")
+  protectedDisplay.processor.resolvedPlan.interpolationActive = true
+  protectedDisplay.refreshPlanLabel()
+  precondition(protectedDisplay.statusLabel.stringValue == "Frame generation · Original size")
+  precondition(protectedDisplay.stopButton?.title == "Stop Enhancement")
+
   let activeFile = WorkbenchActionControls()
   activeFile.profile.sourceKind = "file"
   activeFile.filePlayer = WorkbenchActionControls.Player()
+  activeFile.filePlayer?.workbenchSourceDetailPreserved = true
+  activeFile.refreshActions()
+  precondition(activeFile.startButton?.isHidden == true && activeFile.stopButton?.title == "Stop Enhancement")
+  activeFile.filePlayer?.workbenchSourceDetailPreserved = false
+  activeFile.refreshActions()
+  precondition(activeFile.stopButton?.isHidden == true && activeFile.startButton?.isHidden == false)
   activeFile.filePlayer?.workbenchMotionPlusRequested = true
   activeFile.refreshActions()
   precondition(activeFile.startButton?.isHidden == true && activeFile.stopButton?.title == "Stop Enhancement")
@@ -352,6 +625,13 @@ private final class SourceSizeControls {
    precondition(outputChanges.hasChanges(relativeTo: baseline) == (sourceKind == "file"),
      "Fullscreen changes only apply to video files")
   }
+  let capChange = WorkbenchActionControls()
+  capChange.capture.running = true
+  capChange.capture.captureCapFPS = 30
+  capChange.profile.captureLimit = "60"
+  precondition(capChange.hasChanges(relativeTo: capChange.profile))
+  capChange.capture.captureCapFPS = 60
+  precondition(!capChange.hasChanges(relativeTo: capChange.profile))
   let followingWindow = WorkbenchActionControls()
   followingWindow.profile.outputDisplayID = 9
   followingWindow.profile.outputFullscreen = true
@@ -368,6 +648,13 @@ private final class SourceSizeControls {
     precondition(controls.outputSize?.0 == 0 && controls.outputSize?.1 == 0)
    }
   }
+  let lightWindow = SourceSizeControls()
+  lightWindow.profile.applyDualPreset(efficient: true)
+  lightWindow.scalePopup.indexOfSelectedItem = 0
+  lightWindow.sourceWindowPopup.indexOfSelectedItem = 2
+  lightWindow.changeSourceSize()
+  precondition(lightWindow.outputSize == nil && lightWindow.profile.usesEfficientScaling,
+               "Changing window size must keep the efficient automatic scale factor")
   for source in 0...2 {
    let controls = SourceSizeControls()
    controls.sourceKindControl.selectedSegment = source
@@ -492,7 +779,60 @@ private final class SourceSizeControls {
   let temp=FileManager.default.temporaryDirectory.appendingPathComponent("odf-config-contract-"+UUID().uuidString)
   try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
   defer { try? FileManager.default.removeItem(at:temp) }
+  if #available(macOS 26.0, *) {
+   VTLowLatencyFrameInterpolationConfiguration.isSupported = true
+   EnhancementProfileStore.testDirectory = temp.appendingPathComponent("first-launch")
+   let factory = EnhancementProfileStore.load()
+   precondition(factory.sourceKind == "window" && factory.usesAutomaticVideoCadence
+     && factory.rate == .multiplier(2) && factory.lowLatencyProcessingPreset == 0 && !factory.scaleEnabled)
+   var manual = factory
+   manual.automaticVideoCadence = false; manual.captureLimit = "30"; manual.lowLatencyProcessingPreset = 720
+   manual.configID = "preset:default"
+   try EnhancementProfileStore.saveCurrent(manual)
+   precondition(EnhancementProfileStore.load() == manual && EnhancementProfileStore.loadPreset("preset:default") == manual,
+     "Relaunching or selecting a saved default must preserve an explicit opt-out")
+   var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(manual)) as! [String: Any]
+   legacy.removeValue(forKey: "automaticVideoCadence")
+   let decoded = EnhancementProfileStore.decode(try JSONSerialization.data(withJSONObject: legacy), fallbackName: "legacy")
+   precondition(decoded == manual, "Apple low latency profiles without the field must keep general timing")
+   manual.configName = "Manual"; manual.configID = "custom:Manual"
+   manual.tierID = "custom"; manual.rate = .multiplier(4); manual.modelID = "vt.llfi.temporal.2"
+   try EnhancementProfileStore.saveCurrent(manual)
+   precondition(EnhancementProfileStore.load() == manual && EnhancementProfileStore.loadNamed("Manual") == manual,
+     "A named Apple profile keeps its own timing, processing size and rate")
+   VTLowLatencyFrameInterpolationConfiguration.isSupported = false
+  }
   EnhancementProfileStore.testDirectory=temp
+  for source in ["window", "display", "file"] {
+   var dual = EnhancementProfile()
+   dual.sourceKind = source
+   dual.sourceWindowPreset = 720
+   dual.outputWidth = 3840
+   dual.outputHeight = 2160
+   dual.scaleEngineID = "apple.video-sr"
+   dual.applyDualPreset(efficient: false)
+   precondition(dual.scaleEnabled && dual.interpolationEnabled && dual.rate == .multiplier(2))
+   precondition(dual.scaleEngineID == "apple.low-sr" && dual.sourceWindowPreset == 0)
+   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == 720)
+   let normal = dual
+   dual.applyDualPreset(efficient: true)
+   precondition(dual.sourceKind == source && dual.usesEfficientScaling && dual.effectiveSRInput == 480)
+   precondition(dual.outputWidth == 0 && dual.outputHeight == 0 && dual.fileScaleVariant == "efficient")
+   let actions = WorkbenchActionControls()
+   actions.profile = dual
+   precondition(actions.hasChanges(relativeTo: normal))
+   let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(dual), fallbackName: "Light")
+   precondition(restored == dual, "The opt-in scaling budget must survive a profile round trip")
+   dual.outputWidth = 1920
+   dual.outputHeight = 1080
+   precondition(!dual.usesEfficientScaling && dual.fileScaleVariant == "none")
+   dual.outputWidth = 0
+   dual.outputHeight = 0
+   dual.scaleEngineID = "apple.video-sr"
+   precondition(!dual.usesEfficientScaling && dual.effectiveSRInput == 720)
+   applyDefaultPreset(&dual)
+   precondition(dual.efficientScaling == nil && !dual.scaleEnabled)
+  }
   for source in ["window", "display", "file"] {
    for oldMode in ["original", "compare"] {
     var saved = EnhancementProfile()
@@ -545,7 +885,7 @@ private final class SourceSizeControls {
     for scaler in AppleSRSelection.ids {
      var combined = EnhancementProfile()
      combined.sourceKind = source; combined.interpolationEngineID = engine
-     combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.scaleEngineID = scaler
+     combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.scaleEngineID = scaler
      LiveEngineSelection.normalize(&combined)
      let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(combined), fallbackName:"combined")
      precondition(restored == combined, "Interpolation and Apple SR choices must survive together")
@@ -690,10 +1030,44 @@ private final class SourceSizeControls {
   let floatingAux=cgWindow(202,77,7,500,300), transparentAux=cgWindow(203,77,0,300,200,true,0)
   let otherBrowserWindow=cgWindow(102,77,0,1000,700,true,0.65)
   let anotherAppWindow=cgWindow(301,88,0,1000,700)
+  // A targeted hit must not enumerate the session. An offscreen target
+  // may be absent from that query even while it still exists.
+  func lookup(_ focused:[[String:Any]]?, _ fallback:[[String:Any]]?, calls:Int) -> [[String:Any]]? {
+   var count = 0
+   let records = TargetOverlayPolicy.targetRecords(id:101) { option, id in
+    count += 1
+    if count == 1 {
+     precondition(option == .optionIncludingWindow && id == 101)
+     return focused
+    }
+    precondition(option == .optionAll && id == kCGNullWindowID)
+    return fallback
+   }
+   precondition(count == calls)
+   return records
+  }
+  let single = lookup([targetWindow],nil,calls:1)!
+  precondition(lookup(nil,[targetWindow],calls:1) == nil)
+  precondition(lookup([],nil,calls:2) == nil)
+  precondition(lookup([anotherAppWindow],[],calls:2)?.isEmpty == true)
+  let hidden = lookup([],[cgWindow(101,77,0,1200,800,false)],calls:2)!
+  precondition(TargetOverlayPolicy.evaluateWindow(hidden,orderedOnscreen:[],id:101,owner:77,frontPID:77).reason=="target_offscreen")
+  let reusedID = lookup([cgWindow(101,88,0,1200,800)],[targetWindow],calls:1)!
+  precondition(TargetOverlayPolicy.evaluateWindow(reusedID,orderedOnscreen:[targetWindow],id:101,owner:77,frontPID:77).reason=="target_owner_changed")
   // Choose the active app's foremost normal window, even if a previous source
   // or a nonactivating countdown panel is ahead of it in the global list.
   let countdownPanel=cgWindow(900,99,1000,2560,1440)
   let transient=cgWindow(901,77,0,66,20)
+  let minimum = CGSize(width:100, height:80)
+  for size in [CGSize(width:320,height:65), CGSize(width:96,height:90)] {
+   let smallWindow=cgWindow(901,77,0,size.width,size.height)
+   let focus=CGRect(origin:CGPoint(x:10,y:20),size:size)
+   precondition(TargetOverlayPolicy.focusedWindow([smallWindow,targetWindow],frontPID:77,ownPID:99,focusedBounds:focus,minimumSize:minimum)==nil)
+   precondition(TargetOverlayPolicy.focusedWindow([smallWindow,targetWindow],frontPID:77,ownPID:99,focusedBounds:focus)?.id==901)
+  }
+  precondition(TargetOverlayPolicy.focusedWindow([transient,targetWindow],frontPID:77,ownPID:99,minimumSize:minimum)?.id==101)
+  precondition(TargetOverlayPolicy.focusedWindow([transient],frontPID:77,ownPID:99,minimumSize:minimum)==nil)
+  precondition(TargetOverlayPolicy.focusedWindow([transient],frontPID:77,ownPID:99)?.id==901)
   precondition(TargetOverlayPolicy.focusedWindow([transient,otherBrowserWindow,targetWindow],frontPID:77,ownPID:99,focusedBounds:CGRect(x:10,y:20,width:1200,height:800))?.id==101)
   precondition(TargetOverlayPolicy.focusedWindow([countdownPanel,floatingAux,transparentAux,otherBrowserWindow,targetWindow],frontPID:77,ownPID:99)?.id==102)
   precondition(TargetOverlayPolicy.focusedWindow([targetWindow,anotherAppWindow],frontPID:88,ownPID:99)?.id==301)
@@ -730,8 +1104,33 @@ private final class SourceSizeControls {
   }
   let full=positioned(101,0,0,2560,1440)
   let upper=positioned(41844,0,-81,2560,81), toolbar=positioned(47424,0,0,2560,115)
+  var strip=toolbar
+  strip[kCGWindowName as String]=""
+  let monitor=CGRect(x:0,y:0,width:2560,height:1440)
+  func pick(_ list:[[String:Any]], focus:CGRect?=nil, displays:[CGRect]?=nil) -> UInt32? {
+   TargetOverlayPolicy.focusedWindow(list,frontPID:77,ownPID:99,focusedBounds:focus,minimumSize:minimum,displays:displays ?? [monitor])?.id
+  }
+  let captured=TargetOverlayPolicy.focusedWindow([strip,full],frontPID:77,ownPID:99,minimumSize:minimum,displays:[monitor])
+  precondition(captured?.id == 101, "fullscreen shortcut picked toolbar instead of movie")
+  precondition(pick([full])==101 && pick([strip,otherBrowserWindow,full])==47424)
+  precondition(pick([toolbar,full])==47424 && pick([strip,targetWindow])==47424)
+  precondition(pick([strip,full],focus:CGRect(x:0,y:0,width:2560,height:115))==47424)
+  precondition(pick([strip,full],displays:[])==47424)
+  precondition(pick([strip,cgWindow(111,88,0,2560,1440)])==47424)
+  var upperStrip=upper
+  upperStrip[kCGWindowName as String]=""
+  precondition(pick([upperStrip,strip,full])==101)
+  precondition(TargetOverlayPolicy.focusedWindow([strip,full],frontPID:77,ownPID:99,displays:[monitor])?.id==101)
+  let resized=TargetOverlayPolicy.evaluateWindow(single,orderedOnscreen:[upper,toolbar,full],id:101,owner:77,frontPID:77)
+  precondition(resized.matches && resized.target?.bounds.width==2560 && resized.ignored.count==2)
+  let occluded=TargetOverlayPolicy.evaluateWindow(single,orderedOnscreen:[upper,otherBrowserWindow,full],id:101,owner:77,frontPID:77)
+  precondition(occluded.reason=="other_window_frontmost" && occluded.competing?.id==102)
   precondition(decision([upper,full]).matches)
   precondition(decision([toolbar,full]).matches)
+  precondition(decision([toolbar,positioned(101,0,0,2550,1440)]).matches)
+  var wider=positioned(932,0,0,2570,115)
+  wider[kCGWindowName as String]=""
+  precondition(pick([wider,full])==932)
   let bothBars=decision([upper,toolbar,full])
   precondition(bothBars.matches && bothBars.ignored.map(\.id)==[41844,47424] && bothBars.ignored.map(\.name)==["window-41844","window-47424"])
   precondition(decision([upper,toolbar]).ignored.isEmpty)
@@ -817,6 +1216,20 @@ private final class SourceSizeControls {
   let target=CGRect(x:-2680,y:-160,width:800,height:400)
   precondition(TargetOverlayPolicy.nativeFrame(target,cgDisplay:display,screen:screen)==NSRect(x:-1340,y:780,width:400,height:200))
   let primary=NSRect(x:0,y:0,width:1920,height:1080), targetFrame=NSRect(x:50,y:60,width:800,height:600)
+  // A virtual display with completed frames must never trigger a false
+  // restart. Stop those completions and the existing recovery still runs.
+  var untimedHealth = R7PresentationHealth()
+  for n: UInt64 in 1...12 {
+   let progress = untimedHealth.observe(generation: 1, config: 4, running: true, visible: true, accepted: 24*n,
+       presented: 0, changingContent: true, untimedSequence: 40*n)
+   precondition(!progress.rearm && untimedHealth.stallSeconds == 0)
+  }
+  for n: UInt64 in 13...17 {
+   let frozen = untimedHealth.observe(generation: 1, config: 4, running: true, visible: true, accepted: 24*n,
+       presented: 0, changingContent: true, untimedSequence: 480)
+   precondition(frozen.rearm == (n == 15))
+  }
+
   // A stalled old generation/config must never spend a new one's single retry.
   var health = R7PresentationHealth()
   func sample(_ gen: UInt64, _ config: UInt64, _ accepted: UInt64, _ presented: UInt64, _ changing: Bool = true, _ running: Bool = true) -> (Bool, Bool) {
@@ -868,6 +1281,14 @@ private final class SourceSizeControls {
   // Untimed display: the note stays on the first line, visible in the default 560 pt workbench;
   // the second line, where the low-output hint is truncated at the tail, does not change.
   precondition(FooterMetrics.output(59.5, untimed: false) == "Output 59.5 FPS" && FooterMetrics.output(nil, untimed: false) == "Output — FPS")
+  precondition(FooterMetrics.timing(["intervalP95Ms": 16.666667, "intervalMaxMs": 50.0]) == "95% of frame gaps ≤ 16.7 ms · Longest 50.0 ms")
+  precondition(FooterMetrics.timing(["intervalP95Ms": 16.6, "intervalMaxMs": 50.0, "outputPresentationUntimed": true]).isEmpty)
+  precondition(FooterMetrics.timing(["intervalP95Ms": 33.3, "intervalMaxMs": 16.6]).isEmpty)
+  precondition(FooterMetrics.timing([:]).isEmpty)
+  let hd = CGSize(width: 1920, height: 1080)
+  precondition(FooterMetrics.processing(hd, source: (3840,2160)) == "Interpolation 1920×1080")
+  precondition(FooterMetrics.processing(hd, source: (1920,1080)).isEmpty)
+  precondition(FooterMetrics.processing(.zero, source: (3840,2160)).isEmpty)
   let untimedOutput = FooterMetrics.output(59.5, untimed: true)
   precondition(untimedOutput.contains("—") && !untimedOutput.contains("59.5") && untimedOutput.contains("no frame timing"))
   let untimedPrimary = FooterMetrics.lines(target:"Target ≈120",output:untimedOutput,generation:"",budget:"",stalled:"",overdue:"",supplemental:[]).primary
@@ -900,7 +1321,7 @@ private final class SourceSizeControls {
   for index in [-1,3,8] { precondition(LiveEngineSelection.fromPopup(index,quality:"normal").engine == "rife.metal") }
   for engine in ["apple.lowlatency", "apple.frc"] {
    var apple = EnhancementProfile(); apple.configName = engine; apple.configID = "custom:" + engine
-   apple.interpolationEngineID = engine; apple.interpolationQuality = "quality"; apple.rate = .multiplier(4)
+   apple.interpolationEngineID = engine; apple.interpolationQuality = "quality"; apple.rate = .multiplier(4); apple.tierID = "custom"
    LiveEngineSelection.normalize(&apple)
    try EnhancementProfileStore.saveCurrent(apple)
    precondition(EnhancementProfileStore.load() == apple && EnhancementProfileStore.loadNamed(engine) == apple,

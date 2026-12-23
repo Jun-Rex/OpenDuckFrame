@@ -1,0 +1,12 @@
+{
+  "name": {"message":"小黄鸭 OpenDuckFrame · 增强这个视频"},
+  "description": {"message":"在浏览器里增强当前视频的清晰度，条件合适时自动放大画面。切走标签即停止。"},
+  "idle": {"message":"增强这个视频"},
+  "waiting": {"message":"正在等待所选视频，点按可停止"},
+  "scaling": {"message":"Lanczos 放大中，点按恢复原画"},
+  "detail": {"message":"清晰度增强中，点按恢复原画"},
+  "missing": {"message":"请先播放页面上可见的视频，再点按增强"},
+  "ambiguous": {"message":"有多个视频正在播放，请暂停其他视频后重试"},
+  "blocked": {"message":"当前页面或视频无法增强"},
+  "reselect": {"message":"播放器已更换，请点按重新选择视频"}
+}

@@ -1,6 +1,19 @@
 # Changelog
 
-All notable public releases will be documented here.
+This file covers earlier releases. For every version, including the latest, see the
+[release notes](https://openduckframe.cn/en/changelog/) or [Distribution/release-notes](Distribution/release-notes/).
+
+## 0.14.2 — 2026-12-14
+
+- Keep automatic frame rate detection and interpolation steadier when a browser delays or skips video frames.
+- Adapt buffering to live video timing with Apple low-latency 2×, including real-time upscaling.
+- Adjust intermediate frame detail during sustained load when automatic sizing is active and upscaling is off or skipped.
+- Recover from missed refreshes during movie playback and reduce blending across some scene cuts.
+
+## 0.14.1 — 2026-12-13
+
+- Restore adaptive Apple low-latency 2× playback in large windows when automatic upscaling keeps the original resolution.
+- Reuse resized inputs for adjacent frames and skip expired midpoints before Apple low-latency upscaling.
 
 ## 0.8.2 — 2026-12-04
 

@@ -25,15 +25,20 @@ int main() {
     uint64_t e4 = t.reset(4);
     check(!t.unavailable(untimedDisplay), "a new source starts with timing assumed");
     check(run(e4, 4, reveal - 1, untimedDisplay) == 0 && !t.unavailable(untimedDisplay), "29 untimed presents keep the cover");
+    check(!t.visibleSequence(untimedDisplay), "isolated zeros cannot prevent recovery");
     check(run(e4, 4, 1, untimedDisplay) == 1 && t.unavailable(untimedDisplay), "the 30th asks to lift the cover");
+    check(t.visibleSequence(untimedDisplay) == seq && !t.visibleSequence(otherDisplay), "progress is display specific");
     check(run(e4, 4, 40, untimedDisplay) == 0, "one request per run, not one per frame");
+    check(t.visibleSequence(untimedDisplay) == seq, "visible progress continues beyond reveal");
+    t.untimed(e4, 4, seq-10, untimedDisplay);
+    check(t.visibleSequence(untimedDisplay) == seq, "a late callback cannot advance or reverse progress");
     check(!t.unavailable(otherDisplay) && !t.unavailable(0), "the flag belongs to the display it was seen on");
     t.revealDeferred(e4);
     check(run(e4, 4, 1, untimedDisplay) == 1, "a deferred reveal is asked for again");
 
     // A timed present of the current source ends the fallback even if it was not visible.
     t.timed(e4, 4, ++seq, untimedDisplay);
-    check(!t.unavailable(untimedDisplay), "a timed present clears the flag");
+    check(!t.unavailable(untimedDisplay) && !t.visibleSequence(untimedDisplay), "a timed present clears the flag and progress");
     check(first.contains(untimedDisplay) && run(e4, 4, 40, untimedDisplay) == 0 && !t.unavailable(untimedDisplay),
           "that display now has a clock: its zeros are drops");
     first.forget(untimedDisplay);

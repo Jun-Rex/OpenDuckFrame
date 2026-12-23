@@ -9,7 +9,7 @@ MANAGED = (
     'Modules/VideoEnhancement',
     'Modules/MediaCore/Bridge', 'Modules/MediaCore/Core', 'Modules/MediaCore/Shaders',
     'Modules/Captions', 'Platform/macOS/Audio', 'Platform/macOS/Rendering',
-    'Apps/Mac/UI', 'Apps/Mac/CaptionsHost', 'Apps/Mac/CaptionsUI',
+    'Apps/Mac/UI', 'Apps/Mac/CLI', 'Apps/Mac/CaptionsHost', 'Apps/Mac/CaptionsUI',
     'Apps/Mac/QuickLook/Preview', 'Apps/Mac/Support/OpenDuckFrame-Bridging-Header.h',
     'Apps/Mac/Resources/Localizable.xcstrings',
 )

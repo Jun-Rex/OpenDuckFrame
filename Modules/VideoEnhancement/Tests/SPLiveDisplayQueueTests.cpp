@@ -1,4 +1,5 @@
 #include "SPLiveDisplayQueue.h"
+#include "SPLivePacing.hpp"
 #include "SPAirDisplayPolicyB.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -7,8 +8,411 @@ static void require(bool condition, const char *message) {
     if (!condition) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
 }
 
-int main() {
+struct PacingTrace {
+    int missed = 0, longestRun = 0;
+    double p95 = 0, longest = 0, averageDelay = 0, finalDelay = 0;
+};
+
+// Replay a deterministic X2 trace. Model service remains below the ordinary
+// buffering floor; input wait, conversion and async delivery are the spike.
+// This models deadline misses and display-slot quantization, not physical FPS.
+static PacingTrace replay(double fps, int hz, bool automatic, bool spikes, bool adaptive) {
+    const double interval = 1000 / fps, refresh = 1000.0 / hz;
+    const double floor = automatic ? 140 : 80, cap = automatic ? 160 : 90;
+    sp::LivePacing pacing;
+    PacingTrace result;
+    std::vector<double> gaps;
+    std::vector<std::pair<double, double>> queued;
+    double last = 0;
+    int64_t previousTarget = 0;
+    int run = 0;
+    for (int i = 1; i <= 720; ++i) {
+        const double host = i * interval;
+        const int phase = i % 240;
+        const bool burst = spikes && phase >= 60 && phase < 155;
+        const int thermal = spikes && phase > 48 && phase < 169 ? 2 : 0;
+        const double model = burst ? 38 : 12;
+        const double age = burst ? (automatic ? 128 : 65) + (i * 17 % 9 - 4) : (automatic ? 45 : 23);
+        while (!queued.empty() && queued.front().first + queued.front().second <= host) {
+            pacing.recordReady(queued.front().first, queued.front().second);
+            queued.erase(queued.begin());
+        }
+        const double legacy = std::max(floor, std::min(interval, 1000.0 / 30) / 2 + model + 16);
+        const double delay = adaptive ? pacing.advance(host, floor, cap, interval / 2, model,
+            16, interval / 2, int(queued.size()), thermal) : legacy;
+        require(delay >= floor && delay <= cap, "adaptive delay escaped its time bounds");
+        queued.emplace_back(host, age);
+        result.averageDelay += delay / 720;
+        result.finalDelay = delay;
+        const int64_t delayNs = std::llround(delay * 1e6);
+        pacing.freezeSource(std::llround(host * 1e6), delayNs);
+        for (int j = 0; j < 2; ++j) {
+            const double media = host - (j ? 0 : interval / 2);
+            const auto mediaNs = std::llround(media * 1e6);
+            const auto targetNs = pacing.targetHost(mediaNs, delayNs);
+            require(targetNs > previousTarget, "target inverted before display quantization");
+            previousTarget = targetNs;
+            const double target = media + delay + (targetNs - mediaNs - delayNs) / 1e6;
+            const double ready = host + (j ? 4 : age);
+            if (!j && ready > target + 2) {
+                ++result.missed;
+                result.longestRun = std::max(result.longestRun, ++run);
+                continue;
+            }
+            if (!j) run = 0;
+            const double due = std::max(target, ready + 3);
+            const double slot = std::max(std::ceil(due / refresh - 1e-9) * refresh, last + refresh);
+            if (last > 0) gaps.push_back(slot - last);
+            last = slot;
+        }
+    }
+    std::sort(gaps.begin(), gaps.end());
+    result.p95 = gaps[(gaps.size() - 1) * 95 / 100];
+    result.longest = gaps.back();
+    return result;
+}
+
+// Feed real scheduler PTS through the same changing 160 MiB byte limit as
+// the live processor. Test raw host deadlines before any display rounding.
+static void testVariableRate(int width, int height, int multiplier, int videoHz, int uiHz) {
     using namespace sp;
+    SPRateRequest request;
+    request.multiplier = multiplier;
+    SPRateScheduler scheduler;
+    require(scheduler.reset(request, 1, {1, 2}), "variable rate setup");
+    LivePacing pacing;
+    const int slots = std::clamp((160 << 20) / (width * height * 4), 3, 32);
+    const auto ns = [](SPRational pts) { return pts.num * 1000000000LL / pts.den; };
+    int64_t last = 0, previous = 0;
+    double interval = 1000. / videoHz;
+    int rejected = 0;
+    for (int i = 1; i <= videoHz + 24; ++i) {
+        const int step = i - videoHz;
+        const auto pts = step <= 0 ? spMake(i, videoHz) :
+            (step <= 12 ? spMake(uiHz + step, uiHz) :
+             spMake((uiHz + 12) * videoHz + (step - 12) * uiHz, videoHz * uiHz));
+        const auto media = ns(pts);
+        interval = (interval * 3 + (media - previous) / 1e6) / 4;
+        previous = media;
+        const double frame = interval / multiplier;
+        const double cap = std::min(90., (slots - 2) * frame);
+        const double delay = pacing.advance(media / 1e6, 80, cap, interval - frame, 8, 16, frame, 0, 0);
+        require(delay <= cap, "variable frame rate exceeded the byte limit");
+        const int64_t delayNs = std::llround(delay * 1e6);
+        pacing.freezeSource(media, delayNs);
+        const auto batch = scheduler.push({pts, uint64_t(i), 1});
+        require(batch.reject == SPScheduleReject::None && !batch.events.empty(), "valid PTS rejected");
+        if (step == 1) {
+            const auto first = ns(batch.events.front().pts);
+            require(first + delayNs < last, "fixture no longer reproduces reversed deadlines");
+            require(pacing.targetHost(1000000000, delayNs) == last, "original lost its frozen deadline");
+            if (width == 3840 && multiplier == 2)
+                require(std::abs(pacing.targetHost(first, delayNs) - 1066145833) <= 2,
+                        "4K midpoint not spread between frozen source targets");
+        }
+        for (const auto &event : batch.events) {
+            const auto target = pacing.targetHost(ns(event.pts), delayNs);
+            if (!target) {
+                require(media + delayNs <= last, "an ordered frame was needlessly dropped");
+                ++rejected;
+                continue;
+            }
+            require(target > last && target <= media + delayNs, "target not ordered within pair");
+            if (event.action == SPScheduleAction::PresentSource)
+                require(target == media + delayNs, "source deadline shifted past cap");
+            last = target;
+        }
+    }
+    // The 120 Hz traces run out of space on the first or second UI frame.
+    require(rejected == (uiHz == 120 ? 5 * multiplier : 0), "unexpected skipped source boundaries");
+    pacing.reset();
+    require(pacing.targetHost(10, 20) == 30, "new timeline retained previous targets");
+}
+
+static void testVideoScaleHolds() {
+    struct Job { bool synthetic; sp::SPRational pts; uint64_t bytes; };
+    Job source{false, {-1, 24}, 20}, phase{true, {-1, 48}, 20};
+    // One active request and two waiting slots. Keep both A and B
+    // when a replaceable older phase is the only obstacle.
+    for (int multiplier : {2, 4}) {
+        sp::SPRateRequest rate;
+        rate.multiplier = multiplier;
+        sp::SPRateScheduler scheduler;
+        require(scheduler.reset(rate, 1, {1, 2}), "reset multiplier");
+        scheduler.push({{0, 24}, 1, 1});
+        sp::SPScheduleInput b{{1, 24}, 2, 1};
+        b.sceneCutBefore = true;
+        const auto events = scheduler.push(b).events;
+        for (bool accepted : {false, true}) for (int backlog : {0, 1, 2, 3}) {
+            std::vector<Job *> waiting;
+            if (backlog >= 2) waiting.push_back(backlog == 3 ? &phase : &source);
+            bool busy = backlog != 0;
+            int retries = 0, originals = 0;
+            for (const auto &event : events) {
+                const uint64_t bytes = 20*(busy + waiting.size());
+                if (event.action == sp::SPScheduleAction::Hold) {
+                    if (accepted || retries || !sp::admitVideoScaleHold(waiting, event.pts, busy, 2,
+                                                                        bytes, 20, 60, true)) continue;
+                    ++retries;
+                } else {
+                    require(event.action == sp::SPScheduleAction::PresentSource &&
+                            event.sourceIdentity == 2, "new shot original");
+                    if (waiting.size() == 2) {
+                        auto victim = sp::replaceableSRPhase(waiting, event.pts, bytes, 20, 60);
+                        require(victim == 0 && waiting.front()->synthetic, "replace only the old phase");
+                        waiting.erase(waiting.begin() + victim);
+                    }
+                    ++originals;
+                }
+                if (busy) waiting.push_back(&source);
+                busy = true;
+                require(waiting.size() <= 2, "held source displaced B");
+            }
+            require(originals == 1 && retries == (!accepted && backlog != 2), "prioritize original pictures");
+        }
+    }
+    std::vector<Job *> waiting;
+    require(!sp::admitVideoScaleHold(waiting, {1,48}, false, 2, 0, 31, 60, true), "leave bytes for B");
+    require(!sp::admitVideoScaleHold(waiting, {1,48}, true, 2, 21, 20, 60, true), "include active bytes");
+    waiting.push_back(&phase);
+    require(!sp::admitVideoScaleHold(waiting, {1,48}, true, 2, 40, 20, 60, false), "preserve temporal history");
+    require(!sp::admitVideoScaleHold(waiting, {1,48}, true, 2, 40, 21, 60, true), "A must fit before eviction");
+}
+
+static void testSourcePriority() {
+    struct Job { bool synthetic; sp::SPRational pts; uint64_t bytes; };
+    Job original{false, {4, 240}, 20}, early{true, {6, 240}, 30}, late{true, {7, 240}, 20};
+    auto evict = [](std::vector<Job *> waiting, int cost) {
+        return sp::replaceableSRPhase(waiting, {8, 240}, 70, cost, 80);
+    };
+    require(evict({&early, &late}, 20) == 1, "keep the midpoint over the last quarter");
+    require(evict({&early, &late}, 35) == 0, "only the larger phase has room for this source");
+    require(evict({&early, &late}, 41) < 0 && evict({&early, &late}, 81) < 0, "byte cap exceeded");
+    require(evict({&original, &late}, 35) < 0, "original cannot be evicted");
+    late.pts = {9, 240};
+    require(evict({&original, &late}, 20) < 0, "older source cannot displace a future phase");
+}
+
+static void testPacing() {
+    testSourcePriority();
+    testVideoScaleHolds();
+    sp::LivePacing burst;
+    require(!burst.allowsFourFrameBurst(16.67, 3), "inactive pacing must not enlarge the queue");
+    burst.advance(100, 80, 90, 12.5, 12, 8, 4.17, 0, 0);
+    require(burst.allowsFourFrameBurst(16.67, 3), "4x cannot admit a short burst");
+    require(burst.allowsFourFrameBurst(41.67, 8, 5) && !burst.allowsFourFrameBurst(41.67, 9, 5),
+            "five-picture batch must account for the original as well as all four phases");
+    require(!burst.allowsFourFrameBurst(16.67, 5), "scale throughput too low for an extra slot");
+    burst.thermalState = 2;
+    require(!burst.allowsFourFrameBurst(16.67, 3), "serious thermal pressure must close extra slot");
+    burst.thermalState = 0;
+    burst.readyP90ms = 35;
+    require(!burst.allowsFourFrameBurst(16.67, 3), "tail too slow for extra slot");
+    burst.readyP90ms = 20;
+    burst.delayMs = 33;
+    require(!burst.allowsFourFrameBurst(16.67, 3), "deadline would be missed");
+    testVariableRate(3840, 2160, 2, 24, 60);
+    testVariableRate(3840, 2160, 4, 20, 60);
+    testVariableRate(2560, 1440, 4, 24, 120);
+    testVariableRate(3200, 1800, 2, 30, 120);
+    require(!sp::mergeReadyFrame(10500, 10000, 1000, true), "early wake discarded a viable frame");
+    require(sp::mergeReadyFrame(10000, 10000, 1000, true), "expired backlog cannot drain");
+    require(sp::mergeReadyFrame(10500, 10000, 1000, false), "legacy merge behavior changed");
+    for (double fps : {24000.0 / 1001, 24., 25., 30.}) for (int hz : {60, 120}) {
+        for (bool video : {false, true}) for (bool spikes : {false, true}) {
+            const auto before = replay(fps, hz, video, spikes, false);
+            const auto after = replay(fps, hz, video, spikes, true);
+            require(after.finalDelay == (video ? 140 : 80), "budget did not recover after the load subsided");
+            if (!spikes) {
+                require(after.missed == 0 && after.averageDelay == before.averageDelay &&
+                        after.p95 == before.p95 && after.longest == before.longest,
+                        "steady playback acquired extra delay or jitter");
+                continue;
+            }
+            require(after.missed < before.missed && after.longestRun < before.longestRun &&
+                    after.p95 < before.p95, "burst handling did not improve deadline misses and p95 gaps");
+            require(after.longest <= before.longest + 1e-6,
+                    "buffer growth stretched the longest display gap");
+            std::printf("sim %.3f Hz=%d auto=%d missed/720 %d->%d run %d->%d gap ms p95 %.2f->%.2f max %.2f->%.2f mean delay %.2f->%.2f\n",
+                fps, hz, video, before.missed, after.missed, before.longestRun, after.longestRun,
+                before.p95, after.p95, before.longest, after.longest, before.averageDelay, after.averageDelay);
+        }
+    }
+    sp::LivePacing pacing;
+    for (int i = 1; i <= 16; ++i) {
+        pacing.recordReady(i * 40, 43);
+        pacing.recordReady(i * 40, 95); // other phases of the same capture
+    }
+    auto step = [&](int now, int backlog, int thermal, double cap = 90) {
+        return pacing.advance(now, 80, cap, 20, 10, 16, 10, backlog, thermal);
+    };
+    require(step(700, 0, 0) == 80 && pacing.readyP90ms == 43, "phase count polluted the tail latency");
+    require(step(740, 2, 0) > 80, "backlog did not reserve headroom near the floor");
+    const double held = pacing.delayMs;
+    require(step(780, 0, 0) == held, "short lull caused oscillation");
+    require(step(820, 2, 0, 62) == 62, "memory ceiling was not enforced");
+    pacing.reset();
+    require(!pacing.active && step(2000, 0, 3) == 80 && pacing.readyP90ms < 0, "source reset retained stale work or heat alone increased delay");
+    for (int i = 1; i <= 8; ++i) pacing.recordReady(2000 + i * 40, 43);
+    require(step(2400, 0, 3) > 80, "thermal pressure did not affect measured near-limit work");
+    // A four-tick X4 interval must survive phase-to-host rounding. Even
+    // when the next delay has changed, the previous source stays frozen.
+    pacing.freezeSource(0, 200);
+    pacing.freezeSource(101, 103);
+    for (int phase = 0; phase <= 4; ++phase)
+        require(pacing.targetHost(phase * 101 / 4, 99) == 200 + phase, "X4 tick rounding collapsed a phase");
+    for (double age : {66., 70.}) {
+        pacing.reset();
+        require(step(100, 0, 0) == 80, "incorrect initial budget");
+        for (int i = 1; i <= 16; ++i) pacing.recordReady(100 + i * 40, age);
+        const double delay = pacing.advance(850, 80, 90, 20, 10, 16, 20, 0, 0);
+        require(delay == (age == 66 ? 90 : 84), "larger step ignored the encoding guard");
+    }
+}
+
+// Stable streams may spend less time buffered after warm-up. The same
+// synthetic samples must leave explicit legacy X4 and general mode alone.
+static void testVideoBuffer() {
+    for (int rate : {24, 25, 30}) {
+        const double interval = 1000. / rate;
+        sp::LivePacing p;
+        int64_t last = -1;
+        double quiet = 0;
+        for (int i = 0; i < 900; ++i) {
+            const double t = 2000 + i * interval;
+            const bool spike = i >= 300 && i < 360;
+            if (i >= 5) p.recordReady(t - 5*interval, spike ? 108 : 49);
+            const double before = p.delayMs;
+            const double delay = p.advance(t, 80, 160, interval/2, 18, 16, interval/2,
+                                           spike ? 2 : 0, spike ? 2 : 0, true);
+            if (i < 28) require(delay == 140, "startup lost safety margin");
+            if (i > 0) {
+                require(delay >= before - .501, "abrupt video latency reduction");
+                require(delay <= before + 10.001, "abrupt latency rise");
+            }
+            require(delay >= 80 && delay <= 160, "unbounded video buffer");
+            if (i == 299) {
+                quiet = delay;
+                require(quiet <= 100 && quiet >= 49 + interval/2 + 16, "latency did not converge");
+            }
+            if (i == 359) require(delay >= 140, "sustained pressure ignored");
+            const int64_t media = std::llround(t*1e6), delta = std::llround(delay*1e6);
+            p.freezeSource(media, delta);
+            if (i) {
+                const auto mid = p.targetHost(media - std::llround(0.5*interval*1e6), delta);
+                require(mid > last && mid < media+delta, "video retiming inverted a pair");
+            }
+            last = p.targetHost(media,delta);
+        }
+        require(p.delayMs == quiet, "a burst left a permanent latency penalty");
+        // A covered window stops inference for ten seconds. The measured delay must survive it.
+        const double end = 2000 + 899*interval;
+        for (double t = end; t < end + 10000; t += interval) {
+            p.hold(t);
+            require(p.advance(t,80,160,interval/2,18,16,interval/2,0,0,true) == quiet, "a pause forgot the measured delay");
+        }
+        const auto restored=p.advance(60000,80,160,interval/2,18,16,interval/2,0,0,true);
+        require(p.readyP90ms < 0 && restored <= quiet+2, "stale warm samples or instant buffering jump");
+        p.reset();
+        require(p.advance(61000,80,116,interval/2,18,16,interval/2,0,0,true)==116,
+                "new epoch did not respect the original byte cap");
+    }
+}
+
+static void testVideoArrivalLag() {
+    sp::LivePacing p;
+    int late = 0;
+    for (int i = 0; i < 750; ++i) {
+        const double media = 2000 + i * 40; // 25 FPS, 2×
+        const double lag = i >= 250 && i < 450 ? 33 : 0;
+        if (i >= 4) p.recordReady(media - 160 + lag, 40);
+        const double delay = p.advance(media + lag, 80, 160, 20, 15, 16, 20, 0, 0, true, lag);
+        if (i == 249 || i == 749) require(delay == 85, "clock offset left permanent latency");
+        if (i == 449) require(delay >= 20 + lag + 40 + 16, "capture lag not budgeted");
+        if (lag + 40 > delay - 20 + 2) ++late;
+    }
+    require(late <= 2, "stable capture offset lost a run of midpoints");
+    // A separate UI update can make the last capture in one bucket a tick
+    // later, without shifting the next movie frame.
+    p.reset();
+    for (int i = 0; i < 600; ++i) {
+        const double lag = i % 6 == 0 ? 1000. / 60 : 0;
+        const double now = 1500 + i * 1000. / 30 + lag;
+        if (i >= 2) p.recordReady(now - 75, 57, 1000./60 + lag + 57);
+        const double delay = p.advance(now, 80, 160, 1000./60, 17, 16, 1000./60, 0, 0, true, lag);
+        require(delay >= 1000./60 + lag + 57 + 3, "transient capture consumed encoding guard");
+        if (i >= 300) require(delay <= 105, "isolated late capture kept buffer inflated");
+    }
+    // Every third late capture also hits a slow job. This correlated cost
+    // must be remembered even though only one job in eighteen is slow.
+    p.reset();
+    auto lag = [](int n) { return n < 900 && n % 6 == 0 ? 1000./60 : 0.; };
+    auto work = [](int n) { return 40. + (n < 900 && n % 18 == 0 ? 1000./60 : 0.); };
+    for (int i = 0; i < 1250; ++i) {
+        const double media = 2000 + i * 40;
+        const int prev = i - 3;
+        if (prev >= 0) p.recordReady(media - 120 + lag(prev), work(prev), 20 + lag(prev) + work(prev));
+        const double delay = p.advance(media + lag(i), 80, 160, 20, 15, 16, 20, 0, 0, true, lag(i));
+        if (i >= 300 && i < 900)
+            require(delay >= 20 + lag(i) + work(i) + 3, "repeating joint spike lost a midpoint");
+    }
+    require(p.delayMs == 85, "joint spike pinned a stale buffer");
+    require(!p.videoWarningDue(500, true) && !p.videoWarningDue(550, false) &&
+            !p.videoWarningDue(1500, true) && p.videoWarningDue(2500, true),
+            "transient load flashed or sustained pressure suppressed");
+    p.reset();
+    require(!p.videoWarningDue(2700, true), "warning survived a clock reset");
+}
+
+static void testVideoDetail() {
+    using Change = sp::DetailChange;
+    sp::VideoDetailMonitor m;
+    uint64_t planned=0,lost=0;
+    double now=0;
+    auto sample = [&](int work, int drops, bool light=false, int heat=0, double ready=50.) {
+        planned += work; lost += drops; now += 1000;
+        return m.observe(now,30,planned,lost,light,ready,140,heat);
+    };
+    require(sample(0,0)==Change::keep, "invalid first observation");
+    for (int i=0;i<30;++i)
+        require(sample(30,i%3 ? 5:0,false,3)==Change::keep, "short spike or heat caused a switch");
+    for (int i=0;i<4;++i) require(sample(2,2)==Change::keep, "still scene caused a switch");
+    require(sample(30,6)==Change::keep && sample(30,8)==Change::keep, "premature downgrade");
+    now+=1500;
+    require(sample(30,8)==Change::keep, "pressure survived a long idle gap");
+    require(sample(30,4)==Change::keep && sample(30,4)==Change::keep &&
+            sample(30,4)==Change::reduce, "sustained deadline misses not detected");
+    m={};
+    for (int i=0;i<32;++i) require(sample(30,0,true,2)==Change::keep, "upgraded while hot");
+    for (int i=0;i<32;++i) require(sample(30,0,true,0,104)==Change::keep, "upgraded without slack");
+    for (int i=0;i<29;++i) require(sample(30,0,true)==Change::keep, "premature promotion");
+    require(sample(30,0,true)==Change::restore, "sustained headroom never prompted a quality check");
+}
+
+static void testMatchedLoad() {
+    using Change = sp::DetailChange;
+    for (const double cost : {15.6, 16.7, 44.1, 60.2}) {
+        sp::VideoDetailMonitor monitor;
+        Change change = Change::keep;
+        for (int i = 0; i <= 3; ++i)
+            change = monitor.observe(i * 1000, 24, i * 96, 0, true, cost, 65, 0, true, cost);
+        require((change == Change::reduce) == (cost > 1000.0 / 24), "wrong four-phase service budget");
+    }
+    require(sp::videoReductionPreset(1920 * 1080) == 900, "skipped intermediate detail");
+    require(sp::videoReductionPreset(1600 * 900) == 720, "stuck at intermediate detail");
+    require(sp::videoReductionPreset(1280 * 720) == 0, "must lower target at minimum detail");
+}
+
+int main() {
+    testMatchedLoad();
+    testVideoBuffer();
+    testVideoArrivalLag();
+    testVideoDetail();
+    require(sp::videoQueueSeconds(4, 60) == 2.0/60, "small queue retains its safety margin");
+    require(sp::videoQueueSeconds(5, 60) == 5.0/60, "five slots allow a fast verified X2 engine");
+    require(sp::videoQueueSeconds(7, 60) == 7.0/60, "seven slots include input and display lead");
+    using namespace sp;
+    testPacing();
     require(presentationSelectionGuardNs(true, 1000000) == 3000000, "Apple low latency needs encoding room");
     require(presentationSelectionGuardNs(false, 1000000) == 1000000, "Other presentation modes keep their guard");
     require(presentationSelectionGuardNs(true, 4000000) == 4000000, "Larger explicit guards must survive");

@@ -5,7 +5,8 @@
 #import "SPInterpolationRoutingPolicy.hpp"
 #import "SPMotionFrameCompatibility.hpp"
 #import "SPRuntimeGates.hpp"
-#import "SPFileCadence.hpp"
+#import "SPFrameBudgetGeneratorRate.hpp"
+#import "SPFileSceneCut.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -55,12 +56,31 @@ struct SPBudgetEntry {
     // File cadence adaptation: output schedule is attached to the original
     // pair and never uses a previously generated frame as model input.
     bool scheduledSource = true;
+    int64_t sourceSlotUs = 0;
     bool sourceEmitted = false;
     bool usesFileCadence = false;
     std::vector<SPFileCadenceEvent> scheduledBetween;
     std::vector<CVPixelBufferRef> generatedBetween;
     int64_t submitUs = 0;
 };
+
+// FRC and ODF-VFI accept three phases, low latency four. Even an NTSC
+// interval with six ticks fits in two calls on the same original pair.
+typedef BOOL (^SPFilePhaseSubmit)(NSArray<NSNumber *> *, SPFRCPhasesCompletion);
+static BOOL spSubmitFileGroup(NSArray<NSNumber *> *phases, NSUInteger limit,
+                              SPFilePhaseSubmit submit, SPFRCPhasesCompletion done) {
+    if (phases.count <= limit) return submit(phases, done);
+    NSArray *tail = [phases subarrayWithRange:NSMakeRange(limit, phases.count - limit)];
+    return submit([phases subarrayWithRange:NSMakeRange(0, limit)],
+        ^(uint64_t token, NSArray *first, double seconds, NSError *error) {
+            if (error || first.count != limit) { done(token, nil, seconds, error); return; }
+            BOOL accepted = submit(tail, ^(uint64_t returned, NSArray *last, double elapsed, NSError *failure) {
+                NSArray *all = !failure && last.count == tail.count ? [first arrayByAddingObjectsFromArray:last] : nil;
+                done(returned, all, seconds + elapsed, failure);
+            });
+            if (!accepted) done(token, nil, seconds, [NSError errorWithDomain:@"OpenDuckFrame.FileProvider" code:1 userInfo:nil]);
+        });
+}
 
 struct SPBudgetReturned {
     CVPixelBufferRef buffer = nullptr;
@@ -155,6 +175,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     SPRateRequest _pendingFileRate;
     SPRateRequest _activeFileRate;
     SPFileCadence _fileCadence;
+    SPFileSceneTracker _fileScene;
     bool _fileCadenceStarted;
     bool _cadenceLimitReported;
     size_t _ringCapacity;
@@ -179,6 +200,11 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     SPFRCEngine *_engine;
     id<SPFileFrameProvider> _pendingFileProvider, _activeFileProvider;
     bool _fileProviderBusy, _fileProviderFailed;
+    FileInferenceBudget _fileWait;
+    SPFileDisplayBudget _fileDisplay;
+    bool _fileEighths;
+    int64_t _fileJobStartUs;
+    double _fileJobPeriodUs;
     int _engineState;
     uint64_t _engineEpoch;
     uint64_t _engineBuildSeq;
@@ -187,7 +213,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
 
     uint64_t _pairsMissed;
     std::deque<uint8_t> _coverageWindow;
-    uint32_t _coverageWindowCovered;
+    uint32_t _coverageWindowCovered, _coverageWindowMissed;
     std::deque<SPBudgetEmitStat> _emitWindow;
     double _emitBenefitSum, _emitBenefitCoveredSum;
     uint32_t _emitToggles;
@@ -342,15 +368,23 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     } else {
         const uint64_t phys = spBudgetPhysicalMemory();
         const uint64_t px = (uint64_t)std::max(_media.videoWidth, 1) * (uint64_t)std::max(_media.videoHeight, 1);
-        const SPBudgetMemoryPlan normal = spBudgetAllocate(phys, _bytesPerFrame, px, fps, _memoryDesiredSessions,
-                                                           SPBudgetMemoryPressure::Normal, policy);
-        const SPBudgetMemoryPlan plan = _memoryPressure == SPBudgetMemoryPressure::Normal ? normal
-            : spBudgetAllocate(phys, _bytesPerFrame, px, fps, _memoryDesiredSessions, _memoryPressure, policy);
+        const CGSize size = [_activeFileProvider respondsToSelector:@selector(fileInferenceSize)]
+            ? [_activeFileProvider fileInferenceSize] : CGSizeZero;
+        const bool fileNV12 = size.width > 0 && size.height > 0 && size.width <= _media.videoWidth && size.height <= _media.videoHeight;
+        auto allocate = [&](SPBudgetMemoryPressure pressure) {
+            if (fileNV12)
+                return spFileNV12Plan(phys, _media.videoWidth, _media.videoHeight,
+                                      (uint64_t)size.width * (uint64_t)size.height, fps, pressure, policy);
+            return spBudgetAllocate(phys, _bytesPerFrame, px, fps, _memoryDesiredSessions, pressure, policy);
+        };
+        const SPBudgetMemoryPlan normal = allocate(SPBudgetMemoryPressure::Normal);
+        const SPBudgetMemoryPlan plan = _memoryPressure == SPBudgetMemoryPressure::Normal ? normal : allocate(_memoryPressure);
         base = normal.seconds;
         now = plan.seconds;
         _memoryFits = normal.fits;
         _memoryRequiredGB = normal.requiredGB;
-        if (plan.sessions < _memoryDesiredSessions || _memoryPressure == SPBudgetMemoryPressure::Critical) cap = plan.sessions;
+        if ((!fileNV12 && plan.sessions < _memoryDesiredSessions) || _memoryPressure == SPBudgetMemoryPressure::Critical)
+            cap = plan.sessions;
     }
     _memoryCap = cap;
     _bufferSeconds = now;
@@ -417,8 +451,15 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         request.multiplier = (int)mode;
     } else return NO;
     std::lock_guard<std::mutex> lock(_mtx);
+    if (request.kind == SPRateKind::FixedFPS && !spFileRateAllowed(request.fps, _media.videoFps)) return NO;
     _pendingFileRate = request;
     return YES;
+}
+- (double)fileCadenceMultiplier {
+    std::lock_guard<std::mutex> lock(_mtx);
+    if (_activeFileRate.kind == SPRateKind::FixedFPS && _media.videoFps > 0)
+        return double(_activeFileRate.fps.num) / _activeFileRate.fps.den / _media.videoFps;
+    return _activeFileRate.multiplier;
 }
 - (size_t)pendingSourceFrameCount {
     std::lock_guard<std::mutex> lock(_mtx);
@@ -430,6 +471,10 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     if (_coverageWindow.empty()) return 0.0;
     return (double)_coverageWindowCovered / (double)_coverageWindow.size();
 }
+- (double)missedRatio {
+    std::lock_guard<std::mutex> lock(_mtx);
+    return _coverageWindow.empty() ? -1 : (double)_coverageWindowMissed / (double)_coverageWindow.size();
+}
 
 - (void)resetForNewMediaWithInfo:(const SPFrameGeneratorMediaInfo &)info {
     [self quiesceEmitterFlushingRingReturning:NO];
@@ -439,6 +484,8 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     {
         std::lock_guard<std::mutex> lock(_mtx);
         _engineEpoch++;
+        _fileWait.reset();
+        _fileDisplay = {};
         _fileCadenceStarted = false;
         _cadenceLimitReported = false;
         _bytesPerFrame = spBudgetBytesPerFrame((uint32_t)std::max(info.videoWidth, 1), (uint32_t)std::max(info.videoHeight, 1), 0);
@@ -448,7 +495,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         _filledOnce = false;
         _pairsMissed = 0;
         _coverageWindow.clear();
-        _coverageWindowCovered = 0;
+        _coverageWindowCovered = _coverageWindowMissed = 0;
         _emitWindow.clear();
         _emitBenefitSum = _emitBenefitCoveredSum = 0.0;
         _emitToggles = 0;
@@ -552,21 +599,56 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     });
 }
 
+- (void)applyFileBudgetLocked:(SPBudgetEntry &)entry {
+    if (_fileDisplay.divisor == 1 || !entry.usesFileCadence) return;
+    if (!_fileDisplay.divisor) {
+        entry.scheduledSource = true;
+        entry.sourceSlotUs = entry.ptsUs;
+        entry.scheduledBetween.clear();
+    } else {
+        entry.scheduledSource &= _fileDisplay.keep(entry.sourceSlotUs, _activeFileRate.fps);
+        auto &slots = entry.scheduledBetween;
+        slots.erase(std::remove_if(slots.begin(), slots.end(), [&](const auto &event) {
+            return !_fileDisplay.keep(event.ptsUs, _activeFileRate.fps);
+        }), slots.end());
+    }
+    if (entry.scheduledBetween.empty()) {
+        entry.pair.eligible = false;
+        entry.pair.state = SPBudgetPairState::Skipped;
+    }
+}
+
+- (void)recordFileGroupLocked:(int64_t)elapsedUs period:(double)periodUs {
+    const int previous = _fileDisplay.divisor;
+    _fileDisplay.completed(_fileWait, elapsedUs, periodUs, _activeFileRate);
+    if (previous == _fileDisplay.divisor) return;
+    // Decode can be seconds ahead. Retire only work that has not started.
+    for (auto &entry : _ring) {
+        if (entry.pair.state != SPBudgetPairState::InFlight && entry.pair.state != SPBudgetPairState::Ready)
+            [self applyFileBudgetLocked:entry];
+    }
+}
+
 - (int64_t)boundedWaitUsForEntry:(const SPBudgetEntry &)e {
     const size_t depth = _queueDepth ? _queueDepth() : 0;
-    if (depth < 2) return 0;
+    const bool firstPair = depth == 1 && _activeFileProvider && e.sourceEmitted &&
+        _activeFileRate.kind == SPRateKind::Multiplier && _activeFileRate.multiplier == 2 &&
+        _coverageWindow.empty() && !_thermalCap && !_live.paused->load() && !_live.seekPending->load();
+    if (depth < 2 && !firstPair) return 0;
     const double rate = std::max(_live.playbackRate->load(), 0.01);
-    const double sourceInterval = (double)(_media.frameIntervalUs > 0 ? _media.frameIntervalUs : 41667);
+    const double sourceInterval = FileInferenceBudget::sourcePeriod(_media.frameIntervalUs,
+                                                                     _activeFileProvider ? e.deltaUs : 0);
     const double outputInterval = _activeFileRate.kind == SPRateKind::FixedFPS
         ? (1000000.0 * _activeFileRate.fps.den / _activeFileRate.fps.num) / rate
         : sourceInterval / (std::max(_activeFileRate.multiplier, 2) * rate);
-    const int64_t runway = spBudgetRunwayUs(depth, (int64_t)llround(outputInterval)) - 10000;
-    if (_activeFileProvider) {
-        // A slow file model must not spend successive source-frame intervals
-        // blocking originals. Give this pair at most one output slot, within
-        // the queued runway; a late result is discarded by its pair state.
-        return std::max<int64_t>(0, std::min<int64_t>(runway, (int64_t)llround(outputInterval) - 2000));
+    if (firstPair) {
+        const int64_t elapsed = e.submitUs > 0 ? spNowUs() - e.submitUs : 0;
+        return FileInferenceBudget::startupWaitUs(outputInterval, elapsed);
     }
+    if (_activeFileProvider) {
+        return _fileWait.waitUs(depth, sourceInterval / rate, outputInterval, _thermalCap != 0);
+    }
+    const int64_t runway = spBudgetRunwayUs(depth, (int64_t)llround(outputInterval)) - 10000;
     const double latency = _engine ? _engine.latencyEstimateSec : 0.15;
     const int64_t remaining = e.submitUs + (int64_t)(latency * 1e6) - spNowUs() + 15000;
     return std::max<int64_t>(0, std::min<int64_t>({runway, remaining, 150000}));
@@ -588,6 +670,30 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             _cv.notify_all();
             continue;
         }
+        // This original has its own timestamp even if the next frame is
+        // delayed. Retain the ring's copy for inference and comparison; reset
+        // must not reinject an original already owned by the output queue.
+        if (_activeFileProvider && _ring.front().usesFileCadence && _ring.front().scheduledSource &&
+            !_ring.front().sourceEmitted && !_ring.front().chainEnd &&
+            (_ring.size() == 1 || _ring.front().pair.eligible)) {
+            const auto &head = _ring.front();
+            CVPixelBufferRef original = CVPixelBufferRetain(head.buffer);
+            const int64_t pts = head.ptsUs, slot = head.sourceSlotUs, generation = head.generation;
+            const uint64_t epoch = head.epoch, interrupt = head.interruptGeneration;
+            lk.unlock();
+            const PushResult result = _enqueue(original, slot, generation, NO, NO, slot != pts ? original : NULL, pts, epoch, interrupt);
+            if (result != PushResult::Pushed) CVPixelBufferRelease(original);
+            lk.lock();
+            if (result == PushResult::Pushed) _ring.front().sourceEmitted = true;
+            else {
+                if (result == PushResult::Interrupted) _emitterPaused = true;
+                else {
+                    SPBudgetEntry closed = std::move(_ring.front()); _ring.pop_front();
+                    [self releaseEntryLocked:closed returning:NO];
+                }
+                _emitterBusy = false; _cv.notify_all(); continue;
+            }
+        }
         // A file cadence needs the next original to know which timestamps
         // belong between this frame and the next. Flush, seek and end-of-file
         // wake this wait without manufacturing another source frame.
@@ -608,31 +714,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 continue;
             }
         }
-        // Publish the ready original before spending any budget on its model
-        // result. Retain the ring's copy for inference and comparison; reset
-        // must not reinject an original already owned by the output queue.
-        if (_activeFileProvider && _ring.front().usesFileCadence && _ring.front().scheduledSource &&
-            !_ring.front().sourceEmitted && _ring.size() >= 2 && _ring.front().pair.eligible && !_ring.front().chainEnd) {
-            const auto &head = _ring.front();
-            CVPixelBufferRef original = CVPixelBufferRetain(head.buffer);
-            const int64_t pts = head.ptsUs, generation = head.generation;
-            const uint64_t epoch = head.epoch, interrupt = head.interruptGeneration;
-            lk.unlock();
-            const PushResult result = _enqueue(original, pts, generation, NO, NO, NULL, pts, epoch, interrupt);
-            if (result != PushResult::Pushed) CVPixelBufferRelease(original);
-            lk.lock();
-            if (result == PushResult::Pushed) _ring.front().sourceEmitted = true;
-            else {
-                if (result == PushResult::Interrupted) _emitterPaused = true;
-                else {
-                    SPBudgetEntry closed = std::move(_ring.front()); _ring.pop_front();
-                    [self releaseEntryLocked:closed returning:NO];
-                }
-                _emitterBusy = false; _cv.notify_all(); continue;
-            }
-        }
         CVPixelBufferRef synth = nullptr;
-        bool covered = false;
+        bool covered = false, missed = false;
         {
             SPBudgetEntry &head = _ring.front();
             const bool hasPair = _ring.size() >= 2 && head.pair.eligible && !head.chainEnd;
@@ -664,11 +747,12 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                     if (h.synth) { synth = h.synth; h.synth = nullptr; }
                 } else {
                     if (h.pair.state == SPBudgetPairState::Planned || h.pair.state == SPBudgetPairState::InFlight ||
-                        (waitingForFile && h.pair.state == SPBudgetPairState::Idle)) _pairsMissed++;
+                        (waitingForFile && h.pair.state == SPBudgetPairState::Idle)) { missed = true; _pairsMissed++; }
                     h.pair.state = SPBudgetPairState::Skipped;
                 }
-                _coverageWindow.push_back(covered ? 1 : 0);
+                _coverageWindow.push_back(covered ? 1 : missed ? 2 : 0);
                 if (covered) _coverageWindowCovered++;
+                if (missed) _coverageWindowMissed++;
                 SPBudgetEmitStat st;
                 st.covered = covered ? 1 : 0;
                 st.benefit = h.pair.probed && !h.pair.cut ? h.pair.benefit : 0.0f;
@@ -682,7 +766,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 if (st.covered) _emitBenefitCoveredSum += st.benefit;
                 _emitToggles += st.toggled;
                 if (_coverageWindow.size() > 240) {
-                    if (_coverageWindow.front()) _coverageWindowCovered--;
+                    if (_coverageWindow.front() == 1) _coverageWindowCovered--;
+                    if (_coverageWindow.front() == 2) _coverageWindowMissed--;
                     _coverageWindow.pop_front();
                     const SPBudgetEmitStat &old = _emitWindow.front();
                     _emitBenefitSum -= old.benefit;
@@ -704,7 +789,9 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             if (e.sourceEmitted) { CVPixelBufferRelease(e.buffer); e.buffer = nullptr; }
             PushResult sourceResult = PushResult::Pushed;
             if (e.scheduledSource && !e.sourceEmitted) {
-                sourceResult = _enqueue(e.buffer, e.ptsUs, e.generation, NO, NO, NULL, e.ptsUs, e.epoch, e.interruptGeneration);
+                const BOOL shifted = e.sourceSlotUs != e.ptsUs;
+                sourceResult = _enqueue(e.buffer, e.sourceSlotUs, e.generation, NO, NO, shifted ? base : NULL,
+                                        e.ptsUs, e.epoch, e.interruptGeneration);
                 if (sourceResult == PushResult::Pushed) e.buffer = nullptr;
             }
             if (sourceResult == PushResult::Pushed) {
@@ -819,6 +906,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 
         std::lock_guard<std::mutex> lock(_mtx);
         _activeFileRate = _pendingFileRate;
+        _fileWait.reset();
+        _fileDisplay = {};
         _fileCadenceStarted = false;
         _cadenceLimitReported = false;
         if (!_emitterStarted && _engineState == 0 && _ring.empty() && _returned.empty() && !_emitterBusy && _pendingFileProvider == _activeFileProvider && mode != SPFrameInterpolationModeOff) {
@@ -835,7 +924,11 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         nextProvider = mode == SPFrameInterpolationModeOff ? nil : _pendingFileProvider;
         providerChanged = oldProvider != nextProvider;
         _activeFileProvider = nextProvider;
-        if (providerChanged) _fileProviderFailed = false;
+        _fileEighths = [nextProvider respondsToSelector:@selector(usesFileEighthPhases)] && [nextProvider usesFileEighthPhases];
+        if (providerChanged) {
+            _fileProviderFailed = false;
+            [self applyRingCapacityLocked];
+        }
     }
     if (mode == SPFrameInterpolationModeOff || providerChanged) [self destroyEngine];
     if (oldProvider && oldProvider != nextProvider) [oldProvider invalidate];
@@ -1103,8 +1196,13 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     const bool eligible = policyActive && !transient;
     { std::lock_guard<std::mutex> lock(_mtx); _lastSubmitPolicyActive = policyActive; }
     if (!policyActive) {
-
         std::unique_lock<std::mutex> lk(_mtx);
+        // This frame bypasses the ring. End the preceding file pair chain
+        // before waiting, or the emitter waits forever for this very frame.
+        if (!_ring.empty() && _ring.back().usesFileCadence && _ring.back().generation == generation) {
+            _ring.back().chainEnd = true;
+            _cv.notify_all();
+        }
         _cv.wait(lk, [&] {
             return (_ring.empty() && !_emitterBusy) || !_live.running->load() ||
                    _emitterPaused || _live.generation->load() != generation;
@@ -1127,6 +1225,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     SPBudgetEntry entry;
     entry.buffer = buffer;
     entry.ptsUs = ptsUs;
+    entry.sourceSlotUs = ptsUs;
     entry.generation = generation;
     entry.epoch = policyEpoch;
     entry.interruptGeneration = ctx.interruptGeneration;
@@ -1134,6 +1233,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     entry.pair.eligible = false;
     entry.pair.state = SPBudgetPairState::Skipped;
 
+    // Never map a decoded surface while holding the emission lock.
+    const auto scene = eligible && fileProviderSelected ? spFileSceneSignature(buffer) : SPFileSceneSignature{};
     SPFrameBudgetMetal *metal = nil;
     id<MTLTexture> prevProbe = nil;
     bool probePrev = false;
@@ -1145,9 +1246,12 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     if (!_live.running->load()) return PushResult::Closed;
     if (_ring.size() >= _ringCapacity) return PushResult::Interrupted;
     entry.seq = ++_seq;
+    if (_ring.empty()) _fileScene = {};  // a new sequence, or the same frames submitted again
+    const bool newShot = fileProviderSelected && _fileScene.push(scene);
     if (_engineState == 2) metal = _metal;
 
     bool pairCanSynthesize = false;
+    bool cutBefore = false;
     bool reportCadenceLimit = false;
     if (!_ring.empty()) {
         SPBudgetEntry &prev = _ring.back();
@@ -1166,13 +1270,15 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             spMotionPairCompatibility(prev.buffer, buffer, _media.dynamicHDRRequiresMetadata) ==
                 SPMotionPairCompatibility::Compatible;
         if (compatible && validTiming && cadenceOK) {
-            if (fileProviderSelected && _activeFileProvider &&
+            cutBefore = newShot;
+            if (!cutBefore && fileProviderSelected && _activeFileProvider &&
                 [_activeFileProvider respondsToSelector:@selector(requiresPrecedingSource)] &&
                 [_activeFileProvider requiresPrecedingSource] && prev.epoch==entry.epoch)
                 entry.preceding=std::make_shared<SPBudgetPreviousSource>(prev.buffer,prev.ptsUs);
             pairCanSynthesize = true;
             prev.pair = SPBudgetPair{};
             prev.pair.eligible = true;
+            prev.pair.cut = cutBefore;
             prev.deltaUs = delta;
             probePrev = metal != nil && prev.probeTex != nil && prev.probeCommitted;
             prevProbe = prev.probeTex;
@@ -1185,16 +1291,18 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     const bool extendedCadence = fileProviderSelected || _activeFileRate.kind == SPRateKind::FixedFPS || _activeFileRate.multiplier != 2;
     if (extendedCadence) {
         if (!_fileCadenceStarted || _ring.empty()) {
+            _fileDisplay.anchorUs = ptsUs;
             _fileCadenceStarted = _fileCadence.reset(_activeFileRate, (uint64_t)generation);
         } else if (!pairCanSynthesize) {
             _fileCadence.noteBoundary();
         }
         entry.usesFileCadence = true;
         entry.scheduledSource = false;
-        SPFileCadenceResult schedule = _fileCadence.push(ptsUs, entry.seq, (uint64_t)generation);
+        SPFileCadenceResult schedule = _fileCadence.push(ptsUs, entry.seq, (uint64_t)generation, cutBefore);
         if (schedule.reject != SPScheduleReject::None) {
             // Discontinuous or missing timestamps start a fresh chain. Never
             // bind a scheduled output to a frame from a prior seek.
+            _fileDisplay.anchorUs = ptsUs;
             _fileCadenceStarted = _fileCadence.reset(_activeFileRate, (uint64_t)generation);
             schedule = _fileCadence.push(ptsUs, entry.seq, (uint64_t)generation);
         }
@@ -1202,22 +1310,29 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             entry.scheduledSource = true;
             _fileCadenceStarted = false;
         } else {
-            for (const auto &event : schedule.events) {
-                if (event.action == SPScheduleAction::PresentSource && event.sourceIdentity == entry.seq) {
-                    entry.scheduledSource = true;
+            for (auto &event : schedule.events) {
+                if (_fileEighths) spFileEighthPhase(event);
+                if (event.action == SPScheduleAction::PresentSource) {
+                    auto &source = event.sourceIdentity == entry.seq ? entry : _ring.back();
+                    source.scheduledSource = true;
+                    source.sourceSlotUs = event.ptsUs;
                 } else if (!_ring.empty() && event.frameA == _ring.back().seq) {
                     _ring.back().scheduledBetween.push_back(event);
                 }
             }
             if (!_ring.empty()) {
                 SPBudgetEntry &prev = _ring.back();
+                [self applyFileBudgetLocked:prev];
                 size_t phases = 0;
                 for (const auto &event : prev.scheduledBetween)
                     if (event.action == SPScheduleAction::Interpolate) ++phases;
-                if (phases == 0 || phases > 3) {
-                    prev.pair.eligible = false;
+                // A 23.976 pair can contain six 120 Hz ticks as the grids drift.
+                const bool overLimit = phases > 3 && !spFilePairAllowed(_activeFileRate.fps, prev.deltaUs);
+                if (phases == 0 || overLimit) {
+                    // Count a scheduled cut as uncovered, not as a model result.
+                    prev.pair.eligible = cutBefore && !prev.scheduledBetween.empty();
                     prev.pair.state = SPBudgetPairState::Skipped;
-                    if (phases > 3 && !_cadenceLimitReported) {
+                    if (overLimit && !_cadenceLimitReported) {
                         _cadenceLimitReported = true;
                         reportCadenceLimit = true;
                     }
@@ -1226,6 +1341,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         }
     }
 
+    [self applyFileBudgetLocked:entry];
     const bool probe = eligible && metal && !_live.firstFramePending->load();
     if (probe) {
         if (!_probePool.empty()) { entry.probeTex = _probePool.back(); _probePool.pop_back(); }
@@ -1245,7 +1361,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     _cv.notify_all();
     lk.unlock();
     if (reportCadenceLimit)
-        [self publishStatus:@"这一段原帧间隔需要超过 3 张插帧，已暂时保持原画面；可降低目标帧率。" active:YES code:static_cast<int>(SPInterpolationPolicyCode::Active)];
+        [self publishStatus:@"这一段目标帧率超过原帧率的 5 倍，已暂时保持原画面；可降低目标帧率。" active:YES code:static_cast<int>(SPInterpolationPolicyCode::Active)];
 
     if (probe && probeTex) {
         NSMutableArray *owners = [NSMutableArray array];
@@ -1405,16 +1521,32 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 float phase=0;if(!spPhaseFitsFloat(event.phase,phase)){[phases removeAllObjects];break;}
                 [phases addObject:@(phase)];
             }
-            if(phases.count==0 || phases.count>3){a.pair.state=SPBudgetPairState::Skipped;_cv.notify_all();continue;}
+            if(phases.count==0){a.pair.state=SPBudgetPairState::Skipped;_cv.notify_all();continue;}
             const bool needsPreceding=[provider respondsToSelector:@selector(requiresPrecedingSource)] && [provider requiresPrecedingSource];
             if (needsPreceding && (!a.preceding || a.preceding->ptsUs >= a.ptsUs ||
                 ![provider respondsToSelector:@selector(submitPreceding:previous:current:precedingPTSUs:previousPTSUs:currentPTSUs:phases:token:completion:)])) {
                 a.pair.state=SPBudgetPairState::Skipped; _cv.notify_all(); continue;
             }
+            if (_fileWait.pressured() && _activeFileRate.kind == SPRateKind::Multiplier &&
+                _activeFileRate.multiplier == 2 && phases.count == 1 && _queueDepth &&
+                !_live.paused->load() && !_live.seekPending->load() && a.deltaUs > 0) {
+                const double sourceUs = a.deltaUs / std::max(_live.playbackRate->load(), 0.01);
+                const double queuedUs = (_queueDepth() * 0.5 + i + (a.sourceEmitted ? 0.0 : 0.5)) * sourceUs;
+                if (_fileWait.deferMidpoint(a.seq, queuedUs, sourceUs, _thermalCap != 0)) {
+                    a.pair.state = SPBudgetPairState::Skipped;
+                    _cv.notify_all();
+                    continue;
+                }
+            }
             auto preceding=a.preceding;
             CVPixelBufferRef fa=CVPixelBufferRetain(a.buffer),fb=CVPixelBufferRetain(b.buffer);
             const uint64_t token=a.seq, policy=a.epoch;const int64_t generation=a.generation, previousPTSUs=a.ptsUs, currentPTSUs=b.ptsUs;
             _fileProviderBusy=true;a.pair.state=SPBudgetPairState::InFlight;a.submitUs=spNowUs();
+            _fileJobStartUs = a.submitUs;
+            // The pair may have retired by the time the single-flight job
+            // finishes. Keep its true PTS interval and rate as submitted.
+            _fileJobPeriodUs = a.deltaUs / std::max(_live.playbackRate->load(), 0.01);
+            const NSUInteger limit = _fileEighths ? 4 : 3;
             __weak SPFrameBudgetGenerator *weakSelf=self;
             lk.unlock();
             SPFRCPhasesCompletion done=^(uint64_t returned,NSArray<SPOwnedPixelBuffer *> *outputs,double latency,NSError *error){
@@ -1427,7 +1559,12 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             };
             BOOL submitted=needsPreceding
                 ? [provider submitPreceding:preceding->buffer previous:fa current:fb precedingPTSUs:preceding->ptsUs previousPTSUs:previousPTSUs currentPTSUs:currentPTSUs phases:phases token:token completion:done]
-                : [provider submitPrevious:fa current:fb previousPTSUs:previousPTSUs currentPTSUs:currentPTSUs phases:phases token:token completion:done];
+                : spSubmitFileGroup(phases, limit, ^BOOL(NSArray *batch, SPFRCPhasesCompletion completion) {
+                    SPFrameBudgetGenerator *s = weakSelf;
+                    if (!s || generation != s->_live.generation->load() || policy != s->_live.policyEpoch->load()) return NO;
+                    return [provider submitPrevious:fa current:fb previousPTSUs:previousPTSUs currentPTSUs:currentPTSUs
+                                             phases:batch token:token completion:completion];
+                }, done);
             if(!submitted){
                 CVPixelBufferRelease(fa);CVPixelBufferRelease(fb);
                 [self fileProviderCompleted:provider token:token generation:generation policy:policy outputs:nil error:[NSError errorWithDomain:@"OpenDuckFrame.FileProvider" code:1 userInfo:@{NSLocalizedDescriptionKey:@"文件插帧引擎无法接收任务。"}]];
@@ -1458,6 +1595,11 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         ctx.headOffsetSec = (double)spBudgetRunwayUs(depth, (int64_t)llround(outputInterval)) / 1e6;
         ctx.headSeq = _ring.front().seq;
         ctx.latencySec = engine.latencyEstimateSec;
+        // The engine measures a single call. The planner admits whole pairs.
+        if (_activeFileRate.kind == SPRateKind::FixedFPS && _fileDisplay.divisor == 1 &&
+            std::any_of(_ring.begin(), _ring.end(), [](const auto &entry) {
+                return entry.pair.eligible && !entry.pair.cut && entry.scheduledBetween.size() > 3;
+            })) ctx.latencySec *= 2;
         ctx.sessions = std::max(1u, engine.sessionCount);
         [engine copySlotBusyRemaining:ctx.slotBusyUntilSec count:8];
         SPBudgetPlanConfig cfg;
@@ -1503,22 +1645,29 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                     if (!spPhaseFitsFloat(event.phase, phase)) { [phases removeAllObjects]; break; }
                     [phases addObject:@(phase)];
                 }
-                if (phases.count > 0 && phases.count <= 3) {
-                    submitted = [engine submitPhasesWithFrameA:fa frameB:fb
-                        ptsA:CMTimeMake(a.ptsUs, 1000000) ptsB:CMTimeMake(b.ptsUs, 1000000)
-                        phases:phases sequential:NO token:token
-                        completion:^(uint64_t t, NSArray<SPOwnedPixelBuffer *> *outputs, double latency, NSError *error) {
-                            (void)latency;
-                            SPFrameBudgetGenerator *s = weakSelf;
-                            if (!s) { CVPixelBufferRelease(fa); CVPixelBufferRelease(fb); return; }
-                            NSMutableArray<SPOwnedPixelBuffer *> *kept = [NSMutableArray array];
-                            for (SPOwnedPixelBuffer *box in outputs)
-                                [kept addObject:[[SPOwnedPixelBuffer alloc] initRetainingBuffer:box.buffer]];
-                            dispatch_async(s->_work, ^{
-                                CVPixelBufferRelease(fa); CVPixelBufferRelease(fb);
-                                [s pairCompleted:t outputs:kept error:error];
-                            });
-                        }];
+                if (phases.count > 0) {
+                    const CMTime ptsA = CMTimeMake(a.ptsUs, 1000000), ptsB = CMTimeMake(b.ptsUs, 1000000);
+                    const int64_t generation = a.generation;
+                    const uint64_t policy = a.epoch;
+                    const int divisor = _fileDisplay.divisor;
+                    const double periodUs = a.deltaUs / rate;
+                    submitted = spSubmitFileGroup(phases, 3, ^BOOL(NSArray *batch, SPFRCPhasesCompletion completion) {
+                        SPFrameBudgetGenerator *s = weakSelf;
+                        if (!s || generation != s->_live.generation->load() || policy != s->_live.policyEpoch->load()) return NO;
+                        return [engine submitPhasesWithFrameA:fa frameB:fb ptsA:ptsA ptsB:ptsB
+                            phases:batch sequential:NO token:token completion:completion];
+                    }, ^(uint64_t t, NSArray<SPOwnedPixelBuffer *> *outputs, double latency, NSError *error) {
+                        SPFrameBudgetGenerator *s = weakSelf;
+                        if (!s) { CVPixelBufferRelease(fa); CVPixelBufferRelease(fb); return; }
+                        NSMutableArray<SPOwnedPixelBuffer *> *kept = [NSMutableArray array];
+                        for (SPOwnedPixelBuffer *box in outputs)
+                            [kept addObject:[[SPOwnedPixelBuffer alloc] initRetainingBuffer:box.buffer]];
+                        dispatch_async(s->_work, ^{
+                            CVPixelBufferRelease(fa); CVPixelBufferRelease(fb);
+                            [s pairCompleted:t outputs:kept error:error latency:latency period:periodUs
+                                  generation:generation policy:policy divisor:divisor];
+                        });
+                    });
                 }
             } else submitted = [engine submitPairWithFrameA:fa frameB:fb
                 ptsA:CMTimeMake(a.ptsUs, 1000000) ptsB:CMTimeMake(b.ptsUs, 1000000) token:token
@@ -1630,6 +1779,9 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         _fileProviderBusy=false;
         current=provider==_activeFileProvider;
         if(current && generation==_live.generation->load() && policy==_live.policyEpoch->load()) {
+            if (!error) {
+                [self recordFileGroupLocked:spNowUs() - _fileJobStartUs period:_fileJobPeriodUs];
+            }
             // A deadline can retire the pair before its callback. A current
             // provider's real failure must still be reported and stop retries.
             if(error){_fileProviderFailed=true;_publishedActive=NO;failed=YES;}
@@ -1673,9 +1825,15 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     [self tick];
 }
 
-- (void)pairCompleted:(uint64_t)token outputs:(NSArray<SPOwnedPixelBuffer *> *)outputs error:(NSError *)error {
+- (void)pairCompleted:(uint64_t)token outputs:(NSArray<SPOwnedPixelBuffer *> *)outputs error:(NSError *)error
+              latency:(double)latency period:(double)periodUs generation:(int64_t)generation
+               policy:(uint64_t)policy divisor:(int)divisor {
     {
         std::lock_guard<std::mutex> lock(_mtx);
+        if (!error && _activeFileRate.kind == SPRateKind::FixedFPS && generation == _live.generation->load() &&
+            policy == _live.policyEpoch->load() && divisor == _fileDisplay.divisor) {
+            [self recordFileGroupLocked:llround(latency * 1e6 / std::max(1u, _engine.sessionCount)) period:periodUs];
+        }
         for (auto &entry : _ring) {
             if (entry.seq != token || entry.pair.state != SPBudgetPairState::InFlight) continue;
             size_t required = 0;
@@ -1723,7 +1881,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         code = static_cast<int>(SPInterpolationPolicyCode::Active);
     }
     if (_cadenceLimitReported) {
-        text = @"这一段原帧间隔需要超过 3 张插帧，已暂时保持原画面；可降低目标帧率。";
+        text = @"这一段目标帧率超过原帧率的 5 倍，已暂时保持原画面；可降低目标帧率。";
     }
     if (_publishedCode == code && _publishedActive == active && _lastStatusText && [_lastStatusText isEqualToString:text]) return;
     _publishedCode = code; _publishedActive = active; _lastStatusText = text;

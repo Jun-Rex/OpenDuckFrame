@@ -1,0 +1,244 @@
+#pragma once
+
+#include "SPLiveDisplayQueue.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+
+namespace sp {
+
+// Automatic video closes a bucket within one X2 output tick of capture.
+// The display link takes a frame roughly a tick before presentation.
+// Neither interval owns another queued frame. Keep small queues conservative.
+inline double videoQueueSeconds(uint64_t slots, double fps) {
+    const auto usable = slots >= 5 ? slots : (slots > 2 ? slots - 2 : 1);
+    return usable / fps;
+}
+
+// Sample work for a locked video clock, not display callbacks. A late batch
+// must not claim multiple seconds of pressure, and an idle gap is not a win.
+enum class DetailChange { keep, reduce, restore };
+
+// Zero means there is no smaller inference preset left.
+inline int videoReductionPreset(int64_t pixels) {
+    return pixels > 1600 * 900 ? 900 : (pixels > 1280 * 720 ? 720 : 0);
+}
+
+struct VideoDetailMonitor {
+    double startMs = -1;
+    uint64_t startPlanned = 0, startMisses = 0;
+    int overloaded = 0, spare = 0;
+
+    DetailChange observe(double nowMs, int fps, uint64_t planned, uint64_t misses,
+                         bool reduced, double readyMs, double budgetMs, int thermal,
+                         bool matching = false, double groupMs = 0) {
+        const double elapsed = nowMs - startMs;
+        if (startMs < 0 || elapsed > 1500 || elapsed < 0 || planned < startPlanned || misses < startMisses) {
+            *this = {nowMs, planned, misses};
+            return DetailChange::keep;
+        }
+        if (elapsed < 1000) return DetailChange::keep;
+        const uint64_t count = planned - startPlanned, lost = misses - startMisses;
+        startMs = nowMs;
+        startPlanned = planned;
+        startMisses = misses;
+        const bool moving = fps > 0 && count >= 0.65 * fps * elapsed / 1000;
+        // A saturated engine may produce no completed timing samples.
+        const bool tooSlow = matching && groupMs * fps > 1000;
+        overloaded = moving && (tooSlow || ((!reduced || matching) && lost * 8 >= count)) ? overloaded + 1 : 0;
+        spare = moving && reduced && !tooSlow && !lost && thermal < 2 && readyMs > 0 &&
+                readyMs + 500.0 / fps + 32 < budgetMs ? spare + 1 : 0;
+        if (overloaded >= 3) return DetailChange::reduce;
+        if (spare >= 30) return DetailChange::restore;
+        return DetailChange::keep;
+    }
+};
+
+// One controller per Apple low-latency playout timeline. Budgets are in ms.
+// Only the arrival of a new source changes the budget for subsequent work.
+// Completion callbacks cannot shift the other phases in an existing pair.
+struct LivePacing {
+    bool active = false;
+    double delayMs = 0, floorMs = 0, ceilingMs = 0, neededMs = 0, readyP90ms = -1, sourceLeadMs = 0;
+    int backlog = 0, thermalState = 0;
+    const char *state = "off";
+
+    void reset() { *this = {}; }
+
+    // The byte ceiling can fall by more than a phase (e.g. 4K, 24 -> 60 Hz).
+    // Keep the previous source's frozen deadline, even if a newer source had
+    // to be skipped. These values are host ticks on the anchored PTS clock.
+    void freezeSource(int64_t mediaHost, int64_t delayHost) {
+        leftMedia = rightMedia;
+        leftTarget = std::max(leftTarget, rightTarget);
+        rightMedia = mediaHost;
+        rightTarget = mediaHost + delayHost;
+    }
+
+    int64_t targetHost(int64_t mediaHost, int64_t delayHost) const {
+        if (!active || rightMedia < 0 || mediaHost > rightMedia || mediaHost < leftMedia)
+            return mediaHost + delayHost;
+        if (mediaHost == rightMedia) return rightTarget > leftTarget ? rightTarget : 0;
+        if (leftMedia < 0) return mediaHost + delayHost;
+        if (mediaHost == leftMedia) return leftTarget;
+        // When shrinking, spread X2/X4 phases between the two source targets.
+        // Never move B past the ceiling. Zero means no ordered slot exists.
+        const int64_t span = rightTarget - leftTarget;
+        if (span < 4) return 0;
+        const int64_t interval = rightMedia - leftMedia;
+        if (span >= interval) return rightTarget - (rightMedia - mediaHost);
+        const auto offset = (__int128)(mediaHost - leftMedia) * span;
+        return leftTarget + int64_t((offset + interval / 2) / interval);
+    }
+
+    // One readiness sample per capture, not three votes for the same X4 job.
+    // The first phase has the shortest deadline. Ignore out-of-order completions.
+    /// Keep the recent samples through a pause in inference.
+    void hold(double nowMs) {
+        if (sampleCount) lastSampleMs = std::max(lastSampleMs, nowMs);
+    }
+    void recordReady(double captureMs, double ageMs, double mediaAgeMs = 0) {
+        if (captureMs <= lastSampleMs || ageMs <= 0) return;
+        if (captureMs - lastSampleMs > 1000) sampleCount = 0;
+        lastSampleMs = captureMs;
+        ready[sampleCount++ % ready.size()] = ageMs;
+        pendingMediaAgeMs = std::max(pendingMediaAgeMs, mediaAgeMs);
+    }
+
+    // A 4× batch hands three phases to SR at once. Allow room for the
+    // entire burst only while SR can sustain the requested rate. Close
+    // this extra slot under thermal or measured pipeline pressure.
+    bool allowsFourFrameBurst(double intervalMs, double scaleMs, int frames = 4) const {
+        return active && thermalState < 2 && intervalMs > 0 && scaleMs > 0 &&
+            scaleMs * frames <= intervalMs && readyP90ms <= intervalMs * 2 &&
+            std::max(0., readyP90ms) + sourceLeadMs + scaleMs <= delayMs;
+    }
+
+    // A single late delivery can exceed the ceiling without spoiling the
+    // next frame. Keep diagnostics immediate but avoid flashing a warning.
+    bool videoWarningDue(double nowMs, bool constrained) {
+        if (!constrained) constrainedSinceMs = -1;
+        else if (constrainedSinceMs < 0 || nowMs < constrainedSinceMs) constrainedSinceMs = nowMs;
+        return constrained && nowMs - constrainedSinceMs >= 1000;
+    }
+
+    bool needsThermalSample(double nowMs) const { return !active || nowMs >= thermalCheckMs; }
+
+    double advance(double nowMs, double minimumMs, double limitMs, double leadMs,
+                   double modelMs, double renderMs, double frameMs, int queued, int thermal,
+                   bool adaptiveVideo = false, double arrivalLagMs = 0) {
+        if (needsThermalSample(nowMs)) {
+            thermalState = thermal;
+            thermalCheckMs = nowMs + 1000;
+        }
+        backlog = queued;
+        floorMs = minimumMs;
+        ceilingMs = limitMs;
+        // Work samples start at capture, while presentation stays anchored
+        // to media PTS. Allow for a late capture without moving that anchor.
+        const double lagMs = adaptiveVideo ? std::max(0.0, arrivalLagMs) : 0;
+        sourceLeadMs = leadMs + lagMs;
+        if (nowMs - lastSampleMs > 1000) sampleCount = 0;
+        readyP90ms = -1;
+        if (sampleCount >= 4) {
+            auto recent = ready;
+            const auto count = std::min(sampleCount, recent.size());
+            const auto index = count - 1 - count / 10;
+            std::nth_element(recent.begin(), recent.begin() + index, recent.begin() + count);
+            readyP90ms = recent[index];
+        }
+
+        // Capture-to-ready includes everything up to enqueue. Do not add
+        // inference or SR time a second time. Heat alone never adds latency.
+        const bool hot = thermalState >= 2;
+        const double workMs = std::max(modelMs, readyP90ms);
+        neededMs = sourceLeadMs + workMs + renderMs;
+        const double reserve = std::min(frameMs / 2, 8.0);
+        if (adaptiveVideo) {
+            // A later capture in one bucket can use the render margin once.
+            // Keep the encoding guard and count persistent lateness in full.
+            const double guardMs = presentationSelectionGuardNs(true, 0) / 1e6;
+            const double transientMs = std::max(0.0, lagMs - previousLagMs);
+            neededMs -= std::min(transientMs, std::max(0.0, renderMs - guardMs));
+            previousLagMs = lagMs;
+            // Retain the startup cushion until a window of 24 pairs has
+            // arrived. Round the measured requirement up, then hold a recent
+            // peak to avoid changing phase alignment with every sample.
+            if (sampleCount < 24) {
+                videoPeakMs = 0;
+                nextWindowMs = 0;
+                videoGoalMs = 140;
+            } else {
+                const double margin = hot || backlog >= 2 ? 2 * reserve : reserve;
+                // A delayed capture can coincide with a slow interpolation.
+                // Keep the observed joint cost plus the encoding guard even
+                // if an isolated slow job falls outside the P90 window.
+                const double guardFloor = pendingMediaAgeMs + guardMs;
+                const double target = std::ceil(std::max(neededMs + margin, guardFloor) / 5) * 5;
+                videoPeakMs = std::max(videoPeakMs, target);
+                if (nowMs >= nextWindowMs) {
+                    videoGoalMs = videoPeakMs;
+                    videoPeakMs = 0;
+                    nextWindowMs = nowMs + 1250;
+                }
+                // Use the headroom for small fluctuations. Rebuild promptly
+                // if the last window would no longer leave an encoding guard.
+                if (std::max(neededMs + guardMs, guardFloor) > videoGoalMs) videoGoalMs = target;
+            }
+            neededMs = std::max(neededMs, videoGoalMs);
+        } else if (readyP90ms >= 0 && neededMs > minimumMs - reserve && (hot || backlog >= 2)) {
+            neededMs += hot && backlog >= 2 ? reserve : reserve / 2;
+        }
+        pendingMediaAgeMs = 0;
+        neededMs = std::max(minimumMs, neededMs);
+        const double goal = std::min(neededMs, limitMs);
+        const double base = std::min(minimumMs, limitMs);
+
+        // Grow promptly but limit the impact on adjacent targets. After a
+        // burst, ride out quiet gaps before returning slowly to the floor.
+        if (!active) {
+            active = true;
+            delayMs = goal;
+            quietSinceMs = nowMs;
+        }
+        delayMs = std::clamp(delayMs, base, limitMs);
+        if (goal > delayMs) {
+            const double dueMs = sourceLeadMs + readyP90ms;
+            const bool fallingBehind = readyP90ms > 0 && dueMs > delayMs;
+            double riseMs = std::min(fallingBehind ? 4.0 : 2.0, frameMs / 4);
+            // A partial increase can stretch the gap between originals and
+            // still miss the midpoint. Take a larger step only if measured
+            // work can then finish with the presenter's encoding guard.
+            const double catchUpMs = std::min(10.0, frameMs / 2);
+            const double guardMs = presentationSelectionGuardNs(true, 0) / 1e6;
+            if (fallingBehind && dueMs + guardMs <= std::min(goal, delayMs + catchUpMs))
+                riseMs = catchUpMs;
+            delayMs = std::min(goal, delayMs + riseMs);
+            quietSinceMs = nowMs;
+            state = "building";
+        } else if (goal < delayMs && (goal == base || adaptiveVideo || delayMs - goal >= 1.0)) {
+            if (nowMs - quietSinceMs < (hot ? 1500 : 750)) {
+                state = "holding";
+            } else {
+                delayMs = std::max(goal, delayMs - std::min(0.5, frameMs / 12));
+                state = "recovering";
+            }
+        } else {
+            quietSinceMs = nowMs;
+            state = "steady";
+        }
+        if (neededMs > limitMs && delayMs >= limitMs) state = "limited";
+        return delayMs;
+    }
+
+private:
+    int64_t leftMedia = -1, rightMedia = -1, leftTarget = 0, rightTarget = 0;
+    std::array<double, 16> ready{};
+    std::size_t sampleCount = 0;
+    double previousLagMs = 0, pendingMediaAgeMs = 0, constrainedSinceMs = -1;
+    double videoPeakMs = 0, videoGoalMs = 140, nextWindowMs = 0;
+    double lastSampleMs = 0, quietSinceMs = 0, thermalCheckMs = 0;
+};
+
+} // namespace sp

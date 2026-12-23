@@ -4,6 +4,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <cmath>
 #include <atomic>
+#import "SPFileOutputPool.hpp"
 
 static NSError *SPFileSRError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"OpenDuckFrame.FileAppleSR" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
@@ -13,21 +14,37 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
     SPAppleLowLatencySR *_engine;
     VTPixelTransferSessionRef _outputTransfer;
     int _sourceWidth, _sourceHeight, _outputWidth, _outputHeight;
+    SPFileOutputPool _fileOutputPool;
     std::atomic<bool> _busy;
 }
 
 - (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight error:(NSError **)error {
+    return [self initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:outputWidth outputHeight:outputHeight variant:@"none" error:error];
+}
+
+- (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight variant:(NSString *)variant error:(NSError **)error {
     if (!(self = [super init])) return nil;
     _busy.store(false);
     BOOL automatic = outputWidth == 0 && outputHeight == 0;
-    NSSize input = automatic ? [SPAppleLowLatencySR inputSizeForWidth:sourceWidth height:sourceHeight preset:720] : NSMakeSize(sourceWidth, sourceHeight);
+    BOOL efficient = automatic && [variant isEqualToString:@"efficient"];
+    NSSize input = automatic ? [SPAppleLowLatencySR inputSizeForWidth:sourceWidth height:sourceHeight preset:(efficient ? 480 : 720)] : NSMakeSize(sourceWidth, sourceHeight);
     if (automatic) {
-        NSSize output = [SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
+        NSSize output = efficient
+            ? [SPAppleLowLatencySR efficientOutputForWidth:(int)input.width height:(int)input.height]
+            : [SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
         outputWidth = (int)output.width; outputHeight = (int)output.height;
     }
     if (sourceWidth < 2 || sourceHeight < 2 || outputWidth < 2 || outputHeight < 2 || (outputWidth & 1) || (outputHeight & 1) ||
         outputWidth > 3840 || outputHeight > 2160) {
         if (error) *error = SPFileSRError(1, @"苹果实时超分不支持当前视频尺寸或倍率。"); return nil;
+    }
+    // Compare the runtime-selected output, not the capped inference input.
+    // Equal-size inference would discard native detail without adding pixels.
+    if (automatic && !efficient && outputWidth <= sourceWidth && outputHeight <= sourceHeight) {
+        _usesNativePassthrough = YES;
+        _outputWidth = _sourceWidth = sourceWidth;
+        _outputHeight = _sourceHeight = sourceHeight;
+        return self;
     }
     double x = (double)outputWidth/input.width, y = (double)outputHeight/input.height;
     if (std::fabs(x-y) > 0.0001) { if (error) *error=SPFileSRError(2,@"Apple 超分需要保持来源宽高比。 "); return nil; }
@@ -58,6 +75,12 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
         (format!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format!=kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
         completion(NULL,SPFileSRError(4,@"文件 Apple 超分需要完整的 SDR 8 位 NV12 视频帧及有效时间戳。")); return YES;
     }
+    if (_usesNativePassthrough) {
+        // The renderer consumes a +1 reference even when it is the very same
+        // decoded or interpolated surface. No pixel conversion or GPU wait.
+        completion(CVPixelBufferRetain(source), nil);
+        return YES;
+    }
     // Preserve the source range and colorimetry for VT output conversion.
     if (_busy.exchange(true)) return NO;
     if (!SPConfigureFileColorTransfer(_outputTransfer,source,YES)) {
@@ -67,17 +90,19 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
     BOOL submitted=[_engine submitSource:source pts:CMTimeMake(ptsUs,1000000) token:0 completion:^(uint64_t token, CVPixelBufferRef output, double elapsed, NSError *failure) {
         (void)token; (void)elapsed;
         if (!output || failure) { if (output) CVPixelBufferRelease(output); CVPixelBufferRelease(source); self->_busy.store(false); completion(NULL,failure ?: SPFileSRError(5,@"文件 Apple 超分失败。")); return; }
-        NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
-        CVPixelBufferRef nv12=NULL;
-        CVReturn create=CVPixelBufferCreate(kCFAllocatorDefault,self->_outputWidth,self->_outputHeight,format,(__bridge CFDictionaryRef)attrs,&nv12);
-        if (nv12) {
-            // VT must see the target matrix and range before conversion.
-            CVBufferPropagateAttachments(source,nv12);
-            CVBufferRemoveAttachment(nv12,kCVImageBufferCleanApertureKey);
-            CVBufferRemoveAttachment(nv12,kCVImageBufferPreferredCleanApertureKey);
-            CVBufferRemoveAttachment(nv12,kCVImageBufferDisplayDimensionsKey);
+        // The SR destination is an owned, Metal-compatible surface with the
+        // source color tags and the new geometry. Hand off its retain directly
+        // when the renderer needs no range or format conversion.
+        if (CVPixelBufferGetPixelFormatType(output) == format && CVPixelBufferGetIOSurface(output) &&
+            CVPixelBufferGetWidth(output) == (size_t)self->_outputWidth &&
+            CVPixelBufferGetHeight(output) == (size_t)self->_outputHeight) {
+            CVPixelBufferRelease(source);
+            self->_busy.store(false);
+            completion(output, nil);
+            return;
         }
-        OSStatus converted=(create==kCVReturnSuccess && nv12) ? VTPixelTransferSessionTransferImage(self->_outputTransfer,output,nv12) : -1;
+        CVPixelBufferRef nv12 = self->_fileOutputPool.create(source, self->_outputWidth, self->_outputHeight);
+        OSStatus converted=nv12 ? VTPixelTransferSessionTransferImage(self->_outputTransfer,output,nv12) : -1;
         CVPixelBufferRelease(output);
         if (converted!=noErr) { if (nv12) CVPixelBufferRelease(nv12); CVPixelBufferRelease(source); self->_busy.store(false); completion(NULL,SPFileSRError(6,@"文件 Apple 超分输出格式转换失败。")); return; }
         CVPixelBufferRelease(source); self->_busy.store(false); completion(nv12,nil);

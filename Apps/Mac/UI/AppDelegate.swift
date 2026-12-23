@@ -167,14 +167,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         var lastMediaWC: PlayerWindowController?
         for url in media { lastMediaWC = openInWindow(url: url) }
         guard !subs.isEmpty else { return }
-        let target = lastMediaWC
+        let target = lastMediaWC.flatMap { $0.playerViewController.canReceiveSubtitles ? $0 : nil }
             ?? windowControllers.first {
-                ($0.window?.isKeyWindow ?? false) && $0.playerViewController.hasOpenMedia
+                ($0.window?.isKeyWindow ?? false) && $0.playerViewController.canReceiveSubtitles
             }
             ?? windowControllers.first {
-                ($0.window?.isMainWindow ?? false) && $0.playerViewController.hasOpenMedia
+                ($0.window?.isMainWindow ?? false) && $0.playerViewController.canReceiveSubtitles
             }
-            ?? windowControllers.first { $0.playerViewController.hasOpenMedia }
+            ?? windowControllers.first { $0.playerViewController.canReceiveSubtitles }
         for url in subs {
             if let target {
                 target.playerViewController.open(url: url)
@@ -205,9 +205,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
 
-    @MainActor func openPlayerFileFromWorkbench(_ url: URL) {
-        _ = openInWindow(url: url)
+    @MainActor func openPlayerFileFromWorkbench(_ url: URL) -> PlayerViewController {
+        let player = openInWindow(url: url).playerViewController
         ensureMainMenu()
+        return player
     }
 
     @MainActor @objc func openQualityWorkbenchAction(_ sender: Any?) {
@@ -429,8 +430,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             openURLBatch(urls)
         }
 
-        let showWorkbench = !launchOpensMedia || !windowControllers.contains(where: { $0.window?.isVisible ?? false })
+        // After login the app waits in the menu bar instead of opening over the desktop.
+        let atLogin = LoginLaunch.isCurrentLaunch && !launchOpensMedia
+        let showWorkbench = !atLogin && (!launchOpensMedia || !windowControllers.contains(where: { $0.window?.isVisible ?? false }))
         didFinishLaunchingCompleted = true
+        EnhancementWorkbenchController.installWindowShortcut()
+        if !SPRifeExperiments.airBeta { StatusMenu.shared.install() }
 
         let handleHandoff: @MainActor @Sendable (Int32, [URL]) -> Bool = { [weak self] pid, urls in
             guard let self, SingleInstanceCoordinator.isProductProcess(pid) else { return false }
@@ -454,11 +459,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             DispatchQueue.main.async { installServer(server) }
         }
 
-        NSApp.activate(ignoringOtherApps: true)
+        if atLogin {
+            wc.window?.orderOut(nil)
+            // Remembered apps are watched by the workbench, even while its window stays closed.
+            if !AppRules.load().apps.isEmpty { _ = EnhancementWorkbenchController.shared }
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         if showWorkbench {
             wc.window?.orderOut(nil)
             EnhancementWorkbenchController.shared.showWorkbench()
         }
+        DockIcon.start()
+
+#if !SP_APP_STORE
+        SPActivityPrivacy.shared?.start { [weak self] in
+            let workbench = EnhancementWorkbenchController.existing
+            let live = workbench?.usageSample
+            let player = self?.windowControllers.lazy.map { $0.playerViewController }
+                .first { $0.workbenchHasVideo && $0.workbenchIsPlaying }
+            let sample = live ?? player.map {
+                UsageSample(source: .file, interpolation: $0.workbenchMotionPlusActive,
+                            upscale: $0.workbenchFileLanczosActive)
+            }
+            let busy = OpenPanelWarmer.foregroundIOActive || workbench?.deferPrivacyPrompts == true
+            return SPActivityPrivacy.Context(sample: sample, busy: busy)
+        }
+#endif
 
         // Direct-distribution updates only. An unconfigured build does not load
         // Sparkle or make a network request.
@@ -496,16 +523,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         installMenuTestHooks()
     }
 
+    @MainActor @objc func exportEnhancedVideoAction(_ sender: Any?) { OfflineExportController.shared.chooseVideo() }
+
     private var mainMenuInstalled = false
     func ensureMainMenu() {
         guard !mainMenuInstalled else { return }
         mainMenuInstalled = true
         NSApp.mainMenu = MainMenuBuilder.build(trackMenuDelegate: menuRouter)
+        MainActor.assumeIsolated {
+            OfflineExportController.installMenuCommand()
+            OfflineExportController.resumeUnfinished()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+#if !SP_APP_STORE
+        SPActivityPrivacy.shared?.stop()
+#endif
         singleInstanceTerminating = true
         singleInstanceServer?.stop()
         singleInstanceServer = nil
@@ -515,6 +551,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 
         if #available(macOS 26.0, *), !CaptionTaskCenter.shared.confirmQuitIfNeeded() { return .terminateCancel }
+        let export = OfflineExportController.existing?.confirmQuit() ?? .terminateNow
+        if export == .terminateCancel { return export }
 
 #if ODF_AIR_BETA_DIAGNOSTIC
         if EnhancementWorkbenchController.betaSessionRecordingEnabled,
@@ -541,7 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         for wc in windowControllers {
             wc.playerViewController.flushResumePositionNow(forceDiskSync: true)
         }
-        return .terminateNow
+        return export
     }
 
     // Reopen an existing media session, or return to the workbench when idle.
@@ -627,6 +665,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // Local, self-contained privacy summary. Deliberately has no external URL.
     @MainActor @objc func privacyPolicyAction(_ sender: NSMenuItem) {
+#if !SP_APP_STORE
+        if let privacy = SPActivityPrivacy.shared {
+            privacy.showPrivacy(in: sheetHostWindow)
+            return
+        }
+#endif
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = L("privacy.summary.title")

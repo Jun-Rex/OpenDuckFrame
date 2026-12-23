@@ -11,9 +11,13 @@ Live adapters remain in [Apps/Mac/Capture](../../Apps/Mac/Capture/AGENTS.md).
 Keep rational source PTS, original frame pairs, source generations and configuration epochs intact.
 Cancellation, seek and mode changes must reject stale work and retain valid source fallback behavior.
 Track actual generated and presented frames separately from scheduled holds and skipped work.
-A fixed FPS request or multiplier defines a target; achieved presentation also depends on display and processing limits.
+For local playback, fixed FPS uses the rational grid anchored at the first decoded PTS after each reset. [SPFrameBudgetGeneratorRate.hpp](SPFrameBudgetGeneratorRate.hpp) admits up to 5×, including 23.976 → 120. Apple low latency rounds only the model phase to eighths, reusing A or B at the endpoints. FRC and ODF-VFI keep exact phases. Split a group on the same originals at four phases for low latency or three for the other engines. Under sustained measured overload, keep an even display divisor or return to source cadence. Actual presentation also depends on display and processing limits.
 The workbench exposes ODF-VFI (default), Apple low latency and Apple FRC; the internal `rife-v4.25` identifier remains for compatibility. Private comparison backends do not automatically become public choices.
 Preserve model identity, quality tier, dimensions, padding, color metadata and cache semantics in comparisons.
+
+## Offline export
+
+[Offline/SPOfflineRender.h](Offline/SPOfflineRender.h) is the Swift-facing contract. Keep the file reader, writer and cancellation independent of live playback. Interpolate at the source size, sharpen the generated picture slightly, then scale both: this scored higher than scaling first and is faster. [Offline/SPOfflineDetail.h](Offline/SPOfflineDetail.h) upscales with bundled ArtCNN C4F32, then restores what the result lost against the source. Apple video super resolution is left out on purpose: mixing it in scored lower on clean sources, no better on compressed ones, and took most of the time. Quality comes before speed here. Judge changes at 2x and near 3x on clean and compressed sources; compare with the soft filter in [Offline/SPOfflineResample.hpp](Offline/SPOfflineResample.hpp), since a sharper one blurs the output. The detail step runs on the GPU; the CPU version it must match is in [Tests/SPOfflineDetailReference.mm](Tests/SPOfflineDetailReference.mm). Reading, interpolation and scaling run on their own thread, two pictures ahead of the writer, which only writes in time order. Read `outputURL` after success for the actual saved location. Use `bash Scripts/test_offline_render_policy.sh` for CPU policy, `bash Scripts/test_offline_detail.sh` for the detail step and `bash Scripts/build_offline_probe.sh` for the standalone tool. Validate both encoders, audio passthrough and VT output on supported hardware.
 
 ## Verification entry points
 
@@ -22,6 +26,7 @@ Use `./Scripts/test_rate_budget.sh` for budget and FPS HUD behavior.
 Use `./Scripts/test_presentation_order.sh`, `./Scripts/test_presentation_budget.sh` or `./Scripts/test_untimed_presentation.sh` for their respective policies.
 Use `./Scripts/test_live_display_queue.sh` for live queue selection and bounded lag. The visible Apple live presentation probe and its scope are documented in the capture entry.
 `SPVideoCadence.hpp` owns the visible-content estimator and rational bucket clock for the opt-in live Apple mode; `./Scripts/test_video_cadence.sh` checks its CPU policy. File decoder timestamps remain independent.
+Run `./Scripts/test_file_display_match.sh` for CPU grid, seek, cut and overload checks. With IOSurface, `./Scripts/test_file_display_generator.sh` checks the generator with a recording provider. On a Mac with VT low latency, `./Scripts/test_file_low_latency_display.sh` times 120 synthetic 1080p pairs at 24 → 60 and 24 → 120. The paced sink has eight slots of wait credit and 200 ms of lead. Missing ticks include holds. These are generator results, not physical presentation.
 Read file-provider/scaler test scripts before running them; some need built frameworks, models, macOS features or GPU work.
 Select the existing test that exercises the changed normal entry point.
 [Shaders/FrameBudget.metal](Shaders/FrameBudget.metal) produces lazily loaded FrameBudget.metallib in the media framework.

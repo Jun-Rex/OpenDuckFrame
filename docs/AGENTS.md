@@ -8,9 +8,9 @@ Use current source and the actual tested artifact to determine present product b
 
 ## Keep user-facing facts current
 
-The normal workbench exposes ODF-VFI, Apple low latency and Apple FRC. New/default-reset profiles select Apple low latency X2 where the runtime supports it, otherwise ODF-VFI fast X2; saved engines and legacy migration are preserved. ODF-VFI is a four-stage structural reduction of RIFE 4.25 using upstream weights without retraining. Document Apple source/rate limits and runtime capability requirements; FRC is quality-oriented, not guaranteed real-time or an offline export feature.
+The normal workbench exposes ODF-VFI, Apple low latency and Apple FRC. New/default-reset profiles select Apple low latency at the performance tier's rate where the runtime supports it, otherwise ODF-VFI fast X2; saved engines and legacy migration are preserved. ODF-VFI is a four-stage structural reduction of RIFE 4.25 using upstream weights without retraining. Document Apple source/rate limits and runtime capability requirements; FRC is quality-oriented, not guaranteed real-time or an offline export feature.
 Continuous caching defaults on, window output follows the source, and the normal delay defaults to 3 seconds.
-Automatic hardware/configuration detection remains deferred.
+The workbench sorts each Mac into a low, medium or high performance tier from its hardware; describe the tier by what it does, not as a promised frame rate.
 When a task changes shipping behavior, update relevant English guides and README.md together with README.zh-CN.md.
 Keep technical experiment records separate from the user's normal workflow.
 The production website is maintained in the repository linked from [Website/AGENTS.md](../Website/AGENTS.md).

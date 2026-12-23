@@ -2,6 +2,7 @@
 #define OpenDuckFrame_Bridging_Header_h
 
 #import "SPPlayerCore.h"
+#import "SPPlaylistPoster.h"
 #import "SPCaptionAudioReader.h"
 #import "SPCaptionSubtitleReader.h"
 #import "SPLiveProcessor.h"
@@ -15,6 +16,7 @@
 #import "SPFileRifeEngine.h"
 #import "SPFileLowLatencyEngine.h"
 #import "SPFileDistilEngine.h"
+#import "Offline/SPOfflineRender.h"
 
 #ifdef __cplusplus
 extern "C"

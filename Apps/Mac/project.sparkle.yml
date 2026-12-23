@@ -1,6 +1,6 @@
-# Optional direct-distribution update support. Apps/Mac/Scripts/build.sh enables this
+# Direct-distribution additions: update support and the `odf` command. Apps/Mac/Scripts/build.sh enables this
 # include for local Debug/Release builds. App Store scripts disable the include,
-# so Store archives contain neither Sparkle nor its Info.plist configuration.
+# so Store archives contain neither of them nor the updater's Info.plist configuration.
 targets:
   OpenDuckFrame:
     settings:
@@ -13,3 +13,10 @@ targets:
         embed: true
         link: false
         codeSign: false
+      # Contents/MacOS, so the command finds the app's models and version.
+      - target: OpenDuckFrameCLI
+        embed: true
+        link: false
+        codeSign: false
+        copy:
+          destination: executables

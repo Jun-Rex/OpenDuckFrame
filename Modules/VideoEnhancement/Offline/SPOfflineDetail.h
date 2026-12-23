@@ -1,0 +1,32 @@
+#pragma once
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+
+@interface SPOfflineDetailTask : NSObject
+- (BOOL)wait:(NSError **)error;
+@property(nonatomic, readonly) double seconds;
+@end
+
+/// Interpolation softens moving detail. Writes `generated` to `result` with that detail back,
+/// so doubled movies do not alternate between sharp and soft pictures.
+/// With no scaling pass, the same commands can also write a P010 encoder frame.
+BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef result, CVPixelBufferRef encoded,
+                               NSDictionary *colors, NSError **error);
+
+/// Convert between P010 video range and RGBA half with the matrix the P010 side is tagged with.
+BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result);
+
+/// Upscales RGBA half-float frames with the bundled ArtCNN model, then puts back the
+/// texture and tone the result lost against the original.
+@interface SPOfflineDetail : NSObject
+- (instancetype)initWithSource:(CGSize)source target:(CGSize)target colors:(NSDictionary *)colors error:(NSError **)error;
+- (instancetype)initForResize:(CGSize)source target:(CGSize)target error:(NSError **)error;
+/// Submit on one thread. A third submission waits for the oldest slot.
+/// A P010 result is converted on the scaling queue after the last pass.
+/// The task retains both frames until completion. Wait before consuming the output.
+- (SPOfflineDetailTask *)submit:(CVPixelBufferRef)original into:(CVPixelBufferRef)result;
+/// Stop further passes and drain submitted work after the last submission.
+- (void)cancelAndWait;
+- (BOOL)upscale:(CVPixelBufferRef)original into:(CVPixelBufferRef)result error:(NSError **)error;
+@end

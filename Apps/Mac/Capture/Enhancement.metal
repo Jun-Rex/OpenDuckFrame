@@ -137,31 +137,139 @@ fragment float4 spAirPresentLanczos(SPPresentVertex in [[stage_in]],
     return float4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 
-// One 16x16 threadgroup per tile. A tile whose two submitted source pictures
-// are bit-identical takes the current source pixels; any other tile keeps the
-// generated frame. See SPStaticTileRestorer.
+// One 16x16 group. Preserve whole static tiles as before. A stationary
+// outlined subtitle can also share a tile with moving scenery. Only
+// restore matching strokes, never the whole rectangle behind them.
+struct SPTileVote {
+    uint4 counts; // changed, stable dark, stable light, changing ink
+    float low, high;
+    bool reversal;
+};
+
+static bool spKeepSource(bool inside, bool changed, bool stable, float a, float b, float middle,
+                         uint2 tid, uint simdIndex, uint simdCount, threadgroup SPTileVote *votes,
+                         threadgroup uchar *ink, device atomic_uint *counts, thread bool &still) {
+    const float dark = 0.10f, light = 0.90f;
+    bool black = inside && stable && max(a, b) <= dark;
+    bool white = inside && stable && min(a, b) >= light;
+    bool unstable = inside && !stable && (min(a, b) <= dark || max(a, b) >= light);
+    const uint index = tid.y * 16 + tid.x;
+    ink[index] = black ? 1 : white ? 2 : 0;
+    uint4 sums = simd_sum(uint4(changed, black, white, unstable));
+    float low = simd_min(inside ? middle : 1.0f), high = simd_max(inside ? middle : 0.0f);
+    // An edge crossing from dark to light or back can be a moving
+    // high-contrast pattern. Matching endpoints alone are ambiguous.
+    bool reversal = simd_any(inside && abs(a - b) >= light - dark);
+    if (simd_is_first()) votes[simdIndex] = {sums, low, high, reversal};
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint4 total = 0;
+    for (uint i = 0; i < simdCount; ++i) {
+        total += votes[i].counts;
+        low = min(low, votes[i].low);
+        high = max(high, votes[i].high);
+        reversal = reversal || votes[i].reversal;
+    }
+    // Require both ends of a high-contrast outline, reject changing
+    // titles, and don't paint through a flat occluder in the midpoint.
+    still = total.x == 0;
+    bool text = total.x >= 4 && min(total.y, total.z) >= 3 && total.y + total.z > total.w && high - low >= 0.18f;
+    if (still) {
+        if (all(tid == 0)) atomic_fetch_add_explicit(counts, 1u, memory_order_relaxed);
+        return true;
+    }
+    if (!text || reversal || (!black && !white)) return false;
+    // Keep the generated pixel when its polarity has clearly reversed,
+    // even when the moving edge falls outside this tile.
+    if ((black && middle > 0.75f) || (white && middle < 0.25f)) return false;
+    // Both stroke colours must also occur locally. This leaves flat
+    // background between characters and the rest of the tile alone.
+    uchar nearby = ink[index];
+    for (int dy = -3; dy <= 3 && nearby != 3; ++dy) {
+        int y = int(tid.y) + dy;
+        if (y < 0 || y >= 16) continue;
+        int left = max(0, int(tid.x) - 3), right = min(15, int(tid.x) + 3);
+        for (int x = left; x <= right; ++x) nearby |= ink[16 * y + x];
+    }
+    if (nearby != 3) return false;
+    if (simd_is_first()) atomic_store_explicit(counts + 1, 1u, memory_order_relaxed);
+    return true;
+}
+
+// Interpolation softens moving detail, so generated pictures would alternate
+// with sharper originals. Return what one small blur removes, in proportion.
+static float spLostDetail(texture2d<float, access::read> image, uint2 gid, float amount, bool planar) {
+    if (amount <= 0.0f) return 0.0f;
+    const int2 last = int2(image.get_width(), image.get_height()) - 1;
+    float sum = 0.0f;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        const float4 pixel = image.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), last)));
+        const float luma = planar ? pixel.r : dot(pixel.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        // The pixel itself minus a 1-2-1 blur of its neighbourhood.
+        sum += luma * (x == 0 && y == 0 ? 0.75f : x == 0 || y == 0 ? -0.125f : -0.0625f);
+    }
+    return amount * sum;
+}
+
 kernel void spRestoreStaticTiles(texture2d<float, access::read> previous [[texture(0)]],
                                  texture2d<float, access::read> current [[texture(1)]],
                                  texture2d<float, access::read> generated [[texture(2)]],
                                  texture2d<float, access::write> output [[texture(3)]],
                                  device atomic_uint *staticTiles [[buffer(0)]],
+                                 constant float &detail [[buffer(1)]],
                                  uint2 gid [[thread_position_in_grid]],
                                  uint2 tid [[thread_position_in_threadgroup]],
                                  uint simdIndex [[simdgroup_index_in_threadgroup]],
                                  uint simdCount [[simdgroups_per_threadgroup]]) {
-    threadgroup bool changedBySimd[32];
+    threadgroup SPTileVote votes[32];
+    threadgroup uchar ink[16 * 16];
+    bool still;
     const bool inside = gid.x < output.get_width() && gid.y < output.get_height();
-    float4 now = float4(0);
-    bool differs = false;
-    if (inside) {
-        now = current.read(gid);
-        differs = any(previous.read(gid) != now);
-    }
-    const bool simdChanged = simd_any(differs);
-    if (simd_is_first()) changedBySimd[simdIndex] = simdChanged;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool changed = false;
-    for (uint i = 0; i < simdCount; ++i) changed = changed || changedBySimd[i];
-    if (inside) output.write(changed ? generated.read(gid) : now, gid);
-    if (!changed && tid.x == 0 && tid.y == 0) atomic_fetch_add_explicit(staticTiles, 1u, memory_order_relaxed);
+    float4 a = inside ? previous.read(gid) : 0.0f;
+    float4 b = inside ? current.read(gid) : 0.0f;
+    float4 g = inside ? generated.read(gid) : 0.0f;
+    bool stable = all(abs(a - b) <= 3.0f / 255.0f) &&
+                  max(b.r, max(b.g, b.b)) - min(b.r, min(b.g, b.b)) <= 0.08f;
+    bool keep = spKeepSource(inside, any(a != b), stable, a.g, b.g, g.g,
+                             tid, simdIndex, simdCount, votes, ink, staticTiles, still);
+    if (!inside) return;
+    if (!keep) g.rgb += spLostDetail(generated, gid, detail, false);
+    output.write(keep ? b : g, gid);
+}
+
+// One vote per 16x16 tile across both planes. Each 2x2 luma group owns
+// exactly one UV read/write; a changed chroma byte preserves the whole tile.
+kernel void spRestoreStaticNV12(texture2d<float, access::read> previousY [[texture(0)]],
+                               texture2d<float, access::read> currentY [[texture(1)]],
+                               texture2d<float, access::read> generatedY [[texture(2)]],
+                               texture2d<float, access::write> outputY [[texture(3)]],
+                               texture2d<float, access::read> previousUV [[texture(4)]],
+                               texture2d<float, access::read> currentUV [[texture(5)]],
+                               texture2d<float, access::read> generatedUV [[texture(6)]],
+                               texture2d<float, access::write> outputUV [[texture(7)]],
+                               device atomic_uint *staticTiles [[buffer(0)]],
+                               constant float &detail [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]],
+                               uint2 tid [[thread_position_in_threadgroup]],
+                               uint simdIndex [[simdgroup_index_in_threadgroup]],
+                               uint simdCount [[simdgroups_per_threadgroup]]) {
+    threadgroup SPTileVote votes[32];
+    threadgroup uchar ink[16 * 16];
+    bool still;
+    const bool inside = gid.x < outputY.get_width() && gid.y < outputY.get_height();
+    const bool chroma = inside && ((gid.x | gid.y) & 1u) == 0;
+    const uint2 uv = gid >> 1;
+    const float4 yNow = inside ? currentY.read(gid) : float4(0);
+    const float4 uvNow = inside ? currentUV.read(uv) : float4(0);
+    const float2 uvBefore = inside ? previousUV.read(uv).rg : float2(0);
+    const float a = inside ? previousY.read(gid).r : 0.0f;
+    const float g = inside ? generatedY.read(gid).r : 0.0f;
+    const bool differs = a != yNow.r || (chroma && any(uvBefore != uvNow.rg));
+    bool stable = abs(a - yNow.r) <= 3.0f / 255.0f && all(abs(uvNow.rg - uvBefore) <= 3.0f / 255.0f) &&
+                  all(abs(uvNow.rg - 0.5f) <= 0.05f);
+    bool keep = spKeepSource(inside, differs, stable, a, yNow.r, g,
+                             tid, simdIndex, simdCount, votes, ink, staticTiles, still);
+    if (inside) outputY.write(keep ? yNow : float4(g + spLostDetail(generatedY, gid, detail, true)), gid);
+    // Preserve generated chroma in mixed tiles. One chroma sample spans
+    // four luma pixels, which may belong to different objects.
+    if (chroma) outputUV.write(still ? uvNow : generatedUV.read(uv), uv);
 }

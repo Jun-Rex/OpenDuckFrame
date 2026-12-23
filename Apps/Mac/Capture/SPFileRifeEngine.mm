@@ -47,7 +47,7 @@ static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
             (f==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange||f==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)&&
             CGRectEqualToRect(CVImageBufferGetCleanRect(sample),CGRectMake(0,0,w,h));
         if(matrix)CFRelease(matrix);if(pri)CFRelease(pri);if(trc)CFRelease(trc);
-        if(!valid){CVPixelBufferRelease(sample);completion(NO,@"文件 RIFE 需要完整 SDR 8 位 NV12 帧、已知色彩信息和最高 1920×1080 的偶数尺寸。");return;}
+        if(!valid){CVPixelBufferRelease(sample);completion(NO,w>1920||h>1080||(w&1)||(h&1)?@"文件 RIFE 的视频尺寸最高 1920×1080，且须为偶数。":@"文件 RIFE 需要完整 SDR 8 位 NV12 帧和已知色彩信息。");return;}
         if(![@[@"fast",@"balanced",@"hq"] containsObject:self->_quality]){CVPixelBufferRelease(sample);completion(NO,@"所选 RIFE 质量档位不可用。");return;}
         NSError *error=nil;SPRifeBridge *bridge=[[SPRifeBridge alloc] initWithResourceBundle:self->_resourceBundle];
         BOOL prepared=[bridge prepareModelID:self->_modelID quality:self->_quality width:w height:h error:&error];

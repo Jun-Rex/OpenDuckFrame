@@ -1,6 +1,7 @@
 #ifndef SP_FRAME_SELECTION_POLICY_HPP
 #define SP_FRAME_SELECTION_POLICY_HPP
 
+#include <cstddef>
 #include <cstdint>
 
 namespace sp {
@@ -51,6 +52,13 @@ struct SPSteadyFrameSelectionContext {
 
     int64_t lateReplaceThresholdUs = 0;
     SPSyntheticFramePolicy syntheticPolicy;
+    // Negative unless this tick tentatively selected an interpolation slot.
+    int64_t selectedSyntheticPtsUs = -1;
+    // Time on the media clock covered by a single display refresh.
+    int64_t mediaRefreshUs = 0;
+    // Remaining queue including the candidate. Zero unless a late run
+    // is confirmed and the entire queue contains generated frames.
+    std::size_t generatedCatchUpDepth = 0;
 };
 
 struct SPImmediateFrameSelectionContext {

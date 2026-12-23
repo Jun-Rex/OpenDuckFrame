@@ -44,5 +44,26 @@ int main() {
     // x=500 is inside the enlarged image but outside the original window.
     assert(sp::mapQuartzOutputToSource(full.active(),fg.version,{500,300},false,p) &&
            p.x>=960 && p.x<1600 && p.y>=255 && p.y<767);
+    // An interior crop can still fit inside a moved window at the old position.
+    sp::SharedGeometryAuthority region;
+    auto crop=s; crop.region=true; crop.screenRect={-1480,140,640,480};
+    auto panel=t; panel.screenRect=crop.screenRect; panel.windowBounds={-1600,48,960,720};
+    panel.panelFrame={-1480,460,640,480};
+    auto follow=[&](const sp::GeometrySource &frame) {
+        return region.candidate(frame,panel.generation,4,5,8,1280,960,1280,960,true);
+    };
+    assert(sp::regionMatchesPanel(crop.screenRect,panel,1280,960));
+    assert(!sp::regionMatchesPanel(crop.screenRect,panel,1279,960));
+    region.observeSource(crop,true); region.observeTarget(panel,true);
+    auto before=follow(crop); assert(before.valid && region.activate(before.version));
+    panel.panelFrame.x+=0.5; region.observeTarget(panel,true);
+    assert(!follow(crop).valid && !region.active().valid);
+    auto replacement=crop; replacement.generation=++panel.generation;
+    replacement.screenRect.x+=0.5; panel.screenRect=replacement.screenRect;
+    region.observeSource(replacement,true); region.observeTarget(panel,true);
+    assert(!region.activate(before.version) && !follow(crop).valid);
+    auto after=follow(replacement); assert(after.valid && region.activate(after.version));
+    assert(sp::mapQuartzOutputToSource(region.active(),after.version,{-1479.5,140},false,p));
+    assert(p.x==-1479.5 && p.y==140);
     std::puts("shared geometry: only matching visible activation, stale version rejection, move, crop, display and invalidation pass");
 }

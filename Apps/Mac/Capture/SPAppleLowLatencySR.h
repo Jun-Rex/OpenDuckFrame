@@ -10,9 +10,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isSupported;
 + (NSArray<NSNumber *> *)supportedFactorsForWidth:(int)width height:(int)height;
 /// An optional maximum input box, aligned for supported fractional factors.
-+ (NSSize)inputSizeForWidth:(int)width height:(int)height preset:(int)preset;
++ (NSSize)inputSizeForWidth:(int)width height:(int)height preset:(int)preset NS_SWIFT_NAME(inputSize(width:height:preset:));
 /// Largest supported factor with an even output, or NSZeroSize when unavailable.
-+ (NSSize)automaticOutputForWidth:(int)width height:(int)height;
++ (NSSize)automaticOutputForWidth:(int)width height:(int)height NS_SWIFT_NAME(automaticOutput(width:height:));
+/// Smallest valid enlargement for the opt-in reduced-detail file preset.
++ (NSSize)efficientOutputForWidth:(int)width height:(int)height NS_SWIFT_NAME(efficientOutput(width:height:));
 /// File playback can reduce a decoded frame during the existing pixel transfer.
 @property (nonatomic) BOOL allowsInputResize;
 /// Called off the UI and live scheduling queues. A failed prepare leaves no session.

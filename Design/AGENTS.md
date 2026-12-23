@@ -1,7 +1,7 @@
 # Icon and brand assets
 
 [AppIcon/README.md](AppIcon/README.md) defines the current static export workflow.
-The approved source is under `Branding/OpenDuckFrame-20261103/`.
+The approved source is under `Branding/OpenDuckFrame-20261212/`.
 The current master, export manifest and validation scripts are under AppIcon.
 Prior artwork is history and must retain its provenance when preserved.
 

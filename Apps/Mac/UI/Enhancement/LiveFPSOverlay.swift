@@ -10,39 +10,172 @@ enum LiveFPSOverlay {
             (stats["sourceGeneration"] as? UInt64) == generation &&
             (stats["configVersion"] as? UInt64) == config
     }
+
+    // In automatic mode the capture meter also sees desktop updates. Only the
+    // detector can identify the cadence of the video behind those updates.
+    static func input(_ stats: [String: Any], automatic: Bool) -> Double? {
+        guard stats["snapshotStale"] as? Bool != true, stats["pumpedInputSequence"] as? UInt64 != 0 else { return nil }
+        if automatic {
+            guard stats["automaticVideoCadence"] as? Bool == true,
+                  let fps = stats["detectedVideoFPS"] as? Int, fps == 24 || fps == 25 || fps == 30 else { return nil }
+            return Double(fps)
+        }
+        guard let fps = stats["overlayInputEstimateFPS"] as? Double, fps.isFinite, fps > 0 else { return nil }
+        return fps
+    }
+
+    static func multiplierLabel(_ multiplier: Int, detecting: Bool, chinese: Bool) -> String {
+        let label = (chinese ? "目标" : "Target") + " \(multiplier)×"
+        return detecting ? label + (chinese ? " · 识别中…" : " · Detecting…") : label
+    }
+
+    // Shared by the HUD and footer. Never derive a target from presentation
+    // rate, capture ceiling, display refresh rate, or the throttled multiplier.
+    static func target(_ stats: [String: Any], active: Bool, automatic: Bool,
+                       chinese: Bool, compact: Bool) -> String {
+        guard active, stats["snapshotStale"] as? Bool != true,
+              stats["pumpedInputSequence"] as? UInt64 != 0 else { return "" }
+        let fixed = stats["rateKind"] as? String == "fixedFPS"
+        let multiplier = requestedMultiplier(stats)
+        let auto = !fixed && (automatic || stats["automaticVideoCadence"] as? Bool == true)
+        var requested = stats["estimatedRequestedFPS"] as? Double ?? -1
+        if let matched = matchedTarget(stats) {
+            return (chinese ? "目标" : "Target") + String(format: matched.rounded() == matched ? " %.0f" : " %.2f", matched) + (compact ? "" : " FPS")
+        }
+        if fixed, let n = stats["fixedFPSNumerator"] as? Int, let d = stats["fixedFPSDenominator"] as? Int,
+           n > 0, d > 0 {
+            requested = Double(n) / Double(d)
+        } else if auto || (multiplier > 1 && (!requested.isFinite || requested <= 0)) {
+            guard multiplier > 1 else { return "" }
+            guard let source = input(stats, automatic: auto) else {
+                return multiplierLabel(multiplier, detecting: auto, chinese: chinese)
+            }
+            requested = source * Double(multiplier)
+        }
+        guard requested.isFinite, requested > 0 else { return "" }
+        let approximate = !fixed && (multiplier > 1 || stats["requestedFPSIsEstimated"] as? Bool == true)
+        let label = chinese ? "目标" : "Target"
+        if compact {
+            let format = approximate ? " ≈%.0f" : (requested.rounded() == requested ? " %.0f" : " %.2f")
+            return label + String(format: format, requested)
+        }
+        let effective = stats["rateEffectiveMultiplier"] as? Int ?? multiplier
+        let limited = multiplier > 1 && effective >= 1 && effective < multiplier && !native(stats)
+        let suffix = multiplier > 1 ? (limited ? " (\(multiplier)×→\(effective)×)" : " (\(multiplier)×)") : ""
+        let format = fixed && requested.rounded() != requested ? "%.2f" : "%.1f"
+        return label + (approximate ? " ≈" : " ") + String(format: format, requested) + suffix + " FPS"
+    }
+
+    /// Set while pictures are made for the display's own rhythm, such as 60 FPS from a 24 FPS movie.
+    static func matchedTarget(_ stats: [String: Any]) -> Double? {
+        guard let fps = stats["matchedTargetFPS"] as? Double, fps.isFinite, fps > 0 else { return nil }
+        return fps
+    }
+
+    private static func requestedMultiplier(_ stats: [String: Any]) -> Int {
+        guard stats["rateKind"] as? String == "multiplier" else { return 0 }
+        return stats["rateRequestedMultiplier"] as? Int ?? stats["rateMultiplier"] as? Int ?? 0
+    }
+
+    private static func native(_ stats: [String: Any]) -> Bool {
+        stats["nativeBudgetActive"] as? Bool == true ||
+            (stats["rateBudgetLimit"] as? String == "display" && stats["rateEffectiveMultiplier"] as? Int == 1)
+    }
+
     static func text(stats: [String: Any], now: TimeInterval, receipt: TimeInterval,
                      generation: UInt64, config: UInt64, running: Bool, paused: Bool,
                      committed: Bool, interpolation: Bool, canObserve: Bool,
-                     outputObservable: Bool, chinese: Bool) -> String {
-        let fresh = fresh(stats: stats, now: now, receipt: receipt, generation: generation, config: config,
-                          running: running, paused: paused)
-        func rate(_ key: String, _ permitted: Bool) -> Double? {
-            guard fresh && permitted, let value = stats[key] as? Double, value.isFinite, value > 0 else { return nil }
-            return value
+                     outputObservable: Bool, chinese: Bool, automatic: Bool = false) -> String {
+        let current = canObserve && fresh(stats: stats, now: now, receipt: receipt, generation: generation,
+                                           config: config, running: running, paused: paused)
+            && stats["pumpedInputSequence"] as? UInt64 != 0
+        let auto = automatic || stats["automaticVideoCadence"] as? Bool == true
+        func value(_ rate: Double?) -> String {
+            guard let rate, rate.isFinite, rate > 0 else { return "—" }
+            return String(format: "%.1f", rate)
         }
-        func value(_ rate: Double?) -> String { rate.map { String(format: "%.1f", $0) } ?? "—" }
-        let input = rate("overlayInputEstimateFPS", canObserve)
+        let source = current ? input(stats, automatic: auto) : nil
+        let active = current && committed && interpolation
+        let goal = target(stats, active: active, automatic: auto, chinese: chinese, compact: false)
+        let sourceLabel = auto ? (chinese ? "片源" : "Source") : (chinese ? "内容" : "Content")
+        let content = sourceLabel + (source == nil ? " —" : " ≈" + value(source))
+        let first = goal.isEmpty ? content + " FPS" : (source == nil ? goal : content + " · " + goal)
         // Without presentation times (monitor off, virtual display) any presented rate is a stale sample.
-        let output = rate("overlayPresentedFPS", outputObservable && (stats["outputPresentationUntimed"] as? Bool) != true)
-        let target = rate("estimatedRequestedFPS", committed && interpolation)
-        let multiplier = fresh && (stats["rateKind"] as? String) == "multiplier"
-            ? (stats["rateRequestedMultiplier"] as? Int ?? stats["rateMultiplier"] as? Int ?? 0) : 0
-        let effective = fresh ? (stats["rateEffectiveMultiplier"] as? Int ?? multiplier) : 0
-        let displayLimited = fresh && (stats["rateBudgetLimit"] as? String) == "display"
-        let native = fresh && committed && interpolation &&
-            ((stats["nativeBudgetActive"] as? Bool) == true || (displayLimited && effective == 1))
-        let limited = target != nil && !native && multiplier > 1 && effective >= 1 && effective < multiplier
-        let suffix = target != nil && multiplier > 1
-            ? (limited ? " (X\(multiplier)→X\(effective))" : " (X\(multiplier))") : ""
-        let display = fresh ? (stats["displayRefreshHz"] as? Double ?? 0) : 0
+        let timed = current && outputObservable && stats["outputPresentationUntimed"] as? Bool != true
+        let output = timed ? stats["overlayPresentedFPS"] as? Double : nil
+        let display = current ? (stats["displayRefreshHz"] as? Double ?? 0) : 0
         let screen = display.isFinite && display > 0 ? String(format: "%.0f", display) : "—"
-        let passthrough = native ? (chinese ? " · 原生直通" : " · Native passthrough")
+        let multiplier = requestedMultiplier(stats)
+        let effective = stats["rateEffectiveMultiplier"] as? Int ?? multiplier
+        let showBudget = active && (!auto || source != nil)
+        let limited = showBudget && matchedTarget(stats) == nil && effective >= 1 && effective < multiplier
+        let displayLimited = stats["rateBudgetLimit"] as? String == "display"
+        let passthrough = showBudget && native(stats) ? (chinese ? " · 原生直通" : " · Native passthrough")
             : (limited ? (displayLimited ? (chinese ? " · 屏幕上限" : " · Limited by display")
                                         : (chinese ? " · 算力受限" : " · Limited by compute")) : "")
-        let approximate = !fresh || (stats["requestedFPSIsEstimated"] as? Bool) == true
-        let targetLabel = chinese ? (approximate ? "目标≈" : "目标") : (approximate ? "Target≈" : "Target")
-        return (chinese ? "内容≈" : "Content≈") + " \(value(input)) · " + targetLabel + " \(value(target))\(suffix) FPS\n" +
-            (chinese ? "呈现" : "Presented") + " \(value(output)) FPS · " + (chinese ? "屏幕" : "Display") + " \(screen) Hz" + passthrough
+        return first + "\n" + (chinese ? "呈现" : "Presented") + " \(value(output)) FPS · " +
+            (chinese ? "屏幕" : "Display") + " \(screen) Hz" + passthrough
+    }
+}
+
+/// How long the picture takes to reach the screen, and why pictures go missing.
+/// Reads counters the processor already keeps; a cause is named only when they show it.
+struct LiveHealth {
+    enum Cause { case smooth, compute, heat, lowPower }
+    private struct Sample { let time: TimeInterval, key: String, scheduled: Int, late: Int }
+    private var samples: [Sample] = []
+
+    /// Share of generated pictures that missed their moment during the last four seconds.
+    private(set) var missed = 0.0
+    private(set) var cause: Cause?
+    private(set) var latencyMs: Double?
+
+    init() {}
+
+    /// Files count whole pairs of originals. A negative value means there is no measurement.
+    init(missed share: Double, latencyMs delay: Double) {
+        if delay > 0 { latencyMs = delay }
+        guard share >= 0 else { return }
+        judge(share, hot: ProcessInfo.processInfo.thermalState.rawValue >= 2, saving: ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
+
+    mutating func reset() { self = LiveHealth() }
+
+    private mutating func judge(_ share: Double, hot: Bool, saving: Bool) {
+        missed = min(1, max(0, share))
+        cause = missed < 0.03 ? .smooth : hot ? .heat : saving ? .lowPower : .compute
+    }
+
+    mutating func observe(_ stats: [String: Any], now: TimeInterval) {
+        func count(_ key: String) -> Int { (stats[key] as? NSNumber)?.intValue ?? 0 }
+        let key = "\(count("sourceGeneration")):\(count("configVersion")):\(count("measurementEpoch"))"
+        if samples.last.map({ $0.key != key }) == true { samples.removeAll() }
+        // Pictures skipped on purpose, for content already at the display's rate, were never missed.
+        samples.append(.init(time: now, key: key,
+                             scheduled: count("epochScheduled") - count("nativeBudgetSkippedPhases") - count("rateBudgetSkippedPhases"),
+                             late: count("epochDeadline") + count("epochTurnedAway")))
+        // Keep one sample older than the window so it always spans four seconds.
+        while samples.count > 2, now - samples[1].time >= 4 { samples.removeFirst() }
+        let median = stats["captureToDisplayMedianMs"] as? Double ?? -1
+        latencyMs = median.isFinite && median > 0 && stats["outputPresentationUntimed"] as? Bool != true ? median : nil
+        guard let first = samples.first, let last = samples.last, last.time - first.time >= 2,
+              last.scheduled - first.scheduled >= 24 else { missed = 0; cause = nil; return }
+        judge(Double(last.late - first.late) / Double(last.scheduled - first.scheduled),
+              hot: count("processThermalState") >= 2, saving: stats["processLowPowerMode"] as? Bool == true)
+    }
+
+    func text(chinese: Bool) -> String {
+        var parts: [String] = []
+        if let latencyMs { parts.append((chinese ? "延迟" : "Latency") + String(format: chinese ? " %.0f 毫秒" : " %.0f ms", latencyMs)) }
+        let share = max(1, Int((missed * 100).rounded()))
+        switch cause {
+        case .smooth: parts.append(chinese ? "流畅" : "Smooth")
+        case .compute: parts.append(chinese ? "漏帧 \(share)%，这台 Mac 算不过来" : "\(share)% of frames missed, more than this Mac can compute")
+        case .heat: parts.append(chinese ? "漏帧 \(share)%，机身过热降速" : "\(share)% of frames missed, this Mac is too hot")
+        case .lowPower: parts.append(chinese ? "漏帧 \(share)%，低电量模式限速" : "\(share)% of frames missed in Low Power Mode")
+        case nil: break
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

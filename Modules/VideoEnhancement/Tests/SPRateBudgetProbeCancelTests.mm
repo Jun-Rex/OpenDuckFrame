@@ -79,6 +79,7 @@
     _request = [[SPLivePlanRequest alloc] init];
     return self;
 }
+- (BOOL)automaticVideoCadenceActive { return NO; }
 #include "RateBudgetProbeMethods.inc"
 @end
 

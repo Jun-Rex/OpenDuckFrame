@@ -37,6 +37,8 @@
 - (BOOL)renderPixelBuffer:(CVPixelBufferRef)buffer original:(nullable CVPixelBufferRef)original ptsUs:(int64_t)ptsUs presented:(void (^ _Nullable)(double))presented;
 /// -1 preserves native compare, 0 enhanced, 1 original, 2 split compare.
 - (void)setFileViewMode:(int)mode;
+/// Divider position for the comparison view, from 0 (left edge) to 1.
+- (void)setCompareSplit:(double)split;
 
 // A background speculative first frame is accepted only before this submission
 // session has accepted another frame. Late race results return NO and may be

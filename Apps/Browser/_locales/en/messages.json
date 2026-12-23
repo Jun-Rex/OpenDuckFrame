@@ -1,0 +1,12 @@
+{
+  "name": {"message":"OpenDuckFrame · Enhance this video"},
+  "description": {"message":"Sharpen the playing video and upscale it locally where supported. Switch tabs to stop."},
+  "idle": {"message":"Enhance this video"},
+  "waiting": {"message":"Waiting for the selected video. Click to stop."},
+  "scaling": {"message":"Lanczos upscaling is on. Click to restore the original."},
+  "detail": {"message":"Sharpening is on. Click to restore the original."},
+  "missing": {"message":"Play a visible video on the page, then try again."},
+  "ambiguous": {"message":"Multiple videos are playing. Pause the others and try again."},
+  "blocked": {"message":"This video or page is unavailable for enhancement."},
+  "reselect": {"message":"The player changed. Click to select the new video."}
+}

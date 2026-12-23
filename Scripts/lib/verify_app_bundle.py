@@ -12,7 +12,13 @@ import subprocess
 import sys
 from typing import Iterable
 
-import build_manifest
+if __package__:
+    from . import build_manifest
+else:
+    import build_manifest
+
+
+DISTRIBUTION = Path(__file__).resolve().parents[2] / "Distribution"
 
 
 class BundleError(RuntimeError):
@@ -189,6 +195,33 @@ def verify_captions_framework(app: Path, main_bundle_id: str) -> Path:
     return ensure_inside_app(binary, app, "OpenDuckFrameCaptionsUI.framework")
 
 
+def verify_activity_source(info: dict) -> None:
+    """Validate official update metadata before and after staging the community bundle."""
+    version = info.get("CFBundleShortVersionString", "")
+    if (not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+            or tuple(map(int, version.split("."))) < (0, 13, 0)):
+        raise BundleError("app activity requires OpenDuckFrame 0.13.0 or later")
+    if info.get("SPUpdateUsageEnabled", False) is not False:
+        raise BundleError("app activity and update statistics cannot both be enabled")
+    config = build_manifest.read_json(DISTRIBUTION / "sparkle.json")
+    if (info.get("CFBundleIdentifier") != "app.openduckframe.OpenDuckFrame"
+            or info.get("ODFRepositoryURL") != "https://github.com/Jun-Rex/OpenDuckFrame"
+            or info.get("ODFWebsiteURL") != "https://openduckframe.cn/"
+            or info.get("SUFeedURL") != "https://openduckframe.cn/updates/appcast.xml"
+            or not config.get("publicKey") or info.get("SUPublicEDKey") != config["publicKey"]
+            or info.get("SUEnableSystemProfiling") is not False
+            or info.get("SURequireSignedFeed") is not True
+            or info.get("SUVerifyUpdateBeforeExtraction") is not True):
+        raise BundleError("app activity requires the official community build and signed feed")
+
+
+def activity_diagnostics(info: dict) -> tuple[str, ...]:
+    """The first official builds only supported user-submitted error categories."""
+    if tuple(map(int, info["CFBundleShortVersionString"].split("."))) >= (0, 14, 0):
+        return ("OtherDiagnosticData", "PerformanceData")
+    return ("OtherDiagnosticData",)
+
+
 def verify_update_usage_privacy(app: Path, info: dict) -> None:
     privacy_path = app / "Contents/Resources/PrivacyInfo.xcprivacy"
     try:
@@ -196,29 +229,41 @@ def verify_update_usage_privacy(app: Path, info: dict) -> None:
             privacy = plistlib.load(handle)
     except (OSError, plistlib.InvalidFileException) as exc:
         raise BundleError("main app privacy manifest is missing or invalid") from exc
-    if privacy.get("NSPrivacyTracking") is not False:
+    if not isinstance(privacy, dict) or privacy.get("NSPrivacyTracking") is not False:
         raise BundleError("privacy manifest must not declare advertising tracking")
-    if info.get("SPUpdateUsageEnabled") is not True:
+    activity = info.get("ODFAppActivityEnabled", False)
+    if not isinstance(activity, bool):
+        raise BundleError("ODFAppActivityEnabled must be a boolean")
+    if activity:
+        verify_activity_source(info)
+    elif info.get("SPUpdateUsageEnabled") is not True:
         if privacy.get("NSPrivacyCollectedDataTypes") != []:
-            raise BundleError("inactive update statistics require the neutral privacy manifest")
+            raise BundleError("inactive statistics require the neutral privacy manifest")
         return
-    if (info.get("SUFeedURL") != "https://openduckframe.app/updates/appcast.xml"
-            or not info.get("SUPublicEDKey")
-            or info.get("SUEnableSystemProfiling") is not False):
+    elif (info.get("SUFeedURL") != "https://openduckframe.app/updates/appcast.xml"
+          or not info.get("SUPublicEDKey")
+          or info.get("SUEnableSystemProfiling") is not False):
         raise BundleError("update statistics require the official feed with system profiling off")
     declarations = privacy.get("NSPrivacyCollectedDataTypes", [])
     expected = {"NSPrivacyCollectedDataTypeDeviceID",
                 "NSPrivacyCollectedDataTypeProductInteraction",
                 "NSPrivacyCollectedDataTypeOtherDataTypes"}
-    if not isinstance(declarations, list) or any(not isinstance(item, dict) for item in declarations):
-        raise BundleError("invalid update statistics privacy declarations")
-    if {item.get("NSPrivacyCollectedDataType") for item in declarations} != expected:
-        raise BundleError("update statistics privacy declarations are incomplete")
+    diagnostics = {"NSPrivacyCollectedDataType" + name for name in activity_diagnostics(info)} if activity else set()
+    expected.update(diagnostics)
+    if (not isinstance(declarations, list) or len(declarations) != len(expected)
+            or any(not isinstance(item, dict) or not isinstance(item.get("NSPrivacyCollectedDataType"), str)
+                   for item in declarations)
+            or {item["NSPrivacyCollectedDataType"] for item in declarations} != expected):
+        raise BundleError("incorrect or incomplete privacy declarations")
     for item in declarations:
-        if (item.get("NSPrivacyCollectedDataTypeLinked") is not True
+        # User-submitted error and performance reports have no installation identifier.
+        usage = item["NSPrivacyCollectedDataType"] not in diagnostics
+        purpose = ("NSPrivacyCollectedDataTypePurposeAnalytics" if usage
+                   else "NSPrivacyCollectedDataTypePurposeAppFunctionality")
+        if (item.get("NSPrivacyCollectedDataTypeLinked") is not usage
                 or item.get("NSPrivacyCollectedDataTypeTracking") is not False
-                or item.get("NSPrivacyCollectedDataTypePurposes") != ["NSPrivacyCollectedDataTypePurposeAnalytics"]):
-            raise BundleError("incorrect update statistics privacy purpose or linkage")
+                or item.get("NSPrivacyCollectedDataTypePurposes") != [purpose]):
+            raise BundleError("incorrect privacy purpose or linkage")
 
 
 def verify_bundle(
@@ -259,6 +304,12 @@ def verify_bundle(
     if str(info.get("LSMinimumSystemVersion", "")) != maximum_minos:
         raise BundleError("Info.plist minimum system version does not match dependency lock")
     verify_update_usage_privacy(app, info)
+    if info.get("ODFAppActivityEnabled") is True:
+        if not verify_codesign:
+            raise BundleError("app activity requires community signature verification")
+        identity = build_manifest.read_json(DISTRIBUTION / "community-signing.json")["certificateSHA1"]
+        requirement = f'identifier "app.openduckframe.OpenDuckFrame" and certificate root = H"{identity.lower()}"'
+        run(["codesign", "--verify", "--strict", "-R=" + requirement, str(app)])
 
     captions_binary = verify_captions_framework(app, str(info.get("CFBundleIdentifier", "")))
 

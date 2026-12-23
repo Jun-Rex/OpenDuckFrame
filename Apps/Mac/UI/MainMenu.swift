@@ -125,6 +125,9 @@ enum MainMenuBuilder {
         playItem.submenu = playMenu
 
         playMenu.addItem(withTitle: L("menu.play.pause"), action: #selector(PlayerViewController.togglePlayPauseAction(_:)), keyEquivalent: "")
+        let playlist = playMenu.addItem(withTitle: L("menu.play.playlist"),
+                                        action: #selector(PlayerViewController.togglePlaylist(_:)), keyEquivalent: "p")
+        playlist.keyEquivalentModifierMask = [.command, .shift]
         playMenu.addItem(withTitle: L("menu.play.forward5"), action: #selector(PlayerViewController.seekForwardAction(_:)), keyEquivalent: "")
         playMenu.addItem(withTitle: L("menu.play.backward5"), action: #selector(PlayerViewController.seekBackwardAction(_:)), keyEquivalent: "")
         playMenu.addItem(withTitle: L("menu.play.forward30"), action: #selector(PlayerViewController.seekForwardBigAction(_:)), keyEquivalent: "")

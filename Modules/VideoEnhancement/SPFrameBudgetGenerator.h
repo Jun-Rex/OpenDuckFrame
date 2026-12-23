@@ -35,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Queue a file cadence for the next decode-thread mode reset. A failed request
 /// leaves the pending cadence unchanged. mode=1 fixed FPS, 2/3/4 multiplier.
 - (BOOL)configureFileCadenceMode:(NSInteger)mode numerator:(int64_t)numerator denominator:(int64_t)denominator;
+/// Requested output slots per source for sizing the player's motion queue.
+@property (nonatomic, readonly) double fileCadenceMultiplier;
 /// Pending provider changes take effect only on the next mode reset. nil selects Apple FRC.
 - (void)setPendingFileProvider:(nullable id<SPFileFrameProvider>)provider;
 /// Decode thread: consumes the +1 source frame unless returning Interrupted,
@@ -66,6 +68,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (size_t)pendingSourceFrameCount;
 /// Coverage in [0,1], consumed by the presentation indicator.
 - (double)coverageRatio;
+/// Share of recent pairs that were wanted but not ready in time; cuts are not. Below zero without one.
+- (double)missedRatio;
 
 @end
 

@@ -1,8 +1,10 @@
 # Third-party notices
 
 OpenDuckFrame is derived from [Khua Player](https://github.com/nake13/khuaplayer),
-whose MIT copyright notice is preserved in [LICENSE](LICENSE) and the bundled
-`OpenDuckFrame-MIT.txt` notice.
+whose MIT copyright notice is preserved in the bundled
+[`OpenDuckFrame-MIT.txt`](Apps/Mac/Resources/Notices/OpenDuckFrame-MIT.txt).
+The same notice covers OpenDuckFrame code published up to 0.8.2. Later project code
+is under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 
 ## Frame generation, models and optional runtimes
 
@@ -12,6 +14,7 @@ whose MIT copyright notice is preserved in [LICENSE](LICENSE) and the bundled
 | Practical-RIFE weights | 4.25 (package resource), 4.26 (app resource) | MIT, hzwer |
 | Anime4K shader | 4.0.1, `bloc97/Anime4K` | MIT |
 | ArtCNN C4F16 / C4F32 | Original coefficients, `Artoriuz/ArtCNN` at `0837e5326e710f49e2ab0a8d995da0708047442e`; Core ML format conversion | MIT |
+| Films behind the compression cleanup | [Tears of Steel](https://mango.blender.org) and [Hero](https://studio.blender.org/projects/hero/), Blender Foundation; used to train the model, not included | CC BY |
 | Real-CUGAN weights | Bundled 2× models, bilibili | MIT |
 | Real-CUGAN ncnn adapter | `nihui/realcugan-ncnn-vulkan` | MIT |
 | ncnn | Pinned by the optional runtime recipe | BSD-3-Clause |
@@ -24,7 +27,7 @@ Full license texts, source revisions, conversion details and available checksums
 are included in [`Apps/Mac/Resources/Notices`](Apps/Mac/Resources/Notices).
 The build definition pins RIFE Metal to 0.1.8. Optional runtime recipes pin their
 own source or binary expectations; they are separate from the default media
-dependency lock. No third-party code or weights are relicensed by this project's MIT license.
+dependency lock. No third-party code or weights are relicensed by this project's own license.
 
 ## Media dependencies
 

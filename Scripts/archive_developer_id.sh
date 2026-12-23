@@ -207,7 +207,8 @@ for dsym_name in \
   OpenDuckFrame.app.dSYM \
   OpenDuckFrameMediaCore.framework.dSYM \
   OpenDuckFrameCaptionsUI.framework.dSYM \
-  OpenDuckFrameQuickLook.appex.dSYM; do
+  OpenDuckFrameQuickLook.appex.dSYM \
+  odf.dSYM; do
   DSYM_SOURCE="$DERIVED_DATA_PATH/Build/Products/Release/$dsym_name"
   [ -d "$DSYM_SOURCE" ] || die "release dSYM is missing: $DSYM_SOURCE"
   ditto --norsrc --noextattr --noqtn "$DSYM_SOURCE" "$DSYMS_DIR/$dsym_name"
@@ -228,6 +229,8 @@ uuid_for() {
 [ "$(uuid_for "$APP/Contents/PlugIns/OpenDuckFrameQuickLook.appex/Contents/MacOS/OpenDuckFrameQuickLook")" = \
   "$(uuid_for "$DSYMS_DIR/OpenDuckFrameQuickLook.appex.dSYM")" ] || \
   die "Quick Look dSYM UUID does not match"
+[ "$(uuid_for "$APP/Contents/MacOS/odf")" = "$(uuid_for "$DSYMS_DIR/odf.dSYM")" ] || \
+  die "command dSYM UUID does not match"
 
 MAIN_INFO="$APP/Contents/Info.plist"
 APPEX="$APP/Contents/PlugIns/OpenDuckFrameQuickLook.appex"
@@ -259,6 +262,7 @@ sign_code "$SPARKLE"
 sign_code "$LIBASS"
 sign_code "$MEDIA_CORE"
 sign_code "$CAPTIONS_UI"
+sign_code --identifier "$BUNDLE_ID.CLI" "$APP/Contents/MacOS/odf"
 sign_code --entitlements \
   "$ROOT/Apps/Mac/QuickLook/OpenDuckFrameQuickLook.entitlements" "$APPEX"
 
