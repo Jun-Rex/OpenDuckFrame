@@ -6,7 +6,7 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.21.0 (86)**. An older installed version may have fewer features.
+This guide covers **0.22.0 (87)**. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
