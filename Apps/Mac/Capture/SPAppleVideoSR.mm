@@ -164,9 +164,35 @@ static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrame
             _sourceFormat=SPVideoSRFormat(_sourceAttributes,config.frameSupportedPixelFormats); _destinationFormat=SPVideoSRFormat(_destinationAttributes,config.frameSupportedPixelFormats);
             _width=width;_height=height;_outWidth=width*scale;_outHeight=height*scale;_epoch++;
         }
+        if (![self measure:error]) { [self invalidate]; return NO; }
         return YES;
     }
     if(error)*error=SPVideoSRError(5,@"视频超分需要 macOS 26 或更高版本。"); return NO;
+}
+// A flat picture takes as long as any other. The first one also loads the model.
+- (BOOL)measure:(NSError **)error {
+    CVPixelBufferRef sample=NULL;
+    CVPixelBufferCreate(NULL,_width,_height,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}},&sample);
+    __block NSError *failure=sample ? nil : SPVideoSRError(8,@"视频超分缓冲池创建失败。");
+    _secondsPerFrame=INFINITY;
+    for (int i=0;i<3 && !failure;++i) {
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        __block double seconds=INFINITY;
+        BOOL accepted=[self submitRandomSource:sample pts:CMTimeMake(i,30) token:0 completion:^(uint64_t token,CVPixelBufferRef output,double elapsed,NSError *problem){
+            (void)token;
+            if (output) CVPixelBufferRelease(output);
+            else failure=problem ?: SPVideoSRError(9,@"视频超分参数创建失败。");
+            seconds=elapsed;
+            dispatch_semaphore_signal(done);
+        }];
+        if (!accepted || dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) break;
+        if (i) _secondsPerFrame=MIN(_secondsPerFrame,seconds);
+    }
+    if (sample) CVPixelBufferRelease(sample);
+    @synchronized(self) { _randomSubmissions=0; }
+    if (failure && error) *error=failure;
+    return !failure;
 }
 - (void)clearHistoryOnQueue {
     if (_previousSource) { CVPixelBufferRelease(_previousSource); _previousSource=NULL; }

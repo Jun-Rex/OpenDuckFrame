@@ -79,6 +79,7 @@ private struct Profile: Equatable {
         selection = player
         let mode = 2, numerator: Int64 = 0, denominator: Int64 = 1
         let request = profile, planned = 2, rematching: Int? = nil
+        let stays = rematching != nil || startedFromPlayer
         func unchanged() -> Bool { rematching != nil || profile == request }
         // ACTUAL_FILE_REQUEST
     }
@@ -171,6 +172,16 @@ private struct Profile: Equatable {
             player.provider!(true, "")
             player.scaler!(true, "")
             precondition(player.commits == 1 && player.outputs == 1)
+        }
+
+        do {
+            // A click in the player enhances where it is and never moves its window.
+            let workbench = Workbench(), player = Player()
+            workbench.startedFromPlayer = true
+            workbench.apply(player)
+            player.provider!(true, "")
+            player.scaler!(true, "")
+            precondition(player.commits == 1 && player.outputs == 0 && !workbench.startedFromPlayer)
         }
 
         for (engine, scaler) in [("rife.metal", "apple.low-sr"), ("distildrba.coreml", "apple.low-sr"),

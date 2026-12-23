@@ -863,6 +863,10 @@ private final class SourceSizeControls {
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
   precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
   precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  let takenOver = ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.video-sr")
+  precondition(takenOver != "Upscaling" && takenOver.hasPrefix("Upscaling")
+      && ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.low-sr") == "Upscaling"
+      && ScalerSelection.status("Upscaling", running: "", chosen: "apple.video-sr") == "Upscaling")
   for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
    var profile = EnhancementProfile()
    profile.scaleEngineID = legacy; profile.scaleEnabled = true

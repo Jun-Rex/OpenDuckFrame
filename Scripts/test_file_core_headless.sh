@@ -57,6 +57,9 @@ if [[ -n "${ODF_TEST_ANIMATION_ENGINE:-}" ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" "$ODF_TEST_ANIMATION_ENGINE" "${ODF_TEST_RESOURCE_APP:?resource app required}"
 elif [[ "${ODF_TEST_FILE_VIDEO_SR:-0}" == 1 ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" videosr
+  "$FFMPEG" -v error -f lavfi -i "testsrc2=size=1280x720:rate=24" -t 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p \
+    -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an "$TEST_DIR/large.mp4"
+  "$TEST_DIR/test" "$TEST_DIR/large.mp4" videosr-auto
 elif [[ "${ODF_TEST_FILE_METALFX:-0}" == 1 ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" metalfx
 elif [[ "${ODF_TEST_APPLE_SR:-0}" == 1 ]]; then

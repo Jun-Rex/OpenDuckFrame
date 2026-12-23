@@ -335,6 +335,9 @@ to fit the supported factor and a 3200×1800 live output box. File input is simi
 reduced when needed. Reducing an input can lose detail; actual quality and speed
 must be assessed on the source and device. Unsupported sizes or factors are
 reported rather than silently switching to another engine. SDR 8-bit is required.
+Apple video SR needs tens of milliseconds for a picture even on the fastest Macs. With automatic
+output the app times it first. If it can't follow the source, Apple real-time super resolution
+takes over, and the status line names the one at work.
 For file playback, Apple video SR currently requires a complete, uncropped NV12
 frame with supported 601 or 709 color metadata.
 
@@ -356,14 +359,14 @@ The scaler chooses its own enlargement factor for the actual input size.
 Input dimensions are rounded down to multiples of four. A supported scale
 factor must produce even output dimensions within 3840 × 2160.
 
-For regular **Automatic (supported factor)** output, Apple real-time super
-resolution compares a valid target size with the dimensions of the original
+For regular **Automatic (supported factor)** output, the app
+compares a valid target size with the dimensions of the original
 file or captured frame. If neither dimension would increase, it skips
 scaling and preserves the original dimensions. Frame generation can stay
 active. An unsupported size or a missing scale factor can still produce an
 error.
 
-The **Efficient Duo** setting, manual sizes and Apple video super resolution
+The **Efficient Duo** setting and manual sizes
 keep their existing sizing rules. Efficient Duo can trade detail for a lower
 processing load and may produce a smaller picture than the source. For 1080p
 or higher, compare **Film** with the original first. To restore regular sizing,

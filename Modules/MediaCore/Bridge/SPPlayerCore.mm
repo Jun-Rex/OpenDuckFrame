@@ -4095,7 +4095,11 @@ static BOOL spThumbsEnabled(void) {
         if ([engine isEqualToString:@"apple.low-sr"]) {
             candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
-            candidate=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
+            SPFileAppleVideoSRScaler *video=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
+            // When it can't even follow the movie itself, the real-time upscaler takes over.
+            if (video && width==0 && height==0 && video.secondsPerFrame*sourceFPS>0.9)
+                candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" error:&error];
+            else candidate=video;
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
             candidate=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
         } else if ([engine isEqualToString:@"anime4k"] || [engine isEqualToString:@"realcugan"] || [engine isEqualToString:@"artcnn.c4f16"] || [engine isEqualToString:@"artcnn.c4f32"]) {

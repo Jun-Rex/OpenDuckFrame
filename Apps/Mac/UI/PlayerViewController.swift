@@ -3648,6 +3648,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                   output.width / input.width == output.height / input.height else {
                 completion(false, "苹果视频超分不支持当前输入尺寸或倍率。"); return
             }
+            // It would reduce this movie first and add nothing. The real-time one keeps the original size.
+            if automatic, Int(output.width) <= sourceWidth, Int(output.height) <= sourceHeight {
+                core.prepareFileScalerWidth(0, height: 0, engine: "apple.low-sr", variant: "optional", completion: completion)
+                return
+            }
             let factor = Int32(output.width / input.width)
             let originalCore = ObjectIdentifier(core)
             let delivery = SPWorkbenchScalerCompletion(completion)

@@ -765,6 +765,31 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
     return nil;
 }
 
+// Apple video SR first reduces a large source, which may leave nothing to gain.
+static bool SPLiveVideoSREnlarges(SPLivePlanRequest *request, int width, int height) {
+    const NSSize output = SPLiveAutomaticAppleOutput(SPLiveSRInputSizeForRequest(width, height, request), request);
+    return output.width > width || output.height > height;
+}
+
+// It needs tens of milliseconds for a picture even on the fastest Macs. When it can't
+// follow the source, the request goes on with the real-time upscaler.
+static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, int height, double sourceFPS) {
+    if (SPLiveVideoSREnlarges(request, width, height)) {
+        const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
+        const int scale = (int)lround(SPLiveAutomaticAppleOutput(input, request).width / input.width);
+        SPAppleVideoSR *model = [[SPAppleVideoSR alloc] init];
+        if ([model prepareWidth:(int)input.width height:(int)input.height scale:scale error:nil] &&
+            model.secondsPerFrame * std::clamp(sourceFPS, 30.0, 60.0) <= 0.9) return model;
+        [model invalidate];
+    }
+    request.scaleReplaced = YES;
+    request.chosenScaleEngine = request.scaleEngine;
+    request.chosenSRInput = request.srInputPreset;
+    request.scaleEngine = SPLiveScaleAppleLowLatencySR;
+    request.srInputPreset = 720;
+    return nil;
+}
+
 @interface SPLiveResolvedPlan ()
 @property (nonatomic, readwrite) BOOL sourceDetailPreserved;
 @end
@@ -5844,7 +5869,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
             NSSize output = automatic ? [SPAppleVideoSR automaticOutputForWidth:(int)input.width height:(int)input.height] : NSMakeSize(copy.outputWidth, copy.outputHeight);
             int factor = input.width > 0 ? (int)llround(output.width / input.width) : 0;
-            if (factor >= 2 && ![SPAppleVideoSR isReadyForWidth:(int)input.width height:(int)input.height scale:factor]) {
+            if (factor >= 2 && (!automatic || SPLiveVideoSREnlarges(copy, width, height)) &&
+                ![SPAppleVideoSR isReadyForWidth:(int)input.width height:(int)input.height scale:factor]) {
                 dispatch_async(self->_q, ^{ if (token == self->_prepareToken) [self publishStatus:@"正在准备苹果视频超分模型，可能需要下载" failed:NO]; });
                 [SPAppleVideoSR ensureModelForWidth:(int)input.width height:(int)input.height scale:factor completion:^(NSError *modelError) {
                     dispatch_async(self->_q, ^{
@@ -5901,6 +5927,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         if (!error && [self requestUsesAsyncScale:copy]) {
             const int captureWidth = width, captureHeight = height;
             if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) artCNNSR = SPPrepareArtCNN(copy, width, height, sourceFPS);
+            else if (copy.scaleEngine == SPLiveScaleAppleVideoSR && copy.outputWidth == 0 && copy.outputHeight == 0)
+                videoSR = SPPrepareVideoSR(copy, width, height, sourceFPS);
             NSSize effective = SPLiveSRInputSizeForRequest(width, height, copy);
             int width = (int)effective.width, height = (int)effective.height;
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
@@ -5931,7 +5959,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 } else if (copy.scaleEngine == SPLiveScaleAppleVideoSR) {
                     int integerScale = (int)roundf(scale);
                     if (fabsf(scale-integerScale) > 0.0001f) error = SPLiveError(38, @"视频超分需要支持的整数倍率。");
-                    else { videoSR = [[SPAppleVideoSR alloc] init]; if (![videoSR prepareWidth:width height:height scale:integerScale error:&error]) videoSR = nil; }
+                    else if (!videoSR) { videoSR = [[SPAppleVideoSR alloc] init]; if (![videoSR prepareWidth:width height:height scale:integerScale error:&error]) videoSR = nil; }
                 } else {
                     appleSR = [[SPAppleLowLatencySR alloc] init];
                     if (![appleSR prepareWidth:width height:height scale:scale error:&error]) appleSR = nil;
@@ -12807,17 +12835,18 @@ presentationHost:(int64_t)presentationHost
 
 + (NSDictionary<NSString *, id> *)runVideoSRPipelineContract {
     SPLiveProcessor *p = [[SPLiveProcessor alloc] init];
-    CVPixelBufferRef input = SPCreateBuffer(1920, 1080, kCVPixelFormatType_32BGRA);
+    // Small enough for the model to follow on a fast Mac.
+    CVPixelBufferRef input = SPCreateBuffer(640, 360, kCVPixelFormatType_32BGRA);
     if (!input) return @{ @"ok": @NO, @"reason": @"source allocation" };
     CVPixelBufferLockBaseAddress(input, 0);
     memset(CVPixelBufferGetBaseAddress(input), 80, CVPixelBufferGetBytesPerRow(input) * CVPixelBufferGetHeight(input));
     CVPixelBufferUnlockBaseAddress(input, 0);
     [p adoptSourceGeneration:1];
-    dispatch_sync(p->_q, ^{ p->_width=1920; p->_height=1080; p->_testRecordSRInput=YES; });
+    dispatch_sync(p->_q, ^{ p->_width=640; p->_height=360; p->_testRecordSRInput=YES; });
     SPLivePlanRequest *request=[[SPLivePlanRequest alloc] init];
     request.scaleEnabled=YES; request.scaleEngine=SPLiveScaleAppleVideoSR;
     request.outputWidth=0; request.outputHeight=0; request.viewMode=SPLiveViewCompare;
-    NSSize effective=SPLiveSRInputSizeForRequest(1920,1080,request);
+    NSSize effective=SPLiveSRInputSizeForRequest(640,360,request);
     NSSize expected=[SPAppleVideoSR automaticOutputForWidth:(int)effective.width height:(int)effective.height];
     [p updateRequest:request];
     __block BOOL ready=NO;
@@ -12863,8 +12892,19 @@ presentationHost:(int64_t)presentationHost
     });}
     __block NSString *lastError=nil; dispatch_sync(p->_q, ^{lastError=p->_testSRError;});
     CVPixelBufferRelease(input);[p stop];
-    BOOL ok=ready&&rejectedWithoutReplacing&&oversizedRejected&&observed==3&&sizes&&comparison&&secondReady&&newOutput&&!oldOutput;
-    return @{ @"ok":@(ok), @"prepared":@(ready), @"outputFramesWithOriginalPTS":@(observed), @"outputBGRAAndSize":@(sizes), @"compareBaseline":@(comparison), @"unverifiedCombinationRejectedAndOldPlanKept":@(rejectedWithoutReplacing), @"oversizedLiveOutputRejected":@(oversizedRejected), @"newGenerationSession":@(secondReady), @"newGenerationOutput":@(newOutput), @"oldGenerationOutput":@(oldOutput), @"firstError":firstError ?: @"", @"lastError":lastError ?: @"", @"automaticOutput":@[@((int)expected.width),@((int)expected.height)], @"note":@"Synthetic sources only; real capture, visual quality, UI persistence and performance remain unverified." };
+    // A larger source takes too long for it, so the real-time upscaler goes on.
+    SPLiveProcessor *q=[[SPLiveProcessor alloc] init];
+    [q adoptSourceGeneration:1];
+    dispatch_sync(q->_q, ^{ q->_width=1280; q->_height=720; });
+    [q updateRequest:request];
+    __block NSString *largeEngine=@"";__block double largeSeconds=0;
+    for(int i=0;i<400&&!largeEngine.length;i++){usleep(50000);dispatch_sync(q->_q,^{
+        if(q->_sessionReady && q->_resolved.scaleActive){largeEngine=q->_resolved.scaleEngineID;largeSeconds=q->_videoSR.secondsPerFrame;}
+    });}
+    [q stop];
+    const BOOL largeFollows=[largeEngine isEqual:@"apple.low-sr"]||([largeEngine isEqual:@"apple.video-sr"]&&largeSeconds>0&&largeSeconds*30<=0.9);
+    BOOL ok=largeFollows&&ready&&rejectedWithoutReplacing&&oversizedRejected&&observed==3&&sizes&&comparison&&secondReady&&newOutput&&!oldOutput;
+    return @{ @"ok":@(ok), @"prepared":@(ready), @"largeSourceEngine":largeEngine, @"outputFramesWithOriginalPTS":@(observed), @"outputBGRAAndSize":@(sizes), @"compareBaseline":@(comparison), @"unverifiedCombinationRejectedAndOldPlanKept":@(rejectedWithoutReplacing), @"oversizedLiveOutputRejected":@(oversizedRejected), @"newGenerationSession":@(secondReady), @"newGenerationOutput":@(newOutput), @"oldGenerationOutput":@(oldOutput), @"firstError":firstError ?: @"", @"lastError":lastError ?: @"", @"automaticOutput":@[@((int)expected.width),@((int)expected.height)], @"note":@"Synthetic sources only; real capture, visual quality, UI persistence and performance remain unverified." };
 }
 
 + (NSDictionary<NSString *, id> *)runSRPipelineContractWithPreset:(int)preset {
