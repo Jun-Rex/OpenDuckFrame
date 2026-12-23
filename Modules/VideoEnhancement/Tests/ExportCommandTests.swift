@@ -95,6 +95,10 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         job.phase = "waiting"
         job.start(written: .distantPast)
         precondition(job.restarts == 2 && job.eased == nil, "Waiting for a share can't bring the Mac down")
+        job.restarts = 0
+        (job.phase, job.reason) = ("paused", "battery")
+        job.start(written: .distantPast)
+        precondition(job.restarts == 1 && job.eased == nil, "Waiting for the charger can't bring the Mac down")
         job.retry()
         job.start()
         job.start(written: .distantPast)

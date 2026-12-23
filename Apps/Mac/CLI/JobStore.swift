@@ -42,8 +42,9 @@ struct Job: Codable {
     mutating func start(written: Date = .now) {
         if cancelRequested { cancel(); return }
         if state == .running {
-            // Waiting for a share or a download can't bring the Mac down.
-            let restarted = written < Self.booted && phase != "waiting" && phase != "downloading"
+            // Waiting for a share, a download or the charger can't bring the Mac down.
+            let idle = phase == "waiting" || phase == "downloading" || (phase == "paused" && reason == "battery")
+            let restarted = written < Self.booted && !idle
             if restarted && wentDown == true { finish("mac_restarted"); return }
             guard restarts < 2 else { finish("processing"); return }
             restarts += 1

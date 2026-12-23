@@ -7,7 +7,7 @@ MOVIE="${2:?usage: test_export_queue.sh ODF MOVIE [EARLIER_ODF]}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 HOME="$WORK" CFFIXED_USER_HOME="$WORK" python3 - "$ODF" "$MOVIE" "$WORK" "${3:-}" <<'PY'
-import fcntl, json, os, pathlib, signal, subprocess, sys, time, uuid
+import fcntl, http.server, json, os, pathlib, signal, subprocess, sys, threading, time, uuid
 
 odf, movie, home, earlier = sys.argv[1:]
 root = pathlib.Path(home)
@@ -96,7 +96,7 @@ def gone(pid):
 
 # Kill only the worker serving this temporary queue, then use --version to trigger recovery.
 # A record from before this start of the Mac was cut off by the restart, unless the job only waited.
-def crash(name, runs, restarted=None):
+def crash(name, runs, restarted=None, reason=None):
     job = run("add", movie, "--fps", "original", "--out-dir", absent / name)[0]["id"]
     path = jobs / (job + ".json")
     seen = set()
@@ -109,13 +109,14 @@ def crash(name, runs, restarted=None):
         os.kill(pid, signal.SIGKILL)
         gone(pid)
         if restarted:
-            path.write_text(json.dumps(state | {"phase": restarted}))
+            path.write_text(json.dumps(state | {"phase": restarted, "reason": reason}))
             os.utime(path, (1, 1))
         subprocess.run([odf, "--version"], check=True, capture_output=True)
     return run("jobs", job, "--wait", status=1)[0]["error"]
 
 assert crash("crash", 3) == "processing"
 assert crash("waiting", 3, restarted="waiting") == "processing"
+assert crash("battery", 3, restarted="paused", reason="battery") == "processing"
 assert crash("restart", 2, restarted="progress") == "mac_restarted"
 if earlier:
     # The worker of an earlier release goes on after an update. The new version takes over all of its work.
@@ -132,6 +133,30 @@ if earlier:
     os.kill(new, 0)  # The same version leaves it alone.
     run("cancel", first)
     assert run("jobs", second, "--wait")[0]["state"] == "completed"
+    # A link would have to be downloaded again, so the earlier version finishes that one.
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            self.wfile.write(bytes(1000))
+            time.sleep(30)
+        def log_message(self, *args): pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    link = json.loads(subprocess.run([earlier, "add", f"http://127.0.0.1:{server.server_port}/movie.mp4", "--json"],
+                                     check=True, capture_output=True, text=True).stdout)["id"]
+    for _ in range(100):
+        if record(link).get("phase") == "downloading":
+            break
+        time.sleep(.1)
+    before = record(link)
+    assert before["state"] == "running" and not before.get("build"), before
+    third = run("add", movie, "--fps", "original", "--size", "original")[0]["id"]
+    assert record(link)["state"] == "running" and run("jobs", third)[0]["state"] == "queued"
+    run("cancel", link)
+    assert run("jobs", third, "--wait")[0]["state"] == "completed"
 assert pathlib.Path(movie).is_file()
 print("Export queue passed.")
 PY

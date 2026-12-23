@@ -175,7 +175,7 @@ If the Mac itself went down during a job, the job goes on at a lower load: mediu
 of high, otherwise half of what you set. The second time it ends with `mac_restarted`. After
 `odf retry ID` the lower load stays and the count starts again.
 After an update, the next `odf` command or opening the app hands unfinished work to the new
-version, which goes on from the saved segments.
+version, which goes on from the saved segments. An export of a link finishes in the old version first.
 
 URLs in JSON and logs omit user names, passwords and query strings. The rest of the
 link stays readable, including an account name or key that is part of its path. For a

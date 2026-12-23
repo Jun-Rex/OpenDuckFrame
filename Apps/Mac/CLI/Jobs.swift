@@ -54,9 +54,11 @@ extension JobStore {
     }
 
     /// A worker outlives the app, so after an update an older one may still be busy. It doesn't know every kind of
-    /// export this version adds. Its own export goes on from the last saved part.
+    /// export this version adds. Its own export goes on from the last saved part. One of a link would have to start
+    /// over with a new download, so that one is left to finish.
     private func replaceOlderWorker() throws -> FileHandle? {
-        guard var job = try list().first(where: { $0.state == .running }), job.build ?? 0 < Job.build else { return nil }
+        guard var job = try list().first(where: { $0.state == .running }), job.build ?? 0 < Job.build,
+              job.input.hasPrefix("/") else { return nil }
         var users = [pid_t](repeating: 0, count: 16)
         let size = MemoryLayout<pid_t>.stride
         let found = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, root.appendingPathComponent(".worker").path, 0, &users, Int32(size * users.count))
