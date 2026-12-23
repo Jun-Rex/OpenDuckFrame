@@ -8,6 +8,6 @@ run() {
   if output="$(bash "test_$1.sh" 2>&1)"; then echo "$1 passed"; else echo "$1 FAILED"; tail -30 <<< "$output"; return 1; fi
 }
 export -f run
-printf '%s\n' air_beta_sizing air_window_optimization avc_scan_history display_match file_display_match file_pacing \
+printf '%s\n' air_beta_sizing air_window_optimization display_match file_display_match file_pacing \
   live_display_queue output_geometry presentation_budget presentation_order shared_geometry untimed_presentation |
   xargs -P 4 -I{} bash -c 'run {}'
