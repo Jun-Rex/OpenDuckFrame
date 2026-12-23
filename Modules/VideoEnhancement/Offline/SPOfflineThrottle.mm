@@ -28,7 +28,7 @@ NSString *Throttle::pauseReason(bool battery, bool hot) {
     if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) && pressure >= 4)
         return @"memory";
     struct statfs swap;
-    if (!statfs(swapVolume, &swap) && int64_t(swap.f_bavail * swap.f_bsize) < swapMinimum) return @"disk";
+    if (pressure >= 2 && !statfs(swapVolume, &swap) && int64_t(swap.f_bavail * swap.f_bsize) < swapMinimum) return @"disk";
     if (hot && NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) return @"hot";
     if (battery) {
         CFTypeRef info = IOPSCopyPowerSourcesInfo();

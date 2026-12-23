@@ -28,6 +28,7 @@ static OSType SPVideoSRFormat(NSDictionary *attrs, NSArray<NSNumber *> *fallback
     for (NSNumber *item in formats) if (item.unsignedIntValue==kCVPixelFormatType_64RGBAHalf) return kCVPixelFormatType_64RGBAHalf;
     return 0;
 }
+static NSHashTable<SPAppleVideoSR *> *SPVideoSRReady; // guarded by the class
 static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrameProcessor *)processor endSession]; }
 
 @implementation SPAppleVideoSR {
@@ -187,17 +188,17 @@ static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrame
             dispatch_semaphore_signal(done);
         }];
         if (!accepted || dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) break;
-        if (i) _secondsPerFrame=MIN(_secondsPerFrame,seconds);
+        if (i && !failure) _secondsPerFrame=MIN(_secondsPerFrame,seconds);
     }
     if (sample) CVPixelBufferRelease(sample);
     @synchronized(self) { _randomSubmissions=0; }
-    // The session it replaces may still be working and slow this one down, so the best time for a size counts.
-    static NSMutableDictionary<NSString *,NSNumber *> *best;
-    if (isfinite(_secondsPerFrame)) @synchronized(self.class) {
-        if (!best) best=[NSMutableDictionary dictionary];
+    static NSMutableDictionary<NSString *,NSNumber *> *times;
+    if (!failure && isfinite(_secondsPerFrame)) @synchronized(self.class) {
+        if (!times) { times=[NSMutableDictionary dictionary]; SPVideoSRReady=[NSHashTable weakObjectsHashTable]; }
         NSString *size=[NSString stringWithFormat:@"%dx%d",_width,_height];
-        if (best[size]) _secondsPerFrame=MIN(_secondsPerFrame,best[size].doubleValue);
-        best[size]=@(_secondsPerFrame);
+        // The session this one replaces may still be working and slow it down.
+        if (SPVideoSRReady.allObjects.count && times[size]) _secondsPerFrame=MIN(_secondsPerFrame,times[size].doubleValue);
+        times[size]=@(_secondsPerFrame); [SPVideoSRReady addObject:self];
     }
     if (failure && error) *error=failure;
     return !failure;
@@ -281,6 +282,7 @@ static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrame
     return YES;
 }
 - (void)invalidate {
+    @synchronized(self.class){[SPVideoSRReady removeObject:self];}
     id old=nil;BOOL active;
     @synchronized(self){_epoch++;old=_processor;_processor=nil;active=_inflight;}
     dispatch_async(_queue, ^{[self clearHistoryOnQueue];if(old && !active)SPVideoSREnd(old);});

@@ -400,8 +400,17 @@ NSError *writingError(AVAssetWriter *writer) {
     NSURL *directory = dest.URLByDeletingLastPathComponent;
     struct statfs fs, swap;
     if (statfs(directory.fileSystemRepresentation, &fs)) return failure(SPOfflineErrorWriting, @"Cannot access destination");
-    if (!statfs(swapVolume, &swap)) bytes += roomForSwap(fs.f_mntfromname, swap.f_mntfromname);
-    if (spaceError(bytes + _request.additionalBytes, fs.f_bavail * fs.f_bsize)) return failure(SPOfflineErrorDiskSpace, @"Insufficient free space");
+    bytes += _request.additionalBytes;
+    int64_t available = fs.f_bavail * fs.f_bsize;
+    bool enough = !spaceError(bytes, available);
+    if (enough && !statfs(swapVolume, &swap) && wholeDisk(fs.f_mntfromname) == wholeDisk(swap.f_mntfromname)) {
+        // Unlike the number above, this one includes what macOS can clear by itself.
+        NSNumber *clearable = nil;
+        [directory getResourceValue:&clearable forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+        available = std::max<int64_t>(available, clearable.longLongValue);
+        enough = !spaceError(bytes + roomForSwap(bytes, _saved.parts.count > 0), available);
+    }
+    if (!enough) return failure(SPOfflineErrorDiskSpace, @"Insufficient free space");
 
     if (!_saved.complete()) {
         int cores = 0;
