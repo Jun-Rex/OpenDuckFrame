@@ -72,10 +72,8 @@ struct Destination {
         return directory
     }
 
-    /// Copies through the hidden file `temp`. Pass the same one when trying again: a lost share
-    /// keeps the partial copy, and nothing else would ever remove it.
+    /// Copies through the hidden file `temp`, which a lost share can keep.
     func copy(_ source: URL, through temp: URL, publish: @Sendable (URL) -> URL?) async throws -> URL {
-        unlink(temp.path)
         let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else {
             switch errno {

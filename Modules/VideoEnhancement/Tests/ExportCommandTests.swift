@@ -136,9 +136,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         } catch TransferError.html {}
         let folder = try Destination(root.appendingPathComponent("out/nested", isDirectory: true))
         let target = folder.folder.appendingPathComponent("verified.mp4")
-        // What an attempt leaves behind when the share goes away halfway.
         let partial = folder.folder.appendingPathComponent(".odf-partial")
-        try Data("half".utf8).write(to: partial)
         _ = try await folder.copy(movie, through: partial) { temp in
             precondition(temp == partial)
             return rename(temp.path, target.path) == 0 ? target : nil

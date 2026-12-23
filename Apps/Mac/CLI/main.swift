@@ -544,9 +544,14 @@ func describe(_ error: Error) -> (code: String, message: String) {
     }
 
     private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool) async throws -> URL {
-        let temp = folder.appendingPathComponent(".odf-\(UUID().uuidString)")
+        // A share that went away halfway keeps the partial copy, and may hold on to its name for a while.
+        // So every attempt gets a name of its own, and the last one clears up after the others.
+        var attempts: [URL] = []
+        defer { for temp in attempts { unlink(temp.path) } }
         return try await atDestination(folder, source) { volume in
             guard volume.network == network else { throw TransferError.unavailable }
+            let temp = folder.appendingPathComponent(".odf-\(UUID().uuidString)")
+            attempts.append(temp)
             do { return try await volume.copy(source, through: temp) { placement.publishTemporaryFile($0) } }
             catch is CancellationError { throw CancellationError() }
             catch let error as TransferError where [.space, .writing].contains(error) { throw error }
