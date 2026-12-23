@@ -5,6 +5,7 @@
 #import "SPFileDistilEngine.h"
 #import "SPFileAppleVideoSRScaler.h"
 #import <dlfcn.h>
+#include <initializer_list>
 
 @interface HeadlessFileProvider : NSObject <SPFileFrameProvider>
 @property BOOL shouldFail;
