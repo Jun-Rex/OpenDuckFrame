@@ -10,7 +10,7 @@ struct Job: Codable {
     var originals: [String] = []
     var state = State.queued
     var restarts = 0
-    /// The build of the app whose worker runs this job.
+    /// The build of the app that last added or ran this job.
     var build: Int?
     /// The Mac went down during this export, maybe because of it. It goes on with less load.
     var eased: Bool?
@@ -81,6 +81,7 @@ struct Job: Codable {
 
     mutating func retry() {
         state = .queued
+        build = Self.build
         restarts = 0
         wentDown = nil
         cancelRequested = false

@@ -1017,7 +1017,8 @@ private final class SourceSizeControls {
    precondition(untouched == nil && chosenNow != nil)
    for change: (inout EnhancementProfile) -> Void in [{ $0.scaleEnabled = false }, { $0.outputWidth = 1920; $0.outputHeight = 1080 },
                                                      { $0.interpolationEngineID = "apple.frc" }, { $0.srInputPreset = 1080 },
-                                                     { $0.interpolationQuality = "hq" }, { $0.sourceWindowPreset = 720 }, { $0.captureLimit = "60" }] {
+                                                     { $0.interpolationQuality = "hq" }, { $0.sourceWindowPreset = 720 }, { $0.captureLimit = "60" },
+                                                     { $0.efficientScaling = true }] {
     let changed = try reload(id, old: true, change)
     precondition(changed != nil, "A preset someone changed must survive the update")
    }

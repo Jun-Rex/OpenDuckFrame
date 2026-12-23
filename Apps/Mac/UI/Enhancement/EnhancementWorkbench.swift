@@ -1134,7 +1134,7 @@ enum EnhancementProfileStore {
             && profile.interpolationEnabled && profile.interpolationEngineID == "rife.metal" && profile.rate == .multiplier(2)
             && profile.interpolationQuality == "fast"
             && profile.scaleEnabled && profile.scaleEngineID == "apple.low-sr" && profile.srInputPreset == 720
-            && profile.outputWidth == 0 && profile.outputHeight == 0
+            && profile.outputWidth == 0 && profile.outputHeight == 0 && !profile.usesEfficientScaling
             && profile.sourceWindowPreset == 0 && profile.captureLimit == "auto"
     }
 

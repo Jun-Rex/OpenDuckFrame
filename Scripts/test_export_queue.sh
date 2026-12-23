@@ -133,7 +133,7 @@ if earlier:
     os.kill(new, 0)  # The same version leaves it alone.
     run("cancel", first)
     assert run("jobs", second, "--wait")[0]["state"] == "completed"
-    # A link would have to be downloaded again, so the earlier version finishes that one.
+    # A link would have to be downloaded again, so the earlier version keeps that one until the new version adds a job.
     class Slow(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
@@ -151,10 +151,18 @@ if earlier:
         if record(link).get("phase") == "downloading":
             break
         time.sleep(.1)
-    before = record(link)
-    assert before["state"] == "running" and not before.get("build"), before
-    third = run("add", movie, "--fps", "original", "--size", "original")[0]["id"]
-    assert record(link)["state"] == "running" and run("jobs", third)[0]["state"] == "queued"
+    old = next(json.loads(line)["pid"] for line in (jobs / "worker.log").read_text().splitlines() if link in line)
+    run("jobs")
+    os.kill(old, 0)
+    assert record(link)["state"] == "running" and not record(link).get("build")
+    third = run("add", movie, "--fps", "original", "--size", "original", "--content", "animation")[0]["id"]
+    gone(old)
+    for _ in range(100):
+        if record(link).get("build") and record(link).get("phase") == "downloading":
+            break
+        time.sleep(.1)
+    else:
+        raise AssertionError(record(link))
     run("cancel", link)
     assert run("jobs", third, "--wait")[0]["state"] == "completed"
 assert pathlib.Path(movie).is_file()
