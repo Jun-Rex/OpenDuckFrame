@@ -645,7 +645,7 @@ import UniformTypeIdentifiers
         refresh()
     }
 
-    private func pauseChanged(_ folder: URL) -> (String?) -> Void {
+    private func pauseChanged(_ folder: URL) -> @MainActor @Sendable (String?) -> Void {
         { [weak self] reason in
             guard let self, trial?.folder == folder else { return }
             trial?.paused = reason
