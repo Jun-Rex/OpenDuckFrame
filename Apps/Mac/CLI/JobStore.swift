@@ -10,6 +10,10 @@ struct Job: Codable {
     var originals: [String] = []
     var state = State.queued
     var restarts = 0
+    /// Which start of the Mac this job last ran in.
+    var boot: String?
+    /// The Mac went down during this export, maybe because of it. It goes on with less load.
+    var eased: Bool?
     var cancelRequested = false
     var fraction = 0.0
     var remaining: Int?
@@ -35,10 +39,14 @@ struct Job: Codable {
     mutating func start() {
         if cancelRequested { cancel(); return }
         if state == .running {
+            let restarted = boot != Self.currentBoot
+            if restarted && eased == true { finish("mac_restarted"); return }
             guard restarts < 2 else { finish("processing"); return }
             restarts += 1
+            if restarted { eased = true }
         }
         state = .running
+        boot = Self.currentBoot
         fraction = 0
         remaining = nil
         phase = nil
@@ -47,6 +55,14 @@ struct Job: Codable {
         reason = nil
         output = nil
     }
+
+    private static let currentBoot: String = {
+        var size = 0
+        sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0)
+        var value = [CChar](repeating: 0, count: size + 1)
+        sysctlbyname("kern.bootsessionuuid", &value, &size, nil, 0)
+        return String(cString: value)
+    }()
 
     mutating func finish(_ failure: String?) {
         state = failure == nil ? .completed : .failed

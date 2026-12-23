@@ -88,6 +88,17 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(job.state == .failed && job.error == "processing")
         job.retry()
         precondition(job.state == .queued && job.restarts == 0 && job.error == nil)
+        // A restart of the Mac slows the job down once. The second one ends it.
+        job.start()
+        job.start()
+        precondition(job.restarts == 1 && job.eased == nil)
+        job.boot = "earlier"
+        job.start()
+        precondition(job.state == .running && job.restarts == 2 && job.eased == true)
+        job.boot = "earlier"
+        job.start()
+        precondition(job.state == .failed && job.error == "mac_restarted")
+        job.retry()
         job.cancel()
         precondition(job.exitCode == 130)
         let store = JobStore(root: root)

@@ -73,30 +73,39 @@ with (jobs / ".worker").open("r+") as lock:
     assert len(run("clear")) == 1
     assert not list(jobs.glob("*.source"))
 # Kill only the worker serving this temporary queue, then use --version to trigger recovery.
-crash = run("add", movie, "--fps", "original", "--out-dir", absent / "crash")[0]["id"]
-seen = set()
-for attempt in range(3):
-    for _ in range(100):
-        waiting = [json.loads(line) for line in (jobs / "worker.log").read_text().splitlines()
-                   if crash in line and '"waiting"' in line]
-        if waiting and waiting[-1]["pid"] not in seen:
-            break
-        time.sleep(.1)
-    else:
-        raise AssertionError("Worker did not restart")
-    pid = waiting[-1]["pid"]
-    seen.add(pid)
-    record = json.loads((jobs / (crash + ".json")).read_text())
-    assert record["restarts"] == attempt and record["state"] == "running"
-    os.kill(pid, signal.SIGKILL)
-    for _ in range(100):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(.05)
-    subprocess.run([odf, "--version"], check=True, capture_output=True)
-assert run("jobs", crash, "--wait", status=1)[0]["error"] == "processing"
+def crash(name, runs, boot=None):
+    job = run("add", movie, "--fps", "original", "--out-dir", absent / name)[0]["id"]
+    path = jobs / (job + ".json")
+    seen = set()
+    for attempt in range(runs):
+        for _ in range(100):
+            waiting = [json.loads(line) for line in (jobs / "worker.log").read_text().splitlines()
+                       if job in line and '"waiting"' in line]
+            if waiting and waiting[-1]["pid"] not in seen:
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError("Worker did not restart")
+        pid = waiting[-1]["pid"]
+        seen.add(pid)
+        record = json.loads(path.read_text())
+        assert record["restarts"] == attempt and record["state"] == "running"
+        assert record.get("eased", False) == (boot is not None and attempt > 0)
+        os.kill(pid, signal.SIGKILL)
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(.05)
+        if boot:
+            path.write_text(json.dumps(record | {"boot": boot}))
+        subprocess.run([odf, "--version"], check=True, capture_output=True)
+    return run("jobs", job, "--wait", status=1)[0]["error"]
+
+assert crash("crash", 3) == "processing"
+# A job from another start of the Mac was cut off by the restart. Twice is enough.
+assert crash("restart", 2, boot="earlier") == "mac_restarted"
 assert pathlib.Path(movie).is_file()
 print("Export queue passed.")
 PY

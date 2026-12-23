@@ -84,6 +84,7 @@ extension JobStore {
             let path = source(job.id)
             let input = FileManager.default.fileExists(atPath: path.path) ? try String(contentsOf: path, encoding: .utf8) : job.input
             var options = parse("add", job.arguments + ["--", input])
+            if job.eased == true { options.load = min(options.load, 60) }
             options.originals = job.originals.map(file)
             options.reserved = Set(jobs.filter { $0.batch == job.batch && $0.id != job.id }
                 .flatMap { $0.delivered.union([$0.output, $0.download].compactMap { $0 }) }.map { $0.lowercased() })

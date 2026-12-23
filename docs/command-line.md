@@ -41,6 +41,9 @@ saves it in a folder of your choice, which is created when missing:
 | `--keep-download` | Save the downloaded original alongside the result | Delete the download when the movie is done or failed |
 | `--json` | One JSON object per line | Plain text |
 
+An export needs about 2.5 GB of memory. Rendering always pauses while the Mac has run out
+of it (`reason` is `memory`), so close other apps if that lasts.
+
 Several movies can follow `export`. They run one at a time, and a failed movie does
 not stop the next one. Running the same command again skips what it already saved.
 Files are named like the app's own exports, for example `trip 4K 48fps.mp4`. Each saved
@@ -167,6 +170,8 @@ The worker stores records and `worker.log` in
 `~/Library/Application Support/OpenDuckFrame/Jobs`. If it exits unexpectedly,
 the next `odf` command restarts unfinished work from its saved segments.
 A running job can restart twice. After that, use `odf retry ID`.
+If the Mac itself went down during a job, the job goes on at medium load. The second time
+it ends with `mac_restarted`.
 
 URLs in JSON and logs omit user names, passwords and query strings. The rest of the
 link stays readable, including an account name or key that is part of its path. For a
@@ -202,7 +207,7 @@ With `--json`, every line has `event` and `input`:
 | `event` | Other fields |
 | --- | --- |
 | `downloading` | `fraction` from 0 to 1, or `null` if unknown |
-| `paused` | `reason`: `battery` or `hot` |
+| `paused` | `reason`: `battery`, `hot` or `memory` |
 | `resumed` | Rendering has resumed |
 | `waiting` | `output` folder being retried |
 | `started` | `output`, `size`, `fps`, `dynamic_range`, `drops_dynamic_metadata` |
@@ -215,7 +220,7 @@ With `--json`, every line has `event` and `input`:
 `error` is one of `not_found`, `name_taken`, `unreadable`, `protected`, `hdr`, `interlaced`,
 `dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_cleanup`, `hdr_metadata`,
 `unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
-`source_changed`, `incomplete_source`, `processing`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
+`source_changed`, `incomplete_source`, `processing`, `mac_restarted`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
 With `--keep-download`, `done` or `skipped` also gives the original's path in `download`.
 
 The exit status is 0 when everything was exported or skipped, 1 when something

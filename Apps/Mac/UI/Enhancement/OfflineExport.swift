@@ -25,6 +25,7 @@ import UniformTypeIdentifiers
         case "name_taken": return EnhancementText.t("Another file already has this name. Move it and try again.", "这个名字已经有别的文件了，请移开它再试。")
         case "not_a_movie": return EnhancementText.t("This link doesn't lead to a video file.", "这个链接不是视频文件。")
         case "stopped": return EnhancementText.t("Stopped", "已停止")
+        case "mac_restarted": return EnhancementText.t("The Mac restarted twice during this export. Try a smaller size.", "导出时电脑重启了两次，已经停下。请选小一点的画面再试。")
         default: return EnhancementText.t("Export stopped before finishing. Try again.", "导出没有完成，请再试一次。")
         }
     }
@@ -58,12 +59,15 @@ import UniformTypeIdentifiers
         if job.cancelRequested { return EnhancementText.t("Stopping…", "正在停止…") }
         switch job.phase {
         case "waiting": return EnhancementText.t("Waiting for the folder to reconnect", "等文件夹重新连上")
+        case "paused" where job.reason == "memory":
+            return EnhancementText.t("Paused until other apps free some memory", "已暂停，等其他应用让出内存")
         case "paused": return EnhancementText.t("Paused until the Mac cools down or is plugged in", "已暂停，等电脑降温或接上电源")
         case "downloading": return EnhancementText.t("Downloading \(Int(job.fraction * 100))%", "正在下载 \(Int(job.fraction * 100))%")
         case "progress":
             let percent = "\(Int(job.fraction * 100))%"
-            guard let left = job.remaining else { return percent }
-            return EnhancementText.t("\(percent) · about \(time(Double(left))) left", "\(percent) · 剩余约 \(time(Double(left)))")
+            let slower = job.eased == true ? EnhancementText.t(" · slower, because the Mac restarted", " · 电脑重启过，已放慢") : ""
+            guard let left = job.remaining else { return percent + slower }
+            return EnhancementText.t("\(percent) · about \(time(Double(left))) left", "\(percent) · 剩余约 \(time(Double(left)))") + slower
         default: return EnhancementText.t("Preparing…", "正在准备…")
         }
     }
