@@ -105,6 +105,8 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL rifeStreamEnabled;
 /// Opt-in visible 24/25/30 FPS estimation and retiming for live Apple low latency.
 @property (nonatomic) BOOL automaticVideoCadence;
+/// Live Apple multiplier pacing without movie detection or display matching.
+@property (nonatomic) BOOL favorsLatency;
 /// Global window shortcut only. Use capture timestamps during bounded initial detection.
 @property (nonatomic) BOOL interpolateDuringStartup;
 /// Live Apple inference budget: 0 preserves API limits, 720 favors throughput.
