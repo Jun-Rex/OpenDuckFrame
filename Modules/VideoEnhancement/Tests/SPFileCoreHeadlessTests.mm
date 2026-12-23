@@ -58,11 +58,18 @@ int main(int argc,const char **argv) { @autoreleasepool {
     if(videoSRAuto) {
         // Apple video SR has to give way when it can't follow the movie.
         SPFileAppleVideoSRScaler *model=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:core.videoInfo.width sourceHeight:core.videoInfo.height outputWidth:0 outputHeight:0 error:&error];
-        const double needed=model.secondsPerFrame*24;model=nil;
-        [core prepareFileScalerWidth:0 height:0 engine:@"apple.video-sr" variant:@"none" resourceBundle:resources completion:^(BOOL ok,NSString *message){prepared=ok;reason=message;finished=YES;}];
-        const bool active=awaitCondition(^BOOL{return finished;},20) && prepared && [core activatePreparedFileLanczos] && core.fileLanczosActive;
-        const bool ok=active && needed>0 && [core.fileScalerID isEqualToString:needed>0.9?@"apple.low-sr":@"apple.video-sr"];
-        printf("{\"ok\":%s,\"shareOfTimeNeeded\":%.2f,\"scaler\":\"%s\",\"output\":\"%dx%d\"}\n",ok?"true":"false",needed,core.fileScalerID.UTF8String,core.fileLanczosWidth,core.fileLanczosHeight);
+        const double needed=model.secondsPerFrame*24;model=nil;bool ok=needed>0;
+        // Added frames have to be enlarged as well.
+        for(double pictures:{1.0,2.0,5.0}) {
+            prepared=finished=NO;core.fileScalerPictures=pictures;
+            [core prepareFileScalerWidth:0 height:0 engine:@"apple.video-sr" variant:@"none" resourceBundle:resources completion:^(BOOL ok,NSString *message){prepared=ok;reason=message;finished=YES;}];
+            const bool active=awaitCondition(^BOOL{return finished;},20) && prepared && [core activatePreparedFileLanczos] && core.fileLanczosActive;
+            // Preparing it again may find a somewhat better time, never a worse one.
+            const bool stays=[core.fileScalerID isEqualToString:@"apple.video-sr"],gives=[core.fileScalerID isEqualToString:@"apple.low-sr"];
+            const bool right=active && (needed*pictures<=0.9 ? stays : needed*pictures>1.5 ? gives : stays||gives);
+            printf("{\"ok\":%s,\"pictures\":%.0f,\"shareOfTimeNeeded\":%.2f,\"scaler\":\"%s\",\"output\":\"%dx%d\"}\n",right?"true":"false",pictures,needed*pictures,core.fileScalerID.UTF8String,core.fileLanczosWidth,core.fileLanczosHeight);
+            ok=ok && right;
+        }
         if(!ok)fprintf(stderr,"%s\n",reason.UTF8String);
         [core stop];return ok?0:6;
     }

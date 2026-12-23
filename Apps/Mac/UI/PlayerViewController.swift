@@ -3631,8 +3631,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         return committed
     }
 
-    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
+        core.fileScalerPictures = pictures
         workbenchScalerPreparationGeneration &+= 1
         let generation = workbenchScalerPreparationGeneration
         if ["apple.low-sr", "artcnn.c4f16"].contains(engine) && width == 0 && height == 0 {

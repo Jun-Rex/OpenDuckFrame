@@ -6210,11 +6210,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         sizePopup.isEnabled = profile.scaleEngineID != ScalerSelection.animation
         srInputRow?.isHidden = profile.sourceKind == "file" || profile.usesEfficientScaling
         if profile.scaleEngineID == "apple.video-sr" {
-            srInputHint.stringValue = profile.sourceKind == "file"
-                ? EnhancementText.t("May reduce large inputs and download a system model. Switches to Apple real-time super resolution if this Mac can't keep up.",
-                                    "可能先缩小大画面、下载系统模型。这台 Mac 跟不上播放时，会改用苹果实时超分。")
-                : EnhancementText.t("Turn off frame generation first. May reduce large inputs and download a system model. Switches to Apple real-time super resolution if this Mac can't keep up.",
-                                    "请先关闭补帧。可能先缩小大画面、下载系统模型。这台 Mac 跟不上播放时，会改用苹果实时超分。")
+            // A size set by hand is kept, so only automatic sizes can switch.
+            let automatic = profile.outputWidth == 0 && profile.outputHeight == 0
+            srInputHint.stringValue = (profile.sourceKind == "file" ? "" : EnhancementText.t("Turn off frame generation first. ", "请先关闭补帧。"))
+                + EnhancementText.t("May reduce large inputs and download a system model.", "可能先缩小大画面、下载系统模型。")
+                + (automatic ? EnhancementText.t(" Switches to Apple real-time super resolution if this Mac can't keep up.", "这台 Mac 跟不上播放时，会改用苹果实时超分。") : "")
         } else if profile.scaleEngineID == ScalerSelection.animation {
             srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. Switches to Apple real-time super resolution if this Mac can't keep up.",
                                                         "放大到 2 倍。这台 Mac 跟不上播放时，会改用苹果实时超分。")
@@ -6723,19 +6723,21 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
         let mode: Int, numerator: Int64, denominator: Int64
+        var pictures = 1.0 // for each one in the movie
         let screen = stays ? player.view.window?.screen : selectedScreen()
         let planned = filePlanRate(request, player: player, hz: rematching?.hz ?? screen?.maximumFramesPerSecond ?? 0)
         if !request.interpolationEnabled {
             mode = 2; numerator = 0; denominator = 1
         } else {
             switch planned {
-            case .multiplier(let value): mode = value; numerator = 0; denominator = 1
+            case .multiplier(let value): mode = value; numerator = 0; denominator = 1; pictures = Double(value)
             case .fixedFPS(let n, let d):
                 guard WorkbenchRate.fileAllows(request.rate, input: player.workbenchSourceFPS) else {
                     fileApplyError = EnhancementText.t("For file playback choose a fixed rate up to 5× the source rate.", "文件固定帧率最多为来源帧率的 5 倍。")
                     statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
                 }
                 mode = 1; numerator = n; denominator = d
+                pictures = Double(n) / Double(d) / player.workbenchSourceFPS
             }
         }
         if request.interpolationEnabled && request.interpolationEngineID == "distildrba.coreml" {
@@ -6829,7 +6831,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             guard self.filePreparing, self.filePrepareToken == token else { return }
             guard request.scaleEnabled else { completion(true, ""); return }
             player.workbenchPrepareFileScaler(engine: request.scaleEngineID, variant: request.fileScaleVariant,
-                                              width: request.outputWidth, height: request.outputHeight, completion: completion)
+                                              width: request.outputWidth, height: request.outputHeight,
+                                              pictures: pictures, completion: completion)
         }
         func afterInterpolation(_ ready: Bool, _ message: String) {
             guard self.filePreparing, self.filePrepareToken == token else { return }

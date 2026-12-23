@@ -359,10 +359,10 @@ The scaler chooses its own enlargement factor for the actual input size.
 Input dimensions are rounded down to multiples of four. A supported scale
 factor must produce even output dimensions within 3840 × 2160.
 
-For regular **Automatic (supported factor)** output, the app
-compares a valid target size with the dimensions of the original
-file or captured frame. If neither dimension would increase, it skips
-scaling and preserves the original dimensions. Frame generation can stay
+For regular **Automatic (supported factor)** output, Apple's upscalers
+compare a valid target size with the dimensions of the original
+file or captured frame. If neither dimension would increase, they skip
+scaling and preserve the original dimensions. Frame generation can stay
 active. An unsupported size or a missing scale factor can still produce an
 error.
 

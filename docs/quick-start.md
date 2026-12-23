@@ -115,7 +115,8 @@ Both entries are disabled unless the Mac supports Apple real-time super
 resolution on macOS 26 or later. Both use Apple low latency for frame
 generation where available. Your default and saved profiles stay unchanged.
 **Apple video super resolution** is a separate option. Turn off frame generation
-to use it on a window or display. When the Mac can't keep up with it, the real-time one takes over.
+to use it on a window or display. When the Mac can't keep up with it at an
+automatic output size, the real-time one takes over.
 
 **Check the output against the original.** For example, if a 1920 × 1080
 movie has a valid automatic target of 1920 × 1080, Apple real-time super

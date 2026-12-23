@@ -16,7 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isReadyForWidth:(int)width height:(int)height scale:(int)scale;
 + (NSArray<NSNumber *> *)readyScalesForWidth:(int)width height:(int)height;
 @property (nonatomic) BOOL allowsInputResize;
-/// Measured while preparing. Even the fastest Macs need tens of milliseconds.
+/// Measured while preparing, the best so far for this size. Even the fastest Macs need tens of milliseconds.
 @property (nonatomic, readonly) double secondsPerFrame;
 - (BOOL)prepareWidth:(int)width height:(int)height scale:(int)scale error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)submitSource:(CVPixelBufferRef)source pts:(CMTime)pts discontinuity:(BOOL)discontinuity token:(uint64_t)token completion:(SPFRCEngineCompletion)completion;

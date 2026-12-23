@@ -732,12 +732,16 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
 @property (nonatomic) int chosenSRInput;
 @end
 
+// Movies run at up to 30. Other content can run at 60, so expect that until it is measured.
+static double SPLiveSourceRate(SPLivePlanRequest *request, double sourceFPS) {
+    return sourceFPS > 0 ? std::clamp(sourceFPS, 30.0, 60.0) : request.automaticVideoCadence ? 30 : 60;
+}
+
 // A model that can't follow playback only delays it. Try the wanted input, then 720p.
 // If neither leaves half of the time free, the request goes on with Apple's upscaler.
 static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int height, double sourceFPS) {
     const double hz = request.displayRefreshHz > 1 ? request.displayRefreshHz : 60;
-    // Movies run at up to 30. Other content can run at 60, so expect that until it is measured.
-    const double source = sourceFPS > 0 ? std::clamp(sourceFPS, 30.0, 60.0) : request.automaticVideoCadence ? 30 : 60;
+    const double source = SPLiveSourceRate(request, sourceFPS);
     double rate = 60;
     if (request.interpolationEnabled)
         rate = MIN(hz, request.rateKind == SPLiveRateFixedFPS && request.fpsDenominator > 0
@@ -779,7 +783,7 @@ static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, i
         const int scale = (int)lround(SPLiveAutomaticAppleOutput(input, request).width / input.width);
         SPAppleVideoSR *model = [[SPAppleVideoSR alloc] init];
         if ([model prepareWidth:(int)input.width height:(int)input.height scale:scale error:nil] &&
-            model.secondsPerFrame * std::clamp(sourceFPS, 30.0, 60.0) <= 0.9) return model;
+            model.secondsPerFrame * SPLiveSourceRate(request, sourceFPS) <= 0.9) return model;
         [model invalidate];
     }
     request.scaleReplaced = YES;
@@ -12836,17 +12840,17 @@ presentationHost:(int64_t)presentationHost
 + (NSDictionary<NSString *, id> *)runVideoSRPipelineContract {
     SPLiveProcessor *p = [[SPLiveProcessor alloc] init];
     // Small enough for the model to follow on a fast Mac.
-    CVPixelBufferRef input = SPCreateBuffer(640, 360, kCVPixelFormatType_32BGRA);
+    CVPixelBufferRef input = SPCreateBuffer(480, 272, kCVPixelFormatType_32BGRA);
     if (!input) return @{ @"ok": @NO, @"reason": @"source allocation" };
     CVPixelBufferLockBaseAddress(input, 0);
     memset(CVPixelBufferGetBaseAddress(input), 80, CVPixelBufferGetBytesPerRow(input) * CVPixelBufferGetHeight(input));
     CVPixelBufferUnlockBaseAddress(input, 0);
     [p adoptSourceGeneration:1];
-    dispatch_sync(p->_q, ^{ p->_width=640; p->_height=360; p->_testRecordSRInput=YES; });
+    dispatch_sync(p->_q, ^{ p->_width=480; p->_height=272; p->_testRecordSRInput=YES; });
     SPLivePlanRequest *request=[[SPLivePlanRequest alloc] init];
-    request.scaleEnabled=YES; request.scaleEngine=SPLiveScaleAppleVideoSR;
+    request.scaleEnabled=YES; request.scaleEngine=SPLiveScaleAppleVideoSR; request.automaticVideoCadence=YES;
     request.outputWidth=0; request.outputHeight=0; request.viewMode=SPLiveViewCompare;
-    NSSize effective=SPLiveSRInputSizeForRequest(640,360,request);
+    NSSize effective=SPLiveSRInputSizeForRequest(480,272,request);
     NSSize expected=[SPAppleVideoSR automaticOutputForWidth:(int)effective.width height:(int)effective.height];
     [p updateRequest:request];
     __block BOOL ready=NO;

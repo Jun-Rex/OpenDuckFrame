@@ -191,6 +191,14 @@ static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrame
     }
     if (sample) CVPixelBufferRelease(sample);
     @synchronized(self) { _randomSubmissions=0; }
+    // The session it replaces may still be working and slow this one down, so the best time for a size counts.
+    static NSMutableDictionary<NSString *,NSNumber *> *best;
+    if (isfinite(_secondsPerFrame)) @synchronized(self.class) {
+        if (!best) best=[NSMutableDictionary dictionary];
+        NSString *size=[NSString stringWithFormat:@"%dx%d",_width,_height];
+        if (best[size]) _secondsPerFrame=MIN(_secondsPerFrame,best[size].doubleValue);
+        best[size]=@(_secondsPerFrame);
+    }
     if (failure && error) *error=failure;
     return !failure;
 }

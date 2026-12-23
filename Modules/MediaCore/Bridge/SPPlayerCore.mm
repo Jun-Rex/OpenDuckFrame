@@ -4087,6 +4087,7 @@ static BOOL spThumbsEnabled(void) {
     const int64_t generation = _generation.load();
     const int64_t samplePTS = _lastFramePTSUs;
     const double sourceFPS = _videoFps > 0 ? _videoFps : 30;
+    const double pictures = MAX(1, _fileScalerPictures);
     id<MTLDevice> device = _renderer.device;
     CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameBuffer);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4096,8 +4097,8 @@ static BOOL spThumbsEnabled(void) {
             candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
             SPFileAppleVideoSRScaler *video=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
-            // When it can't even follow the movie itself, the real-time upscaler takes over.
-            if (video && width==0 && height==0 && video.secondsPerFrame*sourceFPS>0.9)
+            // When it can't follow the movie, the real-time upscaler takes over.
+            if (video && width==0 && height==0 && video.secondsPerFrame*sourceFPS*pictures>0.9)
                 candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" error:&error];
             else candidate=video;
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
