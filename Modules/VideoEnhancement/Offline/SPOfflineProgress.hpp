@@ -47,6 +47,10 @@ struct Checkpoints {
     CMTime next(CMTime start) const { return parts.count ? recordedTime(parts.lastObject[@"end"]) : start; }
     CMTime rewind(CMTime start) const { return parts.count ? recordedTime(parts.lastObject[@"rewind"]) : start; }
     bool complete() const { return [parts.lastObject[@"complete"] boolValue]; }
+    bool dynamicMetadata() const {
+        for (NSDictionary *part in parts) if ([part[@"dynamic"] boolValue]) return true;
+        return false;
+    }
 
     // Concurrent CLI exports and expiry must never claim a live job's directory.
     static NSFileHandle *claim(NSURL *url) {
@@ -133,7 +137,7 @@ struct Checkpoints {
         return flushed;
     }
 
-    bool commit(CMTime start, CMTime end, CMTime rewind, bool complete) {
+    bool commit(CMTime start, CMTime end, CMTime rewind, bool complete, bool dynamic = false) {
         NSURL *url = segment(parts.count);
         int fd = open(url.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
         if (fd < 0) return false;
@@ -142,7 +146,7 @@ struct Checkpoints {
         close(fd);
         if (!flushed) return false;
         [parts addObject:@{@"start":timeRecord(start), @"end":timeRecord(end), @"rewind":timeRecord(rewind),
-                           @"complete":@(complete), @"bytes":@(st.st_size)}];
+                           @"complete":@(complete), @"bytes":@(st.st_size), @"dynamic":@(dynamic)}];
         bytes += st.st_size;
         return save();
     }

@@ -721,15 +721,31 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
         : [SPAppleLowLatencySR automaticOutputForWidth:width height:height];
 }
 
+// These are decisions for a prepared size, not persisted request settings.
+// Recompute them on each new request copy, including after a capture resize.
+@interface SPLivePlanRequest ()
+@property (nonatomic) BOOL sourceDetailPreserved;
+@property (nonatomic) BOOL sharedInterpolationInput;
+// What the user chose, once the animation model had to give way at this size.
+@property (nonatomic) BOOL scaleReplaced;
+@property (nonatomic) SPLiveScaleEngine chosenScaleEngine;
+@property (nonatomic) int chosenSRInput;
+@end
+
 // A model that can't follow playback only delays it. Try the wanted input, then 720p.
 // If neither leaves half of the time free, the request goes on with Apple's upscaler.
-static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int height) {
+static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int height, double sourceFPS) {
     const double hz = request.displayRefreshHz > 1 ? request.displayRefreshHz : 60;
+    // Movies run at up to 30. Other content can run at 60, so expect that until it is measured.
+    const double source = sourceFPS > 0 ? std::clamp(sourceFPS, 30.0, 60.0) : request.automaticVideoCadence ? 30 : 60;
     double rate = 60;
     if (request.interpolationEnabled)
         rate = MIN(hz, request.rateKind == SPLiveRateFixedFPS && request.fpsDenominator > 0
-            ? (double)request.fpsNumerator / request.fpsDenominator : 30.0 * MAX(2, request.multiplier));
+            ? (double)request.fpsNumerator / request.fpsDenominator : source * MAX(2, request.multiplier));
     const int wanted = request.srInputPreset;
+    request.scaleReplaced = YES;
+    request.chosenScaleEngine = request.scaleEngine;
+    request.chosenSRInput = wanted;
     NSSize tried = NSZeroSize;
     for (int preset : {wanted, 720}) {
         request.srInputPreset = preset;
@@ -744,15 +760,10 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
     }
     request.scaleEngine = SPLiveScaleAppleLowLatencySR;
     request.srInputPreset = 720;
+    // That needs macOS 26. Before, the picture keeps its size and the added frames stay.
+    request.sourceDetailPreserved = !SPAppleLowLatencySR.isSupported;
     return nil;
 }
-
-// These are decisions for a prepared size, not persisted request settings.
-// Recompute them on each new request copy, including after a capture resize.
-@interface SPLivePlanRequest ()
-@property (nonatomic) BOOL sourceDetailPreserved;
-@property (nonatomic) BOOL sharedInterpolationInput;
-@end
 
 @interface SPLiveResolvedPlan ()
 @property (nonatomic, readwrite) BOOL sourceDetailPreserved;
@@ -816,9 +827,9 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     copy.fpsDenominator = self.fpsDenominator;
     copy.multiplier = self.multiplier;
     copy.scaleEnabled = self.scaleEnabled;
-    copy.scaleEngine = self.scaleEngine;
+    copy.scaleEngine = self.scaleReplaced ? self.chosenScaleEngine : self.scaleEngine;
     copy.scaleQualityID = self.scaleQualityID ?: @"none";
-    copy.srInputPreset = self.srInputPreset;
+    copy.srInputPreset = self.scaleReplaced ? self.chosenSRInput : self.srInputPreset;
     copy.efficientSuperResolution = self.efficientSuperResolution;
     copy.requiredSourceWidth = self.requiredSourceWidth; copy.requiredSourceHeight = self.requiredSourceHeight;
     copy.requiredSourceWindowID = self.requiredSourceWindowID; copy.requiredSourcePID = self.requiredSourcePID;
@@ -5820,6 +5831,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     int height = _height;
     SPLivePlanRequest *copy = [request copy];
     const SPLiveViewMode view = _request.viewMode;
+    const double sourceFPS = _haveInterval && _intervalHost > 0 ? 1e9 / SPHostToNs(_intervalHost) : 0;
     NSString *engine = copy.engineID.length ? copy.engineID : @"apple.frc";
     NSObject *sessionJournal = _airTraceSessionActive ? _airTraceKeeperJournal : nil;
     const BOOL sessionRecordingSealed = _airTraceRecordingSaturated;
@@ -5888,7 +5900,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         BOOL needsAsyncInterpolation = [self requestUsesAsyncEngine:copy];
         if (!error && [self requestUsesAsyncScale:copy]) {
             const int captureWidth = width, captureHeight = height;
-            if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) artCNNSR = SPPrepareArtCNN(copy, width, height);
+            if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) artCNNSR = SPPrepareArtCNN(copy, width, height, sourceFPS);
             NSSize effective = SPLiveSRInputSizeForRequest(width, height, copy);
             int width = (int)effective.width, height = (int)effective.height;
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
@@ -5899,7 +5911,9 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             int targetHeight = autoAnime ? height * 2 : (autoApple ? (int)appleOutput.height : copy.outputHeight);
             float scale = width > 0 ? (float)targetWidth / (float)width : 0;
             float scaleH = height > 0 ? (float)targetHeight / (float)height : 0;
-            if (targetWidth < 2 || targetHeight < 2 || fabsf(scale - scaleH) > 0.0001f) {
+            if (copy.sourceDetailPreserved) {
+                // No upscaler follows playback here.
+            } else if (targetWidth < 2 || targetHeight < 2 || fabsf(scale - scaleH) > 0.0001f) {
                 error = SPLiveError(37, @"苹果超分不支持当前输入尺寸或输出倍率，请缩小超分输入尺寸并选择自动输出。 ");
             } else if (automatic && copy.scaleEngine == SPLiveScaleAppleLowLatencySR && !copy.efficientSuperResolution &&
                        targetWidth <= captureWidth && targetHeight <= captureHeight) {
@@ -8067,7 +8081,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     if (!_airTrueSourceIntervalRequested) interval = MIN(interval, paced ? 0.050 : 1.0 / 30.0);
 #else
     // Retain real 23.976/24/25 Hz lead without budgeting a long idle gap.
-    interval = MIN(interval, paced ? 0.050 : 1.0 / 30.0);
+    interval = MIN(interval, game ? sp::LivePacing::pauseMs / 1000 : paced ? 0.050 : 1.0 / 30.0);
 #endif
     double lead = [self informationLeadSeconds:interval];
     _airRobustSourceLeadApplied = _airRobustSourceLeadRequested && (SPAirBetaEnabled() || _airPerformanceEnabled) &&
@@ -8330,10 +8344,13 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 _airRobustSourceLeadHistory.observePositiveInterval((double)delta.num / (double)delta.den);
             int64_t interval = SPRationalToHost(delta);
             if (interval > 0) {
-                if (_haveInterval && sp::LivePacing::resumed(_request.favorsLatency, SPHostToNs(interval) / 1e6)) {
+                const double ms = SPHostToNs(interval) / 1e6;
+                if (_haveInterval && _livePacing.resumed(_request.favorsLatency, ms)) {
                     resumedInterval = _intervalHost;
                 } else {
-                    _intervalHost = _haveInterval ? (_intervalHost * 3 + interval) / 4 : interval;
+                    const bool changed = _request.favorsLatency && _haveInterval &&
+                        (ms > sp::LivePacing::slowMs) != (SPHostToNs(_intervalHost) / 1e6 > sp::LivePacing::slowMs);
+                    _intervalHost = _haveInterval && !changed ? (_intervalHost * 3 + interval) / 4 : interval;
                     _haveInterval = YES;
                 }
                 const double lagMs = !traceReanchored && traceError > 0 ? SPHostToNs(traceError) / 1e6 : 0;
@@ -9975,7 +9992,7 @@ presentationHost:(int64_t)presentationHost
     const auto change = _videoDetail.observe(nowMs, fps, planned,
         _pendingExpiredDrops + _lateReadyDrops + _inflightLimitDrops, reduced,
         _livePacing.readyP90ms, _livePacing.ceilingMs, _livePacing.thermalState,
-        stepped, stepped && nowMs - _videoDetail.startMs >= 1000 ? [self rateBudgetMedianTaskMs] : 0);
+        stepped, stepped && nowMs - _videoDetail.startMs >= 1000 ? [self rateBudgetMedianTaskMs] : 0, game);
     if (change == sp::DetailChange::keep) return;
     const BOOL down = change == sp::DetailChange::reduce;
     if (!down && (nowMs < _detailRetryMs || _request.lowLatencyProcessingPreset != 0)) return;
@@ -9997,7 +10014,7 @@ presentationHost:(int64_t)presentationHost
     const double budget = _livePacing.ceilingMs, lead = [self informationLeadSeconds:1.0 / fps] * 1000;
     const int phases = MIN(4, [self videoBurst] - 1);
     // Matched lead already includes waiting for the next source.
-    const double reserve = [self matchedTargetFPS] ? std::min(16.0, 1000.0 / _request.displayRefreshHz) : 1000.0 / fps + 16;
+    const double reserve = game ? 0 : [self matchedTargetFPS] ? std::min(16.0, 1000.0 / _request.displayRefreshHz) : 1000.0 / fps + 16;
     SPLowLatencyEngine *active = _lowLatency;
     _detailPreparing = YES;
     _videoDetail = {};

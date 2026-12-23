@@ -869,6 +869,8 @@ struct EnhancementProfile: Codable, Equatable {
     var automaticVideoCadence: Bool
     // Absent on older profiles.
     var favorsLatency: Bool?
+    /// The presets this was saved with. Absent before 0.22.0.
+    var presetRevision: Int? = 1
     var lowLatencyProcessingPreset = 0
     // "auto" follows this Mac, "custom" keeps a frame rate chosen by hand.
     var tierID = "auto"
@@ -913,6 +915,8 @@ struct EnhancementProfile: Codable, Equatable {
     /// so it follows the screen and upscaling wherever they are changed.
     func rate(onDisplayHz hz: Double) -> RateRequest {
         guard followsTiers, let tier else { return rate }
+        // Most games run at 60 already. 4× would then make pictures no display shows, and hold up those it does.
+        if liveContent == .game { return .multiplier(2) }
         return .multiplier(tier.multiplier(scaling: scaleEnabled, displayHz: hz))
     }
 
@@ -977,6 +981,8 @@ private func applyDefaultPreset(_ profile: inout EnhancementProfile) {
     profile.modelID = defaults.modelID
     profile.rate = defaults.rate
     profile.scaleEnabled = defaults.scaleEnabled
+    profile.scaleEngineID = defaults.scaleEngineID
+    profile.srInputPreset = defaults.srInputPreset
     profile.efficientScaling = nil
     profile.windowOutputMode = defaults.windowOutputMode
     profile.tierID = defaults.tierID
@@ -1059,6 +1065,7 @@ enum EnhancementProfileStore {
     static func save(_ profile: EnhancementProfile) throws {
         var profile = profile
         profile.viewMode = "enhanced"
+        profile.presetRevision = 1
         ScalerSelection.normalize(&profile)
         let url = fileURL()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1107,6 +1114,7 @@ enum EnhancementProfileStore {
         profile.viewMode = "enhanced"
         ScalerSelection.normalize(&profile)
         guard presets.contains(where: { $0.id == id }) else { throw CocoaError(.fileWriteInvalidFileName) }
+        profile.presetRevision = 1
         let dir = presetDirectory()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try JSONEncoder().encode(profile).write(to: dir.appendingPathComponent(String(id.dropFirst(7)) + ".json"), options: .atomic)
@@ -1117,7 +1125,17 @@ enum EnhancementProfileStore {
               let data = try? Data(contentsOf: presetDirectory().appendingPathComponent(String(id.dropFirst(7)) + ".json")) else { return nil }
         guard var profile = decode(data, fallbackName: preset.name) else { return nil }
         if id == "preset:default" { profile.windowOutputMode = "follow" }
-        return profile
+        return isReplacedPreset(profile, id) ? nil : profile
+    }
+
+    /// Choosing a preset saves it, and 0.22.0 gave these two other engines. A copy from before
+    /// that nobody changed would hide them. Game took its quality from the profile in use.
+    static func isReplacedPreset(_ profile: EnhancementProfile, _ id: String) -> Bool {
+        profile.presetRevision == nil && ["preset:game", "preset:anime"].contains(id)
+            && profile.interpolationEnabled && profile.interpolationEngineID == "rife.metal" && profile.rate == .multiplier(2)
+            && (id == "preset:game" || profile.interpolationQuality == "fast")
+            && profile.scaleEnabled && profile.scaleEngineID == "apple.low-sr" && profile.srInputPreset == 720
+            && profile.outputWidth == 0 && profile.outputHeight == 0
     }
 
     static func namedNames() -> [String] {
@@ -1755,7 +1773,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 #if ODF_AIR_BETA_DIAGNOSTIC
         Self.betaInstance = self
 #endif
-        profile.configID = EnhancementProfileStore.resolvedID(profile)
+        let id = EnhancementProfileStore.resolvedID(profile)
+        profile.configID = id
+        if EnhancementProfileStore.isReplacedPreset(profile, id) { applyPresetDefaults(id) }
         if SPRifeExperiments.available { useRifeComparisonProfile() }
         applyAirBetaPreset(&profile)
         window.delegate = self
@@ -1981,6 +2001,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         guard !filePreparing, selectFile(of: player) else { return }
         startedFromPlayer = true
         applyFileRequest()
+    }
+
+    /// Turning it off in the player ends all of that, also while it is still getting ready.
+    func stopFileEnhancement(for player: PlayerViewController) -> Bool {
+        guard profile.sourceKind == "file", selectedFilePlayer() === player,
+              filePreparing || fileApplied?.interpolationEnabled == true else { return false }
+        startedFromPlayer = false
+        stopImmediately()
+        return true
     }
 
     func showFileEnhancement(for player: PlayerViewController) {
@@ -3350,8 +3379,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                                          "首次使用可能需要下载模型。增强窗口或显示器时，请先关闭补帧。"),
                        "scale|apple.video-sr", symbol: "video", color: .systemIndigo, enabled: SPAppleVideoSR.isSupported()),
             libraryRow(ScalerSelection.title(ScalerSelection.animation),
-                       EnhancementText.t("Keeps the lines of cartoons and anime clean. Switches to Apple real-time super resolution if this Mac can't keep up.",
-                                         "让动画的线条更干净。这台 Mac 跟不上播放时，会改用苹果实时超分。"),
+                       SPAppleLowLatencySR.isSupported()
+                           ? EnhancementText.t("Keeps the lines of cartoons and anime clean. Switches to Apple real-time super resolution if this Mac can't keep up.",
+                                               "让动画的线条更干净。这台 Mac 跟不上播放时，会改用苹果实时超分。")
+                           : EnhancementText.t("Keeps the lines of cartoons and anime clean. If this Mac can't keep up, the picture keeps its size.",
+                                               "让动画的线条更干净。这台 Mac 跟不上播放时，画面保持原尺寸。"),
                        "scale|" + ScalerSelection.animation, symbol: "paintbrush.pointed", color: .systemPink,
                        enabled: SPArtCNNSR.isPackagedForThisSystem())
         ])
@@ -4342,8 +4374,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             EnhancementText.t("720p limit", "720p 上限")
         ])
         lowLatencySizePopup.toolTip = EnhancementText.t(
-            "Without enlargement, Automatic can reduce detail in generated frames to keep up. The 720p limit caps processing for these frames. Neither setting changes the source or output size.",
-            "画面未放大时，自动档可按需降低补帧细节，优先保持流畅。720p 档限制补帧的处理尺寸。两档都不改变原图或输出尺寸。")
+            "With Content set to Video or Game and no enlargement, Automatic can reduce detail in generated frames to keep up. The 720p limit caps processing for these frames. Neither setting changes the source or output size.",
+            "「内容」选「视频」或「游戏」且画面未放大时，自动档可按需降低补帧细节，优先保持流畅。720p 档限制补帧的处理尺寸。两档都不改变原图或输出尺寸。")
     }
 
     private func configurePopups() {
@@ -6651,17 +6683,18 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         applyFileRequest(rematching: (active, hz))
     }
 
-    /// Rematching keeps the running plan and the player's place, whatever the form holds.
-    /// Otherwise the form is applied and the player goes to the chosen display.
+    /// Rematching keeps the running plan, whatever the form holds. Then, or after a click in the player,
+    /// the player stays where it is. Otherwise it goes to the chosen display.
     private func applyFileRequest(rematching: (plan: EnhancementProfile, hz: Int)? = nil) {
         LiveEngineSelection.normalize(&profile)
         let request = rematching?.plan ?? profile
+        let stays = rematching != nil || startedFromPlayer
         func unchanged() -> Bool { rematching != nil || profile == request }
         guard let player = selectedFilePlayer() else {
             fileApplyError = EnhancementText.t("Open a video before applying file settings.", "请先打开视频，再应用文件设置。")
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
-        guard rematching != nil || outputScreen(for: request.outputDisplayID) != nil else {
+        guard stays || outputScreen(for: request.outputDisplayID) != nil else {
             fileApplyError = EnhancementText.t("The selected display is unavailable.", "所选显示器不可用。")
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
@@ -6678,7 +6711,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
         let mode: Int, numerator: Int64, denominator: Int64
-        let planned = filePlanRate(request, player: player, hz: rematching?.hz ?? selectedScreen()?.maximumFramesPerSecond ?? 0)
+        let screen = stays ? player.view.window?.screen : selectedScreen()
+        let planned = filePlanRate(request, player: player, hz: rematching?.hz ?? screen?.maximumFramesPerSecond ?? 0)
         if !request.interpolationEnabled {
             mode = 2; numerator = 0; denominator = 1
         } else {
@@ -6730,7 +6764,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         detail: EnhancementText.runtime(message))
                 self.statusLabel.stringValue = self.fileApplyError; self.statusLabel.textColor = .systemRed; return
             }
-            guard rematching != nil || self.outputScreen(for: request.outputDisplayID) != nil else {
+            guard stays || self.outputScreen(for: request.outputDisplayID) != nil else {
                 player.workbenchCancelFileLanczosPreparation(); player.workbenchCancelFileRifePreparation()
                 self.fileApplyError = EnhancementText.t("The selected display is unavailable; the previous plan remains.", "所选显示器不可用，保留原方案。")
                 self.statusLabel.stringValue = self.fileApplyError; self.statusLabel.textColor = .systemRed; return
@@ -6755,7 +6789,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             self.fileRate = planned
             self.fileApplied = active; self.persist(); self.refreshActions(); self.refreshPlanLabel()
             self.rematchHz = 0
-            if rematching != nil { self.statusLabel.stringValue = self.fileStatus(); self.statusLabel.textColor = .labelColor; return }
+            if stays {
+                self.startedFromPlayer = false
+                self.statusLabel.stringValue = self.fileStatus(); self.statusLabel.textColor = .labelColor; return
+            }
             self.fileOutputToken &+= 1
             let outputToken = self.fileOutputToken
             self.fileOutputPlayer = player

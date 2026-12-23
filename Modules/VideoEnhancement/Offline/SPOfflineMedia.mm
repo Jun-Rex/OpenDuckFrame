@@ -137,6 +137,12 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
 
 - (BOOL)hdr { return ![_dynamicRange isEqual:@"sdr"]; }
 
+- (BOOL)joined {
+    NSUInteger parts = 0;
+    for (AVAssetTrackSegment *segment in _video.segments) parts += !segment.empty;
+    return parts > 1;
+}
+
 - (NSError *)checkSource {
     auto url = _matroskaURL ?: _asset.URL;
     return [_sourceIdentity isEqual:sourceRecord(url)] ? nil : failure(SPOfflineErrorSourceChanged, @"Source movie changed");

@@ -25,7 +25,7 @@ import UniformTypeIdentifiers
         case "name_taken": return EnhancementText.t("Another file already has this name. Move it and try again.", "这个名字已经有别的文件了，请移开它再试。")
         case "not_a_movie": return EnhancementText.t("This link doesn't lead to a video file.", "这个链接不是视频文件。")
         case "stopped": return EnhancementText.t("Stopped", "已停止")
-        case "mac_restarted": return EnhancementText.t("The Mac restarted twice during this export. Try a smaller size.", "导出时电脑重启了两次，已经停下。请选小一点的画面再试。")
+        case "mac_restarted": return EnhancementText.t("The Mac restarted twice during this export. Update macOS or choose a smaller size.", "导出时电脑重启了两次，已停下。请升级系统，或把画面选小一点。")
         default: return EnhancementText.t("Export stopped before finishing. Try again.", "导出没有完成，请再试一次。")
         }
     }
@@ -49,23 +49,30 @@ import UniformTypeIdentifiers
         Duration.seconds(seconds).formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
     }
 
+    static func paused(_ reason: String?) -> String {
+        reason == "memory" ? EnhancementText.t("Paused until other apps free some memory", "已暂停，等其他应用让出内存")
+            : EnhancementText.t("Paused until the Mac cools down or is plugged in", "已暂停，等电脑降温或接上电源")
+    }
+
     static func status(_ job: Job) -> String {
         switch job.state {
         case .queued: return EnhancementText.t("Waiting", "排队中")
-        case .completed: return job.output == nil ? EnhancementText.t("Nothing to change, so no file was made", "没有要改的，没有生成文件") : EnhancementText.t("Saved", "已保存")
+        case .completed:
+            if job.output == nil { return EnhancementText.t("Nothing to change, so no file was made", "没有要改的，没有生成文件") }
+            return job.dropsDynamicMetadata == true
+                ? EnhancementText.t("Saved, without the Dolby Vision or HDR10+ scene adjustments", "已保存，不带杜比视界或 HDR10+ 的逐场景调节")
+                : EnhancementText.t("Saved", "已保存")
         case .failed: return error(job.error)
         case .running: break
         }
         if job.cancelRequested { return EnhancementText.t("Stopping…", "正在停止…") }
         switch job.phase {
         case "waiting": return EnhancementText.t("Waiting for the folder to reconnect", "等文件夹重新连上")
-        case "paused" where job.reason == "memory":
-            return EnhancementText.t("Paused until other apps free some memory", "已暂停，等其他应用让出内存")
-        case "paused": return EnhancementText.t("Paused until the Mac cools down or is plugged in", "已暂停，等电脑降温或接上电源")
+        case "paused": return paused(job.reason)
         case "downloading": return EnhancementText.t("Downloading \(Int(job.fraction * 100))%", "正在下载 \(Int(job.fraction * 100))%")
         case "progress":
             let percent = "\(Int(job.fraction * 100))%"
-            let slower = job.eased == true ? EnhancementText.t(" · slower, because the Mac restarted", " · 电脑重启过，已放慢") : ""
+            let slower = job.eased == true ? EnhancementText.t(" · slower after a restart", " · 电脑重启过，已放慢") : ""
             guard let left = job.remaining else { return percent + slower }
             return EnhancementText.t("\(percent) · about \(time(Double(left))) left", "\(percent) · 剩余约 \(time(Double(left)))") + slower
         default: return EnhancementText.t("Preparing…", "正在准备…")
@@ -92,6 +99,7 @@ import UniformTypeIdentifiers
         var original: SPOfflineRender?
         let folder: URL
         var comparable = false
+        var paused: String?
         var began = ProcessInfo.processInfo.systemUptime
     }
 
@@ -477,6 +485,7 @@ import UniformTypeIdentifiers
         preview.isHidden = trial?.comparable != true || trying
         message.stringValue = if let problem { problem() }
             else if !movies.isEmpty, !hasWork { EnhancementText.t("Choose something to change.", "请至少选一项要改的。") }
+            else if let reason = trial?.paused, trying { OfflineExportText.paused(reason) }
             else if trying { bar.doubleValue > 0.1 ? EnhancementText.t("Trying 10 seconds…", "正在试导出…") : EnhancementText.t("Preparing…", "正在准备…") }
             else if let verdict { verdict() }
             else { notes.joined(separator: "\n") }
@@ -606,6 +615,7 @@ import UniformTypeIdentifiers
         request.startTime = begin
         request.duration = Self.trialSeconds
         request.codec = codec
+        request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial = Trial(job: job, folder: folder)
         problem = nil
@@ -635,6 +645,14 @@ import UniformTypeIdentifiers
         refresh()
     }
 
+    private func pauseChanged(_ folder: URL) -> (String?) -> Void {
+        { [weak self] reason in
+            guard let self, trial?.folder == folder else { return }
+            trial?.paused = reason
+            refresh()
+        }
+    }
+
     private func copyOriginal(_ movie: Movie, from begin: Double, against clip: URL, slowdown: Int) {
         guard let folder = trial?.folder else { return }
         let request = SPOfflineRequest()
@@ -642,6 +660,7 @@ import UniformTypeIdentifiers
         request.destinationURL = folder.appendingPathComponent("original.mp4")
         request.startTime = begin
         request.duration = Self.trialSeconds
+        request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial?.original = job
         job.start(progress: { _ in }, completion: { [weak self] _ in
@@ -728,6 +747,7 @@ import UniformTypeIdentifiers
     private let name = NSTextField(labelWithString: ""), status = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
     private let button = NSButton(title: "", target: nil, action: nil)
+    private var beforeBar: NSLayoutConstraint?
     private var action: (() -> Void)?
 
     init() {
@@ -750,6 +770,7 @@ import UniformTypeIdentifiers
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
+        beforeBar = status.trailingAnchor.constraint(lessThanOrEqualTo: bar.leadingAnchor, constant: -12)
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: Self.height),
             name.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -757,7 +778,7 @@ import UniformTypeIdentifiers
             name.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -12),
             status.leadingAnchor.constraint(equalTo: leadingAnchor),
             status.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 3),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: bar.leadingAnchor, constant: -12),
+            status.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -12),
             bar.trailingAnchor.constraint(equalTo: button.leadingAnchor, constant: -12),
             bar.centerYAnchor.constraint(equalTo: status.centerYAnchor),
             bar.widthAnchor.constraint(equalToConstant: 150),
@@ -777,6 +798,7 @@ import UniformTypeIdentifiers
         if status.stringValue != text { status.stringValue = text; status.toolTip = text }
         status.textColor = job.state == .failed && job.error != "stopped" ? .systemRed : .secondaryLabelColor
         bar.isHidden = job.state != .running
+        beforeBar?.isActive = !bar.isHidden
         bar.doubleValue = job.fraction
         button.title = switch job.state {
         case .queued, .running: EnhancementText.t("Stop", "停止")

@@ -94,7 +94,7 @@ In the workbench, open **Settings → Control bar** to keep the bar visible, aut
 
 While video cadence is being detected, the target shows the requested multiplier. Once the app detects 24 FPS, a 2× target reads 48 FPS. Actual output is shown separately.
 For windows and displays, leave **Interpolation detail** on **Automatic**.
-With video detection and Apple low latency, the app checks processing
+With **Content** set to **Video** or **Game**, the app checks processing
 time and queue space at startup when upscaling is off or skipped. It can
 reduce detail in intermediate frames if they repeatedly arrive late, then
 try higher detail again once playback is stable. Moving edges may look

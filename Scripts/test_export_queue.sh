@@ -1,14 +1,15 @@
 #!/bin/bash
 # Exercises the actual detached worker without a GPU, a server or a mounted share.
 set -euo pipefail
-ODF="${1:?usage: test_export_queue.sh ODF MOVIE}"
-MOVIE="${2:?usage: test_export_queue.sh ODF MOVIE}"
+# With the odf of an earlier release it also checks what happens to its worker after an update.
+ODF="${1:?usage: test_export_queue.sh ODF MOVIE [EARLIER_ODF]}"
+MOVIE="${2:?usage: test_export_queue.sh ODF MOVIE [EARLIER_ODF]}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-HOME="$WORK" CFFIXED_USER_HOME="$WORK" python3 - "$ODF" "$MOVIE" "$WORK" <<'PY'
+HOME="$WORK" CFFIXED_USER_HOME="$WORK" python3 - "$ODF" "$MOVIE" "$WORK" "${3:-}" <<'PY'
 import fcntl, json, os, pathlib, signal, subprocess, sys, time, uuid
 
-odf, movie, home = sys.argv[1:]
+odf, movie, home, earlier = sys.argv[1:]
 root = pathlib.Path(home)
 jobs = root / "Library/Application Support/OpenDuckFrame/Jobs"
 missing = root / "missing.mp4"
@@ -72,40 +73,65 @@ with (jobs / ".worker").open("r+") as lock:
     assert run("cancel", link["id"])[0]["error"] == "stopped"
     assert len(run("clear")) == 1
     assert not list(jobs.glob("*.source"))
+def record(job):
+    return json.loads((jobs / (job + ".json")).read_text())
+
+def worker(job, seen=()):
+    for _ in range(100):
+        waiting = [json.loads(line) for line in (jobs / "worker.log").read_text().splitlines()
+                   if job in line and '"waiting"' in line]
+        if waiting and waiting[-1]["pid"] not in seen:
+            return waiting[-1]["pid"]
+        time.sleep(.1)
+    raise AssertionError("Worker did not start")
+
+def gone(pid):
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(.05)
+    raise AssertionError("Worker still runs")
+
 # Kill only the worker serving this temporary queue, then use --version to trigger recovery.
-def crash(name, runs, boot=None):
+# A record from before this start of the Mac was cut off by the restart, unless the job only waited.
+def crash(name, runs, restarted=None):
     job = run("add", movie, "--fps", "original", "--out-dir", absent / name)[0]["id"]
     path = jobs / (job + ".json")
     seen = set()
     for attempt in range(runs):
-        for _ in range(100):
-            waiting = [json.loads(line) for line in (jobs / "worker.log").read_text().splitlines()
-                       if job in line and '"waiting"' in line]
-            if waiting and waiting[-1]["pid"] not in seen:
-                break
-            time.sleep(.1)
-        else:
-            raise AssertionError("Worker did not restart")
-        pid = waiting[-1]["pid"]
+        pid = worker(job, seen)
         seen.add(pid)
-        record = json.loads(path.read_text())
-        assert record["restarts"] == attempt and record["state"] == "running"
-        assert record.get("eased", False) == (boot is not None and attempt > 0)
+        state = record(job)
+        assert state["restarts"] == attempt and state["state"] == "running"
+        assert state.get("eased", False) == (restarted == "progress" and attempt > 0)
         os.kill(pid, signal.SIGKILL)
-        for _ in range(100):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(.05)
-        if boot:
-            path.write_text(json.dumps(record | {"boot": boot}))
+        gone(pid)
+        if restarted:
+            path.write_text(json.dumps(state | {"phase": restarted}))
+            os.utime(path, (1, 1))
         subprocess.run([odf, "--version"], check=True, capture_output=True)
     return run("jobs", job, "--wait", status=1)[0]["error"]
 
 assert crash("crash", 3) == "processing"
-# A job from another start of the Mac was cut off by the restart. Twice is enough.
-assert crash("restart", 2, boot="earlier") == "mac_restarted"
+assert crash("waiting", 3, restarted="waiting") == "processing"
+assert crash("restart", 2, restarted="progress") == "mac_restarted"
+if earlier:
+    # The worker of an earlier release goes on after an update. The new version takes over all of its work.
+    first = json.loads(subprocess.run([earlier, "add", movie, "--fps", "original", "--out-dir", absent / "update", "--json"],
+                                      check=True, capture_output=True, text=True).stdout)["id"]
+    old = worker(first)
+    second = run("add", movie, "--fps", "original", "--size", "original")[0]["id"]
+    gone(old)
+    new = worker(first, {old})
+    state = record(first)
+    assert state["build"] > 0 and state["restarts"] == 0 and not state.get("eased"), state
+    assert run("jobs", second)[0]["state"] == "queued"
+    run("jobs")
+    os.kill(new, 0)  # The same version leaves it alone.
+    run("cancel", first)
+    assert run("jobs", second, "--wait")[0]["state"] == "completed"
 assert pathlib.Path(movie).is_file()
 print("Export queue passed.")
 PY

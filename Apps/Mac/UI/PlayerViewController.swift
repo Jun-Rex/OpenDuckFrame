@@ -754,8 +754,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.onFullscreen = { [weak self] in self?.perform(.toggleFullscreen) }
         c.onRateSelected = { [weak self] rate in self?.perform(.setPlaybackRate(rate)) }
         c.onMotionSmoothingToggle = { [weak self] in
-            guard let self, EnhancementWorkbenchController.existing?.isPreparing(self) != true else { return }
-            if currentMotionPresentation().requested { perform(.toggleFrameInterpolation) }
+            guard let self else { return }
+            if currentMotionPresentation().requested { perform(.setFrameInterpolation(false)) }
             else if hasVideoSession { EnhancementWorkbenchController.shared.startFileEnhancement(for: self) }
         }
         c.onXDRToggle = { [weak self] in self?.perform(.toggleXDR) }
@@ -3589,6 +3589,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             EnhancementWorkbenchController.shared.showFileEnhancement(for: self)
             return
         }
+        if EnhancementWorkbenchController.existing?.stopFileEnhancement(for: self) == true { return }
         core.selectDefaultFileInterpolationEngine()
         core.frameInterpolationMode = .off
         refreshMotionSmoothingControl()

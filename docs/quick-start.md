@@ -88,12 +88,12 @@ the app uses original frames. Once it detects a rate, check the bottom of the
 workbench to see whether frame generation and upscaling are both active.
 At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
 falls behind the sound, choose **Other**.
-For a game, choose the **Game** configuration, or **Game** under **Content**. Pictures appear as early as
+For a game on macOS 26 or later, choose the **Game** configuration, or **Game** under **Content**. Pictures appear as early as
 this Mac can prepare them, without waiting for even video timing.
 Local videos already use the file's own timestamps.
 
 Leave **Interpolation detail** on **Automatic** for everyday viewing. With
-video detection on and no active upscaling, the app can reduce detail in
+**Content** set to **Video** or **Game** and no active upscaling, the app can reduce detail in
 intermediate frames under sustained load and try to restore it later. Your
 saved settings stay the same.
 

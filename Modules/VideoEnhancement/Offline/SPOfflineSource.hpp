@@ -20,6 +20,8 @@
 @property(nonatomic, copy) NSString *dynamicRange;
 @property(nonatomic) BOOL dropsDynamicMetadata;
 @property(nonatomic, readonly) BOOL hdr;
+/// The video track is put together from several parts of its file.
+@property(nonatomic, readonly) BOOL joined;
 @property(nonatomic) NSURL *matroskaURL;
 @property(nonatomic) NSDictionary *sourceIdentity;
 - (NSError *)checkSource;

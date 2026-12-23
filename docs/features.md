@@ -65,7 +65,7 @@ Continuous caching is always on.
 becomes 60 on a 60 Hz display, and up to 120 on a 120 Hz one. Every picture then stays
 on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac falls
 behind, the target drops to the next even rate instead of losing single pictures. For
-windows and displays it needs video frame rate detection; until a rate is detected, the
+windows and displays it needs **Content** set to **Video**; until a rate is detected, the
 target shows the multiplier. It waits for one more source picture than 2×, about 12 ms
 at 24 FPS. Choosing 2×, 4× or a fixed rate turns it off.
 
@@ -323,7 +323,7 @@ to retry the same pending frame, it can reuse the existing upscaled result.
 ## Scaling and super resolution
 
 The workbench offers Apple real-time and Apple video super resolution on
-supported macOS 26+ devices. Scaling is off by default. Apple video SR may need
+supported macOS 26+ devices, and [Animation upscaling](#animation). Scaling is off by default. Apple video SR may need
 the system model to be downloaded and live capture currently requires frame
 generation to be off. File playback uses the existing independent-frame video SR
 path; it is not a claim of temporal video history in file playback.
@@ -384,6 +384,7 @@ colors clean. It always enlarges to 2×, from at most 1920×1080. Before it star
 app times the model on this Mac. If it would need more than half of the available time,
 a window or display is first reduced to 720p. If that is still too slow, or a movie file
 is, Apple real-time super resolution takes over, and the status line names the one at work.
+That one needs macOS 26. On earlier systems the picture keeps its size and still gets the added frames.
 
 Animation is often drawn at 12 or 8 pictures a second and repeats each drawing. Live
 enhancement adds pictures between the drawings it receives. An export with **Content**

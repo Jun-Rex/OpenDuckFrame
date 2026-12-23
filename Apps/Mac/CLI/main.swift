@@ -239,6 +239,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private var downloaded: URL?
     private var saved: URL?
     private var droppedDynamicMetadata: Bool?
+    /// A picture finished just before a pause must not hide it.
+    private var paused = false
     private var fingerprint: String?
     /// Every path this run has used, so no movie takes or replaces the result of another.
     private var used: Set<String> = []
@@ -262,6 +264,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
             kept = nil
             downloaded = nil
             saved = nil
+            droppedDynamicMetadata = nil
             fingerprint = nil
             do {
                 if movie.isFileURL {
@@ -361,6 +364,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         request.pauseOnBattery = options.battery
         request.pauseWhenHot = options.hot
         request.pauseChanged = { [weak self] reason in
+            self?.paused = reason != nil
             if let reason { self?.report("paused", movie, ["reason": reason], text: "Paused: \(reason)") }
             else { self?.report("resumed", movie, text: "Resumed") }
         }
@@ -467,10 +471,12 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let saved: URL, companions: [URL]
         if let path, let placement {
             var transfer: StagedMovie
-            if let stage { transfer = stage }
-            else {
+            if let stage {
+                transfer = stage
+                droppedDynamicMetadata = stage.droppedDynamicMetadata
+            } else {
                 let (local, subtitles) = try await render(request, movie)
-                transfer = StagedMovie(movie: local, subtitles: subtitles)
+                transfer = StagedMovie(movie: local, subtitles: subtitles, droppedDynamicMetadata: droppedDynamicMetadata)
                 stage = transfer
                 kept = local
                 try transfer.save(path)
@@ -512,8 +518,10 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let dropped = info.tracks.filter { $0.type != "video" && (!$0.isKept(in: options.codec) || request.slowdown > 1) }
             .map { trackFields($0).merging(["export": "drop"]) { $1 } }
-        report("done", movie, shape.merging(["output": saved.path, "drops_dynamic_metadata": droppedDynamicMetadata ?? info.dropsDynamicMetadata, "subtitles": companions.map(\.path), "dropped_tracks": dropped, "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
-               text: (["Saved \(saved.path)"] + companions.map { "Saved \($0.path)" }).joined(separator: "\n"))
+        let lost = droppedDynamicMetadata ?? info.dropsDynamicMetadata
+        report("done", movie, shape.merging(["output": saved.path, "drops_dynamic_metadata": lost, "subtitles": companions.map(\.path), "dropped_tracks": dropped, "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
+               text: (["Saved \(saved.path)" + (lost && warning.isEmpty ? " (dynamic metadata was lost)" : "")]
+                      + companions.map { "Saved \($0.path)" }).joined(separator: "\n"))
     }
 
     private static func attributes(_ url: URL) -> [FileAttributeKey: Any] {
@@ -534,6 +542,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
         var retry = DestinationRetry(minutes: options.wait)
         while true {
             try Task.checkCancellation()
+            // What an earlier copy left behind would take the room for this one.
+            PartialCopy.sweep(options.work)
             do { return try await operation(Destination(folder)) }
             catch TransferError.unavailable {
                 guard let delay = retry.delay(now: ProcessInfo.processInfo.systemUptime) else { throw TransferError.unavailable }
@@ -544,15 +554,12 @@ func describe(_ error: Error) -> (code: String, message: String) {
     }
 
     private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool) async throws -> URL {
-        // A share that went away halfway keeps the partial copy, and may hold on to its name for a while.
-        // So every attempt gets a name of its own, and the last one clears up after the others.
-        var attempts: [URL] = []
-        defer { for temp in attempts { unlink(temp.path) } }
+        defer { PartialCopy.sweep(options.work) }
         return try await atDestination(folder, source) { volume in
             guard volume.network == network else { throw TransferError.unavailable }
-            let temp = folder.appendingPathComponent(".odf-\(UUID().uuidString)")
-            attempts.append(temp)
-            do { return try await volume.copy(source, through: temp) { placement.publishTemporaryFile($0) } }
+            let partial = try PartialCopy(in: folder, work: options.work)
+            defer { partial.close() }
+            do { return try await volume.copy(source, through: partial.url) { placement.publishTemporaryFile($0) } }
             catch is CancellationError { throw CancellationError() }
             catch let error as TransferError where [.space, .writing].contains(error) { throw error }
             catch CocoaError.fileWriteOutOfSpace { throw TransferError.space }
@@ -608,13 +615,14 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private func render(_ request: SPOfflineRequest, _ movie: URL) async throws -> (URL, [URL]) {
         let job = SPOfflineRender(request: request)
         self.job = job
+        paused = false
         defer { self.job = nil }
         if stopping { job.cancel() }  // the request came between reading and starting
         var last = Date.now
         return try await withCheckedThrowingContinuation { done in
             job.start(progress: { progress in
                 // Often enough to follow, rarely enough to keep an assistant's log short.
-                guard Date.now.timeIntervalSince(last) >= (self.onEvent == nil ? 10 : 1) else { return }
+                guard !self.paused, Date.now.timeIntervalSince(last) >= (self.onEvent == nil ? 10 : 1) else { return }
                 last = .now
                 let percent = Int(progress.fraction * 100), left = progress.secondsRemaining
                 self.report("progress", movie, ["fraction": decimal(progress.fraction, places: 3),

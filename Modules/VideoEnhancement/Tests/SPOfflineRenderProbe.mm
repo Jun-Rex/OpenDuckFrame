@@ -25,10 +25,11 @@ static void finish(NSDictionary *result, NSError *error) {
     exit(error ? 1 : 0);
 }
 
-static void decodeHDR(SPOfflineMediaInfo *info) {
+static void decodeHDR(SPOfflineMediaInfo *info, double start) {
     std::atomic_bool cancelled{false};
     auto source = [SPOfflineMatroska new];
-    NSError *error = [source open:info range:CMTimeRangeMake(kCMTimeZero, info.movieEnd)
+    CMTime from = CMTimeMake(llround(start * 30000), 30000);
+    NSError *error = [source open:info range:CMTimeRangeFromTimeToTime(from, info.movieEnd)
                        attributes:@{} cancelled:&cancelled];
     NSMutableArray *pictures = [NSMutableArray array];
     while (!error) @autoreleasepool {
@@ -57,7 +58,7 @@ static void decodeHDR(SPOfflineMediaInfo *info) {
 }
 
 static int usage() {
-    fprintf(stderr, "usage: SPOfflineRenderProbe --info FILE | --decode-hdr FILE | --in FILE --out FILE "
+    fprintf(stderr, "usage: SPOfflineRenderProbe --info FILE | --decode-hdr FILE [START] | --in FILE --out FILE "
             "[--height 1440|2160] [--fps2x|--fps 60|120] [--slow 2|4] [--denoise|--decompress] [--animation] [--keep-progress] [--codec hevc|prores] [--start S --seconds S] "
             "[--cancel-after S] [--suspend-at FRACTION]\n");
     return 2;
@@ -66,10 +67,10 @@ static int usage() {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-        if (argc == 3 && ([args[1] isEqual:@"--info"] || [args[1] isEqual:@"--decode-hdr"])) {
+        if ((argc == 3 && [args[1] isEqual:@"--info"]) || ((argc == 3 || argc == 4) && [args[1] isEqual:@"--decode-hdr"])) {
             [SPOfflineMediaInfo inspectURL:[NSURL fileURLWithPath:args[2]] completion:^(SPOfflineMediaInfo *info, NSError *error) {
                 if (error) finish(@{}, error);
-                if ([args[1] isEqual:@"--decode-hdr"]) decodeHDR(info);
+                if ([args[1] isEqual:@"--decode-hdr"]) decodeHDR(info, argc == 4 ? args[3].doubleValue : 0);
                 CGSize qhd = [info outputSizeForUpscale:SPOfflineUpscale1440];
                 CGSize uhd = [info outputSizeForUpscale:SPOfflineUpscale2160];
                 NSMutableArray *tracks = [NSMutableArray array];

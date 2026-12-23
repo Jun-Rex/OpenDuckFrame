@@ -4096,7 +4096,7 @@ static BOOL spThumbsEnabled(void) {
                 // Doubled frames must leave half of the time free. Otherwise Apple's upscaler takes over.
                 SPFileAnimationScaler *animation=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:nil];
                 if (animation && animation.secondsPerFrame*sourceFPS*2<=0.5) candidate=animation;
-                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"none" error:&error];
+                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"optional" error:&error];
             } else if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
             else candidate=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:&error];
         } else {

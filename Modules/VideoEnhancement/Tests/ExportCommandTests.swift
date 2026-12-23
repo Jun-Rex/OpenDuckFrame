@@ -92,12 +92,20 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         job.start()
         job.start()
         precondition(job.restarts == 1 && job.eased == nil)
-        job.boot = "earlier"
+        job.phase = "waiting"
+        job.start(written: .distantPast)
+        precondition(job.restarts == 2 && job.eased == nil, "Waiting for a share can't bring the Mac down")
+        job.retry()
         job.start()
-        precondition(job.state == .running && job.restarts == 2 && job.eased == true)
-        job.boot = "earlier"
-        job.start()
+        job.start(written: .distantPast)
+        precondition(job.state == .running && job.restarts == 1 && job.eased == true)
+        job.start(written: .distantPast)
         precondition(job.state == .failed && job.error == "mac_restarted")
+        // Asking again starts the count anew, but the load stays down.
+        job.retry()
+        job.start()
+        job.start(written: .distantPast)
+        precondition(job.state == .running && job.eased == true)
         job.retry()
         job.cancel()
         precondition(job.exitCode == 130)
@@ -146,6 +154,23 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
             preconditionFailure("HTML accepted")
         } catch TransferError.html {}
         let folder = try Destination(root.appendingPathComponent("out/nested", isDirectory: true))
+        // A copy cut off by a lost share, a crash or a power failure is removed as soon as its folder is back.
+        let work = root.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        func left(_ folder: URL) -> Int { (try? FileManager.default.contentsOfDirectory(atPath: folder.path).count) ?? -1 }
+        let copying = try PartialCopy(in: folder.folder, work: work)
+        try Data("half".utf8).write(to: copying.url)
+        PartialCopy.sweep(work)
+        precondition(FileManager.default.fileExists(atPath: copying.url.path), "A copy under way must stay")
+        copying.close()
+        let away = root.appendingPathComponent("away", isDirectory: true)
+        try FileManager.default.moveItem(at: folder.folder, to: away)
+        PartialCopy.sweep(work)
+        precondition(left(work) == 1, "The record must outlive a lost share")
+        try FileManager.default.moveItem(at: away, to: folder.folder)
+        try Data("mine".utf8).write(to: folder.folder.appendingPathComponent(".odf-other"))
+        PartialCopy.sweep(work)
+        precondition(left(work) == 0 && left(folder.folder) == 1, "Only the recorded copy may go")
         let target = folder.folder.appendingPathComponent("verified.mp4")
         let partial = folder.folder.appendingPathComponent(".odf-partial")
         _ = try await folder.copy(movie, through: partial) { temp in

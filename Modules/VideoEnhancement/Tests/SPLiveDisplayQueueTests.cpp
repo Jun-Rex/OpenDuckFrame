@@ -326,13 +326,13 @@ static void testLateStart() {
     for (int rate : {24, 30, 60}) for (int first : {0, 3, 56, 140}) {
         const int64_t interval = 1000 * ms / rate;
         sp::ArrivalSlack slack;
-        int64_t anchor = first * ms, lastTarget = -1;
+        int64_t anchor = first * ms, lastTarget = 0;
         for (int i = 0; i < 400; ++i) {
             const int64_t late = i ? (i * 7 % 5) * ms : first * ms;
             const int64_t media = i * interval, before = anchor;
             if (i) anchor += slack.observe(media + late - (media + anchor), interval, 4 * ms);
             require(anchor <= before && before - anchor <= interval / 8, "the clock jumped");
-            require(media + anchor > lastTarget + interval / 2, "the clock crowded the previous picture");
+            require(!i || media + anchor > lastTarget + interval / 2, "the clock crowded the previous picture");
             lastTarget = media + anchor;
         }
         // Arrivals are 0 to 4 ms late, so nothing may end up before the latest of them.
@@ -413,6 +413,14 @@ static void testVideoDetail() {
     for (int i=0;i<32;++i) require(sample(30,0,true,0,104)==Change::keep, "upgraded without slack");
     for (int i=0;i<29;++i) require(sample(30,0,true)==Change::keep, "premature promotion");
     require(sample(30,0,true)==Change::restore, "sustained headroom never prompted a quality check");
+    // A 60 FPS game in 4K may wait 25 ms at most. A load spike must not cost its detail for good.
+    for (const double ready : {8., 14.}) {
+        m={};
+        Change change=Change::keep;
+        for (int i=0;i<=30;++i)
+            change=m.observe(i*1000,60,i*60,0,true,ready,25,0,true,ready,true);
+        require((change==Change::restore)==(ready<10), "game detail stuck or restored without room");
+    }
 }
 
 static void testMatchedLoad() {
@@ -431,12 +439,13 @@ static void testMatchedLoad() {
 
 struct GameTrace {
     double delay = 0, peak = 0;
-    int sourceMisses = 0, phaseMisses = 0, uneven = 0, changes = 0;
+    int sourceMisses = 0, phaseMisses = 0, uneven = 0, changes = 0, crowded = 0;
 };
 
 // Run the same X2 pairs through scheduling, readiness, admission and display selection.
 // A 120 Hz display with a one-tick submission horizon selects 3 ms before that deadline.
-static GameTrace replayGame(int fps, bool game, bool pause, bool slower) {
+// `later` is the frame rate a heavy scene settles at after four seconds.
+static GameTrace replayGame(int fps, bool game, bool pause, bool slower, int later = 0) {
     using namespace sp;
     SPRateScheduler scheduler;
     SPRateRequest rate;
@@ -447,27 +456,29 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower) {
     std::vector<Picture> frames;
     LivePacing pacing;
     GameTrace result;
-    double interval = 1000. / fps, previous = 0, previousAge = 0, lastDelay = 0;
+    double interval = 1000. / fps, previous = 0, previousAge = 0, lastDelay = 0, clock = 0;
     double model = LivePacing::initialModelSeconds(game, 0.006) * 1000;
     int64_t lastTarget = 0;
-    for (int i = 1; i <= fps * 9; ++i) {
+    for (int i = 1; clock < 8999; ++i) {
         const bool after = i >= fps * 4;
         const double jitter = fps == 40 ? (i % 4 - 1.5) * 0.8 : 0;
-        const double now = i * 1000. / fps + jitter + (pause && after ? 100 : 0);
+        clock += 1000. / (later && after ? later : fps);
+        const double now = clock + jitter + (pause && after ? 100 : 0);
         const double delta = now - previous;
-        const bool resumed = LivePacing::resumed(game, delta);
-        if (i > 1 && !resumed) interval = (3 * interval + delta) / 4;
+        const bool resumed = pacing.resumed(game, delta);
+        const bool changed = game && (delta > LivePacing::slowMs) != (interval > LivePacing::slowMs);
+        if (i > 1 && !resumed) interval = changed ? delta : (3 * interval + delta) / 4;
         if (i > 2) {
             pacing.recordReady(previous, previousAge);
             model = (model + previousAge) / 2;
         }
         const double frame = interval / 2;
-        const double delay = pacing.advance(now, game ? 0 : 80, 90, std::min(25., frame), std::max(8., model),
+        const double delay = pacing.advance(now, game ? 0 : 80, 90, std::min(game ? LivePacing::pauseMs / 2 : 25., frame), std::max(8., model),
             game ? selection : 16, frame, 0, 0, false, 0, game);
         if (now >= 2000) {
             result.peak = std::max(result.peak, delay);
             const bool ramp = slower && ((after && now < 5000) || (now >= 6000 && now < 7500));
-            if (delay != lastDelay && !ramp) ++result.changes;
+            if (delay != lastDelay && !ramp && !(later && now < 5500)) ++result.changes;
             if (slower && now >= 6000) require(delay <= lastDelay, "load recovery reversed");
         }
         if (game && slower && i == fps * 4 + 1)
@@ -517,6 +528,7 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower) {
         const auto &chosen = pending[pick];
         require(!lastSlot || spCmp(chosen.pts, lastPTS) > 0, "game duplicate or reversed presentation");
         if (lastSlot && (slot-lastSlot < 60/fps || slot-lastSlot > (60+fps-1)/fps)) ++result.uneven;
+        if (later && lastSlot && slot * tick > 4500 && slot-lastSlot < 60/later - 1) ++result.crowded;
         lastPTS = chosen.pts;
         lastSlot = slot;
         pending.erase(pending.begin(), pending.begin() + pick + 1);
@@ -539,6 +551,13 @@ static void testGame() {
         require(game.sourceMisses <= normal.sourceMisses && game.phaseMisses <= normal.phaseMisses,
                 "game dropped more pictures");
         require(game.uneven <= normal.uneven, "game added uneven intervals");
+    }
+    // A lasting drop below 20 FPS is the pace of the game, not a row of pauses. Added pictures stay between the others.
+    for (int later : {18, 15, 12}) {
+        const auto slow = replayGame(60, true, false, false, later);
+        std::printf("X2 60 -> %d: %.1f ms (peak %.1f), source/phase misses %d/%d, crowded %d\n",
+            later, slow.delay, slow.peak, slow.sourceMisses, slow.phaseMisses, slow.crowded);
+        require(!slow.crowded && slow.phaseMisses <= 1 && !slow.sourceMisses, "slow game crowds its added pictures");
     }
 }
 

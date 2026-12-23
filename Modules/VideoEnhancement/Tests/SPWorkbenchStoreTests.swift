@@ -997,6 +997,36 @@ private final class SourceSizeControls {
   next.outputHeight=900;try EnhancementProfileStore.saveCurrent(next)
   precondition(EnhancementProfileStore.load().configID=="preset:film" && EnhancementProfileStore.load().outputHeight==900)
   precondition(EnhancementProfileStore.loadNamed("自定义新名")==nil && EnhancementProfileStore.loadPreset("preset:game")?.outputWidth==1600)
+  // Choosing a preset once saved it. An untouched copy from before 0.22.0 must not hide the new one, a changed one stays.
+  func reload(_ id: String, old: Bool, _ change: (inout EnhancementProfile) -> Void) throws -> EnhancementProfile? {
+   var saved = EnhancementProfile(); saved.configID = id
+   saved.interpolationEngineID = "rife.metal"; saved.modelID = "rife-v4.25"; saved.interpolationQuality = "fast"
+   saved.rate = .multiplier(2); saved.scaleEnabled = true
+   change(&saved)
+   try EnhancementProfileStore.savePreset(saved, id: id)
+   if old {
+    let url = EnhancementProfileStore.presetDirectory().appendingPathComponent(String(id.dropFirst(7)) + ".json")
+    var object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+    object.removeValue(forKey: "presetRevision")
+    try JSONSerialization.data(withJSONObject: object).write(to: url)
+   }
+   return EnhancementProfileStore.loadPreset(id)
+  }
+  for id in ["preset:game", "preset:anime"] {
+   let untouched = try reload(id, old: true) { _ in }, chosenNow = try reload(id, old: false) { _ in }
+   precondition(untouched == nil && chosenNow != nil)
+   for change: (inout EnhancementProfile) -> Void in [{ $0.scaleEnabled = false }, { $0.outputWidth = 1920; $0.outputHeight = 1080 },
+                                                     { $0.interpolationEngineID = "apple.frc" }, { $0.srInputPreset = 1080 }] {
+    let changed = try reload(id, old: true, change)
+    precondition(changed != nil, "A preset someone changed must survive the update")
+   }
+  }
+  let inherited = try reload("preset:game", old: true) { $0.interpolationQuality = "hq" }, picked = try reload("preset:anime", old: true) { $0.interpolationQuality = "hq" }
+  let other = try reload("preset:film", old: true) { _ in }
+  precondition(inherited == nil && picked != nil && other != nil)
+  var animated = EnhancementProfile(); animated.scaleEngineID = ScalerSelection.animation; animated.srInputPreset = 1080
+  applyDefaultPreset(&animated)
+  precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720, "Animation upscaling must not follow into other presets")
   var gate=EnhancementCountdown();let first=gate.begin()!;precondition(gate.remaining==3 && gate.begin()==nil)
   precondition(gate.tick(first)==2);gate.cancel();precondition(gate.tick(first)==nil && !gate.active)
   let second=gate.begin()!;precondition(second != first && gate.tick(second)==2 && gate.tick(second)==1 && gate.tick(second)==0 && !gate.active)

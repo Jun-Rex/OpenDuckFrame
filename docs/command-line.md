@@ -4,7 +4,7 @@
 can interpolate frames, slow playback or save a short clip without opening the
 app window. Scripts and AI assistants can use it. It comes with the app from the
 website, starting with 0.19.0. Download links, network folders, load limits and
-background jobs need 0.20.0:
+background jobs need 0.20.0. HDR movies and `--content` need 0.22.0:
 
 ```bash
 /Applications/OpenDuckFrame.app/Contents/MacOS/odf --help
@@ -137,6 +137,7 @@ next run can recognize it.
 
 A missing volume under `/Volumes` is never created as a local folder. If a share
 is unavailable or a copy breaks, the command tries again every 10 seconds.
+The next export removes what a broken copy left on a share, also after a crash or a power cut.
 On timeout it reports `destination_unavailable`. If rendering finished, `kept`
 gives the path of the local movie. Run the same command again with the same
 source and work folder to resume delivery without rendering again. The movie
@@ -170,8 +171,11 @@ The worker stores records and `worker.log` in
 `~/Library/Application Support/OpenDuckFrame/Jobs`. If it exits unexpectedly,
 the next `odf` command restarts unfinished work from its saved segments.
 A running job can restart twice. After that, use `odf retry ID`.
-If the Mac itself went down during a job, the job goes on at medium load. The second time
-it ends with `mac_restarted`.
+If the Mac itself went down during a job, the job goes on at a lower load: medium instead
+of high, otherwise half of what you set. The second time it ends with `mac_restarted`. After
+`odf retry ID` the lower load stays and the count starts again.
+After an update, the next `odf` command or opening the app hands unfinished work to the new
+version, which goes on from the saved segments.
 
 URLs in JSON and logs omit user names, passwords and query strings. The rest of the
 link stays readable, including an account name or key that is part of its path. For a
@@ -229,7 +233,7 @@ Movies not reached yet get no line.
 
 ## What it can read
 
-The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, up to 1920×1080 when
+The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, HDR10 or HLG, up to 1920×1080 when
 upscaling. A larger movie that is still below the requested size fails with
 `unsupported_size`; use `--size original` to change its frame rate only. Frame interpolation,
 including slow motion, needs macOS 15.4 on a real Apple silicon Mac, and `--clean noise` needs

@@ -28,7 +28,7 @@ extension JobStore {
     // Called under the store lock. Pass the locked open file description to the new
     // session so two simultaneous add commands cannot both launch a worker.
     func launchIfNeeded() throws {
-        guard try list().contains(where: { $0.exitCode == nil }), let lock = try workerLock() else { return }
+        guard try list().contains(where: { $0.exitCode == nil }), let lock = try workerLock() ?? replaceOlderWorker() else { return }
         defer { try? lock.close() }
         guard let executable = Bundle.main.executablePath else { throw CocoaError(.executableNotLoadable) }
         var actions: posix_spawn_file_actions_t?
@@ -51,6 +51,28 @@ extension JobStore {
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
         try check(posix_spawn(&pid, executable, &actions, &attributes, &argv, environ))
+    }
+
+    /// A worker outlives the app, so after an update an older one may still be busy. It doesn't know every kind of
+    /// export this version adds. Its own export goes on from the last saved part.
+    private func replaceOlderWorker() throws -> FileHandle? {
+        guard var job = try list().first(where: { $0.state == .running }), job.build ?? 0 < Job.build else { return nil }
+        var users = [pid_t](repeating: 0, count: 16)
+        let size = MemoryLayout<pid_t>.stride
+        let found = proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, root.appendingPathComponent(".worker").path, 0, &users, Int32(size * users.count))
+        for pid in users.prefix(max(0, Int(found)) / size) where pid != getpid() {
+            var name = [CChar](repeating: 0, count: 64)
+            if proc_name(pid, &name, 64) > 0, String(cString: name) == "odf" { kill(pid, SIGTERM) }
+        }
+        for _ in 0..<100 {
+            if let lock = try workerLock() {
+                job.state = .queued
+                try save(job)
+                return lock
+            }
+            usleep(50_000)
+        }
+        return nil
     }
 
     func enqueue(_ options: Options) throws -> [Job] {
@@ -78,13 +100,13 @@ extension JobStore {
     func next() throws -> (Job, Options)? {
         let jobs = try list()
         for var job in jobs where job.exitCode == nil {
-            job.start()
+            job.start(written: written(job))
             try save(job)
             if job.exitCode != nil { continue }
             let path = source(job.id)
             let input = FileManager.default.fileExists(atPath: path.path) ? try String(contentsOf: path, encoding: .utf8) : job.input
             var options = parse("add", job.arguments + ["--", input])
-            if job.eased == true { options.load = min(options.load, 60) }
+            if job.eased == true { options.load = options.load > 60 ? 60 : max(10, options.load / 2) }
             options.originals = job.originals.map(file)
             options.reserved = Set(jobs.filter { $0.batch == job.batch && $0.id != job.id }
                 .flatMap { $0.delivered.union([$0.output, $0.download].compactMap { $0 }) }.map { $0.lowercased() })

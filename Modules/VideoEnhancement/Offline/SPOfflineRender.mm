@@ -178,9 +178,11 @@ NSDictionary *videoSettings(SPOfflineCodec codec, CGSize size, NSDictionary *col
         NSMutableDictionary *properties = [settings[AVVideoCompressionPropertiesKey] mutableCopy] ?: [NSMutableDictionary dictionary];
         properties[(id)kVTCompressionPropertyKey_MasteringDisplayColorVolume] = colors[(id)kCVImageBufferMasteringDisplayColorVolumeKey];
         properties[(id)kVTCompressionPropertyKey_ContentLightLevelInfo] = colors[(id)kCVImageBufferContentLightLevelInfoKey];
-        // Do not synthesize Dolby Vision metadata for HLG.
-        if (hevc && !properties[(id)kVTCompressionPropertyKey_MasteringDisplayColorVolume] &&
-            !properties[(id)kVTCompressionPropertyKey_ContentLightLevelInfo])
+        // Do not synthesize Dolby Vision metadata, which the encoder otherwise adds to any HLG movie.
+        // The values above are still written.
+        if (hevc && ([colors[(id)kCVImageBufferTransferFunctionKey] isEqual:(id)kCVImageBufferTransferFunction_ITU_R_2100_HLG] ||
+                     (!properties[(id)kVTCompressionPropertyKey_MasteringDisplayColorVolume] &&
+                      !properties[(id)kVTCompressionPropertyKey_ContentLightLevelInfo])))
             properties[(id)kVTCompressionPropertyKey_HDRMetadataInsertionMode] = (id)kVTHDRMetadataInsertionMode_None;
         if (properties.count) settings[AVVideoCompressionPropertiesKey] = properties;
     }
@@ -462,7 +464,7 @@ NSError *writingError(AVAssetWriter *writer) {
     // Check the finished container after any segment remux, before publication.
     if (info.hdr) {
         NSError *cause = nil;
-        self.droppedDynamicMetadata = info.dropsDynamicMetadata;
+        self.droppedDynamicMetadata = info.dropsDynamicMetadata || _saved.dynamicMetadata();
         auto output = [[SPOfflineMediaInfo alloc] initWithURL:_files.movie error:&cause];
         if (!output || ![output.colors isEqual:info.colors] || output.dropsDynamicMetadata)
             return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve 10-bit HDR color and static metadata", cause);
@@ -475,8 +477,8 @@ NSError *writingError(AVAssetWriter *writer) {
 - (NSError *)open:(SPOfflineMediaInfo *)info size:(CGSize)size {
     NSError *cause = nil;
     const CMTimeRange range = CMTimeRangeFromTimeToTime(_rewind, CMTimeRangeGetEnd(_range));
-    // Decode only the HDR base layer. AVFoundation still owns MOV edits and auxiliary tracks.
-    if (info.matroskaURL || info.hdr) {
+    // Decode only the HDR base layer. AVFoundation still owns the other tracks, and movies joined from several edits.
+    if (info.matroskaURL || (info.hdr && !info.joined)) {
         _matroska = [SPOfflineMatroska new];
         cause = [_matroska open:info range:range attributes:@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},
             (id)kCVPixelBufferMetalCompatibilityKey:@YES} cancelled:&_cancelled];
@@ -512,7 +514,7 @@ NSError *writingError(AVAssetWriter *writer) {
 - (NSError *)openOutput:(SPOfflineMediaInfo *)info size:(CGSize)size hint:(CMFormatDescriptionRef)hint {
     NSError *cause = nil;
     if (NSError *changed = [info checkSource]) return changed;
-    if ((hint || info.hdr) && !info.matroskaURL && _grid.slow == 1 && (info.audio.count || info.subtitles.count)) {
+    if ((hint || _matroska) && !info.matroskaURL && _grid.slow == 1 && (info.audio.count || info.subtitles.count)) {
         _reader = [[AVAssetReader alloc] initWithAsset:info.asset error:&cause];
         if (!_reader) return failure(SPOfflineErrorUnreadable, @"Cannot open tracks", cause);
         _reader.timeRange = _range;
@@ -539,7 +541,7 @@ NSError *writingError(AVAssetWriter *writer) {
         NSError *error = _tracks.open(info, _reader, _writer, _files.directory, _range, &_cancelled);
         if (error) return error;
     }
-    if ((hint || info.hdr) && _tracks.inputs.empty()) _reader = nil;
+    if ((hint || _matroska) && _tracks.inputs.empty()) _reader = nil;
     if (_cancelled.load()) return nil;
     if (_reader && ![_reader startReading]) return failure(SPOfflineErrorUnreadable, @"Cannot start reader", _reader.error);
     if (_cancelled.load()) return nil;
@@ -573,7 +575,7 @@ NSError *writingError(AVAssetWriter *writer) {
     [_segmentWriter finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     if (_segmentWriter.status != AVAssetWriterStatusCompleted) return writingError(_segmentWriter);
-    if (!_saved.commit(_segmentStart, end, rewind, complete))
+    if (!_saved.commit(_segmentStart, end, rewind, complete, info.dropsDynamicMetadata))
         return failure(SPOfflineErrorWriting, @"Cannot save video progress");
     if (_cancelled.load()) return nil;
     [self enqueueSegment:_saved.parts.count-1 info:info size:size];

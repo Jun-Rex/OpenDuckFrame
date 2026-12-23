@@ -16,6 +16,10 @@ func mounted(_ path: String, on mount: String) -> Bool {
     return mount == root || mount.hasPrefix(root + "/")
 }
 
+private func mountPoint(_ fs: statfs) -> String {
+    withUnsafeBytes(of: fs.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+}
+
 struct DestinationRetry {
     let minutes: Int
     private var deadline: Double?
@@ -46,8 +50,7 @@ struct Destination {
             missing.append(parent)
             parent.deleteLastPathComponent()
         }
-        let mount = withUnsafeBytes(of: fs.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        guard mounted(folder.path, on: mount) else { throw TransferError.unavailable }
+        guard mounted(folder.path, on: mountPoint(fs)) else { throw TransferError.unavailable }
         network = (fs.f_flags & UInt32(MNT_LOCAL)) == 0
         if localOnly && network { throw TransferError.writing }
         available = Int64(fs.f_bavail) * Int64(fs.f_bsize)
@@ -72,7 +75,7 @@ struct Destination {
         return directory
     }
 
-    /// Copies through the hidden file `temp`, which a lost share can keep.
+    /// Copies through the hidden file `temp`.
     func copy(_ source: URL, through temp: URL, publish: @Sendable (URL) -> URL?) async throws -> URL {
         let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else {
@@ -106,6 +109,46 @@ struct Destination {
     }
 }
 
+/// The hidden file a copy is written to. A share that goes away keeps it, and may hold on to its name for a while.
+/// So does a share when this process or the Mac goes down. A record in the local work folder outlives all of that.
+struct PartialCopy {
+    let url: URL
+    private let record: FileHandle
+
+    /// Every attempt gets a name of its own. The record stays locked until `close()` or the end of the process.
+    init(in folder: URL, work: URL) throws {
+        let id = UUID().uuidString
+        url = Self.file(id, in: folder)
+        let fd = open(work.appendingPathComponent(Self.prefix + id).path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_EXLOCK, 0o600)
+        guard fd >= 0 else { throw TransferError.space }
+        record = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do { try record.write(contentsOf: Data(folder.path.utf8)) } catch { throw TransferError.space }
+    }
+
+    func close() { try? record.close() }
+
+    /// Removes the copies nobody is writing any more, wherever their volume is there.
+    static func sweep(_ work: URL) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: work.path)) ?? [] where name.hasPrefix(prefix) {
+            let record = work.appendingPathComponent(name).path
+            let fd = open(record, O_RDONLY | O_CLOEXEC | O_EXLOCK | O_NONBLOCK)
+            guard fd >= 0 else { continue }
+            defer { Darwin.close(fd) }
+            guard let folder = try? String(contentsOfFile: record, encoding: .utf8) else { continue }
+            if !folder.isEmpty {
+                var fs = statfs()
+                guard statfs(folder, &fs) == 0, mounted(folder, on: mountPoint(fs)),
+                      unlink(file(String(name.dropFirst(prefix.count)), in: URL(fileURLWithPath: folder)).path) == 0 || errno == ENOENT
+                else { continue }
+            }
+            unlink(record)
+        }
+    }
+
+    private static let prefix = "Partial-"
+    private static func file(_ id: String, in folder: URL) -> URL { folder.appendingPathComponent(".odf-" + id) }
+}
+
 struct StagedMovie: Codable {
     /// Enough to tell a file from another put in its place. Network drives may renumber
     /// their files and round times to two seconds.
@@ -123,11 +166,12 @@ struct StagedMovie: Codable {
 
     let movie: URL
     let subtitles: [URL]
+    let droppedDynamicMetadata: Bool?
     var delivered: [URL: URL] = [:]
     private var marks: [URL: Mark] = [:]
 
-    init(movie: URL, subtitles: [URL]) {
-        (self.movie, self.subtitles) = (movie, subtitles)
+    init(movie: URL, subtitles: [URL], droppedDynamicMetadata: Bool? = nil) {
+        (self.movie, self.subtitles, self.droppedDynamicMetadata) = (movie, subtitles, droppedDynamicMetadata)
         for file in [movie] + subtitles { marks[file] = Mark(file) }
     }
 

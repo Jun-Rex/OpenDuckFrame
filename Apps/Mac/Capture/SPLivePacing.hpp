@@ -32,7 +32,7 @@ struct VideoDetailMonitor {
 
     DetailChange observe(double nowMs, int fps, uint64_t planned, uint64_t misses,
                          bool reduced, double readyMs, double budgetMs, int thermal,
-                         bool matching = false, double groupMs = 0) {
+                         bool matching = false, double groupMs = 0, bool game = false) {
         const double elapsed = nowMs - startMs;
         if (startMs < 0 || elapsed > 1500 || elapsed < 0 || planned < startPlanned || misses < startMisses) {
             *this = {nowMs, planned, misses};
@@ -47,8 +47,9 @@ struct VideoDetailMonitor {
         // A saturated engine may produce no completed timing samples.
         const bool tooSlow = matching && groupMs * fps > 1000;
         overloaded = moving && (tooSlow || ((!reduced || matching) && lost * 8 >= count)) ? overloaded + 1 : 0;
-        spare = moving && reduced && !tooSlow && !lost && thermal < 2 && readyMs > 0 &&
-                readyMs + 500.0 / fps + 32 < budgetMs ? spare + 1 : 0;
+        // A game keeps a much smaller budget, so there the work itself decides.
+        const bool roomy = game ? readyMs * fps < 700 : readyMs + 500.0 / fps + 32 < budgetMs;
+        spare = moving && reduced && !tooSlow && !lost && thermal < 2 && readyMs > 0 && roomy ? spare + 1 : 0;
         if (overloaded >= 3) return DetailChange::reduce;
         if (spare >= 30) return DetailChange::restore;
         return DetailChange::keep;
@@ -90,8 +91,14 @@ struct LivePacing {
 
     void reset() { *this = {}; }
 
-    // A capture pause is not a new frame rate. Use the same 50 ms horizon as playout.
-    static bool resumed(bool game, double intervalMs) { return game && intervalMs > 50; }
+    // A capture pause is not a new frame rate, so the pair that ends one keeps the earlier spacing.
+    // A second interval of 50 to 100 ms in a row is the pace of the game itself.
+    static constexpr double slowMs = 50, pauseMs = 100;
+    bool resumed(bool game, double intervalMs) {
+        const bool pause = game && intervalMs > slowMs && (!slow || intervalMs > pauseMs);
+        slow = game && intervalMs > slowMs && intervalMs <= pauseMs;
+        return pause;
+    }
 
     // At full display cadence a surplus startup tick cannot drain without a drop.
     static double initialModelSeconds(bool game, double verifiedSeconds) {
@@ -305,6 +312,7 @@ private:
     double previousLagMs = 0, pendingMediaAgeMs = 0, constrainedSinceMs = -1;
     double videoPeakMs = 0, videoGoalMs = 140, nextWindowMs = 0;
     double lastSampleMs = 0, quietSinceMs = 0, thermalCheckMs = 0;
+    bool slow = false;
 };
 
 } // namespace sp

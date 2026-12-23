@@ -222,8 +222,11 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     _lastEnd = kCMTimeZero;
     if (info.truncatedSegment) return failure(SPOfflineErrorIncompleteSource, @"Incomplete source movie");
     if (NSError *changed = [info checkSource]) return changed;
+    // MP4 and MOV seek by decode time. That can end at a keyframe shown after the wanted picture, which the
+    // decoder then leaves out. A second earlier there is always one before it.
+    CMTime from = info.matroskaURL ? range.start : CMTimeSubtract(range.start, CMTimeMake(1, 1));
     if (!_video.open(info.matroskaURL ?: info.asset.URL, cancelled, info.matroskaURL ? "matroska" : "mov") ||
-        !_video.select(info.tracks.firstObject.index, range.start, true))
+        !_video.select(info.tracks.firstObject.index, from, true))
         return failure(SPOfflineErrorUnreadable, @"Cannot seek video");
     auto stream = _video.stream;
     auto par = stream->codecpar;
