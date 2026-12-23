@@ -201,8 +201,6 @@ def verify_activity_source(info: dict) -> None:
     if (not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
             or tuple(map(int, version.split("."))) < (0, 13, 0)):
         raise BundleError("app activity requires OpenDuckFrame 0.13.0 or later")
-    if info.get("SPUpdateUsageEnabled", False) is not False:
-        raise BundleError("app activity and update statistics cannot both be enabled")
     config = build_manifest.read_json(DISTRIBUTION / "sparkle.json")
     if (info.get("CFBundleIdentifier") != "app.openduckframe.OpenDuckFrame"
             or info.get("ODFRepositoryURL") != "https://github.com/Jun-Rex/OpenDuckFrame"
@@ -222,7 +220,7 @@ def activity_diagnostics(info: dict) -> tuple[str, ...]:
     return ("OtherDiagnosticData",)
 
 
-def verify_update_usage_privacy(app: Path, info: dict) -> None:
+def verify_activity_privacy(app: Path, info: dict) -> None:
     privacy_path = app / "Contents/Resources/PrivacyInfo.xcprivacy"
     try:
         with privacy_path.open("rb") as handle:
@@ -234,21 +232,16 @@ def verify_update_usage_privacy(app: Path, info: dict) -> None:
     activity = info.get("ODFAppActivityEnabled", False)
     if not isinstance(activity, bool):
         raise BundleError("ODFAppActivityEnabled must be a boolean")
-    if activity:
-        verify_activity_source(info)
-    elif info.get("SPUpdateUsageEnabled") is not True:
+    if not activity:
         if privacy.get("NSPrivacyCollectedDataTypes") != []:
             raise BundleError("inactive statistics require the neutral privacy manifest")
         return
-    elif (info.get("SUFeedURL") != "https://openduckframe.app/updates/appcast.xml"
-          or not info.get("SUPublicEDKey")
-          or info.get("SUEnableSystemProfiling") is not False):
-        raise BundleError("update statistics require the official feed with system profiling off")
+    verify_activity_source(info)
     declarations = privacy.get("NSPrivacyCollectedDataTypes", [])
     expected = {"NSPrivacyCollectedDataTypeDeviceID",
                 "NSPrivacyCollectedDataTypeProductInteraction",
                 "NSPrivacyCollectedDataTypeOtherDataTypes"}
-    diagnostics = {"NSPrivacyCollectedDataType" + name for name in activity_diagnostics(info)} if activity else set()
+    diagnostics = {"NSPrivacyCollectedDataType" + name for name in activity_diagnostics(info)}
     expected.update(diagnostics)
     if (not isinstance(declarations, list) or len(declarations) != len(expected)
             or any(not isinstance(item, dict) or not isinstance(item.get("NSPrivacyCollectedDataType"), str)
@@ -303,7 +296,7 @@ def verify_bundle(
         raise BundleError(f"main executable missing: {main}")
     if str(info.get("LSMinimumSystemVersion", "")) != maximum_minos:
         raise BundleError("Info.plist minimum system version does not match dependency lock")
-    verify_update_usage_privacy(app, info)
+    verify_activity_privacy(app, info)
     if info.get("ODFAppActivityEnabled") is True:
         if not verify_codesign:
             raise BundleError("app activity requires community signature verification")

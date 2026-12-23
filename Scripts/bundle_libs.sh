@@ -94,7 +94,7 @@ if { [ -n "$SPARKLE_FEED_URL" ] && [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; } ||
   echo "error: ODF_SPARKLE_FEED_URL and ODF_SPARKLE_PUBLIC_ED_KEY must be supplied together" >&2
   exit 2
 fi
-for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks SPUpdateUsageEnabled ODFAppActivityEnabled \
+for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks ODFAppActivityEnabled \
                   SUEnableSystemProfiling \
                   SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   /usr/bin/plutil -remove "$update_key" "$MAIN_INFO" >/dev/null 2>&1 || true
