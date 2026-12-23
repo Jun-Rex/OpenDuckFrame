@@ -11,7 +11,10 @@ import UniformTypeIdentifiers
         case "unreadable": return EnhancementText.t("This file can't be exported. Try another video.", "这个文件没法导出，请换一个视频。")
         case "not_found": return EnhancementText.t("The original was moved or deleted.", "原片被移走或删除了。")
         case "protected": return EnhancementText.t("Protected videos can't be exported.", "受版权保护的视频不能导出。")
-        case "hdr": return EnhancementText.t("HDR videos can't be exported yet.", "暂时不能导出 HDR 视频。")
+        case "hdr", "linear_hdr", "hdr_bit_depth", "hdr_metadata":
+            return EnhancementText.t("This kind of HDR can't be exported without losing it.", "这种 HDR 视频导出后保不住 HDR 效果，所以没有导出。")
+        case "dolby_vision": return EnhancementText.t("This Dolby Vision video can't be exported without losing its colors.", "这种杜比视界视频导出后颜色会不对，所以没有导出。")
+        case "hdr_cleanup": return EnhancementText.t("HDR videos can't be cleaned up. Turn Clean up off and try again.", "HDR 视频不能做画面清理，请关掉「画面清理」再试。")
         case "interlaced": return EnhancementText.t("Interlaced videos can't be exported yet.", "暂时不能导出隔行扫描的视频。")
         case "unsupported_size": return EnhancementText.t("This picture size can't be upscaled. Keep the original size and try again.", "这个画面尺寸不能放大，请选「原尺寸」再试。")
         case "unsupported_rate": return EnhancementText.t("This video doesn't suit that frame rate. Choose another.", "这个视频不适合所选的帧率，请换一个。")
@@ -29,7 +32,8 @@ import UniformTypeIdentifiers
     static func error(_ error: Error) -> String {
         let error = error as NSError
         let names = [1: "unsupported_system", 2: "unreadable", 3: "protected", 4: "hdr", 5: "interlaced", 6: "unsupported_size",
-                     8: "unsupported_rate", 9: "disk_space", 11: "writing"]
+                     8: "unsupported_rate", 9: "disk_space", 11: "writing",
+                     15: "dolby_vision", 16: "linear_hdr", 17: "hdr_bit_depth", 18: "hdr_cleanup", 19: "hdr_metadata"]
         return self.error(error.domain == SPOfflineErrorDomain ? names[error.code] : nil)
     }
 
@@ -104,9 +108,10 @@ import UniformTypeIdentifiers
     private let sizePopup = NSPopUpButton()
     private let ratePopup = NSPopUpButton()
     private let speedPopup = NSPopUpButton()
+    private let contentPopup = NSPopUpButton()
     private let codecPopup = NSPopUpButton()
     private let cleanPopup = NSPopUpButton()
-    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, cleanPopup, codecPopup] }
+    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, contentPopup, cleanPopup, codecPopup] }
     private let options = NSGridView()
     private let trialButton = NSButton(title: "", target: nil, action: nil)
     private let trialStart = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
@@ -384,9 +389,12 @@ import UniformTypeIdentifiers
         fill(sizePopup, sizes, fallback: sizes.last?.1)
         fill(speedPopup, [(EnhancementText.t("Normal", "正常"), 1), (EnhancementText.t("2× slow motion", "2 倍慢放"), 2),
                           (EnhancementText.t("4× slow motion", "4 倍慢放"), 4)].filter { $0.1 == 1 || SPOfflineRender.supportsFrameDoubling }, fallback: 1)
+        fill(contentPopup, [(EnhancementText.t("Video", "视频"), 0), (EnhancementText.t("Animation", "动画"), 1)], fallback: 0)
+        contentPopup.toolTip = EnhancementText.t("Animation often holds each drawing for two or three frames. Choose it to smooth those holds too.",
+                                                 "动画常常一张画停两三格，选它会把停住的地方也补顺。")
         fill(cleanPopup, [(EnhancementText.t("Off", "不处理"), 0), (EnhancementText.t("Remove noise", "去噪点"), 1),
                           (EnhancementText.t("Remove compression blocks", "去压缩痕迹"), 2)]
-            .filter { SPOfflineRender.supportsCleanup(SPOfflineCleanup(rawValue: $0.1) ?? .none) }, fallback: 0)
+            .filter { choice in movies.allSatisfy { $0.info.supportsCleanup(SPOfflineCleanup(rawValue: choice.1) ?? .none) } }, fallback: 0)
         fill(codecPopup, [(EnhancementText.t("HEVC, smaller file", "HEVC，文件较小"), 0),
                           (EnhancementText.t("ProRes, for editing, very large", "ProRes，适合剪辑，文件很大"), 1)], fallback: 0)
         fillRates(chosen: keeping ? chosen[1] : (info.nominalFrameRate <= 30.5 ? 2 : 0))
@@ -422,8 +430,10 @@ import UniformTypeIdentifiers
     private var rate: SPOfflineRate { SPOfflineRate(rawValue: ratePopup.selectedItem?.tag ?? 0) ?? .rateOriginal }
     private var slowdown: Int { max(1, speedPopup.selectedItem?.tag ?? 1) }
     private var cleanup: SPOfflineCleanup { SPOfflineCleanup(rawValue: cleanPopup.selectedItem?.tag ?? 0) ?? .none }
+    private var interpolates: Bool { rate != .rateOriginal || slowdown > 1 }
+    private var animation: Bool { contentPopup.selectedItem?.tag == 1 && interpolates }
     private var codec: SPOfflineCodec { SPOfflineCodec(rawValue: codecPopup.selectedItem?.tag ?? 0) ?? .HEVC10 }
-    private var hasWork: Bool { !movies.isEmpty && (upscale != .upscaleNone || rate != .rateOriginal || slowdown > 1 || cleanup != .none) }
+    private var hasWork: Bool { !movies.isEmpty && (upscale != .upscaleNone || interpolates || cleanup != .none) }
 
     // MARK: Window
 
@@ -437,16 +447,20 @@ import UniformTypeIdentifiers
             detailLabel.stringValue = movies.map(\.url.lastPathComponent).joined(separator: EnhancementText.t(", ", "、"))
         } else if let info {
             detailLabel.stringValue = "\(Int(info.displaySize.width))×\(Int(info.displaySize.height))  ·  \(OfflineExportName.rate(info.nominalFrameRate)) FPS  ·  \(OfflineExportText.clock(info.duration))"
+            if let range = Self.ranges[info.dynamicRange] { detailLabel.stringValue += "  ·  \(range)" }
         }
         detailLabel.isHidden = movies.isEmpty
         let titles = [EnhancementText.t("Size", "画面大小"), EnhancementText.t("Frame rate", "帧率"),
-                      EnhancementText.t("Speed", "速度"), EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式")]
+                      EnhancementText.t("Speed", "速度"), EnhancementText.t("Content", "内容"),
+                      EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式")]
         for (index, control) in popups.enumerated() {
             (options.cell(atColumnIndex: 0, rowIndex: index).contentView as? NSTextField)?.stringValue = titles[index]
             control.setAccessibilityLabel(titles[index])
         }
         options.isHidden = movies.isEmpty
-        options.row(at: 3).isHidden = cleanPopup.numberOfItems < 2
+        options.row(at: 3).isHidden = !SPOfflineRender.supportsFrameDoubling
+        contentPopup.isEnabled = interpolates
+        options.row(at: 4).isHidden = cleanPopup.numberOfItems < 2
         trialRow.isHidden = movies.isEmpty
         trialStart.maxValue = max(0, (info?.duration ?? 0) - Self.trialSeconds)
         trialStart.isEnabled = trialStart.maxValue > 0
@@ -461,14 +475,29 @@ import UniformTypeIdentifiers
             else if !movies.isEmpty, !hasWork { EnhancementText.t("Choose something to change.", "请至少选一项要改的。") }
             else if trying { bar.doubleValue > 0.1 ? EnhancementText.t("Trying 10 seconds…", "正在试导出…") : EnhancementText.t("Preparing…", "正在准备…") }
             else if let verdict { verdict() }
-            else if slowdown > 1 { EnhancementText.t("Slow motion is saved without sound or subtitles.", "慢放的视频不带声音和字幕。") }
-            else { "" }
+            else { notes.joined(separator: "\n") }
         message.isHidden = message.stringValue.isEmpty
         choose.title = movies.isEmpty ? EnhancementText.t("Choose Videos…", "选择视频…") : EnhancementText.t("Change Videos…", "更换视频…")
         primary.title = EnhancementText.t("Export…", "导出…")
         primary.isHidden = movies.isEmpty
         primary.isEnabled = hasWork
         fitWindow()
+    }
+
+    private static let ranges = ["hdr10": "HDR10", "hlg": "HLG"]
+
+    /// What the copy will not have, said before the export.
+    private var notes: [String] {
+        var notes: [String] = []
+        if let info = movies.first(where: { $0.info.dropsDynamicMetadata })?.info, let range = Self.ranges[info.dynamicRange] {
+            notes.append(movies.count == 1
+                ? EnhancementText.t("The copy stays HDR (\(range)), without the Dolby Vision or HDR10+ scene adjustments.",
+                                    "导出后仍是 HDR（\(range)），但不带杜比视界或 HDR10+ 的逐场景调节。")
+                : EnhancementText.t("The copies stay HDR, without the Dolby Vision or HDR10+ scene adjustments.",
+                                    "导出后仍是 HDR，但不带杜比视界或 HDR10+ 的逐场景调节。"))
+        }
+        if slowdown > 1 { notes.append(EnhancementText.t("Slow motion is saved without sound or subtitles.", "慢放的视频不带声音和字幕。")) }
+        return notes
     }
 
     private func refreshQueue() {
@@ -569,6 +598,7 @@ import UniformTypeIdentifiers
         request.rate = rate
         request.slowdown = slowdown
         request.cleanup = cleanup
+        request.animation = animation
         request.startTime = begin
         request.duration = Self.trialSeconds
         request.codec = codec
@@ -645,6 +675,7 @@ import UniformTypeIdentifiers
                          "--format", codec == .HEVC10 ? "hevc" : "prores"]
         if slowdown > 1 { arguments += ["--slow", "\(slowdown)"] }
         if let clean = [SPOfflineCleanup.noise: "noise", .compression: "compression"][cleanup] { arguments += ["--clean", clean] }
+        if animation { arguments += ["--content", "animation"] }
         func add(_ extra: [String]) {
             queue.add(chosen, arguments + extra) { [weak self] added in
                 guard let self else { return }
@@ -671,9 +702,9 @@ import UniformTypeIdentifiers
         let panel = NSSavePanel()
         panel.allowedContentTypes = [codec == .HEVC10 ? .mpeg4Movie : .quickTimeMovie]
         panel.directoryURL = first.url.deletingLastPathComponent()
-        let changed = rate != .rateOriginal || slowdown > 1
+        let changed = interpolates
         panel.nameFieldStringValue = OfflineExportName.copy(of: first.url, upscale: upscale,
-            rate: changed ? first.info.outputFrameRate(for: rate, slowdown: slowdown) : nil, slowdown: slowdown, cleanup: cleanup)
+            rate: changed ? first.info.outputFrameRate(for: rate, slowdown: slowdown) : nil, slowdown: slowdown, cleanup: cleanup, animation: animation)
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, let url = panel.url else { return }
             guard url.standardizedFileURL != first.url.standardizedFileURL else {

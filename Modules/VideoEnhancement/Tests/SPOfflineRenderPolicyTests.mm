@@ -4,6 +4,7 @@
 #include "SPOfflineResampleReference.hpp"
 #import "../SPFileSceneCut.hpp"
 #import "../Offline/SPOfflineColor.hpp"
+#import "../Offline/SPOfflineDrawing.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -101,6 +102,47 @@ static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) 
         assert([read(dst) isEqual:@"other"]);
     if (scenario == Scenario::occupied) assert([read(second) isEqual:@"busy"]);
     assert(raced == (scenario == Scenario::lateCollision));
+}
+
+static void testHeldDrawings() {
+    // On threes at 24: the held grid emits the same times as three separate intervals.
+    for (SPOfflineRate rate : {SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120}) for (int first : {0, 5, 7}) {
+        Grid grid{24, rate, 1, kCMTimeZero};
+        auto at = [&](int i) { return CMTimeMake(first + i, 24); };
+        auto steps = grid.held(at(0), {at(1), at(2)}, at(3));
+        std::vector<Step> apart;
+        for (int i = 0; i < 3; ++i) for (auto step : grid.interval(at(i), at(i+1), false)) apart.push_back(step);
+        assert(steps.size() == apart.size());
+        for (size_t i = 0; i < steps.size(); ++i) {
+            assert(CMTimeCompare(steps[i].pts, apart[i].pts) == 0);
+            // The drawing itself appears once. Everything after it is on the way to the next one.
+            const double phase = (CMTimeGetSeconds(steps[i].pts) - first / 24.) * 8;
+            assert(std::abs(steps[i].phase - phase) < 1e-6 && steps[i].phase < 1);
+            assert(steps[i].mode == (phase < 1e-9 ? Mode::none : Mode::generate));
+        }
+    }
+    assert(withinHold(CMTimeMake(0, 24), CMTimeMake(3, 24)) && !withinHold(CMTimeMake(0, 24), CMTimeMake(4, 24)));
+
+    const int w = 320, h = 180;
+    auto picture = [&](int line, int noise) {
+        CVPixelBufferRef p = nullptr;
+        assert(!CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, nullptr, &p));
+        CVPixelBufferLockBaseAddress(p, 0);
+        auto y = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(p, 0);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(p, 0) / 2;
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+            const bool ink = j >= 80 && j < 96 && i >= line && i < line + 3; // a mouth, not a character
+            y[j*stride+i] = uint16_t((ink ? 120 : 760) + (noise ? ((i*7 + j*13) % (2*noise+1)) - noise : 0)) << 6;
+        }
+        CVPixelBufferUnlockBaseAddress(p, 0);
+        return p;
+    };
+    const CGRect all = CGRectMake(0, 0, w, h);
+    auto drawn = picture(160, 0), again = picture(160, 60), moved = picture(166, 0);
+    assert(sameDrawing(drawn, again, all) && !sameDrawing(drawn, moved, all));
+    // Outside the visible area nothing counts.
+    assert(sameDrawing(drawn, moved, CGRectMake(0, 0, w, 80)));
+    for (auto p : {drawn, again, moved}) CVPixelBufferRelease(p);
 }
 
 static void testGrid() {
@@ -243,6 +285,7 @@ int main(int argc, char **argv) {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
         testHDRColor();
         testGrid();
+        testHeldDrawings();
         testResume(root);
         for (auto scenario : {Scenario::empty, Scenario::occupied, Scenario::replaced, Scenario::original,
                               Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision})

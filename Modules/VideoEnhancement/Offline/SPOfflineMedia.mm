@@ -29,6 +29,7 @@ NSError *sp::offline::failure(NSInteger code, NSString *detail, NSError *cause) 
     copy.keepsProgress = _keepsProgress;
     copy.additionalBytes = _additionalBytes;
     copy.cleanup = _cleanup;
+    copy.animation = _animation;
     copy.codec = _codec;
     copy.replaceableFile = _replaceableFile;
     copy.loadPercent = _loadPercent;

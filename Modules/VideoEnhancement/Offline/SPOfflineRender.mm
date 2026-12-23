@@ -1,4 +1,5 @@
 #import "SPOfflineInternal.hpp"
+#import "SPOfflineDrawing.hpp"
 #import "SPOfflineProgress.hpp"
 #import "SPOfflineSource.hpp"
 #import "../SPFileSceneCut.hpp"
@@ -212,6 +213,7 @@ NSError *writingError(AVAssetWriter *writer) {
 @property (atomic, readwrite) double processingRate;
 @property (atomic) int64_t estimatedBytesForWholeMovie;
 @property (atomic, copy, readwrite) NSArray<NSURL *> *sidecarURLs;
+@property (atomic, readwrite) BOOL droppedDynamicMetadata;
 @end
 
 @implementation SPOfflineRender {
@@ -373,7 +375,7 @@ NSError *writingError(AVAssetWriter *writer) {
     _timeScale = _request.rate >= 60 ? 600000 : scale <= INT32_MAX/2 ? scale * 2 : scale;
     if (_request.keepsProgress) {
         NSDictionary *key = recipe(_request.sourceURL, dest, _request.rate, _request.slowdown, _request.startTime,
-                                   _request.duration, _request.upscale, _request.codec, _request.cleanup);
+                                   _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate);
         if (NSError *changed = [info checkSource]) return changed;
         if (info.matroskaURL) {
             NSMutableDictionary *settings = [key mutableCopy];
@@ -460,6 +462,7 @@ NSError *writingError(AVAssetWriter *writer) {
     // Check the finished container after any segment remux, before publication.
     if (info.hdr) {
         NSError *cause = nil;
+        self.droppedDynamicMetadata = info.dropsDynamicMetadata;
         auto output = [[SPOfflineMediaInfo alloc] initWithURL:_files.movie error:&cause];
         if (!output || ![output.colors isEqual:info.colors] || output.dropsDynamicMetadata)
             return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve 10-bit HDR color and static metadata", cause);
@@ -767,8 +770,15 @@ NSError *writingError(AVAssetWriter *writer) {
     sp::SPFileSceneTracker scenes;
     const bool direct = !info.crop && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
         CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output);
+    // Animation only: the later pictures showing the same drawing as `previous`, and the last of them.
+    const bool animation = _request.animation && (_request.rate != SPOfflineRateOriginal || _grid.slow > 1);
+    std::vector<CMTime> repeats;
+    Frame drawing, repeat;
+    bool resting = false;
     auto sendPair = [&](Frame next, Frame raw, bool cut, bool tail) {
-        auto steps = _grid.interval(previous.pts, next.pts, cut, tail);
+        auto steps = repeats.empty() ? _grid.interval(previous.pts, next.pts, cut, tail)
+                                     : _grid.held(previous.pts, repeats, next.pts);
+        repeats.clear();
         for (size_t i = 0; i < steps.size();) {
             Step step = steps[i++];
             if (CMTimeCompare(step.pts, _resume) < 0) continue;
@@ -858,28 +868,50 @@ NSError *writingError(AVAssetWriter *writer) {
         if (before.size() > size_t(_cleaner.behind)) before.erase(before.begin());
         return {cleaned, current.cut};
     };
-    while (!_cancelled.load()) @autoreleasepool {
-        if (!_throttle->begin()) break;
-        NSError *error = nil;
-        auto [raw, cut] = nextPicture(&error);
-        if (!raw.pixels) {
-            _throttle->end();
-            if (error) return error;
-            if (previous.pixels) sendPair({nil, _videoEnd}, {}, false, true);
-            break;
-        }
-        Frame frame = direct && _request.rate == SPOfflineRateOriginal && _grid.slow == 1 ? raw : [_frames original:raw];
-        _throttle->end();
-        if (!frame.pixels) return failure(SPOfflineErrorProcessing, @"Original frame processing");
+    auto advance = [&](Frame raw, Frame frame, bool cut) {
         Frame shown = direct ? raw : frame;
-        if (previous.pixels && !sendPair(frame, shown, cut, false)) break;
-        if (previous.pixels) {
+        if (previous.pixels && !sendPair(frame, shown, cut, false)) return false;
+        // A resumed export starts over from the drawing a rest began with, so it finds the same movements.
+        if (previous.pixels && !resting) {
             recent.push_back(CMTimeMaximum(previous.pts, _range.start));
             if (recent.size() > size_t(_cleaner.behind + 2)) recent.pop_front();
             rewind = recent.front();
         }
         previous = frame;
         original = shown;
+        return true;
+    };
+    while (!_cancelled.load()) @autoreleasepool {
+        if (!_throttle->begin()) break;
+        NSError *error = nil;
+        auto [raw, cut] = nextPicture(&error);
+        const bool repeated = animation && raw.pixels && !cut && drawing.pixels &&
+            sameDrawing(drawing.buffer(), raw.buffer(), info.aperture);
+        if (repeated && !resting && withinHold(previous.pts, raw.pts)) {
+            _throttle->end();
+            repeats.push_back(raw.pts);
+            repeat = raw;
+            continue;
+        }
+        // A drawing held up to a cut, a gap or the end of the movie doesn't move on to the next one.
+        const bool ends = !repeats.empty() && (cut || !raw.pixels || !withinHold(repeat.pts, raw.pts));
+        Frame last = ends ? [_frames original:repeat] : Frame{};
+        Frame frame = !raw.pixels ? Frame{} : direct && _request.rate == SPOfflineRateOriginal && _grid.slow == 1 ? raw : [_frames original:raw];
+        _throttle->end();
+        if (error) return error;
+        if ((raw.pixels && !frame.pixels) || (ends && !last.pixels))
+            return failure(SPOfflineErrorProcessing, @"Original frame processing");
+        if (ends) {
+            repeats.pop_back();
+            if (!advance(repeat, last, false)) break;
+        }
+        if (!raw.pixels) {
+            if (previous.pixels) sendPair({nil, _videoEnd}, {}, false, true);
+            break;
+        }
+        if (!advance(raw, frame, cut)) break;
+        resting = repeated;
+        if (animation && !repeated) drawing = raw;
     }
     return nil;
 }

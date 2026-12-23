@@ -187,6 +187,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(Origin.movie(base, rate: 0, slow: 1, start: 0, duration: 0, cleanup: 0) == base)
         precondition(Origin.movie(base, rate: 60, slow: 1, start: 0, duration: 0, cleanup: 0) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 1) != base)
+        precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0, animation: true) != base)
         precondition(legacy)
         var interrupted = stage
         interrupted.deliver(path, as: actual)

@@ -58,7 +58,7 @@ static void decodeHDR(SPOfflineMediaInfo *info) {
 
 static int usage() {
     fprintf(stderr, "usage: SPOfflineRenderProbe --info FILE | --decode-hdr FILE | --in FILE --out FILE "
-            "[--height 1440|2160] [--fps2x|--fps 60|120] [--slow 2|4] [--denoise|--decompress] [--keep-progress] [--codec hevc|prores] [--start S --seconds S] "
+            "[--height 1440|2160] [--fps2x|--fps 60|120] [--slow 2|4] [--denoise|--decompress] [--animation] [--keep-progress] [--codec hevc|prores] [--start S --seconds S] "
             "[--cancel-after S] [--suspend-at FRACTION]\n");
     return 2;
 }
@@ -98,6 +98,7 @@ int main(int argc, const char *argv[]) {
             NSString *key = args[i];
             if ([key isEqual:@"--fps2x"]) { request.rate = SPOfflineRateTwice; continue; }
             if ([key isEqual:@"--denoise"]) { request.cleanup = SPOfflineCleanupNoise; continue; }
+            if ([key isEqual:@"--animation"]) { request.animation = YES; continue; }
             if ([key isEqual:@"--decompress"]) { request.cleanup = SPOfflineCleanupCompression; continue; }
             if ([key isEqual:@"--keep-progress"]) { request.keepsProgress = YES; continue; }
             if (++i >= argc) return usage();

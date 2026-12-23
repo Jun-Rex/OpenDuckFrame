@@ -20,6 +20,8 @@ Export options:
   --slow 2|4                      Stretch video without audio or subtitles
   --clean noise|compression       First remove noise and film grain (needs macOS 26), or the blocks
                                   and smears of strong compression
+  --content video|animation       With animation, new frames go between drawings even when each one
+                                  is held for a few frames. Default: video
   --start SECONDS                 First source time, default 0
   --duration SECONDS              Source length, default 0 (to the end)
   --format hevc|prores            hevc saves an MP4, prores a MOV. Default: hevc
@@ -58,6 +60,7 @@ struct Options {
     var rate: SPOfflineRate?
     var slowdown = 1
     var cleanup = SPOfflineCleanup.none
+    var animation = false
     /// The only file `overwrite` may replace, when the app asked about that one.
     var replacing: String?
     var start = 0.0
@@ -124,6 +127,12 @@ func parse(_ command: String, _ arguments: [String]) -> Options {
             let name = value(argument).lowercased()
             guard let cleanup = cleanups.first(where: { $0.0 == name }) else { wrongUsage("--clean takes noise or compression") }
             options.cleanup = cleanup.1
+        case "--content":
+            switch value(argument).lowercased() {
+            case "video": options.animation = false
+            case "animation": options.animation = true
+            default: wrongUsage("--content takes video or animation")
+            }
         case "--start", "--duration":
             guard let seconds = Double(value(argument)), seconds.isFinite, seconds >= 0 else {
                 wrongUsage("\(argument) needs nonnegative seconds")
@@ -229,6 +238,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private var kept: URL?
     private var downloaded: URL?
     private var saved: URL?
+    private var droppedDynamicMetadata: Bool?
     private var fingerprint: String?
     /// Every path this run has used, so no movie takes or replaces the result of another.
     private var used: Set<String> = []
@@ -357,6 +367,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         request.rate = options.rate ?? (info.nominalFrameRate <= 30.5 ? .rateTwice : .rateOriginal)
         request.slowdown = options.slowdown
         request.cleanup = options.cleanup
+        request.animation = options.animation && (request.rate != .rateOriginal || request.slowdown > 1)
         request.startTime = options.start
         request.duration = options.duration
         request.keepsProgress = true
@@ -378,7 +389,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
 
         let rate = info.outputFrameRate(for: request.rate, slowdown: request.slowdown)
         var name = OfflineExportName.copy(of: movie, upscale: request.upscale, rate: interpolate ? rate : nil,
-                                          slowdown: request.slowdown, cleanup: request.cleanup)
+                                          slowdown: request.slowdown, cleanup: request.cleanup, animation: request.animation)
         if clip { name += " clip" }
         let target = options.out ?? (options.folder ?? defaultFolder(movie))
             .appendingPathComponent(name)
@@ -387,7 +398,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
         let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)"
         let origin = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
-                                  duration: request.duration, cleanup: request.cleanup.rawValue)
+                                  duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation)
         let folder = target.deletingLastPathComponent()
         let destination = try await atDestination(folder, movie) { $0 }
         // Waiting for the destination can take hours.
@@ -501,7 +512,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let dropped = info.tracks.filter { $0.type != "video" && (!$0.isKept(in: options.codec) || request.slowdown > 1) }
             .map { trackFields($0).merging(["export": "drop"]) { $1 } }
-        report("done", movie, shape.merging(["output": saved.path, "subtitles": companions.map(\.path), "dropped_tracks": dropped, "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
+        report("done", movie, shape.merging(["output": saved.path, "drops_dynamic_metadata": droppedDynamicMetadata ?? info.dropsDynamicMetadata, "subtitles": companions.map(\.path), "dropped_tracks": dropped, "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
                text: (["Saved \(saved.path)"] + companions.map { "Saved \($0.path)" }).joined(separator: "\n"))
     }
 
@@ -604,6 +615,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
                                                 "seconds_remaining": left >= 0 ? Int(left) : NSNull()],
                             text: "\(percent)%" + (left >= 0 ? ", about \(max(1, Int((left / 60).rounded()))) min left" : ""))
             }, completion: { error in
+                self.droppedDynamicMetadata = job.droppedDynamicMetadata
                 if let url = job.outputURL { done.resume(returning: (url, job.sidecarURLs)) }
                 else { done.resume(throwing: error ?? CocoaError(.fileWriteUnknown)) }
             })

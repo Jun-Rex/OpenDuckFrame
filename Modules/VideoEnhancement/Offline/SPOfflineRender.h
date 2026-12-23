@@ -116,6 +116,8 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 /// Space for a downloaded original being saved on the same volume.
 @property (nonatomic) int64_t additionalBytes;
 @property (nonatomic) SPOfflineCleanup cleanup; // Before anything else, at the source size.
+/// Hand-drawn animation: new pictures go between drawings, also when each is held for a few pictures.
+@property (nonatomic) BOOL animation;
 @property (nonatomic) SPOfflineCodec codec;
 /// Nil by default. When set, only the file with this file number may be replaced at the destination.
 /// Any other file there stays and the result gets a numbered sibling name. Zero replaces nothing.
@@ -156,6 +158,8 @@ NS_SWIFT_SENDABLE
 /// Actual destination, including any collision suffix. Nil until successful publication.
 @property (atomic, copy, readonly, nullable) NSURL *outputURL;
 @property (atomic, copy, readonly) NSArray<NSURL *> *sidecarURLs;
+/// Also set when dynamic metadata first appears after the start. Complete with outputURL.
+@property (atomic, readonly) BOOL droppedDynamicMetadata;
 - (instancetype)initWithRequest:(SPOfflineRequest *)request NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 /// One use per object. Both blocks run on the main queue; completion runs exactly once.

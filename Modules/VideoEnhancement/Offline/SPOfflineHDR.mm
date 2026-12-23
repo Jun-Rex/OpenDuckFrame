@@ -51,7 +51,7 @@ static NSData *light(const AVContentLightMetadata &m) {
 }
 
 static NSError *metadataError() {
-    return failure(SPOfflineErrorHDRMetadata, @"Missing, conflicting or changing HDR metadata");
+    return failure(SPOfflineErrorHDRMetadata, @"Missing, conflicting or changing HDR color description");
 }
 
 static NSError *dolbyError() {
@@ -100,46 +100,42 @@ NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, A
         colors = [@{(id)kCVImageBufferColorPrimariesKey:(id)kCVImageBufferColorPrimaries_ITU_R_2020,
                     (id)kCVImageBufferTransferFunctionKey:tf,
                     (id)kCVImageBufferYCbCrMatrixKey:(id)kCVImageBufferYCbCrMatrix_ITU_R_2020} mutableCopy];
-    } else if (!info.hdr || ![info.colors[(id)kCVImageBufferTransferFunctionKey] isEqual:tf] ||
-               (dynamic && !info.dropsDynamicMetadata)) return metadataError();
+    } else {
+        if (!info.hdr || ![info.colors[(id)kCVImageBufferTransferFunctionKey] isEqual:tf]) return metadataError();
+        // Some movies start their dynamic metadata late. Keep exporting the base layer and report the loss.
+        if (dynamic) info.dropsDynamicMetadata = YES;
+        return nil;
+    }
 
-    auto merge = [&](id key, NSData *data) {
-        id existing = (colors ?: info.colors)[key];
-        if (!data || existing) return [existing isEqual:data] == YES;
-        if (!inspecting) return false;
-        colors[key] = data;
-        return true;
+    // These describe the whole movie, so the first complete value stands. An incomplete one counts as absent.
+    auto keep = [&](id key, AVPacketSideDataType streamType, AVFrameSideDataType frameType, auto pack) {
+        if (auto side = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, streamType))
+            colors[key] = pack(side->data);
+        if (auto side = av_frame_get_side_data(frame, frameType); side && !colors[key]) colors[key] = pack(side->data);
     };
-    auto attach = [&](id key, AVPacketSideDataType streamType, AVFrameSideDataType frameType, auto pack) {
-        if (inspecting) {
-            if (auto side = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, streamType))
-                if (!merge(key, pack(side->data))) return false;
-        }
-        auto side = av_frame_get_side_data(frame, frameType);
-        return !side || merge(key, pack(side->data));
-    };
-    if (!attach((id)kCVImageBufferMasteringDisplayColorVolumeKey, AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
-                AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, [](const uint8_t *p) { return mastering(*(const AVMasteringDisplayMetadata *)p); }) ||
-        !attach((id)kCVImageBufferContentLightLevelInfoKey, AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
-                AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, [](const uint8_t *p) { return light(*(const AVContentLightMetadata *)p); }))
-        return metadataError();
-    if (inspecting) info.colors = colors;
+    keep((id)kCVImageBufferMasteringDisplayColorVolumeKey, AV_PKT_DATA_MASTERING_DISPLAY_METADATA,
+         AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, [](const uint8_t *p) { return mastering(*(const AVMasteringDisplayMetadata *)p); });
+    keep((id)kCVImageBufferContentLightLevelInfoKey, AV_PKT_DATA_CONTENT_LIGHT_LEVEL,
+         AV_FRAME_DATA_CONTENT_LIGHT_LEVEL, [](const uint8_t *p) { return light(*(const AVContentLightMetadata *)p); });
+    info.colors = colors;
     return nil;
 }
 
 // Container tags alone miss in-band HEVC SEI and AV1 metadata OBUs. Decode
 // the first picture with the same base-layer decoder used during export.
+// A movie not labelled HDR stays ordinary when this decoder can't read it: AVFoundation still might.
 NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby) {
+    auto unread = [&](NSError *error) { return hdr || dolby ? error : nil; };
     Packets packets;
     if (!packets.open(info.matroskaURL ?: info.asset.URL, nullptr, info.matroskaURL ? "matroska" : "mov"))
-        return failure(SPOfflineErrorUnreadable, @"Cannot inspect video stream");
+        return unread(failure(SPOfflineErrorUnreadable, @"Cannot inspect video stream"));
     auto track = info.tracks.firstObject;
     if (!info.matroskaURL) {
         track.index = -1;
         for (unsigned i = 0; i < packets.file->nb_streams; ++i)
             if (packets.file->streams[i]->id == info.video.trackID) track.index = i;
     }
-    if (!packets.select(track.index, kCMTimeZero)) return failure(SPOfflineErrorUnreadable, @"Missing video stream");
+    if (!packets.select(track.index, kCMTimeZero)) return unread(failure(SPOfflineErrorUnreadable, @"Missing video stream"));
     auto par = packets.stream->codecpar;
     auto dv = sp::doviConfig(par);
     if (dv || dolby) {
@@ -147,7 +143,7 @@ NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby) {
             (dv->dv_bl_signal_compatibility_id != 1 && dv->dv_bl_signal_compatibility_id != 4)) return dolbyError();
     }
     auto decoder = videoDecoder(packets.stream, 1);
-    if (!decoder) return depthError();
+    if (!decoder) return unread(depthError());
     auto frame = av_frame_alloc();
     NSError *error = nil;
     int status = AVERROR(EAGAIN);
@@ -157,7 +153,7 @@ NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby) {
         status = avcodec_receive_frame(decoder, frame);
         if (!packet) break;
     }
-    if (!error) error = status < 0 ? depthError() : checkHDRFrame(info, par, frame, true);
+    error = error || status < 0 ? unread(error ?: depthError()) : checkHDRFrame(info, par, frame, true);
     av_frame_free(&frame);
     avcodec_free_context(&decoder);
     if (!error && hdr && !info.hdr) return metadataError();

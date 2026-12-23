@@ -116,6 +116,28 @@ movie("-i", "plus.mp4", "-c", "copy", "plus.mkv")
 for path in ["plus.mp4", "plus.mkv"]:
     assert run("--info", path)["drops_dynamic_metadata"]
 
+# Static metadata that changes, or dynamic metadata that starts late, must not end an export halfway.
+later = Path("hdr10.mp4").read_bytes()
+light = bytes([0x90, 4]) + struct.pack(">HH", 1000, 400)
+assert later.count(light) >= 1
+Path("brighter.mp4").write_bytes(later.replace(light, bytes([0x90, 4]) + struct.pack(">HH", 4000, 900)))
+for name in ["brighter", "plus"]:
+    Path("list.txt").write_text(f"file 'hdr10.mp4'\nfile '{name}.mp4'\n")
+    movie("-f", "concat", "-i", "list.txt", "-c", "copy", "-tag:v", "hvc1", "late.mp4", "-y")
+    info = run("--info", "late.mp4")
+    assert info["content_light"] == "03e80190" and not info["drops_dynamic_metadata"], info
+    assert len(run("--decode-hdr", "late.mp4")["pictures"]) == 24
+
+# Mastering luminance without primaries is as good as none.
+movie("-i", "hdr10.mp4", "-c", "copy", "-bsf:v", "filter_units=remove_types=39", "partial.mkv")
+data = Path("partial.mkv").read_bytes()
+for tag in range(0x55D1, 0x55D9):  # chromaticities, renamed to an unknown element of the same size
+    assert data.count(struct.pack(">HB", tag, 0x88)) == 1, hex(tag)
+    data = data.replace(struct.pack(">HB", tag, 0x88), struct.pack(">HB", 0x55DF, 0x88))
+Path("partial.mkv").write_bytes(data)
+info = run("--info", "partial.mkv")
+assert info["dynamic_range"] == "hdr10" and not info["mastering_display"] and info["content_light"], info
+
 for codec, options, ext in [("libsvtav1", ["-preset", "12"], ".webm"),
                             ("libvpx-vp9", ["-speed", "6"], ".webm"),
                             ("prores_ks", ["-profile:v", "3"], ".mov")]:
@@ -132,6 +154,17 @@ movie("-i", "hlg.mp4", "-vf", "format=yuv420p,setparams=color_primaries=bt709:co
       "-c:v", "libx264", "-crf", "10", "sdr.mp4")
 info = run("--info", "sdr.mp4")
 assert info["dynamic_range"] == "sdr" and not info["drops_dynamic_metadata"]
+# A picture this decoder can't read says nothing about HDR unless the container does.
+for name, error in [("hlg", 17), ("sdr", None)]:
+    if name == "sdr":
+        movie("-i", "sdr.mp4", "-c:v", "libx265", "-x265-params", "log-level=error", "-tag:v", "hvc1", "hevc.mp4")
+    data = bytearray(Path("hevc.mp4" if name == "sdr" else "hlg.mp4").read_bytes())
+    start = data.index(b"mdat") + 4
+    end = start - 8 + int.from_bytes(data[start-8:start-4], "big")
+    data[start:end] = bytes(end - start)
+    Path("broken.mp4").write_bytes(data)
+    info = run("--info", "broken.mp4", error=error)
+    assert error or info["dynamic_range"] == "sdr", info
 
 def inspect(path):
     result = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-show_frames",
@@ -175,11 +208,14 @@ if cpu:
 
 def patches(path, width, height):
     # Decode without RGB conversion. Sample the interior of each patch on every plane.
-    cmd = ["ffmpeg", "-v", "error", "-xerror", "-i", path, "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "-"]
+    # swscale repeats high bits when it widens 8-bit codes (235 becomes 943, not 940), so widen them here.
+    eight = path.startswith("sdr")
+    cmd = ["ffmpeg", "-v", "error", "-xerror", "-i", path, "-pix_fmt", "yuv420p" if eight else "yuv420p10le", "-f", "rawvideo", "-"]
+    size = width*height*3//(2 if eight else 1)
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as child:
-        while raw := child.stdout.read(width*height*3):
-            assert len(raw) == width*height*3
-            planes = memoryview(raw).cast("H")
+        while raw := child.stdout.read(size):
+            assert len(raw) == size
+            planes = [4*v for v in raw] if eight else memoryview(raw).cast("H")
             values = []
             for offset, w, h in [(0, width, height), (width*height, width//2, height//2),
                                  (5*width*height//4, width//2, height//2)]:

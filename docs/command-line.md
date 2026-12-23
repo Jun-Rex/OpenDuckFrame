@@ -70,8 +70,8 @@ The command refuses Dolby Vision without a supported base layer
 10-bit samples (`hdr_bit_depth`). `hdr_cleanup` means the selected cleanup
 is unavailable for HDR. `hdr_metadata` means color information is missing,
 changes during decoding or could not be preserved in the finished movie.
-Inspection checks the stream and first decoded picture. If dynamic metadata
-first appears later during export, the job stops with `hdr_metadata`.
+Inspection checks the stream and first decoded picture. Dynamic metadata that
+first appears later is also left out, and `done` then reports it as dropped.
 
 ## Frame rate, slow motion and previews
 

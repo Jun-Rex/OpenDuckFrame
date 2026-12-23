@@ -9,6 +9,7 @@ extension Options {
         if let rate, let name = frameRates.first(where: { $0.1 == rate })?.0 { args += ["--fps", name] }
         if slowdown > 1 { args += ["--slow", String(slowdown)] }
         if let name = cleanups.first(where: { $0.1 == cleanup })?.0 { args += ["--clean", name] }
+        if animation { args += ["--content", "animation"] }
         if start > 0 { args += ["--start", String(start)] }
         if duration > 0 { args += ["--duration", String(duration)] }
         if let out { args += ["--out", out.path] }
