@@ -351,6 +351,11 @@ int main(int argc, char **argv) {
     assert(planError({1922,1080}, {1922,1080}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
     assert(planError({3840,2160}, {3840,2160}, SPOfflineUpscaleNone, true) == 0);
     assert(planError({1920,1080}, {2560,1440}, SPOfflineUpscale1440, true) == SPOfflineErrorNothingToDo);
+    const uint64_t gigabyte = 1ull << 30;
+    assert(interpolationLanes(true, 4, 16 * gigabyte) == 1);
+    assert(interpolationLanes(false, 4, 16 * gigabyte) == 2);
+    assert(interpolationLanes(false, 4, 8 * gigabyte) == 1);
+    assert(interpolationLanes(true, 6, 18 * gigabyte) == 2);
     assert(detailPasses({1920,1080}, {2560,1440}) == 1);
     assert(detailPasses({1920,1080}, {3840,2160}) == 1);
     assert(detailPasses({1280,720}, {3840,2160}) == 1); // 2560 x 1440 no longer fits the model

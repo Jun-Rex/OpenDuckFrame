@@ -6,6 +6,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include <deque>
 #include <sys/mount.h>
+#include <sys/sysctl.h>
 #include <vector>
 #import "SPOfflineThrottle.h"
 
@@ -402,9 +403,14 @@ NSError *writingError(AVAssetWriter *writer) {
     if (spaceError(bytes + _request.additionalBytes, fs.f_bavail * fs.f_bsize)) return failure(SPOfflineErrorDiskSpace, @"Insufficient free space");
 
     if (!_saved.complete()) {
+        int cores = 0;
+        size_t length = sizeof(cores);
+        sysctlbyname("hw.perflevel0.physicalcpu", &cores, &length, nullptr, 0);
+        const int lanes = _throttle->limited() ? 1
+            : interpolationLanes(_request.upscale != SPOfflineUpscaleNone, cores, NSProcessInfo.processInfo.physicalMemory);
         _frames = [SPOfflineFrames new];
         error = [_frames prepare:_request source:info.aperture.size crop:info.crop != nil
-                          target:size colors:info.colors lanes:_throttle->limited() ? 1 : 2 on:_throttle->queue()
+                          target:size colors:info.colors lanes:lanes on:_throttle->queue()
                            stats:&_stats cancelled:&_cancelled];
         if (!error && _request.cleanup) _cleaner = [SPOfflineCleaner cleanerFor:_request.cleanup size:info.coded error:&error];
         if (error || _cancelled.load()) return error;
@@ -770,7 +776,9 @@ NSError *writingError(AVAssetWriter *writer) {
     // A resumed export reads these again, so scene detection and cleaning see what they saw before.
     std::deque<CMTime> recent;
     sp::SPFileSceneTracker scenes;
-    const bool direct = !info.crop && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
+    // Pictures AVFoundation decodes bring HDR10+ or Dolby Vision data along, and the encoder would write it.
+    const bool tagged = info.joined && info.dropsDynamicMetadata;
+    const bool direct = !info.crop && !tagged && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
         CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output);
     // Animation only: the later pictures showing the same drawing as `previous`, and the last of them.
     const bool animation = _request.animation && (_request.rate != SPOfflineRateOriginal || _grid.slow > 1);

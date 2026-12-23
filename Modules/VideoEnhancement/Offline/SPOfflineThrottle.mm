@@ -20,7 +20,7 @@ dispatch_queue_t Throttle::queue() const {
 }
 
 NSString *Throttle::pauseReason(bool battery, bool hot) {
-    // An export holds about 2.5 GB. Going on while the system is out of memory can freeze the whole Mac.
+    // An export holds 2 to 4 GB. Going on while the system is out of memory can freeze the whole Mac.
     int pressure = 0;
     size_t size = sizeof(pressure);
     if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) && pressure >= 4)

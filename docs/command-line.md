@@ -41,8 +41,8 @@ saves it in a folder of your choice, which is created when missing:
 | `--keep-download` | Save the downloaded original alongside the result | Delete the download when the movie is done or failed |
 | `--json` | One JSON object per line | Plain text |
 
-An export needs about 2.5 GB of memory. Rendering always pauses while the Mac has run out
-of it (`reason` is `memory`), so close other apps if that lasts.
+An export needs about 2 GB of memory, up to 4 GB for a 4K movie. Rendering always pauses while
+the Mac has run out of it (`reason` is `memory`), so close other apps if that lasts.
 
 Several movies can follow `export`. They run one at a time, and a failed movie does
 not stop the next one. Running the same command again skips what it already saved.

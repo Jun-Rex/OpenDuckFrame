@@ -25,7 +25,7 @@ import UniformTypeIdentifiers
         case "name_taken": return EnhancementText.t("Another file already has this name. Move it and try again.", "这个名字已经有别的文件了，请移开它再试。")
         case "not_a_movie": return EnhancementText.t("This link doesn't lead to a video file.", "这个链接不是视频文件。")
         case "stopped": return EnhancementText.t("Stopped", "已停止")
-        case "mac_restarted": return EnhancementText.t("The Mac restarted twice during this export. Update macOS or choose a smaller size.", "导出时电脑重启了两次，已停下。请升级系统，或把画面选小一点。")
+        case "mac_restarted": return EnhancementText.t("Stopped after two Mac restarts. Update macOS or choose a smaller size.", "导出时电脑重启了两次，已停下。请升级系统，或把画面选小一点。")
         default: return EnhancementText.t("Export stopped before finishing. Try again.", "导出没有完成，请再试一次。")
         }
     }
@@ -781,7 +781,7 @@ import UniformTypeIdentifiers
             status.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -12),
             bar.trailingAnchor.constraint(equalTo: button.leadingAnchor, constant: -12),
             bar.centerYAnchor.constraint(equalTo: status.centerYAnchor),
-            bar.widthAnchor.constraint(equalToConstant: 150),
+            bar.widthAnchor.constraint(equalToConstant: 120),
             button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
             button.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])

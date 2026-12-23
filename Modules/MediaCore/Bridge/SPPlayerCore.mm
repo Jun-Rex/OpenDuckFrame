@@ -784,6 +784,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     id<SPFileFrameProvider> _preparingFileProvider, _preparedFileProvider, _selectedFileProvider;
     int64_t _preparedFileProviderGeneration;
     std::atomic<bool> _fileScalePreparationBusy;
+    void (^_waitingFileScalePreparation)(BOOL start); // the newest request while an older one still runs
     SPFileLanczosScaler *_preparedFileLanczos;
     int64_t _preparedFileGeneration;
     BOOL _fileLanczosActive;
@@ -4071,8 +4072,16 @@ static BOOL spThumbsEnabled(void) {
         completion(NO, @"文件缩放需要已呈现的 SDR 8 位 NV12 视频帧。");
         return;
     }
+    __weak SPPlayerCore *weakSelf = self;
     if (_fileScalePreparationBusy.exchange(true)) {
-        completion(NO, @"上一次文件缩放准备仍在结束，请稍后重试。");
+        // The one before was cancelled and is still on its way out.
+        if (_waitingFileScalePreparation) _waitingFileScalePreparation(NO);
+        _waitingFileScalePreparation = ^(BOOL start) {
+            SPPlayerCore *strong = weakSelf;
+            if (start && strong && revision == strong->_fileScalePrepareRevision.load())
+                [strong prepareFileScalerWidth:width height:height engine:engine variant:variant resourceBundle:bundle completion:completion];
+            else completion(NO, @"准备已取消，原设置保持不变。");
+        };
         return;
     }
     const int64_t generation = _generation.load();
@@ -4080,7 +4089,6 @@ static BOOL spThumbsEnabled(void) {
     const double sourceFPS = _videoFps > 0 ? _videoFps : 30;
     id<MTLDevice> device = _renderer.device;
     CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameBuffer);
-    __weak SPPlayerCore *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         SPFileLanczosScaler *candidate = nil;
@@ -4105,9 +4113,15 @@ static BOOL spThumbsEnabled(void) {
         void (^finish)(BOOL, NSString *) = ^(BOOL valid, NSString *message) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 SPPlayerCore *strong = weakSelf;
-                if (strong) strong->_fileScalePreparationBusy.store(false);
+                void (^waiting)(BOOL) = nil;
+                if (strong) {
+                    waiting = strong->_waitingFileScalePreparation;
+                    strong->_waitingFileScalePreparation = nil;
+                    strong->_fileScalePreparationBusy.store(false);
+                }
                 if (!strong || revision != strong->_fileScalePrepareRevision.load() || generation != strong->_generation.load() || !strong->_running.load()) {
                     completion(NO, @"准备已取消，原设置保持不变。");
+                    if (waiting) waiting(YES);
                     return;
                 }
                 if (!valid) { completion(NO, message.length ? message : @"文件缩放准备失败。"); return; }

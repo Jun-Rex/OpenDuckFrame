@@ -140,7 +140,6 @@ private enum WorkbenchStyle {
             ("文件 Lanczos 需要已呈现的 SDR 8 位 NV12 视频帧。", "File Lanczos requires a presented SDR 8-bit NV12 video frame."),
             ("文件 Lanczos 当前仅支持 SDR 的 8 位 NV12 视频。", "File Lanczos currently supports SDR 8-bit NV12 video only."),
             ("文件 Lanczos 暂不支持带裁切区域的视频。", "File Lanczos does not yet support cropped video frames."),
-            ("上一次文件缩放准备仍在结束，请稍后重试。", "The previous scaling preparation is still finishing; try again shortly."),
             ("设备不支持或输出尺寸无效（须为偶数，最高 3840×2160）。", "Device unsupported or invalid output size (even dimensions up to 3840×2160)."),
             ("Lanczos 图像处理器准备失败。", "Lanczos image processor could not be prepared."),
             ("无法分配缩放输出。", "Could not allocate the scaled output."),
@@ -1129,13 +1128,14 @@ enum EnhancementProfileStore {
     }
 
     /// Choosing a preset saves it, and 0.22.0 gave these two other engines. A copy from before
-    /// that nobody changed would hide them. Game took its quality from the profile in use.
+    /// that nobody changed would hide them.
     static func isReplacedPreset(_ profile: EnhancementProfile, _ id: String) -> Bool {
         profile.presetRevision == nil && ["preset:game", "preset:anime"].contains(id)
             && profile.interpolationEnabled && profile.interpolationEngineID == "rife.metal" && profile.rate == .multiplier(2)
-            && (id == "preset:game" || profile.interpolationQuality == "fast")
+            && profile.interpolationQuality == "fast"
             && profile.scaleEnabled && profile.scaleEngineID == "apple.low-sr" && profile.srInputPreset == 720
             && profile.outputWidth == 0 && profile.outputHeight == 0
+            && profile.sourceWindowPreset == 0 && profile.captureLimit == "auto"
     }
 
     static func namedNames() -> [String] {
@@ -1312,6 +1312,8 @@ private func applyNativeQualityPreset(_ profile: inout EnhancementProfile) {
     profile.modelID = "rife-v4.25"
     profile.rate = .multiplier(2)
     profile.scaleEnabled = false
+    profile.scaleEngineID = "apple.low-sr"
+    profile.srInputPreset = 720
     profile.outputWidth = 0
     profile.outputHeight = 0
 }

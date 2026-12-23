@@ -257,8 +257,9 @@ Exports run one after another in the background, together with those added by th
 [`odf` command](command-line.md#background-jobs). They go on after you quit the app. After
 a restart or a power cut, opening the app continues from the last finished part, usually
 less than a minute back. It works more slowly then, in case the export was too much for
-the Mac, and gives up if the Mac goes down again. An export needs about 2.5 GB of memory
-and pauses while the Mac has run out of it. **Stop** discards the unfinished copy.
+the Mac, and gives up if the Mac goes down again. An export needs about 2 GB of memory, up
+to 4 GB for a 4K movie, and pauses while the Mac has run out of it. **Stop** discards the
+unfinished copy.
 
 **HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
 including the source's static mastering and light-level metadata when available.

@@ -41,7 +41,7 @@ VTFrameProcessorFrame *wrap(Frame f) {
     return f.pixels ? [[VTFrameProcessorFrame alloc] initWithBuffer:f.buffer() presentationTimeStamp:f.pts] : nil;
 }
 
-// One interpolation session leaves most of the chip idle, so two take turns.
+// Several interpolation sessions take turns, see interpolationLanes().
 struct Lane {
     dispatch_queue_t queue;
     id session = nil;

@@ -1016,17 +1016,21 @@ private final class SourceSizeControls {
    let untouched = try reload(id, old: true) { _ in }, chosenNow = try reload(id, old: false) { _ in }
    precondition(untouched == nil && chosenNow != nil)
    for change: (inout EnhancementProfile) -> Void in [{ $0.scaleEnabled = false }, { $0.outputWidth = 1920; $0.outputHeight = 1080 },
-                                                     { $0.interpolationEngineID = "apple.frc" }, { $0.srInputPreset = 1080 }] {
+                                                     { $0.interpolationEngineID = "apple.frc" }, { $0.srInputPreset = 1080 },
+                                                     { $0.interpolationQuality = "hq" }, { $0.sourceWindowPreset = 720 }, { $0.captureLimit = "60" }] {
     let changed = try reload(id, old: true, change)
     precondition(changed != nil, "A preset someone changed must survive the update")
    }
   }
-  let inherited = try reload("preset:game", old: true) { $0.interpolationQuality = "hq" }, picked = try reload("preset:anime", old: true) { $0.interpolationQuality = "hq" }
   let other = try reload("preset:film", old: true) { _ in }
-  precondition(inherited == nil && picked != nil && other != nil)
+  precondition(other != nil)
   var animated = EnhancementProfile(); animated.scaleEngineID = ScalerSelection.animation; animated.srInputPreset = 1080
-  applyDefaultPreset(&animated)
-  precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720, "Animation upscaling must not follow into other presets")
+  let animation = animated
+  for apply in [applyDefaultPreset, applyNativeQualityPreset] as [(inout EnhancementProfile) -> Void] {
+   animated = animation
+   apply(&animated)
+   precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720, "Animation upscaling must not follow into other presets")
+  }
   var gate=EnhancementCountdown();let first=gate.begin()!;precondition(gate.remaining==3 && gate.begin()==nil)
   precondition(gate.tick(first)==2);gate.cancel();precondition(gate.tick(first)==nil && !gate.active)
   let second=gate.begin()!;precondition(second != first && gate.tick(second)==2 && gate.tick(second)==1 && gate.tick(second)==0 && !gate.active)

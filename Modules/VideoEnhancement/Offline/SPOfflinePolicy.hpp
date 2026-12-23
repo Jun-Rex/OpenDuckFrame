@@ -53,6 +53,12 @@ inline int detailPasses(CGSize source, CGSize target) {
     return passes;
 }
 
+// One interpolation session leaves most of a large chip idle, so two take turns there. A base chip has nothing left for
+// a second one while it also upscales: the export gets no faster and other apps wait. Each session holds up to 1 GB.
+inline int interpolationLanes(bool upscales, int performanceCores, uint64_t memory) {
+    return memory <= 8ull << 30 || (upscales && performanceCores <= 4) ? 1 : 2;
+}
+
 inline NSInteger mediaError(bool protectedContent, bool hdr, bool interlaced) {
     if (protectedContent) return SPOfflineErrorProtected;
     if (hdr) return SPOfflineErrorHDR;

@@ -65,6 +65,14 @@ int main(int argc,const char **argv) { @autoreleasepool {
     [core cancelPreparedFileLanczos];
     bool cancelDone=awaitCondition(^BOOL{return cancelFinished;},15);
     bool cancelKept=cancelDone && !cancelAccepted && core.fileLanczosActive && core.fileLanczosWidth==outputWidth;
+    // A cancelled preparation still runs for a while. The next request waits for it, and only the newest one starts.
+    NSMutableArray<NSNumber *> *answers=[NSMutableArray array];
+    for(int i=0;i<3;++i) {
+        [core prepareFileScalerWidth:outputWidth height:outputHeight engine:engine variant:@"none" resourceBundle:resources completion:^(BOOL ok,NSString *message){(void)message;[answers addObject:@(ok)];}];
+        if(i<2)[core cancelPreparedFileLanczos];
+    }
+    bool restarted=awaitCondition(^BOOL{return answers.count==3;},15) && [answers isEqual:@[@NO,@NO,@YES]];
+    [core cancelPreparedFileLanczos];
     bool fakeRequested=getenv("ODF_TEST_FAKE_FILE_PROVIDER")!=nullptr, realRequested=getenv("ODF_TEST_REAL_FILE_RIFE")!=nullptr, lowRequested=getenv("ODF_TEST_REAL_FILE_LOW_LATENCY")!=nullptr, distilRequested=getenv("ODF_TEST_REAL_FILE_DISTIL")!=nullptr;
     const bool scanTest=getenv("ODF_TEST_SCAN_WAIT") && !strcmp(getenv("ODF_TEST_SCAN_WAIT"),"1");
     const bool scanReplay=getenv("ODF_TEST_SCAN_REPLAY") && !strcmp(getenv("ODF_TEST_SCAN_REPLAY"),"1");
@@ -174,7 +182,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
         returnedFRC=compatTier ? (!fallback && core.frameInterpolationMode==SPFrameInterpolationModeDoubleRate && core.fileLanczosActive) : (fallback && core.frameInterpolationMode==SPFrameInterpolationModeDoubleRate && !core.fileLanczosActive);
     }
     [core disableFileLanczos];bool disabled=!core.fileLanczosActive;[core stop];
-    bool ok=videoRandomOK && committed && kept && cancelKept && providerPrepared && scalePrepared && transaction && rejectedAndKept && providerActive && sawScanWait && canceledProviderKept && failedKept && seekRetained && returnedFRC && disabled;
-    printf("{\"ok\":%s,\"fileOpenedAndFrameAdmitted\":%s,\"preparedCurrentDecodedFrame\":%s,\"committedRequestedSize\":%s,\"invalidKeptOldPlan\":%s,\"cancelKeptOldPlan\":%s,\"seekAndCadenceRetainedPlan\":%s,\"providerRequested\":%s,\"providerTransaction\":%s,\"providerBecameActive\":%s,\"scanWaitObserved\":%s,\"missingProviderKeptPlan\":%s,\"failedPrepareKeptPlan\":%s,\"canceledProviderKeptPlan\":%s,\"frcSelectionBehaviorCorrect\":%s,\"compatibilityTierSimulated\":%s,\"disabled\":%s,\"videoRandomNoHistory\":%s,\"scope\":\"headless real-file player core and GPU preflight; no window, actual drawable, UI or A/V sync\"}\n",ok?"true":"false",ready?"true":"false",prepared?"true":"false",committed?"true":"false",kept?"true":"false",cancelKept?"true":"false",seekRetained?"true":"false",providerRequested?"true":"false",transaction?"true":"false",providerActive?"true":"false",sawScanWait?"true":"false",rejectedAndKept?"true":"false",failedKept?"true":"false",canceledProviderKept?"true":"false",returnedFRC?"true":"false",compatTier?"true":"false",disabled?"true":"false",videoRandomOK?"true":"false");
+    bool ok=videoRandomOK && committed && kept && cancelKept && restarted && providerPrepared && scalePrepared && transaction && rejectedAndKept && providerActive && sawScanWait && canceledProviderKept && failedKept && seekRetained && returnedFRC && disabled;
+    printf("{\"ok\":%s,\"fileOpenedAndFrameAdmitted\":%s,\"preparedCurrentDecodedFrame\":%s,\"committedRequestedSize\":%s,\"invalidKeptOldPlan\":%s,\"cancelKeptOldPlan\":%s,\"newestRequestStartedAfterCancel\":%s,\"seekAndCadenceRetainedPlan\":%s,\"providerRequested\":%s,\"providerTransaction\":%s,\"providerBecameActive\":%s,\"scanWaitObserved\":%s,\"missingProviderKeptPlan\":%s,\"failedPrepareKeptPlan\":%s,\"canceledProviderKeptPlan\":%s,\"frcSelectionBehaviorCorrect\":%s,\"compatibilityTierSimulated\":%s,\"disabled\":%s,\"videoRandomNoHistory\":%s,\"scope\":\"headless real-file player core and GPU preflight; no window, actual drawable, UI or A/V sync\"}\n",ok?"true":"false",ready?"true":"false",prepared?"true":"false",committed?"true":"false",kept?"true":"false",cancelKept?"true":"false",restarted?"true":"false",seekRetained?"true":"false",providerRequested?"true":"false",transaction?"true":"false",providerActive?"true":"false",sawScanWait?"true":"false",rejectedAndKept?"true":"false",failedKept?"true":"false",canceledProviderKept?"true":"false",returnedFRC?"true":"false",compatTier?"true":"false",disabled?"true":"false",videoRandomOK?"true":"false");
     return ok?0:6;
 }}
