@@ -72,6 +72,9 @@ final class PlayerView: NSView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let urls = WorkbenchVideoDrop.videoURLs(from: sender.draggingPasteboard), let onVideosDropped {
+            return onVideosDropped(urls)
+        }
         guard let url = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
                                                               options: [.urlReadingFileURLsOnly: true])?.first as? URL
         else { return false }
@@ -80,4 +83,5 @@ final class PlayerView: NSView {
     }
 
     var onFileDropped: ((URL) -> Void)?
+    var onVideosDropped: (([URL]) -> Bool)?
 }

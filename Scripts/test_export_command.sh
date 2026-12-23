@@ -1,0 +1,82 @@
+#!/bin/bash
+# Checks the odf command: exit codes, JSON, real exports, skips and files that must survive.
+# Needs a built app on a Mac that can double the frame rate, and a short movie below 1440p at 30 fps or less.
+set -euo pipefail
+ODF="${1:?usage: test_export_command.sh ODF MOVIE}"
+MOVIE="${2:?usage: test_export_command.sh ODF MOVIE}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+# Keep the queue and the work folder of whoever runs this out of the test.
+export HOME="$WORK" CFFIXED_USER_HOME="$WORK"
+fail() { echo "$1" >&2; cat "$WORK/out" "$WORK/err" >&2; exit 1; }
+# expect STATUS EVENTS ARGUMENT...: runs odf --json and compares "event" or "event:reason" for every line.
+expect() {
+  local status="$1" events="$2" code=0 seen
+  shift 2
+  "$ODF" "$@" --json > "$WORK/out" 2> "$WORK/err" || code=$?
+  [[ $code -eq $status ]] || fail "odf $* exited with $code, expected $status:"
+  seen="$(python3 -c '
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert all(row["input"].startswith("/") for row in rows)
+print(" ".join(":".join(filter(None, (row["event"], row.get("error") or row.get("reason")))) for row in rows if row["event"] != "progress"))
+' "$WORK/out")" || fail "odf $* printed something that is not the documented JSON:"
+  [[ "$seen" == "$events" ]] || fail "odf $* reported '$seen', expected '$events':"
+}
+count() { find "$1" -type f | wc -l | tr -d ' '; }
+
+[[ "$("$ODF" --version)" =~ ^[0-9.]+\ \([0-9]+\)$ ]] || fail "Unexpected version"
+for arguments in "" "$MOVIE|--size|8k" "$MOVIE|--out-dir" "$MOVIE|$MOVIE|--out|$WORK/one.mp4" "$MOVIE|--out|$MOVIE|--overwrite" "$MOVIE|--out|$WORK/one.mkv" \
+                 "$MOVIE|--out|$WORK/one.mp4|--format|prores"; do
+  IFS='|' read -r -a list <<< "$arguments"
+  expect 2 "" export ${list[@]+"${list[@]}"}
+done
+expect 2 "" info "$MOVIE" --overwrite
+expect 0 "info" info "$MOVIE"
+bash "$(dirname "$0")/test_export_queue.sh" "$ODF" "$MOVIE"
+
+echo "not a movie" > "$WORK/bad.mp4"
+expect 1 "failed:not_found failed:unreadable started done" \
+  export "$WORK/missing.mp4" "$WORK/bad.mp4" "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder"
+expect 0 "skipped:exists" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder"
+
+# A name that belongs to another movie is an error, never a skip. Other settings count as another result.
+saved="$(find "$WORK/new/folder" -type f)"
+mkdir "$WORK/other"
+twin="$WORK/other/$(basename "$MOVIE")"
+cp "$MOVIE" "$twin"
+printf '\0\0\0\010free' >> "$twin"  # an empty box: the same picture, another file
+expect 1 "failed:name_taken" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
+expect 1 "skipped:exists failed:name_taken" export "$MOVIE" "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
+expect 1 "failed:name_taken" export "$MOVIE" --size 1440p --fps original --out "$saved"
+expect 1 "started done failed:name_taken" export "$twin" "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder" --overwrite
+expect 0 "started done" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder" --overwrite
+[[ "$(count "$WORK/new/folder")" -eq 1 ]] || fail "Expected one saved movie:"
+
+# --overwrite must not replace a movie named in the same command.
+named="$WORK/other/$(basename "$saved")"
+cp "$MOVIE" "$named"
+expect 1 "failed:name_taken started done" export "$twin" "$named" --size original --fps 2x --overwrite
+cmp -s "$MOVIE" "$named" || fail "--overwrite replaced a movie named in the command:"
+
+# A file saved under the same name while the export runs stays as it is, also with --overwrite.
+"$ODF" export "$MOVIE" --size original --fps 2x --out "$WORK/late.mp4" --overwrite --json > "$WORK/out" 2> "$WORK/err" &
+until grep -q '"started"' "$WORK/out"; do kill -0 $! || fail "The export never started:"; done
+echo "someone else" > "$WORK/late.mp4"
+wait $! || fail "The export failed:"
+[[ "$(cat "$WORK/late.mp4")" == "someone else" && -s "$WORK/late 2.mp4" ]] || fail "A file saved during the export was replaced:"
+
+# 1440p is already reached, while 4K is out of reach for a source this large.
+expect 0 "started done" export "$MOVIE" --size 1440p --fps original --out "$WORK/large.mp4"
+expect 0 "skipped:nothing_to_do" export "$WORK/large.mp4" --size 1440p --fps original
+expect 1 "failed:unsupported_size" export "$WORK/large.mp4" --size 4k
+
+# "trip" and "trip 1440p" both become "trip 1440p 48fps" at 24 fps.
+mkdir "$WORK/pair"
+cp "$MOVIE" "$WORK/pair/trip.mp4"
+cp "$WORK/large.mp4" "$WORK/pair/trip 1440p.mp4"
+expect 1 "started done failed:name_taken" export "$WORK/pair/trip 1440p.mp4" "$WORK/pair/trip.mp4" --size 1440p --out-dir "$WORK/pair/out"
+expect 1 "failed:name_taken" export "$WORK/pair/trip.mp4" --size 1440p --out-dir "$WORK/pair/out"
+expect 0 "started done" export "$MOVIE" --size original --fps 2x --load medium --threads 1 --out "$WORK/throttled.mp4"
+expect 0 "skipped:exists" export "$MOVIE" --size original --fps 2x --load 10 --out "$WORK/throttled.mp4"
+echo "Export command passed."

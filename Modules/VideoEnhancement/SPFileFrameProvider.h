@@ -12,6 +12,10 @@ NS_ASSUME_NONNULL_BEGIN
                phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)completion;
 - (void)invalidate;
 @optional
+/// Low latency accepts up to four interior eighths per submission.
+- (BOOL)usesFileEighthPhases;
+/// Inference dimensions of a prepared provider. Original frames remain at source size.
+- (CGSize)fileInferenceSize;
 /// A temporal model may require the genuine original immediately before A.
 - (BOOL)requiresPrecedingSource;
 - (BOOL)submitPreceding:(CVPixelBufferRef)preceding previous:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current

@@ -100,6 +100,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private lazy var dragEffect = WindowDragEffect()
 
     private func handleVideoMouseDown(_ event: NSEvent) {
+        if playlistPanel != nil { closePlaylist(); return }
         noteVideoMouseDown(event)
         guard let core, core.hasEverPresentedThisSession, WindowDragEffect.enabled else { return }
 
@@ -176,6 +177,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var compareActive = false
     private var compareOverlay: NSView?
+    private(set) var workbenchDivider: CompareDivider?
+    private var workbenchSplit = 0.5
     private var compareDivider: NSView?
     private var compareLeftLabel: NSTextField?
     private var compareRightLabel: NSTextField?
@@ -201,8 +204,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var burstWasPlaying = false
 
-    private var mediaList: [URL] = []
-    private var currentMediaIndex = -1
+    let playlist = VideoPlaylist()
+    private var mediaList: [URL] { playlist.items }
+    private var currentMediaIndex: Int { playlist.index }
+    private var playlistPanel: SPPlaylistView?
     private var playlistScanGeneration: UInt64 = 0
     /// Last directory snapshot stays with the window across Previous/Next.
     /// The process-wide index coalesces physical listings across windows; this
@@ -276,7 +281,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var hasMediaSession = false
 
-    var hasOpenMedia: Bool { hasMediaSession }
+    var hasOpenMedia: Bool { hasMediaSession || playlist.failed }
+    var canReceiveSubtitles: Bool { hasMediaSession }
+    var workbenchHasVideo: Bool { hasVideoSession }
 
     private var warmerStreamingEngaged = false
 
@@ -318,6 +325,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private static let mediaExtensions: Set<String> =
         Set(SPDefaultPlayer.formats.flatMap { $0.exts })
 
+    private static func siblingExtensions(for url: URL) -> Set<String> {
+        WorkbenchVideoDrop.extensions.contains(url.pathExtension.lowercased())
+            ? WorkbenchVideoDrop.extensions : mediaExtensions
+    }
+
     override func loadView() {
 
         view = NSView(frame: NSRect(origin: .zero, size: initialContentSize))
@@ -338,6 +350,18 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         playerView.onKeyDown = { [weak self] event in self?.handleKey(event) }
         playerView.onKeyUp = { [weak self] event in self?.handleKeyUp(event) }
         playerView.onFileDropped = { [weak self] url in self?.open(url: url) }
+        playerView.onVideosDropped = { [weak self] urls in
+            guard let self, let first = urls.first else { return false }
+            if self.hasVideoSession, self.playlistPanel != nil {
+                self.playlist.append(urls)
+            } else {
+                let owner = (NSApp.delegate as? AppDelegate)?
+                    .windowController(forOpenPath: first.standardizedFileURL.path)?.playerViewController ?? self
+                owner.open(url: first)
+                owner.acceptAdditionalVideos(urls)
+            }
+            return true
+        }
         view.addSubview(playerView)
 
         if !deferCoreCreation {
@@ -569,13 +593,53 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         super.viewDidLayout()
 
         guard chromeInstalled else { return }
-        chromePresenter?.layout(in: view.bounds)
+        layoutPlayerControls()
         if let idleHint, !idleHint.isHidden { layoutIdleHint() }
         if let overlay = compareOverlay, !overlay.isHidden { layoutCompareOverlay() }
         if let hud = turboHUD, !hud.isHidden { layoutTurboHUD() }
         if let notice = playbackNotice, !notice.isHidden { layoutPlaybackNotice() }
+        workbenchDivider?.place(workbenchSplit, in: view.bounds)
 
         core?.notePausedLayoutChange()
+    }
+
+    private func layoutPlayerControls() {
+        var area = view.bounds
+        if let panel = playlistPanel {
+            let width = min(344, max(280, floor(area.width * 0.32)))
+            // In small windows place the list above the transport instead of covering it.
+            let beside = area.width - width >= 480
+            let bottom: CGFloat = beside ? 0 : 94
+            panel.frame = NSRect(x: 0, y: bottom, width: width, height: max(0, area.height - bottom))
+            if beside {
+                area.origin.x += width
+                area.size.width -= width
+            }
+        }
+        chromePresenter?.layout(in: area)
+        chrome?.setPlaylistAvailable(hasVideoSession && (playlistPanel == nil || area.minX > 0 || area.width >= 600))
+    }
+
+    @objc func togglePlaylist(_ sender: Any?) {
+        if playlistPanel != nil { closePlaylist(); return }
+        guard hasVideoSession || playlist.failed else { return }
+        let panel = SPPlaylistView(overlay: true)
+        panel.onClose = { [weak self] in self?.closePlaylist() }
+        playlistPanel = panel
+        view.window?.titleVisibility = .hidden
+        view.addSubview(panel)
+        layoutPlayerControls()
+        panel.bind(self)
+        showControlsTemporarily()
+    }
+
+    private func closePlaylist() {
+        guard let panel = playlistPanel else { return }
+        playlistPanel = nil
+        view.window?.titleVisibility = .visible
+        panel.removeFromSuperview()
+        view.window?.makeFirstResponder(playerView)
+        layoutPlayerControls()
     }
 
     private func installTrackingArea() {
@@ -589,6 +653,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func setupNewChrome() {
         let c = SPChromeView()
+        c.configurePlaylist(title: EnhancementText.t("Playlist", "播放列表")) { [weak self] in
+            self?.togglePlaylist(nil)
+        }
         c.onPlayPause = { [weak self] in self?.perform(.togglePlayback) }
         c.onSeekRelative = { [weak self] d in self?.perform(.seekRelative(d)) }
         // Clicks and drags remain coarse keyframe seeks. This keeps each step
@@ -694,9 +761,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.dustSnapshotProvider = { [weak self] in self?.core?.timelineDustSnapshot() }
         c.damageSnapshotProvider = { [weak self] in self?.core?.damageSnapshot() }
         view.addSubview(c, positioned: .above, relativeTo: playerView)
-        c.layoutChrome(in: view.bounds)
         chrome = c
         chromePresenter = c
+        layoutPlayerControls()
 #if !SP_APP_STORE
         installChromeAutomationHooks()
 #endif
@@ -992,7 +1059,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func hideControls() {
         guard isControlBarVisible else { return }
-        if isScrubbing { armHideTimer(after: 1.0); return }
+        if playlistPanel != nil || isScrubbing { armHideTimer(after: 1.0); return }
 
         if Self.useNewUI, let chrome, !chrome.isHidden, let win = view.window {
             let p = view.convert(win.mouseLocationOutsideOfEventStream, from: nil)
@@ -1218,7 +1285,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     /// Resume welcome-page background work when a hidden window is shown again.
     func noteWindowReexposed() {
 
-        if !hasMediaSession { dismissFailurePresentation() }
+        if !hasOpenMedia { dismissFailurePresentation() }
         guard core?.state == .idle, !hasMediaSession,
               welcome?.isHidden == false else { return }
         scheduleSetDefaultOfferEvaluation()
@@ -1324,7 +1391,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private func dismissEmptyStateForOpening() {
         welcome?.isHidden = true
         view.window?.styleMask.insert(.resizable)
-        view.window?.titleVisibility = .visible
+        view.window?.titleVisibility = playlistPanel == nil ? .visible : .hidden
     }
 
     private var recentOpenToken = 0
@@ -1513,6 +1580,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     func open(url: URL, incomingSecurityScopedGrant: Bool = true) {
+        open(url: url, incomingSecurityScopedGrant: incomingSecurityScopedGrant, playlistRow: nil)
+    }
+
+    private func open(url: URL, incomingSecurityScopedGrant: Bool, playlistRow: Int?) {
         let requestedAt = spDebugEnabled ? ProcessInfo.processInfo.systemUptime : 0
 
         dismissFailurePresentation()
@@ -1534,12 +1605,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         // Cover AppKit, path/defaults access, and post-open setup as well as Core.
         // A slow background prepare is distinct from this synchronous interval.
         SPMainThreadSentinel.phase("open.request") {
-            performOpenRequest(url: url,
-                               incomingSecurityScopedGrant: incomingSecurityScopedGrant)
+            performOpenRequest(url: url, incomingSecurityScopedGrant: incomingSecurityScopedGrant,
+                               playlistRow: playlistRow)
         }
     }
 
-    private func performOpenRequest(url: URL, incomingSecurityScopedGrant: Bool) {
+    private func performOpenRequest(url: URL, incomingSecurityScopedGrant: Bool, playlistRow: Int?) {
         SPBackgroundStorageGate.noteForegroundActivity() // Includes drag-and-drop and menu opens.
         RecentPlaysWarmer.noteForegroundOpen(path: url.path)
         recentOpenToken &+= 1
@@ -1687,16 +1758,24 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         // openMedia has accepted the replacement, so the old media/subtitle
         // session can now relinquish its grants without breaking rollback.
         releaseActiveSubtitleGrant()
-        releaseActiveDocumentGrant()
-        // Never manufacture a future stopAccessing call for a grant we did not own.
-        activeGrantedDocumentURL = incomingSecurityScopedGrant ? url : nil
+        if playlistRow != nil {
+            activeGrantedDocumentURL = playlist.exchangeGrant(active: activeGrantedDocumentURL, opening: url)
+        } else {
+            releaseActiveDocumentGrant()
+            activeGrantedDocumentURL = incomingSecurityScopedGrant ? url : nil
+        }
 
         SPRecentBookmarks.remember(url)
 #endif
         playlistScanGeneration &+= 1
 
-        mediaList = [url]
-        currentMediaIndex = 0
+        // An audio queue also contains videos. Do not expose that mixed queue
+        // while waiting for the video-only directory listing to arrive.
+        if let playlistRow, Self.siblingExtensions(for: mediaList[currentMediaIndex]) == Self.siblingExtensions(for: url) {
+            playlist.didOpen(playlistRow)
+        } else {
+            playlist.reset(url)
+        }
 
         externalSubtitleCandidates.removeAll()
         directoryAutoSubtitleCandidates.removeAll()
@@ -1780,14 +1859,15 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let uiLanguage = Bundle.main.preferredLocalizations.first ?? "en"
         let index = SPDirectoryMediaIndex.shared
 
+        let extensions = Self.siblingExtensions(for: mediaURL)
         let retained: SPDirectoryMediaSnapshot? = {
-            guard let snapshot = directorySnapshot,
+            guard let snapshot = directorySnapshot, snapshot.mediaExtensions == extensions,
                   snapshot.directory.standardizedFileURL.path == directory.path,
                   snapshot.contains(mediaURL) else { return nil }
             return snapshot
         }()
         let cached = retained ?? index.cachedSnapshot(
-            for: directory, mediaExtensions: Self.mediaExtensions)
+            for: directory, mediaExtensions: extensions)
         let usable = cached?.contains(mediaURL) == true ? cached : nil
         if let usable {
             applyDirectorySnapshot(usable, for: mediaURL,
@@ -1821,18 +1901,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         // Sorting/filtering/indexing happens once on the utility listing queue.
         // Cached publication must stay constant-time: a 100k-entry NAS folder
         // must not become a main-thread scan every time Previous/Next opens.
-        var list = snapshot.mediaFiles
-        let currentIndex = snapshot.mediaIndex(of: mediaURL)
-        if let currentIndex {
-            mediaList = list
-            currentMediaIndex = currentIndex
-        } else {
-            // The file can be unlinked after Core accepted its descriptor.
-            // Playback remains valid, but navigation must not point at a list
-            // that no longer contains the current session.
-            list = [mediaURL]
-            mediaList = list
-            currentMediaIndex = 0
+        if playlist.applyDirectory(snapshot.mediaFiles, current: snapshot.mediaIndex(of: mediaURL)),
+           core?.state == .ended {
+            advanceAfterEnd()
         }
 
         scheduleDirectorySubtitleRanking(snapshot, for: mediaURL,
@@ -2084,7 +2155,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         directorySnapshotRequest = SPDirectoryMediaIndex.shared.requestSnapshot(
             for: request.mediaURL.deletingLastPathComponent(),
-            mediaExtensions: Self.mediaExtensions,
+            mediaExtensions: Self.siblingExtensions(for: request.mediaURL),
             forceRefresh: request.forceRefresh
         ) { [weak self] snapshot in
             guard let self,
@@ -2197,8 +2268,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         cancelTransientInteractions()
         directorySnapshot = nil
-        mediaList.removeAll(keepingCapacity: false)
-        currentMediaIndex = -1
+        closePlaylist()
+        playlist.reset()
         externalSubtitleCandidates.removeAll()
         directoryAutoSubtitleCandidates.removeAll()
         activeExternalSubtitleURL = nil
@@ -2231,13 +2302,42 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         showEmptyState()
     }
 
+    // A multi-selection replaces directory suggestions with exactly the chosen files.
+    func acceptAdditionalVideos(_ urls: [URL]) {
+        guard urls.count > 1 else { return }
+        guard hasMediaSession, openMediaPath == urls.first?.standardizedFileURL.path else {
+            urls.dropFirst().forEach(spReleaseSecurityScopedGrant)
+            return
+        }
+        playlist.keepCurrent()
+        playlist.append(Array(urls.dropFirst()))
+    }
+
+    func playPlaylistItem(_ row: Int) {
+        guard hasMediaSession || playlist.failed, !turbo.blocksPlaybackControls, mediaList.indices.contains(row) else { return }
+        open(url: mediaList[row], incomingSecurityScopedGrant: false, playlistRow: row)
+    }
+
+    private func advanceAfterEnd() {
+        guard hasVideoSession, let row = playlist.reachedEnd() else { return }
+        let generation = playlistScanGeneration
+        let url = mediaList[row]
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.playlistScanGeneration == generation, self.core?.state == .ended,
+                  self.playlist.next == row, self.mediaList[row] == url,
+                  (NSApp.delegate as? AppDelegate)?.windowController(forOpenPath: url.standardizedFileURL.path) == nil
+            else { return }
+            self.playPlaylistItem(row)
+        }
+    }
+
     func playNextMedia() {
 #if SP_APP_STORE
         if requestPlaylistFolderAccessIfNeeded() { return }
 #endif
         guard mediaList.count > 1 else { return }
         let next = (currentMediaIndex + 1) % mediaList.count
-        open(url: mediaList[next])
+        playPlaylistItem(next)
     }
 
     func playPreviousMedia() {
@@ -2246,7 +2346,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 #endif
         guard mediaList.count > 1 else { return }
         let prev = (currentMediaIndex - 1 + mediaList.count) % mediaList.count
-        open(url: mediaList[prev])
+        playPlaylistItem(prev)
     }
 
     private var playlistFolderAccessRequestable: Bool {
@@ -2333,6 +2433,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         if state == .ended {
             persistCompletedResumeState(core)
+            advanceAfterEnd()
         } else if state == .playing {
             resetResumeStateForReplayIfNeeded(core)
         }
@@ -2348,6 +2449,15 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             cancelTransientInteractions()
 
             hasMediaSession = false
+            if mediaList.count > 1, mediaList.indices.contains(currentMediaIndex),
+               WorkbenchVideoDrop.extensions.contains(mediaList[currentMediaIndex].pathExtension.lowercased()),
+               !windowDestructionPending, !closingWindowInProgress {
+                playlist.markFailed()
+                if playlistPanel == nil { togglePlaylist(nil) }
+            } else {
+                closePlaylist()
+                playlist.reset()
+            }
             playbackCursor?.setHasVideo(false)
             playlistScanGeneration &+= 1
             cancelDirectoryScanForSessionBoundary()
@@ -2364,12 +2474,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 #if SP_APP_STORE
             releaseActiveSubtitleGrant()
 
-            retainFailedDocumentGrant()
+            // A failed queue entry keeps its active grant for retry or exchange.
+            if !playlist.failed { retainFailedDocumentGrant() }
 #endif
         }
         if (state == .idle || state == .failed), !hasMediaSession,
            !windowDestructionPending, !closingWindowInProgress {
-            showEmptyState()
+            if !playlist.failed { showEmptyState() }
             if state == .failed { presentFailureNotice(failureTracker.noteFailedState()) }
         }
         if (state == .playing || state == .paused || state == .ended),
@@ -2377,7 +2488,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
             runPendingDirectoryScanWhenFirstFramePresented()
         }
-        if state == .playing { everStartedPlayback = true }
+        if state == .playing {
+            everStartedPlayback = true
+            if core.audioOnlySession { closePlaylist() }
+            chrome?.setPlaylistAvailable(hasVideoSession && (playlistPanel == nil || view.bounds.width >= 600))
+        }
         if state == .playing, !recentRecordedThisOpen, let fp = core.currentFilePath {
             recentRecordedThisOpen = true
             let title = (fp as NSString).lastPathComponent
@@ -2608,7 +2723,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             discardReusableOpenPanel()
         }
 
-        if !hasMediaSession { dismissFailurePresentation() }
+        if !hasOpenMedia { dismissFailurePresentation() }
         welcome?.reload()
         if spDebugEnabled {
             NSLog("[UI] 历史记录已全部清空")
@@ -2621,6 +2736,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let diagnosis = nsError.userInfo[SPPlayerErrorDiagnosisKey] as? String
 
         let terminal = (nsError.userInfo[SPPlayerErrorTerminalKey] as? NSNumber)?.boolValue
+#if !SP_APP_STORE
+        if core === self.core, !closingWindowInProgress, !windowDestructionPending,
+           let issue = ProductIssue.playback(diagnosis: diagnosis, terminal: terminal) {
+            SPActivityPrivacy.shared?.note(issue)
+        }
+#endif
         let action = failureTracker.noteError(domain: nsError.domain, diagnosis: diagnosis, terminal: terminal)
         transitionPresentation(.recoverableWarning)
         if spDebugEnabled {
@@ -2656,6 +2777,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func retryFailedOpen() {
         guard let url = lastFailedOpenURL else { return }
+        if playlist.failed {
+            playPlaylistItem(currentMediaIndex)
+            return
+        }
         welcome?.setFailureRetryEnabled(false)
         if spDebugEnabled {
             NSLog("[UI] emptyState retry file=%@", url.lastPathComponent)
@@ -2786,7 +2911,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             volumeBoostUnlocked: volumeBoostUnlocked,
             hasMultipleMedia: mediaList.count > 1 || playlistFolderAccessRequestable,
 
-            frameInterpolationAvailable: core.frameInterpolationAvailable && !core.frameInterpolationContentBypassed,
+            // Enabling opens the workbench. Its selected provider can differ
+            // from the current engine, and is checked when applying the plan.
+            frameInterpolationAvailable: hasVideoSession,
             frameInterpolationRequested: core.frameInterpolationMode.rawValue != 0,
             xdrAvailable: hasVideoSession && core.xdrAvailable,
             xdrRequested: core.xdrEnabled
@@ -3228,6 +3355,15 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
     }
 
+    // NSOpenPanel can synchronously wait for its XPC service on the main
+    // thread. An occluded movie still needs that thread for display ticks.
+    // This guard applies only to speculative construction, never Open.
+    private static var playbackInProgress: Bool {
+        NSApp.windows.contains { window in
+            (window.contentViewController as? PlayerViewController)?.core?.state == .playing
+        }
+    }
+
     private var openPanelQuietPrewarmWork: DispatchWorkItem?
 
     func scheduleQuietOpenPanelPrewarm() {
@@ -3244,7 +3380,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 (window.isVisible && !window.occlusionState.contains(.visible))
             guard quiet, core.state != .opening, !self.turbo.blocksPlaybackControls else { return }
 
-            guard !Self.anyPlayerWindowVisible else { return }
+            guard !Self.anyPlayerWindowVisible, !Self.playbackInProgress else { return }
             if Self.dbg {
                 NSLog("[UI] Open panel quiet prewarm: state=%d occluded=%d",
                       core.state.rawValue, !window.occlusionState.contains(.visible) ? 1 : 0)
@@ -3274,7 +3410,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             guard let self else { return }
             self.openPanelHoverPrewarmWork = nil
             // Session, existence-check, and window state may change during dwell.
-            guard self.core?.state == .idle, !self.hasMediaSession,
+            guard self.core?.state == .idle, !self.hasMediaSession, !Self.playbackInProgress,
                   self.view.window?.isVisible == true,
                   self.recentOpenSettled == self.recentOpenToken else { return }
             self.prewarmOpenDocumentPanel(source: .hover)
@@ -3428,6 +3564,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(togglePlaylist(_:)) { return hasVideoSession || playlist.failed }
         if menuItem.action == #selector(frameInterpolationAction(_:)) {
             return hasVideoSession
         }
@@ -3536,6 +3673,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     func workbenchCancelFileLanczosPreparation() { workbenchScalerPreparationGeneration &+= 1; core?.cancelPreparedFileLanczos() }
     func workbenchDisableFileLanczos() { core?.disableFileLanczos() }
     var workbenchFileLanczosActive: Bool { core?.fileLanczosActive ?? false }
+    var workbenchSourceDetailPreserved: Bool { core?.fileSourceDetailPreserved ?? false }
+    var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
     var workbenchFileScalerDiagnostics: [String: Any] { core?.fileScalerDiagnostics ?? [:] }
     var workbenchFileLanczosSize: (Int, Int) { (Int(core?.fileLanczosWidth ?? 0), Int(core?.fileLanczosHeight ?? 0)) }
@@ -3548,23 +3687,63 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         (view.window?.windowController as? PlayerWindowController)?.cancelWorkbenchFileOutput()
     }
 
-    func workbenchSetFileViewMode(_ mode: String) {
-        core?.setFileViewMode(mode == "original" ? 1 : (mode == "compare" ? 2 : 0))
+    /// Shows the original left of a divider the viewer can drag; nil returns to the player's own view.
+    func workbenchSetCompare(_ split: Double?, onDrag: @escaping (Double) -> Void) {
+        core?.setFileViewMode(split == nil ? -1 : 2)
+        guard let split else {
+            workbenchDivider?.removeFromSuperview()
+            workbenchDivider = nil
+            return
+        }
+        let divider = workbenchDivider ?? CompareDivider()
+        if workbenchDivider == nil {
+            view.addSubview(divider, positioned: .above, relativeTo: playerView)
+            workbenchDivider = divider
+        }
+        divider.onDrag = { [weak self] x in
+            guard let self, let window = view.window else { return }
+            let area = window.convertToScreen(view.convert(view.bounds, to: nil))
+            onDrag(CompareDivider.split(at: x, in: area))
+        }
+        workbenchSplit = split
+        divider.place(split, in: view.bounds)
+        core?.setCompareSplit(split)
     }
 
     var workbenchSourceSize: (Int, Int) { (Int(core?.videoInfo.width ?? 0), Int(core?.videoInfo.height ?? 0)) }
     var workbenchSourceFPS: Double { core?.videoInfo.fps ?? 0 }
     var workbenchPresentedFPS: Double { core?.observedPhysicalOutputFPS ?? -1 }
+    var workbenchFrameIntervals: [String: NSNumber] { core?.observedFrameIntervals ?? [:] }
     var workbenchInputEstimateFPS: Double { core?.observedInputFPS ?? -1 }
     var workbenchVideoDelayMs: Double { core?.observedVideoDelayMs ?? -1 }
     func setWorkbenchFPSObservation(_ enabled: Bool) { core?.setPhysicalFPSObservationEnabled(enabled) }
     var workbenchFPSVisible: Bool {
-        guard let window = view.window else { return false }
+        guard hasVideoSession, let window = view.window else { return false }
         return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible) && workbenchIsPlaying
     }
     var workbenchInterpolationCoverage: Double { core?.frameInterpolationCoverage ?? 0 }
+    var workbenchInterpolationMissed: Double { core?.frameInterpolationMissed ?? -1 }
     var workbenchIsPlaying: Bool { core?.isPlaying ?? false }
+    var workbenchPlaybackEnded: Bool { core?.state == .ended }
     func workbenchTogglePlayback() { perform(.togglePlayback) }
+
+    var workbenchTimeline: (session: UInt64, position: Double, duration: Double)? {
+        guard hasVideoSession, let core else { return nil }
+        switch core.state {
+        case .ready, .playing, .paused, .ended: break
+        default: return nil
+        }
+        let duration = core.duration, position = core.position
+        guard duration.isFinite, duration > 0, duration < Double(Int.max), position.isFinite else { return nil }
+        // The playlist generation advances on accepted opens, close and failure.
+        return (playlistScanGeneration, min(max(0, position), duration), duration)
+    }
+
+    func workbenchSeek(to seconds: Double, session: UInt64) {
+        guard let timeline = workbenchTimeline, timeline.session == session,
+              seconds.isFinite, !isScrubbing else { return }
+        perform(.seekAbsolute(min(max(0, seconds), timeline.duration)))
+    }
 
     func setWorkbenchFPSOverlay(text: String, enabled: Bool) {
         if !enabled { workbenchFPSPlate?.isHidden = true; return }
@@ -3581,8 +3760,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             plate.addSubview(label)
             view.addSubview(plate, positioned: .above, relativeTo: playerView)
             NSLayoutConstraint.activate([
-                plate.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-                plate.topAnchor.constraint(equalTo: view.topAnchor, constant: 12),
+                // The player's transparent title bar extends across the video.
+                plate.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+                plate.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
                 label.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 8),
                 label.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -8),
                 label.topAnchor.constraint(equalTo: plate.topAnchor, constant: 4),
@@ -4253,6 +4433,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     private func handleKey(_ event: NSEvent) {
+        if event.keyCode == 53, playlistPanel != nil { closePlaylist(); return }
         guard !event.modifierFlags.contains(.command) else {
 
             return
@@ -4455,11 +4636,12 @@ extension PlayerViewController: NSMenuDelegate {
             for item in menu.items {
 
                 item.target = self
-                item.state = item.tag == presentation.selectedModeTag ? .on : .off
-
+                // This item opens the selected video's settings. It does
+                // not immediately commit a 2× request.
+                if item.tag != 0 { item.title = L("menu.qualityWorkbench") + "…" }
+                item.state = item.tag == 0 && presentation.hasMedia && !presentation.requested ? .on : .off
                 item.isEnabled = presentation.isMenuItemEnabled(tag: item.tag)
-                item.toolTip = item.tag == 0 ? nil
-                    : presentation.menuToolTip
+                item.toolTip = item.tag == 0 ? nil : presentation.menuToolTip
             }
         default:
             break

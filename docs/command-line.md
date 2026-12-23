@@ -1,0 +1,217 @@
+# Exporting from the command line
+
+`odf` upscales a movie from a local file or a direct download link and
+can interpolate frames, slow playback or save a short clip without opening the
+app window. Scripts and AI assistants can use it. It comes with the app from the
+website, starting with 0.19.0. Download links, network folders, load limits and
+background jobs need 0.20.0:
+
+```bash
+/Applications/OpenDuckFrame.app/Contents/MacOS/odf --help
+```
+
+## Export
+
+This command turns a 720p, 24 fps movie into 4K at 48 fps and
+saves it in a folder of your choice, which is created when missing:
+
+```bash
+/Applications/OpenDuckFrame.app/Contents/MacOS/odf export ~/Downloads/trip.mp4 --out-dir ~/Movies/Enhanced --json
+```
+
+| Option | Values | Default |
+| --- | --- | --- |
+| `--size` | `4k`, `1440p`, `original` | `4k`; a movie already that large keeps its size |
+| `--fps` | `60`, `120`, `2x`, `original` | `2x` up to 30.5 fps, otherwise `original` |
+| `--slow` | `2` or `4`, without sound or subtitles | Normal speed |
+| `--clean` | `noise`, to remove noise and film grain first, or `compression`, to remove the blocks and smears of strong compression | Off |
+| `--start` | Nonnegative source seconds, including fractions | 0 |
+| `--duration` | Nonnegative source seconds, including fractions | 0, through the end |
+| `--format` | `hevc` (MP4), `prores` (MOV) | `hevc` |
+| `--out FILE` | Path for one movie, ending in `.mp4` or `.mov` to match the format | |
+| `--out-dir DIR` | Folder for any number of movies | Next to a local movie, in the work folder for a URL |
+| `--overwrite` | Replace an existing file | An earlier result of the same movie and settings is skipped |
+| `--load` | `low` (30%), `medium` (60%), `high` (100%) or an integer from 10 to 100 | `high` for `export`, `medium` for `add` |
+| `--threads N` | Most stages that may work at the same time | No limit |
+| `--pause-on-battery` | Pause rendering on battery power and resume on external power | Off |
+| `--pause-when-hot` | Pause at serious or critical thermal state and resume at fair or nominal | Off |
+| `--work-dir DIR` | Local folder for downloads and finished movies awaiting transfer | `~/Library/Caches/OpenDuckFrame/Exports` |
+| `--wait-for-destination MINUTES` | Whole minutes to wait for an unavailable volume, 0 to fail immediately | 30 |
+| `--keep-download` | Save the downloaded original alongside the result | Delete the download when the movie is done or failed |
+| `--json` | One JSON object per line | Plain text |
+
+Several movies can follow `export`. They run one at a time, and a failed movie does
+not stop the next one. Running the same command again skips what it already saved.
+Files are named like the app's own exports, for example `trip 4K 48fps.mp4`. Each saved
+file remembers the size of its original and the settings used. `odf` skips only a file that
+matches. When the name belongs to anything else, such as another show's `01.mp4`, it fails
+with `name_taken` and leaves that file alone. `--overwrite` replaces the file, but never a
+movie or result of the same command.
+A result appears in the folder only when it is complete. Some network volumes show its
+name as an empty file for an instant before that. If another program saves a file
+under the same name during the export, both are kept and `done` reports the new name.
+
+## Frame rate, slow motion and previews
+
+In 0.21.0, `odf info MOVIE --json` lists the normal-speed `--fps` choices in
+`available_fps`, alongside the source rate, duration and available sizes.
+For example, preview 10 seconds starting 90.5 seconds into a movie, then
+make a silent 20-second slow-motion copy of that section:
+
+```bash
+odf export trip.mp4 --size original --fps 60 --start 90.5 --duration 10 --out preview.mp4
+odf export trip.mp4 --size original --fps original --slow 2 --start 90.5 --duration 10 --out slow.mp4
+```
+
+The range applies to video, audio and subtitles before slowing down. A range
+past the end is shortened. At normal speed, `2x` inserts a frame between each pair of source pictures.
+At `--slow 2`, `--fps original` keeps the playback frame rate and makes two
+pictures per source frame. A fixed rate uses a regular timeline, including
+59.94 or 119.88 fps for sources such as 23.976 or 29.97 fps. Fixed rates need
+at least 1.98 output pictures per source frame, counting slowdown. The combined
+limit is 20. Across cuts the nearest picture is repeated. Long gaps are held.
+
+## Resuming an export
+
+Both `export` and `add` keep completed video segments in a hidden
+`.odf-….progress` folder beside the local output, or in the work folder
+for a network destination. Allow room for the result and one more copy.
+After an interruption run the same command with the same output path.
+Control-C and SIGTERM leave the checkpoints in place and exit with 130.
+Changing the file number, size, modification time, output size, codec, frame
+rate, slowdown or time range starts a new render. A fresh download has a
+new file identity. Successful publication and explicit job cancellation
+remove the working files. The next export in the folder removes inactive
+checkpoints that have gone untouched for seven days.
+
+The encoder closes a segment after about 50 seconds of work or 60 seconds
+of output, whichever comes first. AVAssetWriter can make interrupted
+fragmented movies readable, but cannot reopen one for appending. Separate
+closed video segments can be joined without encoding again while rendering
+continues. The final writer reads audio and subtitles once from the original.
+If interrupted during final assembly, it can rebuild the container from
+the saved video without processing the pictures again.
+
+## Downloads and network folders
+
+Pass a direct HTTP or HTTPS link in place of a movie path. Quote links in the shell.
+Other URL schemes, including `file:`, are rejected. For a local file use its path.
+A web page gives `not_a_movie`. Download the video with another tool first in that case.
+The command retries an interrupted download up to three times. It resumes when the
+server can confirm that the file is unchanged, and otherwise starts the download again. It checks the downloaded movie before exporting.
+The name comes from Content-Disposition or the last part of the URL. Without
+`--out` or `--out-dir`, results from URLs go in the work folder.
+
+For a network folder, mount the share first. The command checks space on the
+destination and in the local work folder. It renders locally, copies to a hidden
+file in the destination folder, syncs it, then reads it back to compare the byte
+count and SHA-256 before renaming it. On a volume without writable extended
+attributes, keep the hidden `.NAME.odf-origin` record beside the movie so the
+next run can recognize it.
+
+A missing volume under `/Volumes` is never created as a local folder. If a share
+is unavailable or a copy breaks, the command tries again every 10 seconds.
+On timeout it reports `destination_unavailable`. If rendering finished, `kept`
+gives the path of the local movie. Run the same command again with the same
+source and work folder to resume delivery without rendering again. The movie
+is saved first. Subtitle files use its final name, including any collision suffix.
+
+## Background jobs
+
+`odf add MOVIE...` takes all the export options and prints one ID per movie
+immediately. A detached worker handles one job at a time. To follow it, use:
+
+```bash
+odf jobs --json
+odf jobs ID --wait --json
+odf cancel ID
+odf retry ID
+odf clear
+```
+
+`jobs` lists all jobs or just the ID you give it. With `--wait` it prints the
+final record and exits with the export status. `cancel` and `retry` take one
+or more IDs. Cancellation is recorded as a failure with `stopped`. Retry
+requeues failed jobs. Clear removes finished records and leaves movies alone. Movies
+added by one command are cleared together, after the last of them.
+
+Job commands also take `--json`. Each line has `event` (`added` or `job`), `id`,
+`input`, `state` (`queued`, `running`, `completed` or `failed`), `fraction`,
+`seconds_remaining`, `output`, `error`, `phase`, `reason`, `download` and `kept`.
+Unavailable values are null. Download and render progress each run from 0 to 1.
+The worker stores records and `worker.log` in
+`~/Library/Application Support/OpenDuckFrame/Jobs`. If it exits unexpectedly,
+the next `odf` command restarts unfinished work from its saved segments.
+A running job can restart twice. After that, use `odf retry ID`.
+
+URLs in JSON and logs omit user names, passwords and query strings. The rest of the
+link stays readable, including an account name or key that is part of its path. For a
+queued link that needs those details, the worker keeps the full link in a separate
+owner-only file until you clear the job. Shell history may still contain the link.
+
+## A complete example for AI assistants
+
+With the NAS mounted as `Cinema`, queue a direct download, limit the work, then
+check the queue and wait for this movie. The example uses the command inside
+the app and Python 3 to read its ID:
+
+```bash
+odf=/Applications/OpenDuckFrame.app/Contents/MacOS/odf
+nas=/Volumes/Cinema
+id=$("$odf" add 'https://example.org/movies/trip.mp4' \
+  --out-dir "$nas/Enhanced" --size 4k --fps 2x \
+  --load low --threads 1 --pause-on-battery --pause-when-hot \
+  --wait-for-destination 30 --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+"$odf" jobs --json
+"$odf" jobs "$id" --wait --json
+```
+
+The load covers all work on the pictures, including what the GPU and the Neural
+Engine do. At low load the export works for a moment and then rests more than twice
+as long, so other apps have the machine 70% of the time. Copying to a network folder is not
+limited. `--threads 1` runs one stage at a time, which lowers the peak and takes longer.
+
+## Results for scripts
+
+With `--json`, every line has `event` and `input`:
+
+| `event` | Other fields |
+| --- | --- |
+| `downloading` | `fraction` from 0 to 1, or `null` if unknown |
+| `paused` | `reason`: `battery` or `hot` |
+| `resumed` | Rendering has resumed |
+| `waiting` | `output` folder being retried |
+| `started` | `output`, `size`, `fps` |
+| `progress` | `fraction` from 0 to 1, `seconds_remaining` or `null`; about every 10 seconds |
+| `done` | `output`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks` |
+| `skipped` | `reason`: `exists` (with `output`) or `nothing_to_do` |
+| `failed` | `error`, `message`, `kept` if a local result is available, and `output` if the movie itself was saved but its download was not |
+| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `can_double_fps`, `available_fps`, `tracks` |
+
+`error` is one of `not_found`, `name_taken`, `unreadable`, `protected`, `hdr`, `interlaced`,
+`unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
+`source_changed`, `incomplete_source`, `processing`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
+With `--keep-download`, `done` or `skipped` also gives the original's path in `download`.
+
+The exit status is 0 when everything was exported or skipped, 1 when something
+failed, 2 for wrong usage and 130 when stopped before everything was finished.
+Movies not reached yet get no line.
+
+## What it can read
+
+The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, up to 1920×1080 when
+upscaling. A larger movie that is still below the requested size fails with
+`unsupported_size`; use `--size original` to change its frame rate only. Frame interpolation,
+including slow motion, needs macOS 15.4 on a real Apple silicon Mac, and `--clean noise` needs
+macOS 26; `--clean compression` has no such limit. Virtual machines do not offer that system video processing; there, add
+`--fps original` to upscale only.
+
+`odf info MOVIE --json` lists sound tracks and subtitles in `tracks`.
+The `sidecar` field gives the extension for a separate subtitle file.
+Unsupported tracks are skipped and listed in `done.dropped_tracks`, which also
+includes sound tracks and subtitles omitted for slow motion. The `export` field
+in `info` describes normal-speed handling: `keep`, `convert`, `separate_file` or `drop`. Text subtitles
+go into the movie. ASS subtitles are also saved next to it, such as `trip 4K 48fps.en.ass`, and
+picture subtitles only there, as MKS. `done` lists these files in `subtitles`.
+
+Upscaling can take longer than the movie itself, depending on the Mac.

@@ -113,6 +113,7 @@ EXPECTED_PATHS=(
   "$APP/Contents/Frameworks/OpenDuckFrameMediaCore.framework"
   "$APP/Contents/Frameworks/OpenDuckFrameCaptionsUI.framework"
   "$APP/Contents/PlugIns/OpenDuckFrameQuickLook.appex"
+  "$APP/Contents/MacOS/odf"
   "$APP"
 )
 for code in "${EXPECTED_PATHS[@]}"; do

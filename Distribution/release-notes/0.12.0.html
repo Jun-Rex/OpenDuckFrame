@@ -1,0 +1,21 @@
+<h2>OpenDuckFrame 0.12.0</h2>
+<ul lang="zh-Hans">
+  <li>苹果实时超分使用普通自动输出时，如果算出的目标宽高都不超过来源，应用会保留原尺寸，跳过超分，补帧仍可继续。轻量双开、手动尺寸和苹果视频超分沿用各自的规则。</li>
+  <li>增强窗口或显示器时，Apple 低延迟会根据近期耗时、排队情况和 Mac 的发热状态逐步调节缓冲。负载波动时，画面可能稍晚显示。条件匹配时，补帧和实时超分可以共用输入，减少重复处理。</li>
+  <li>实时补帧与超分双开时，队列满了会优先保留原帧。修复部分窗口在 4 倍补帧下超分停止的问题。开启「显示帧率」后，系统能提供时间数据时可查看近期帧间隔。</li>
+  <li>本地影片使用 Apple 低延迟补帧时，如果设备报告片源超过边长或像素上限，应用会尝试用较小尺寸生成中间帧，再恢复到原尺寸。运动边缘可能稍软。补帧保留原帧分辨率，超分设置不变。</li>
+  <li>播放兼容的本地影片时，检测到明显切镜会短暂保留原帧，减少两个镜头重叠。Apple 低延迟还会检查镜头平移和画面内嵌字幕的边缘，修正部分中间帧。</li>
+  <li>本地播放选择下一帧时，会滤掉显示时序的轻微波动。持续过载时，2× 补帧可能跳过部分中间帧，让下一张原帧优先显示。重试显示同一帧时，可以复用已完成的超分结果。</li>
+  <li>工作台换上新的小鸭图标，支持按 ⌘F 搜索浏览器窗口、拖入本地影片并调整播放进度。支持苹果实时超分的 Mac 可选择“补帧 + 超分”或“轻量双开”。轻量模式的超分输入最高为 480p，画面细节可能减少。</li>
+</ul>
+<ul lang="en">
+  <li>With regular automatic sizing, Apple real-time super resolution skips scaling when neither target dimension exceeds the source. Output stays at the original size and frame generation can continue. Efficient Duo, manual sizes and Apple video super resolution keep their existing rules.</li>
+  <li>For windows and displays, Apple low latency gradually adjusts buffering based on recent processing times, queued work and the Mac’s thermal state. This can add a little delay. Where compatible, frame generation and real-time upscaling can share the same input.</li>
+  <li>When live Apple frame generation and real-time upscaling run together, the scaler can prioritize original frames under load. A timing fix keeps upscaling running on some windows at 4×. Show FPS can now report recent frame intervals on displays that provide timing data.</li>
+  <li>For local movies above the device’s reported dimension or pixel limit, Apple low latency can try generating intermediate frames at a smaller size and restoring them to the source dimensions. Moving edges may look softer. Interpolation preserves the original frames’ resolution. Upscaling settings stay unchanged.</li>
+  <li>For compatible movies, the player can hold an original frame at a hard cut to avoid blending two shots. Apple low latency also checks camera pans and the edges of burned-in subtitles to refine intermediate frames.</li>
+  <li>Local playback smooths small variations in display timing. Under sustained load, 2× frame generation can skip an intermediate frame to keep the next original on time. The renderer can reuse an upscaled frame when retrying the same submission.</li>
+  <li>Look for the new duck icon. Press ⌘F to find a browser window or drop a movie onto the workbench and drag the timeline to seek. Macs with Apple real-time super resolution can use Frames + Upscale or Efficient Duo. The latter caps upscaler input at 480p and can lose detail.</li>
+</ul>
+<p lang="zh-Hans">实际输出帧率取决于设备、片源和设置。社区版使用自签名证书，未经过 Apple 公证。从 0.8.1 或更早版本升级时，macOS 可能要求重新授予录屏权限。</p>
+<p lang="en">Actual output depends on the Mac, source and settings. Community builds are self-signed and have no Apple notarization. When upgrading from 0.8.1 or earlier, macOS may ask for Screen Recording access again.</p>

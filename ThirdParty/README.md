@@ -52,7 +52,7 @@ platforms. Sparkle remains specific to direct distribution on macOS.
 FFmpeg is configured with `--disable-everything` and explicit playback
 demuxer/decoder/parser allowlists. It has no network, encoder, muxer, filter, or
 device support and statically links the locked dav1d and Speex. The configuration remains
-LGPL-only; no GPL component is enabled. The project is MIT-licensed and ships
+LGPL-only; no GPL component is enabled. The project ships
 the complete build recipe and [downstream patch lifecycle](../Scripts/patches/README.md);
 the exact upstream source archive and checksum are recorded in the lock.
 

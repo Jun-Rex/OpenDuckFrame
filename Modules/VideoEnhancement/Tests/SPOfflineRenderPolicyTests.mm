@@ -1,0 +1,332 @@
+#import "../Offline/SPOfflinePublication.hpp"
+#include "../Offline/SPOfflineHandoff.hpp"
+#import "../Offline/SPOfflineProgress.hpp"
+#include "SPOfflineResampleReference.hpp"
+#import "../SPFileSceneCut.hpp"
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+using namespace sp::offline;
+
+static void testHandoff() {
+    Handoff<int> items;
+    std::thread sender([&] { for (int i = 0; i < 1000; ++i) assert(items.send(i)); items.close(); });
+    int item = -1;
+    for (int i = 0; i < 1000; ++i) assert(items.receive(item) && item == i);
+    assert(!items.receive(item));
+    sender.join();
+
+    // A receiver that gives up must release a sender waiting for room.
+    Handoff<int> full;
+    assert(full.send(1) && full.send(2));
+    std::thread waiting([&] { assert(!full.send(3)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    full.close();
+    waiting.join();
+    assert(full.receive(item) && full.receive(item) && item == 2 && !full.receive(item));
+}
+
+enum class Scenario { empty, occupied, replaced, original, approvedOriginal, approved, lateCollision };
+
+static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) {
+    NSURL *dir = [root URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    assert([NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:NO attributes:nil error:nullptr]);
+    auto file = [dir](NSString *name) { return [dir URLByAppendingPathComponent:name]; };
+    auto put = [](NSURL *url, NSString *text) {
+        assert([text writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nullptr]);
+    };
+    auto read = [](NSURL *url) { return [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nullptr]; };
+    NSURL *src = file(@"source.mp4"), *dst = file(@"movie.mp4"), *second = file(@"movie 2.mp4");
+    put(src, @"source");
+    OutputFiles files;
+    files.movie = file(@"render.mp4");
+    put(files.movie, @"render");
+    files.source = identity(src).value();
+    if (scenario == Scenario::approved || scenario == Scenario::replaced || scenario == Scenario::approvedOriginal) {
+        put(dst, @"approved");
+        files.initial = identity(dst);
+        int fd = open(dst.fileSystemRepresentation, O_EVTONLY | O_CLOEXEC | O_NOFOLLOW);
+        assert(fd >= 0);
+        files.destinationHandle = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    }
+    if (scenario == Scenario::replaced || scenario == Scenario::approvedOriginal) assert(!unlink(dst.fileSystemRepresentation));
+    if (scenario == Scenario::occupied || scenario == Scenario::replaced) put(dst, @"other");
+    if (scenario == Scenario::occupied) put(second, @"busy");
+    if (scenario == Scenario::original || scenario == Scenario::approvedOriginal) assert(!link(src.fileSystemRepresentation, dst.fileSystemRepresentation));
+
+    bool raced = false;
+    auto move = [&](int fromDir, const char *from, int toDir, const char *to, unsigned flags) {
+        if (!raced && scenario == Scenario::lateCollision) {
+            put(dst, @"other");
+            raced = true;
+        }
+        if (exclusiveError) { errno = exclusiveError; return -1; }
+        return renameatx_np(fromDir, from, toDir, to, flags);
+    };
+    NSURL *result = files.publish(src, dst, move);
+    NSURL *expected = scenario == Scenario::empty || scenario == Scenario::approved ? dst :
+                      scenario == Scenario::occupied ? file(@"movie 3.mp4") : second;
+    assert([result isEqual:expected] && [read(result) isEqual:@"render"]);
+    assert(identity(src) == files.source && [read(src) isEqual:@"source"]);
+    if (scenario == Scenario::original || scenario == Scenario::approvedOriginal) assert(identity(dst) == files.source);
+    if (scenario == Scenario::occupied || scenario == Scenario::replaced || scenario == Scenario::lateCollision)
+        assert([read(dst) isEqual:@"other"]);
+    if (scenario == Scenario::occupied) assert([read(second) isEqual:@"busy"]);
+    assert(raced == (scenario == Scenario::lateCollision));
+}
+
+static void testGrid() {
+    for (int fps : {24, 25, 30, 50, 60}) for (int slow : {1, 2, 4}) {
+        for (auto rate : {SPOfflineRateOriginal, SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120}) {
+            int output = rate >= 60 ? int(rate) : rate == SPOfflineRateTwice ? fps * 2 : fps;
+            bool valid = (rate < 60 || output * slow >= 1.98 * fps) && output * slow <= 20 * fps;
+            assert(supportsRate(fps, rate, slow) == valid);
+            if (!valid) continue;
+            Grid grid{double(fps), rate, slow, kCMTimeZero};
+            int count = 0;
+            for (int i = 0; i < fps; ++i) {
+                auto steps = grid.interval(CMTimeMake(i, fps), CMTimeMake(i+1, fps), false);
+                for (auto step : steps) {
+                    assert(CMTimeCompare(step.pts, CMTimeMake(count, output)) == 0);
+                    assert((step.mode == Mode::none) == (count * fps == i * output * slow));
+                    ++count;
+                }
+            }
+            assert(count == slow * output);
+        }
+    }
+    assert(supportsRate(23.976, SPOfflineRate120, 4));
+    assert(!supportsRate(20, SPOfflineRate120, 4));
+    assert(!supportsRate(24, SPOfflineRate60, 3));
+    assert(supportsRate(30.3, SPOfflineRate60, 1) && !supportsRate(30.4, SPOfflineRate60, 1));
+    Grid film{24, SPOfflineRate60, 1, kCMTimeZero};
+    auto first = film.interval(kCMTimeZero, CMTimeMake(1,24), false);
+    auto second = film.interval(CMTimeMake(1,24), CMTimeMake(2,24), false);
+    assert(first.size() == 3 && second.size() == 2 && first[0].mode == Mode::none);
+    assert(std::abs(first[1].phase - .4) < 1e-6 && std::abs(second[0].phase - .2) < 1e-6);
+    auto cut = film.interval(kCMTimeZero, CMTimeMake(1,24), true);
+    assert(cut[1].mode == Mode::repeat && !cut[1].next && cut[2].mode == Mode::repeat && cut[2].next);
+    assert(film.interval(kCMTimeZero, CMTimeMake(1,2), false).size() == 1);
+    auto vfr = film.interval(CMTimeMake(10,1000), CMTimeMake(50,1000), false);
+    assert(vfr.size() == 2 && std::abs(vfr[0].phase - 1.0/6) < 1e-6);
+    for (int fps : {24, 30}) for (auto rate : {SPOfflineRate60, SPOfflineRate120}) {
+        Grid ntsc{fps * 1000.0/1001, rate, 1, CMTimeMake(7,10)};
+        auto start = CMTimeAdd(ntsc.start, CMTimeMake(1001LL * 36000, 1000));
+        auto steps = ntsc.interval(start, CMTimeAdd(start, CMTimeMake(1001, fps*1000)), false);
+        assert(steps[0].mode == Mode::none && CMTimeCompare(steps[0].pts, start) == 0);
+        assert(CMTimeCompare(CMTimeSubtract(steps[1].pts, start), CMTimeMake(1001, rate * 1000)) == 0);
+    }
+    auto range = clipRange(CMTimeMake(10,1), 7.25, 5);
+    assert(CMTimeGetSeconds(range.duration) == 2.75);
+    assert(CMTimeGetSeconds(clipRange(CMTimeMake(10,1), 2, 0).duration) == 8);
+    assert(!CMTIMERANGE_IS_VALID(clipRange(CMTimeMake(10,1), 10, 1)));
+    Grid slow{30, SPOfflineRateOriginal, 2, range.start};
+    assert(CMTimeGetSeconds(slow.output(CMTimeMake(10,1))) == 12.75);
+}
+
+static void testResume(NSURL *root) {
+    NSURL *src = [root URLByAppendingPathComponent:@"in.mov"];
+    NSURL *dst = [root URLByAppendingPathComponent:@"out.mov"];
+    auto put = [&](NSString *s) { assert([s writeToURL:src atomically:NO encoding:NSUTF8StringEncoding error:nil]); };
+    put(@"sample");
+    auto key = [&] { return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10); };
+    NSDictionary *initial = key();
+    assert([initial isEqual:key()]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate120, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 2, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 1, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 0, 11, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10, SPOfflineCleanupNoise)]);
+    assert([NSFileManager.defaultManager setAttributes:@{NSFileModificationDate:[NSDate distantPast]} ofItemAtPath:src.path error:nil]);
+    assert(![initial isEqual:key()]);
+    NSDictionary *dated = key();
+    assert(!rename(src.fileSystemRepresentation, [root URLByAppendingPathComponent:@"old.mov"].fileSystemRepresentation));
+    put(@"sample");
+    assert([NSFileManager.defaultManager setAttributes:@{NSFileModificationDate:[NSDate distantPast]} ofItemAtPath:src.path error:nil]);
+    assert(![dated isEqual:key()] && [dated[@"size"] isEqual:key()[@"size"]] && [dated[@"mtime"] isEqual:key()[@"mtime"]]);
+    dated = key();
+    put(@"longer sample");
+    assert([NSFileManager.defaultManager setAttributes:@{NSFileModificationDate:[NSDate distantPast]} ofItemAtPath:src.path error:nil]);
+    assert(![dated isEqual:key()] && [dated[@"inode"] isEqual:key()[@"inode"]]);
+    assert(!expired(7*86400 - 1) && expired(7*86400 + 1));
+    NSURL *directory;
+    @autoreleasepool {
+        Checkpoints progress;
+        assert(progress.openFor(dst, key()));
+        directory = progress.directory;
+        assert([@"video" writeToURL:progress.segment(0) atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        assert(progress.commit(kCMTimeZero, CMTimeMake(1001,24000), kCMTimeZero, false));
+        assert([@"tail" writeToURL:progress.segment(1) atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    }
+    @autoreleasepool {
+        Checkpoints resumed;
+        assert(resumed.openFor(dst, key()) && resumed.parts.count == 1 && resumed.bytes == 5);
+        assert(!identity(resumed.segment(1)) && CMTimeCompare(resumed.next(kCMTimeZero), CMTimeMake(1001,24000)) == 0);
+        assert([@"end" writeToURL:resumed.segment(1) atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        assert(resumed.commit(resumed.next(kCMTimeZero), CMTimeMake(1,1), kCMTimeZero, true));
+    }
+    @autoreleasepool {
+        Checkpoints finishing;
+        assert(finishing.openFor(dst, key()) && finishing.complete() && finishing.parts.count == 2);
+    }
+    assert([NSFileManager.defaultManager setAttributes:@{NSFileModificationDate:[NSDate distantPast]} ofItemAtPath:directory.path error:nil]);
+    @autoreleasepool {
+        Checkpoints fresh;
+        assert(fresh.openFor(dst, key()) && !fresh.parts.count && !identity(directory));
+        directory = fresh.directory;
+    }
+    auto orphan = [root URLByAppendingPathComponent:[NSString stringWithFormat:@".odf-%@.progress", NSUUID.UUID.UUIDString]];
+    auto fm = NSFileManager.defaultManager;
+    assert([fm createDirectoryAtURL:orphan withIntermediateDirectories:NO attributes:nil error:nil]);
+    auto stray = [orphan URLByAppendingPathComponent:@"notes.txt"], part = [orphan URLByAppendingPathComponent:@"0.mov"], joined = [orphan URLByAppendingPathComponent:@"export.mp4"];
+    assert([@"whole" writeToURL:joined atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    assert([@"mine" writeToURL:stray atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    assert([@"part" writeToURL:part atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    assert([fm setAttributes:@{NSFileModificationDate:[NSDate distantPast]} ofItemAtPath:orphan.path error:nil]);
+    for (bool missing : {true, false}) {
+        @autoreleasepool {
+            Checkpoints parts;
+            assert(parts.openFor(dst, key()));
+            for (int i = int(parts.parts.count); i < 3; ++i) {
+                assert([@"video" writeToURL:parts.segment(i) atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+                assert(parts.commit(CMTimeMake(i,1), CMTimeMake(i+1,1), kCMTimeZero, i == 2));
+            }
+            if (missing) assert([fm removeItemAtURL:parts.segment(1) error:nil]);
+            else assert([@"bad" writeToURL:parts.segment(1) atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        }
+        @autoreleasepool {
+            Checkpoints repaired;
+            assert(repaired.openFor(dst, key()) && repaired.parts.count == 1 && repaired.bytes == 5);
+            assert(!identity(repaired.segment(1)) && !identity(repaired.segment(2)));
+        }
+    }
+    assert(identity(stray) && !identity(part) && !identity(joined));
+    assert([fm removeItemAtURL:stray error:nil]);
+    Checkpoints::discard(orphan);
+    assert(!identity(orphan));
+    Checkpoints changed;
+    assert(changed.openFor(dst, recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecProRes422HQ)));
+    assert(!identity(directory) && !changed.parts.count);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    @autoreleasepool {
+        NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
+        testGrid();
+        testResume(root);
+        for (auto scenario : {Scenario::empty, Scenario::occupied, Scenario::replaced, Scenario::original,
+                              Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision})
+            for (int error : {0, ENOTSUP, EINVAL}) testPublication(root, scenario, error);
+        // A missing render forces the ordinary rename to fail after reservation.
+        NSURL *missing = [root URLByAppendingPathComponent:@"missing.mp4"];
+        NSURL *reserved = [root URLByAppendingPathComponent:@"reserved.mp4"];
+        assert(reserveAndRename(missing.fileSystemRepresentation, reserved.fileSystemRepresentation) == Placement::failed);
+        assert(!identity(reserved) && errno == ENOENT);
+    }
+
+    assert(CGSizeEqualToSize(target({1920,1080}, SPOfflineUpscale1440), {2560,1440}));
+    assert(CGSizeEqualToSize(target({1440,1080}, SPOfflineUpscale2160), {2880,2160}));
+    assert(CGSizeEqualToSize(target({1080,1920}, SPOfflineUpscale2160), {1216,2160}));
+    assert(CGSizeEqualToSize(target({853.33,480}, SPOfflineUpscaleNone), {854,480}));
+    assert(CGSizeEqualToSize(target({2560,1440}, SPOfflineUpscale1440), CGSizeZero));
+    assert(CGSizeEqualToSize(target({4096,2160}, SPOfflineUpscale2160), CGSizeZero));
+    assert(planError({1920,1080}, {1920,1080}, SPOfflineUpscaleNone, false) == SPOfflineErrorNothingToDo);
+    assert(planError({1922,1080}, {1922,1080}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
+    assert(planError({3840,2160}, {3840,2160}, SPOfflineUpscaleNone, true) == 0);
+    assert(planError({1920,1080}, {2560,1440}, SPOfflineUpscale1440, true) == SPOfflineErrorNothingToDo);
+    assert(detailPasses({1920,1080}, {2560,1440}) == 1);
+    assert(detailPasses({1920,1080}, {3840,2160}) == 1);
+    assert(detailPasses({1280,720}, {3840,2160}) == 1); // 2560 x 1440 no longer fits the model
+    assert(detailPasses({960,540}, {3840,2160}) == 2);
+    assert(detailPasses({640,360}, {3840,2160}) == 2);
+    assert(detailPasses({720,480}, {1440,1080}) == 2); // turned, with narrow pixels
+    assert(withoutNoise(2.f/255) == 0 && withoutNoise(-1.f/255) == 0);
+    assert(std::abs(withoutNoise(10.f/255) - 8.f/255) < 1e-6 && std::abs(withoutNoise(-10.f/255) + 8.f/255) < 1e-6);
+    assert(mediaError(true, false, false) == SPOfflineErrorProtected);
+    assert(mediaError(false, true, false) == SPOfflineErrorHDR);
+    assert(mediaError(false, false, true) == SPOfflineErrorInterlaced);
+    assert(mediaError(false, false, false) == 0);
+
+    const CMTime pts[] = {CMTimeMake(11,30000), CMTimeMake(1012,30000), CMTimeMake(1400,30000),
+                          CMTimeMake(1101,15000)};
+    const int expectedTicks[] = {1023,2412,3602};
+    sp::SPFileSceneSignature a, b;
+    a.valid = b.valid = true;
+    for (auto &p : a.cells) p = {100,40,128};
+    for (auto &p : b.cells) p = {100,220,128};
+    assert(sp::spFileSceneCut(a,b) && !sp::spFileSceneCut(a,a));
+    int originals = 1, generated = 0, repeats = 0;
+    for (int i = 0; i < 3; ++i) {
+        const bool cut = sp::spFileSceneCut(a, i == 1 ? b : a);
+        auto step = between(pts[i], pts[i+1], true, cut);
+        assert(CMTimeCompare(step.pts, CMTimeMake(expectedTicks[i],60000)) == 0);
+        assert(step.mode == (i == 1 ? Mode::repeat : Mode::generate));
+        assert(between(pts[i], pts[i+1], false, cut).mode == Mode::none);
+        ++originals;
+        generated += step.mode == Mode::generate;
+        repeats += step.mode == Mode::repeat;
+    }
+    assert(originals + generated + repeats == 7 && generated == 2 && repeats == 1);
+    assert(!CMTIME_IS_VALID(between(pts[1],pts[0],true,false).pts));
+    assert(between(CMTimeMake(1,3), CMTimeMake(7,12), true, false).mode == Mode::generate);
+    assert(between(kCMTimeZero, CMTimeMake(1,4), true, true).mode == Mode::repeat);
+    for (bool cut : {false, true}) {
+        auto gap = between(CMTimeMake(1,3), CMTimeMake(17501,30000), true, cut);
+        assert(gap.mode == Mode::none && !CMTIME_IS_VALID(gap.pts));
+    }
+    for (int fps : {2, 3, 4}) {
+        assert(between(kCMTimeZero, CMTimeMake(1,fps), true, false, fps).mode == Mode::generate);
+        assert(between(kCMTimeZero, CMTimeMake(3,2*fps), true, true, fps).mode == Mode::repeat);
+        assert(between(kCMTimeZero, CMTimeMake(1501,1000*fps), true, false, fps).mode == Mode::none);
+    }
+    assert(between(kCMTimeZero, CMTimeMake(1,4), true, false, 30).mode == Mode::generate);
+    assert(between(kCMTimeZero, CMTimeMake(251,1000), true, false, 30).mode == Mode::none);
+
+    // Only progress and time since warm-up contribute to the measured rate.
+    assert(remainingSeconds(2.99, 0.125, 0.25) == -1);
+    assert(remainingSeconds(10, 0.125, 0.125) == -1);
+    assert(remainingSeconds(3, 0.125, 0.25) == 18);
+    assert(remainingSeconds(9, 0.125, 0.5) == 12);
+    assert(remainingSeconds(21, 0.125, 1) == 0);
+
+    const FileID source{1,12}, existing{1,42}, changed{1,43}, otherVolume{2,42};
+    assert(publication(source, {}, {}) == Publication::exclusive);
+    assert(publication(source, existing, existing) == Publication::replace);
+    assert(publication(source, existing, changed) == Publication::numbered);
+    assert(publication(source, existing, otherVolume) == Publication::numbered);
+    assert(publication(source, existing, {}) == Publication::numbered);
+    assert(publication(source, {}, changed) == Publication::numbered);
+    assert(publication(source, {}, source) == Publication::numbered);
+    assert(publication(source, existing, source) == Publication::numbered);
+    assert(publication(source, source, source) == Publication::numbered);
+    assert([numberedName(@"名字.mp4", 2) isEqual:@"名字 2.mp4"]);
+    assert([numberedName(@"cut.v2.mov", 13) isEqual:@"cut.v2 13.mov"]);
+    assert([numberedName(@"movie", 3) isEqual:@"movie 3"]);
+
+    testHandoff();
+    assert(validAperture({1920,1088}, {{0,4},{1920,1080}}));
+    assert(validAperture({1920,1080}, {{12,6},{1888,1060}}));
+    assert(!validAperture({1920,1080}, {{1,0},{1918,1080}}));
+    assert(!validAperture({1920,1080}, {{0,0},{1919,1080}}));
+    assert(!validAperture({1920,1080}, {{0,0.5},{1920,1078}}));
+    assert(!validAperture({1920,1080}, {{2,0},{1920,1080}}));
+    assert(!validAperture({1920,1080}, {{0,0},{0,1080}}));
+
+    const CGSize hd = {1920,1080}, uhd = {3840,2160};
+    double rate = videoRate(uhd, 30, SPOfflineCodecHEVC10, uhd, 20e6);
+    assert(videoRate(uhd, 60, SPOfflineCodecHEVC10, uhd, 20e6) == 2 * rate);
+    assert(videoRate(hd, 30, SPOfflineCodecHEVC10, hd, 6e6) == rate / 4);
+    // An enlarged web movie needs half the data; one dense with grain keeps all of it.
+    assert(videoRate(uhd, 30, SPOfflineCodecHEVC10, hd, 6e6) == rate / 2);
+    assert(videoRate(uhd, 30, SPOfflineCodecHEVC10, hd, 40e6) == rate);
+    assert(videoRate(uhd, 30, SPOfflineCodecProRes422HQ, hd, 6e6) > rate);
+    int64_t bytes = estimateBytes(rate, 256000, 60);
+    assert(bytes > (rate + 256000) * 60 / 8);
+    assert(bytes > estimateBytes(rate, 128000, 60));
+    assert(spaceError(bytes, bytes - 1) == SPOfflineErrorDiskSpace);
+    assert(spaceError(bytes, bytes) == 0);
+    puts("Offline render policy passed");
+}

@@ -2,20 +2,34 @@
 
 ## Choose what to enhance
 
-Open **File → Quality Workbench** (⇧⌘E) and select the input type:
+Open **File → Quality Workbench** (⇧⌘E). Choose a source on the left or,
+in a narrow window, at the top. To replay the three tips, choose
+**Help → Getting Started**.
 
-- **Window:** choose a browser, game, player, or streaming application's window.
-- **Display:** choose the display to capture. Avoid including the output window
-  inside the captured area, which can create visual feedback.
-- **Video file:** open a local file and use its decoded video directly.
+- **Web video, games and streaming apps.** Select **Window**. Click **Allow Access…**
+  if shown. Press ⌘F to search by app or window title. If only one match remains,
+  Return selects it. You can also expand an app in the list to pick its window.
+- **Local movies.** Drop one video onto the workbench or use **Video File → Choose File**.
+  The movie plays in a separate window. Drag the timeline to check the elapsed
+  and remaining time, then release to jump to that point. You can also pause,
+  skip five seconds in either direction or click **Show Player**.
+  For a movie already open in the player, choose
+  **Playback → Motion Boost → Quality Workbench…**.
+- **Save an enhanced copy.** Open the **Input** page and choose **Export Enhanced Video**.
+  See [Exporting an enhanced copy](features.md#exporting-an-enhanced-copy).
+- **Entire display.** Select **Display → Choose Display**.
+- **Part of a window or display.** After choosing it, click **Select Area** and drag over
+  the part to enhance. **Whole Picture** undoes this.
 
 A capture card can be used through a preview window in an application such as
 OBS; OpenDuckFrame does not expose a separate capture-card input.
 
 For window and display capture, grant Screen Recording access in **System
 Settings → Privacy & Security** when macOS prompts. The precise setting name
-varies by macOS version. If access is denied, change it there and reopen the app
-when macOS requests it. Video-file playback does not need capture permission.
+varies by macOS version. If the window list is blocked, click **Open System
+Settings**, allow OpenDuckFrame to record the screen and return to the workbench.
+Reopen the app if macOS asks. If the list is still blocked, click **Check Again**
+or expand **Already allowed access?** for help. Video files need no capture permission.
 From 0.8.2, community updates keep the same signing certificate, so capture and
 Accessibility permission carry over. When updating from 0.8.1 or earlier, macOS
 may ask once more for any of them the app uses.
@@ -23,28 +37,97 @@ may ask once more for any of them the app uses.
 ## Start with a simple setup
 
 On a fresh installation or when resetting the default preset, frame generation
-uses Apple low latency at X2 when macOS 26+ and the runtime support it. Other
+uses Apple low latency matched to the display when macOS 26+ and the runtime support it.
+A 24 FPS movie then becomes 60 FPS, or 120 on a 120 Hz display and a
+[high-tier Mac](features.md#performance-tiers). Other
 supported devices use ODF-VFI, fast quality and X2. Window output follows the
-source, and scaling is off.
-Continuous caching is always on; there is no separate switch to find or enable.
-Existing saved settings are retained, and profiles saved with RIFE 4.25 use
-ODF-VFI; a new named configuration copies the current settings.
+source, and scaling is off. **Performance** shows the tier
+this Mac was given and lets you choose another.
+Continuous caching is always on. Profiles saved with RIFE 4.25 use ODF-VFI.
 
-1. Select the source. Display and video-file inputs can also use a selected
-   output display.
-2. Choose ODF-VFI, Apple low latency, or Apple FRC in the engine selector.
-   Apple options require system/hardware support; low latency offers live X2/X4
-   and file X2, while FRC can add processing delay. Start with one enhancement:
-   frame generation at X2, or Apple real-time super resolution. Apple video SR
-   is also available on supported devices; live video SR requires frame generation
-   to be off. Higher resolutions and multipliers require more processing time.
-3. For a window, select it in the grouped list and press **Enhance Selected
-   Window**, or press **Delayed Enhancement** and focus the desired window
-   before the countdown ends. The countdown defaults to 3 seconds and can be
-   set from 1 to 20 seconds in **Settings**. Display and video-file inputs keep
-   **Start Enhancement**. Automatically resizing a source window also requires
-   Accessibility access. Use the FPS overlay to observe actual output.
-4. Save a profile once you have settings that work for your content.
+1. Open the profile menu next to **Enhancement**. Try **Film** for a movie
+   or choose **Default**. Film starts at this Mac's
+   [tier](features.md#performance-tiers) with scaling off. Switching profiles
+   keeps your selected source and restores the saved settings for that profile.
+   To save your own setup, open the adjacent ellipsis menu and choose
+   **New Config…**. The same menu lets you rename or delete a profile.
+2. Choose a frame rate. **Match display** suits most video. Apple low latency also offers
+   2× or 4× for live sources and
+   2× for files. For a fixed target, expand **Engine & quality**, choose ODF-VFI
+   or Apple frame-rate conversion, then select **FPS**. A file's fixed target
+   can be at most five times its source rate.
+3. While OpenDuckFrame runs in the background, press **⌃⇧A** in the video
+   window to start frame generation without a countdown. Press again to cancel
+   or stop. Switching apps ends this shortcut session. A browser tab change may
+   keep the same window, so stop first. **Workbench → Window → Window shortcut** lets you
+   change or disable the key. The separate stop shortcut still works.
+   The duck in the menu bar offers the same action for the front window.
+   To keep the shortcut ready, turn on **Settings → Open at login**. The app then
+   waits in the menu bar. You can also hide the Dock icon while no window is open.
+   For manual selection, click **Enhance Selected Window** at the bottom. You can also
+   click **Delayed Enhancement** and bring the desired window to the front
+   before the countdown ends. The delay defaults to 3 seconds.
+   You can set 1 to 20 seconds in **Settings**. For a display or file, click
+   **Start Enhancement**. In the workbench, Esc cancels the countdown.
+4. Turn on **Show FPS** to check the output, and for windows and displays the delay and
+   missed pictures. With a 24 FPS movie at 2×,
+   48 FPS is the target. A dash means no measurement is available.
+   Turn on **Compare side by side** to see the original left of a line you can drag.
+   With enough display timing samples, the workbench shows how long
+   the gaps between frames were. A long gap can explain a visible pause
+   even if the average FPS looks good.
+5. Click **Apply Changes** after adjusting a running enhancement. With a source
+   selected, ⌘Return starts or applies changes without a countdown.
+   **Stop Enhancement** stays at the bottom as you scroll through settings.
+   Click it to return to the original picture.
+
+For web video, try **Detect video frame rate** with Apple low latency. It
+estimates 24, 25 or 30 FPS even as the capture speed changes.
+While **Detecting frame rate…** is visible,
+the app uses original frames. Once it detects a rate, check the bottom of the
+workbench to see whether frame generation and upscaling are both active.
+At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
+falls behind the sound, turn detection off.
+Local videos already use the file's own timestamps.
+
+Leave **Interpolation detail** on **Automatic** for everyday viewing. With
+video detection on and no active upscaling, the app can reduce detail in
+intermediate frames under sustained load and try to restore it later. Your
+saved settings stay the same.
+
+## Use frame generation and upscaling together
+
+For a 1080p or higher-resolution movie, play the same scene first with
+**Film** and then with enhancement stopped. Compare fine details such as
+subtitles at the same window size. If you also want to upscale, open the
+menu next to **Enhancement** and try one of these profiles.
+
+- **Frames + Upscale** starts with 2× frame generation and Apple real-time
+  super resolution. Output sizing is automatic.
+- **Efficient Duo** starts with the same two effects and limits the upscaler
+  input to 480p. It selects the smallest supported enlargement for that input.
+  On windows and displays, it also limits Apple low-latency interpolation to
+  a 720p processing budget. This 720p limit applies only to live sources.
+
+Both entries are disabled unless the Mac supports Apple real-time super
+resolution on macOS 26 or later. Both use Apple low latency for frame
+generation where available. Your default and saved profiles stay unchanged.
+**Apple video super resolution** is a separate option. Turn off frame generation
+to use it on a window or display.
+
+**Check the output against the original.** For example, if a 1920 × 1080
+movie has a valid automatic target of 1920 × 1080, Apple real-time super
+resolution skips scaling and keeps the original dimensions. This applies
+whenever neither target dimension increases. Frame generation can continue.
+
+**Efficient Duo** keeps the 480p cap and can produce a smaller, softer picture.
+To lift it, set **Output size** to **Automatic (supported factor)**. For live
+sources, you can also open **Engine & quality** and set **Interpolation detail**
+to **Automatic**. If enhancement is running, click **Apply Changes**.
+Manual output sizes and Apple video super resolution follow their own sizing rules.
+
+Automatically resizing the source window requires Accessibility access.
+You can play a file fullscreen on a selected display.
 
 Frame generation creates intermediate pictures; it does not change the source
 application's simulation rate or recover detail that was never present.
@@ -52,9 +135,22 @@ Performance, latency and artifacts vary with motion, resolution and backend.
 
 ## If the picture or rate is unexpected
 
+- **Waiting for a keyframe.** Keep playing. The player uses the original
+  frame rate until it can verify the video. If the wait lasts, you can
+  drag the timeline back or restart the movie.
 - **Absent capture:** check permission and source selection. Protected content
   may not be capturable.
-- **Output below target:** try X2, a lower resolution, or a lighter quality mode.
+- **Softer moving edges in a local movie.** If your Mac reports a size limit,
+  Apple low latency may generate the intermediate frames at a smaller size and
+  restore them to the original dimensions. Decoded frames retain their original
+  resolution unless you enable scaling. See [Local movies](features.md#local-movies)
+  for input requirements.
+- **Enhancement didn't start.** The status line says why and what to try. Hover
+  over it to read the engine's own message.
+- **A brief hold at a cut.** For compatible movies, Apple low latency and ODF-VFI
+  can keep an original frame to avoid blending two different shots.
+- **Output below target.** Under sustained load, 2× frame generation can skip some
+  intermediate frames to keep the movie moving. Try 2× with scaling off.
   A 60 Hz output display cannot present 120 distinct frames per second.
 - **Softness or motion artifacts:** compare at the same output size, then switch
   the scaling technology or disable one enhancement to identify the stage that
@@ -70,3 +166,11 @@ Use the [bug form](https://github.com/Jun-Rex/OpenDuckFrame/issues/new?template=
 Include app and macOS versions, Mac model, source type and resolution, engine,
 requested rate, actual output and reproduction steps. Inspect logs and screenshots
 before sharing: window titles and media paths can be personal.
+
+## Manage privacy
+
+In community packages with reporting enabled, open **Settings → Privacy Settings**
+to switch off **Share Usage Statistics** or **Prompt Me to Send Error Reports**.
+Both controls start on. You can also change them in the first privacy notice.
+No error report is sent until you choose **Send Report**. For the fields and
+retention period see [Privacy](../PRIVACY.md).

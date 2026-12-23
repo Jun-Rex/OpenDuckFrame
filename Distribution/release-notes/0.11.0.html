@@ -1,0 +1,17 @@
+<h2>OpenDuckFrame 0.11.0</h2>
+<ul lang="zh-Hans">
+  <li>在“画质增强”右侧的方案菜单中选择“补帧 + 超分”或“轻量双开”。两者初始都用 2× 补帧和苹果实时超分，设备支持时优先使用 Apple 低延迟补帧。需要 macOS 26 或更高版本及苹果实时超分支持。默认方案和已保存的设置不变。</li>
+  <li>“轻量双开”将超分输入限制在 480p 以内，选择支持的最小放大倍率。窗口和显示器的 Apple 低延迟补帧另设 720p 处理上限。缩小输入会损失细节，输出尺寸可能等于或小于原片。1080p 及以上建议先用“电影”和原画对比。</li>
+  <li>换上新的小鸭图标。工作台左侧选来源，右侧调画质，窄窗自动改为单栏。按 ⌘F 搜索网页窗口，选好后按 ⌘回车立即开始。拖入本地视频后，可在工作台拖动进度条，画面仍在独立播放器中显示。</li>
+  <li>播放兼容的本地视频时，Apple 低延迟补帧可直接使用 NV12 画面，并保留远离运动区域的静态细节。与苹果实时超分一起使用时，两个引擎可同时准备。</li>
+  <li>修正超分后的色彩和尺寸信息。实时超分会提前跳过过期或超出队列预算的画面。修复了选错同名窗口、切换来源后旧采集仍在继续，以及固定帧率播放时重复处理部分原帧的问题。</li>
+</ul>
+<ul lang="en">
+  <li>Choose Frames + Upscale or Efficient Duo from the menu next to Enhancement. Both start with 2× frame generation and Apple real-time super resolution. They use Apple low latency where available. Both require macOS 26 or later and support for Apple real-time super resolution. Your default and saved profiles stay unchanged.</li>
+  <li>Efficient Duo caps upscaler input at 480p and uses the smallest supported enlargement. Apple low-latency interpolation for windows and displays has a separate 720p processing limit. Reducing the input can lose detail and leave the output no larger than the source. For 1080p or higher, compare Film with the original first.</li>
+  <li>Look for the new duck icon. Choose a source on the left and adjust enhancement on the right, or use one column in narrow windows. Press ⌘F to find a browser window, then ⌘Return to start. Drop a local movie onto the workbench and drag the timeline to seek in the separate player.</li>
+  <li>For compatible local movies, Apple low latency can use NV12 frames directly and preserve still details away from motion. When paired with Apple real-time super resolution, the two engines prepare in parallel.</li>
+  <li>Corrected color and size information after scaling. Live upscaling checks for stale frames and queue limits before processing pixels. The workbench distinguishes windows with identical names and ends the previous capture when you change sources. Fixed-rate playback skips redundant interpolation at original frame times.</li>
+</ul>
+<p lang="zh-Hans">实际输出帧率取决于设备、片源和设置。社区版使用自签名证书，未经过 Apple 公证。从 0.8.1 或更早版本升级时，macOS 可能要求重新授予录屏权限。</p>
+<p lang="en">Actual output depends on the Mac, source and settings. Community builds are self-signed and have no Apple notarization. When upgrading from 0.8.1 or earlier, macOS may ask for Screen Recording access again.</p>

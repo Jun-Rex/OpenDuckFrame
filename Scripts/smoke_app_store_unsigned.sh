@@ -159,6 +159,7 @@ APPEX_PRIVACY="$APPEX/Contents/Resources/PrivacyInfo.xcprivacy"
 [ -d "$FRAMEWORK" ] || die "media framework is missing: $FRAMEWORK"
 [ -f "$LIBASS" ] || die "bundled libass is missing: $LIBASS"
 [ ! -e "$SPARKLE" ] || die "App Store archive must not contain Sparkle: $SPARKLE"
+[ ! -e "$APP/Contents/MacOS/odf" ] || die "App Store archive must not contain the odf command"
 for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks \
                   SUEnableSystemProfiling \
                   SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do

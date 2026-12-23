@@ -64,7 +64,7 @@ static CVPixelBufferRef SPDistilFileConvert(VTPixelTransferSessionRef transfer, 
 - (void)prepareWithSample:(CVPixelBufferRef)sample completion:(void (^)(BOOL,NSString *))completion {
     if(!sample||!completion){if(completion)completion(NO,@"文件视频帧尚未就绪。");return;}
     OSType format=CVPixelBufferGetPixelFormatType(sample);
-    if(!SPDistilFileCompatible(sample,1280,720,format)){completion(NO,@"DistilDRBA 文件插帧需要 1280×720、SDR 8 位 NV12 和 BT.709 色彩。");return;}
+    if(!SPDistilFileCompatible(sample,1280,720,format)){completion(NO,CVPixelBufferGetWidth(sample)!=1280||CVPixelBufferGetHeight(sample)!=720?@"DistilDRBA 文件插帧只支持 1280×720 的视频尺寸。":@"DistilDRBA 文件插帧需要 SDR 8 位 NV12 和 BT.709 色彩。");return;}
     if(SPFileDistilPreflightBusy.exchange(true)){completion(NO,@"DistilDRBA 正在处理画面，请稍后重试。");return;}
     CVPixelBufferRetain(sample);uint64_t seen;@synchronized(self){seen=_epoch;}
     dispatch_async(_queue,^{

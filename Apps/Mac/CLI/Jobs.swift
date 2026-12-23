@@ -1,0 +1,223 @@
+import Foundation
+
+extension Options {
+    // Persist absolute paths. A later invocation may restart the worker in a different directory.
+    var jobArguments: [String] {
+        var args = ["--load", String(load), "--wait-for-destination", String(wait), "--work-dir", work.path,
+                    "--size", size == .upscaleNone ? "original" : "\(size.rawValue)p",
+                    "--format", codec == .HEVC10 ? "hevc" : "prores"]
+        if let rate, let name = frameRates.first(where: { $0.1 == rate })?.0 { args += ["--fps", name] }
+        if slowdown > 1 { args += ["--slow", String(slowdown)] }
+        if let name = cleanups.first(where: { $0.1 == cleanup })?.0 { args += ["--clean", name] }
+        if start > 0 { args += ["--start", String(start)] }
+        if duration > 0 { args += ["--duration", String(duration)] }
+        if let out { args += ["--out", out.path] }
+        if let folder { args += ["--out-dir", folder.path] }
+        if overwrite { args.append("--overwrite") }
+        if let replacing { args += ["--replacing", replacing] }
+        if battery { args.append("--pause-on-battery") }
+        if hot { args.append("--pause-when-hot") }
+        if keepDownload { args.append("--keep-download") }
+        if threads > 0 { args += ["--threads", String(threads)] }
+        return args
+    }
+}
+
+extension JobStore {
+    // Called under the store lock. Pass the locked open file description to the new
+    // session so two simultaneous add commands cannot both launch a worker.
+    func launchIfNeeded() throws {
+        guard try list().contains(where: { $0.exitCode == nil }), let lock = try workerLock() else { return }
+        defer { try? lock.close() }
+        guard let executable = Bundle.main.executablePath else { throw CocoaError(.executableNotLoadable) }
+        var actions: posix_spawn_file_actions_t?
+        var attributes: posix_spawnattr_t?
+        func check(_ code: Int32) throws {
+            if code != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+        }
+        try check(posix_spawn_file_actions_init(&actions))
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)))
+        try check(posix_spawn_file_actions_adddup2(&actions, lock.fileDescriptor, 3))
+        try check(posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0))
+        let log = root.appendingPathComponent("worker.log").path
+        try check(posix_spawn_file_actions_addopen(&actions, 1, log, O_CREAT | O_APPEND | O_WRONLY, 0o600))
+        try check(posix_spawn_file_actions_adddup2(&actions, 1, 2))
+        try check(posix_spawn_file_actions_addchdir_np(&actions, "/"))
+        var argv = [strdup(executable), strdup("--worker"), nil]
+        defer { argv.forEach { free($0) } }
+        var pid: pid_t = 0
+        try check(posix_spawn(&pid, executable, &actions, &attributes, &argv, environ))
+    }
+
+    func enqueue(_ options: Options) throws -> [Job] {
+        let batch = UUID()
+        var jobs: [Job] = []
+        // All or none: nobody learns the ID of a job left behind by a failed command.
+        var complete = false
+        defer { if !complete { jobs.forEach { try? remove($0) } } }
+        for movie in options.movies {
+            var job = Job(input: displayInput(movie), arguments: options.jobArguments)
+            job.batch = batch
+            job.originals = options.originals.map(\.path)
+            jobs.append(job)
+            if !movie.isFileURL && job.input != movie.absoluteString {
+                // Signed links are needed after restart but never belong in a JSON record or log.
+                guard FileManager.default.createFile(atPath: source(job.id).path, contents: Data(movie.absoluteString.utf8),
+                                                     attributes: [.posixPermissions: 0o600]) else { throw TransferError.writing }
+            }
+            try save(job)
+        }
+        complete = true
+        return jobs
+    }
+
+    func next() throws -> (Job, Options)? {
+        let jobs = try list()
+        for var job in jobs where job.exitCode == nil {
+            job.start()
+            try save(job)
+            if job.exitCode != nil { continue }
+            let path = source(job.id)
+            let input = FileManager.default.fileExists(atPath: path.path) ? try String(contentsOf: path, encoding: .utf8) : job.input
+            var options = parse("add", job.arguments + ["--", input])
+            options.originals = job.originals.map(file)
+            options.reserved = Set(jobs.filter { $0.batch == job.batch && $0.id != job.id }
+                .flatMap { $0.delivered.union([$0.output, $0.download].compactMap { $0 }) }.map { $0.lowercased() })
+            return (job, options)
+        }
+        return nil
+    }
+
+    func record(_ id: String, _ event: String, _ values: [String: Any]) throws {
+        try transaction {
+            var job = try load(id)
+            if event == "saved" {
+                // On record before anything else can fail, so a restart still knows about it.
+                if let path = values["output"] as? String { job.delivered.insert(path) }
+                return try save(job)
+            }
+            job.phase = event
+            job.reason = values["reason"] as? String
+            if let path = values["output"] as? String, event != "waiting" { job.output = path }
+            if let path = values["download"] as? String { job.download = path }
+            if let fraction = values["fraction"] as? NSNumber { job.fraction = fraction.doubleValue }
+            job.remaining = values["seconds_remaining"] as? Int
+            switch event {
+            case "started": job.fraction = 0
+            case "done", "skipped": job.finish(nil)
+            case "failed":
+                job.kept = values["kept"] as? String
+                job.finish(values["error"] as? String)
+                job.output = values["output"] as? String
+            default: break
+            }
+            if ["done", "skipped", "failed"].contains(event) { job.delivered.formUnion([job.output, job.download].compactMap { $0 }) }
+            try save(job)
+        }
+    }
+
+    @MainActor func work() async throws {
+        let lock = FileHandle(fileDescriptor: 3, closeOnDealloc: true)
+        var held = stat(), expected = stat()
+        guard fstat(3, &held) == 0, stat(root.appendingPathComponent(".worker").path, &expected) == 0,
+              held.st_dev == expected.st_dev, held.st_ino == expected.st_ino, flock(3, LOCK_EX | LOCK_NB) == 0
+        else { throw CocoaError(.fileLocking) }
+        while let (job, options) = try transaction({
+            let next = try next()
+            if next == nil { try lock.close() }
+            return next
+        }) {
+            let exporter = Exporter(options)
+            exporter.onEvent = { event, values in
+                do { try record(job.id, event, values) }
+                catch { note("Could not update job \(job.id)."); exit(1) }
+                if event == "progress" { return } // The record has it; the log would only grow.
+                var line = values
+                line["event"] = event
+                line["input"] = job.input
+                line["id"] = job.id
+                line["pid"] = getpid()
+                if let data = try? JSONSerialization.data(withJSONObject: line, options: [.withoutEscapingSlashes]) {
+                    note(String(decoding: data, as: UTF8.self))
+                }
+            }
+            let monitor = Task {
+                while !Task.isCancelled {
+                    if (try? load(job.id))?.cancelRequested == true { exporter.stop(); return }
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+            }
+            let active = Task { await exporter.run("export") }
+            exporter.active = active
+            _ = await active.value
+            monitor.cancel()
+        }
+    }
+}
+
+func printJob(_ job: Job, event: String, json: Bool) throws {
+    if json {
+        let fields: [String: Any] = [
+            "id": job.id, "event": event, "input": job.input, "state": job.state.rawValue,
+            "fraction": decimal(job.fraction, places: 3), "seconds_remaining": job.remaining as Any,
+            "output": job.output as Any, "error": job.error as Any, "kept": job.kept as Any,
+            "phase": job.phase as Any, "reason": job.reason as Any, "download": job.download as Any
+        ]
+        let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+        print(String(decoding: data, as: UTF8.self))
+    } else if event == "added" { print(job.id) }
+    else {
+        let time = job.remaining.map { "\($0)s" } ?? "-"
+        print([job.id, job.state.rawValue, "\(Int(job.fraction * 100))%", time, job.input, job.output, job.error, job.kept]
+            .compactMap { $0 }.joined(separator: "  "))
+    }
+}
+
+func manage(_ command: String, _ arguments: [String], store: JobStore) throws -> Int32 {
+    let json = arguments.contains("--json")
+    let wait = arguments.contains("--wait")
+    let ids = arguments.filter { $0 != "--json" && $0 != "--wait" }
+    let options = command == "add" ? parse(command, arguments) : nil
+    if options == nil {
+        if arguments.contains("--help") || arguments.contains("-h") { print(usage); return 0 }
+        guard ids.allSatisfy({ UUID(uuidString: $0) != nil }), !wait || (command == "jobs" && ids.count == 1),
+              command == "jobs" ? ids.count <= 1 : command == "clear" ? ids.isEmpty : !ids.isEmpty
+        else { wrongUsage("check the job IDs and options") }
+    }
+    repeat {
+        let rows = try store.transaction {
+            let rows: [Job]
+            if let options { rows = try store.enqueue(options) }
+            else if command == "clear" {
+                // Movies added together must not replace each other, so their records go together.
+                let jobs = try store.list(), unfinished = Set(jobs.filter { $0.exitCode == nil }.map(\.batch))
+                rows = jobs.filter { !unfinished.contains($0.batch) }
+                for job in rows { try store.remove(job) }
+            } else if ids.isEmpty { rows = try store.list() }
+            else {
+                rows = try ids.map { id in
+                    var job = try store.load(id)
+                    if command == "cancel" && job.exitCode == nil {
+                        if job.state == .queued { job.cancel() } else { job.cancelRequested = true }
+                        try store.save(job)
+                    } else if command == "retry" && job.state == .failed {
+                        job.retry()
+                        try store.save(job)
+                    }
+                    return job
+                }
+            }
+            do { try store.launchIfNeeded() }
+            catch { if options != nil { rows.forEach { try? store.remove($0) } }; throw error }
+            return rows
+        }
+        if !wait || rows[0].exitCode != nil {
+            for row in rows { try printJob(row, event: command == "add" ? "added" : "job", json: json) }
+            return wait ? rows[0].exitCode! : 0
+        }
+        Thread.sleep(forTimeInterval: 0.25)
+    } while true
+}

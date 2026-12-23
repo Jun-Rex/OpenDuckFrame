@@ -6,3 +6,7 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 xcrun clang++ -std=c++17 -O2 -I "$ROOT/Modules/VideoEnhancement" \
   "$ROOT/Modules/VideoEnhancement/Tests/SPVideoCadenceTests.cpp" -o "$TEST_DIR/test"
 "$TEST_DIR/test"
+
+xcrun clang++ -std=c++17 -O2 -I "$ROOT/Modules/VideoEnhancement" -I "$ROOT/Apps/Mac/Capture" \
+  "$ROOT/Modules/VideoEnhancement/Tests/SPLiveSceneCutTests.cpp" -framework CoreVideo -o "$TEST_DIR/scene"
+"$TEST_DIR/scene"

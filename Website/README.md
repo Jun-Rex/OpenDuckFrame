@@ -1,4 +1,6 @@
-# OpenDuckFrame 官网
+# OpenDuckFrame 旧版官网页面
+
+> 留档用。页面里的下载链接和 MIT 说明只对应 0.8.2 及更早版本。现在的官网是 [openduckframe.cn](https://openduckframe.cn/)，当前许可见 [LICENSE](../LICENSE)。
 
 OpenDuckFrame（开源小鸭）的静态产品页，介绍 Mac 实时补帧、超分和本地播放。
 

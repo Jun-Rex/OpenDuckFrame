@@ -19,45 +19,47 @@ import Foundation
             "displayRefreshHz": 120.0, "nativeBudgetActive": false
         ]
         func render(_ chinese: Bool = true, now: Double = 10, running: Bool = true,
-                    paused: Bool = false, generation: UInt64 = 7, config: UInt64 = 13) -> String {
+                    paused: Bool = false, generation: UInt64 = 7, config: UInt64 = 13, committed: Bool = true,
+                    interpolating: Bool = true, visible: Bool = true, automatic: Bool = false) -> String {
             LiveFPSOverlay.text(stats: stats, now: now, receipt: 9, generation: generation,
-                config: config, running: running, paused: paused, committed: true,
-                interpolation: true, canObserve: true, outputObservable: true, chinese: chinese)
+                config: config, running: running, paused: paused, committed: committed,
+                interpolation: interpolating, canObserve: visible, outputObservable: true, chinese: chinese,
+                automatic: automatic)
         }
         func check(_ ok: Bool, _ message: String) {
             if !ok { print("FAIL HUD: " + message); exit(1) }
         }
         let down = render()
-        check(down.contains("目标≈ 72.0 (X3→X2)") && down.contains(" · 算力受限"), "x3→x2 target and status")
-        check(render(false).contains("Target≈ 72.0 (X3→X2)") && render(false).contains(" · Limited by compute"), "English fallback")
+        check(down.contains("目标 ≈72.0 (3×→2×)") && down.contains(" · 算力受限"), "x3→x2 target and status")
+        check(render(false).contains("Target ≈72.0 (3×→2×)") && render(false).contains(" · Limited by compute"), "English fallback")
         for stale in [render(now: 11), render(running: false), render(paused: true), render(generation: 8), render(config: 14)] {
-            check(!stale.contains("→X") && !stale.contains("算力受限"), "stale fallback must clear")
+            check(!stale.contains("×→") && !stale.contains("算力受限"), "stale fallback must clear")
         }
         stats["rateMultiplier"] = 2; stats["rateRequestedMultiplier"] = 2
         stats["rateEffectiveMultiplier"] = 1; stats["rateBudgetPassthrough"] = true
         stats["estimatedRequestedFPS"] = 120.0; stats["overlayInputEstimateFPS"] = 60.0
         let bypass = render()
-        check(bypass.contains("120.0 (X2→X1)") && bypass.contains("算力受限") && !bypass.contains("原生直通"), "compute bypass label")
+        check(bypass.contains("120.0 (2×→1×)") && bypass.contains("算力受限") && !bypass.contains("原生直通"), "compute bypass label")
         stats["nativeBudgetActive"] = true
-        check(render().contains("原生直通") && !render().contains("算力受限") && !render().contains("→X"), "native path has original label")
+        check(render().contains("原生直通") && !render().contains("算力受限") && !render().contains("×→"), "native path has original label")
         stats["nativeBudgetActive"] = false; stats["rateEffectiveMultiplier"] = 2
         stats["rateBudgetPassthrough"] = false
-        check(render().contains("120.0 (X2)") && !render().contains("算力受限"), "full rate keeps previous label")
+        check(render().contains("120.0 (2×)") && !render().contains("算力受限"), "full rate keeps previous label")
         stats.removeValue(forKey: "rateRequestedMultiplier"); stats.removeValue(forKey: "rateEffectiveMultiplier")
-        check(render().contains("120.0 (X2)"), "legacy snapshots remain supported")
+        check(render().contains("120.0 (2×)"), "legacy snapshots remain supported")
         print("PASS HUD: requested target, effective multiplier, x1, stale state, English and native passthrough")
         stats["rateRequestedMultiplier"] = 2; stats["rateEffectiveMultiplier"] = 1
         stats["rateBudgetPassthrough"] = true; stats["rateBudgetLimit"] = "display"
-        check(render().contains("120.0 (X2)") && render().contains("原生直通") &&
-              !render().contains("算力受限") && !render().contains("→X"), "display x1 uses native label")
+        check(render().contains("120.0 (2×)") && render().contains("原生直通") &&
+              !render().contains("算力受限") && !render().contains("×→"), "display x1 uses native label")
         check(render(false).contains("Native passthrough") && !render(false).contains("Limited by compute"), "display x1 English")
         stats["rateRequestedMultiplier"] = 3; stats["rateEffectiveMultiplier"] = 2
         stats["rateBudgetPassthrough"] = false; stats["estimatedRequestedFPS"] = 180.0
-        check(render().contains("180.0 (X3→X2)") && render().contains(" · 屏幕上限") &&
+        check(render().contains("180.0 (3×→2×)") && render().contains(" · 屏幕上限") &&
               !render().contains("算力受限"), "display x2 keeps effective multiplier and display label")
         check(render(false).contains(" · Limited by display"), "display x2 English")
         for stale in [render(now: 11), render(running: false), render(paused: true), render(generation: 8), render(config: 14)] {
-            check(!stale.contains("屏幕上限") && !stale.contains("原生直通") && !stale.contains("→X"), "stale display label clears")
+            check(!stale.contains("屏幕上限") && !stale.contains("原生直通") && !stale.contains("×→"), "stale display label clears")
         }
         stats["rateBudgetLimit"] = "compute"
         check(render().contains(" · 算力受限") && !render().contains("屏幕上限"), "explicit compute remains unchanged")
@@ -67,6 +69,45 @@ import Foundation
         stats["outputPresentationUntimed"] = true
         check(render().contains("呈现 — FPS") && render(false).contains("Presented — FPS"), "untimed display hides the presented rate")
         print("PASS HUD: untimed display")
+        func footer() -> String {
+            LiveFPSOverlay.target(stats, active: true, automatic: false, chinese: true, compact: true)
+        }
+        stats = ["sourceGeneration": UInt64(7), "configVersion": UInt64(13), "pumpedInputSequence": UInt64(1),
+                 "rateKind": "multiplier", "automaticVideoCadence": true, "detectedVideoFPS": 0,
+                 "rateRequestedMultiplier": 2, "overlayInputEstimateFPS": 59.73, "displayRefreshHz": 60.0,
+                 "overlayPresentedFPS": 23.8, "estimatedRequestedFPS": -1.0]
+        check(render().hasPrefix("目标 2× · 识别中…") && !render().contains("59.7"), "automatic detection before lock")
+        check(render(false).hasPrefix("Target 2× · Detecting…") && footer() == "目标 2× · 识别中…", "shared detecting state")
+        stats["estimatedRequestedFPS"] = 119.46
+        stats["detectedVideoFPS"] = 60
+        check(!render().contains("119.5") && render().contains("识别中"), "desktop is not a valid lock")
+        stats["detectedVideoFPS"] = 24
+        check(render().contains("片源 ≈24.0 · 目标 ≈48.0 (2×)") && footer() == "目标 ≈48", "24 FPS film overrides desktop rate")
+        check(render().contains("呈现 23.8 FPS"), "actual presentation remains separate from target")
+        stats["rateRequestedMultiplier"] = 4
+        stats["rateEffectiveMultiplier"] = 2
+        stats["rateBudgetLimit"] = "display"
+        check(render().contains("目标 ≈96.0 (4×→2×)") && footer() == "目标 ≈96", "requested x4 remains visible when capped")
+        for stale in [render(now: 10.5),render(paused: true),render(config: 14),render(generation: 8),
+                      render(committed: false),render(interpolating: false),render(visible: false)] {
+            check(!stale.contains("96.0") && !stale.contains("4×") && !stale.contains("识别中"), "stale or disabled target")
+        }
+        stats["snapshotStale"] = true
+        check(!render().contains("24.0") && footer().isEmpty, "stale content clears")
+        stats["snapshotStale"] = false
+        stats["pumpedInputSequence"] = UInt64(0)
+        check(!render().contains("24.0") && footer().isEmpty, "source changed before first new frame")
+        stats["pumpedInputSequence"] = UInt64(1)
+        stats.removeValue(forKey: "automaticVideoCadence")
+        check(render(automatic: true).contains("目标 4× · 识别中…"), "legacy snapshot on applied automatic mode")
+        stats.removeValue(forKey: "estimatedRequestedFPS")
+        stats.removeValue(forKey: "overlayInputEstimateFPS")
+        check(render().hasPrefix("目标 4×") && footer() == "目标 4×", "general mode before first rate")
+        stats["rateKind"] = "fixedFPS"
+        stats["fixedFPSNumerator"] = NSNumber(value: 60000)
+        stats["fixedFPSDenominator"] = NSNumber(value: 1001)
+        check(render().contains("目标 59.94 FPS") && !render().contains("4×") && footer() == "目标 59.94", "fixed FPS without input")
+        print("PASS HUD and footer: automatic lock, legacy snapshot, 2×/4×, fixed FPS, hidden and stale states")
     }
 }
 SWIFT

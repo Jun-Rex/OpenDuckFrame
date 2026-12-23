@@ -1,0 +1,86 @@
+#pragma once
+
+// Picks an output rate the display can show evenly, and the interpolation
+// positions Apple low latency can produce for it. No clocks and no GPU here.
+
+#include "SPRateSchedule.hpp"
+
+#include <cmath>
+
+namespace sp {
+
+// Displays report 59.94 or 23.976 as a rounded decimal. Everything else is whole.
+inline SPRational spDisplayRate(double hz) {
+    if (!std::isfinite(hz) || hz < 24 || hz > 1000) return {60, 1};
+    const double whole = std::round(hz);
+    const double ntsc = whole * 1000 / 1001;
+    if (std::abs(hz - ntsc) < std::abs(hz - whole)) return spMake((int64_t)whole * 1000, 1001);
+    return {(int64_t)whole, 1};
+}
+
+// The highest rate that divides the display's refresh rate evenly while making at
+// most `maxRatio` pictures from each source picture. A 24 FPS movie becomes 60 on a
+// 60 Hz display, and 60 or 120 on a 120 Hz one depending on what this Mac can carry.
+// Returns {0, 1} when no such rate at least doubles the source.
+inline SPRational spDisplayTarget(double sourceFPS, double displayHz, double maxRatio, SPRational below = {}) {
+    if (!std::isfinite(sourceFPS) || sourceFPS <= 0 || !std::isfinite(maxRatio)) return {0, 1};
+    const SPRational display = spDisplayRate(displayHz);
+    const double hz = (double)display.num / (double)display.den;
+    for (int divisor = 1; divisor <= 8; ++divisor) {
+        const double ratio = hz / divisor / sourceFPS;
+        if (ratio < 1.98) break;
+        const auto target = spMake(display.num, display.den * divisor);
+        if (below.num && spCmp(target, below) >= 0) continue;
+        if (ratio <= maxRatio * 1.01) return target;
+    }
+    return {0, 1};
+}
+
+// Apple low latency only produces eighths of the interval between two pictures.
+// 0 and 8 mean the first and the second source picture. At 24 FPS the nearest
+// eighth is at most 2.6 ms from the requested moment.
+inline int spNearestEighth(SPRational phase) {
+    if (phase.den == 0) return 0;
+    const double value = (double)phase.num / (double)phase.den;
+    return (int)std::lround(std::fmin(1, std::fmax(0, value)) * 8);
+}
+
+inline SPRateRequest spLiveDisplayRate(int fps, double hz, double ratio, int multiplier, SPRational below = {}) {
+    SPRateRequest rate;
+    rate.multiplier = multiplier;
+    if (fps != 24 && fps != 25 && fps != 30) return rate;
+    const auto target = spDisplayTarget(fps, hz, ratio, below);
+    if (target.num && spCmp(target, {fps * multiplier, 1}) != 0) {
+        rate.kind = SPRateKind::FixedFPS;
+        rate.fps = target;
+        rate.reuseSources = true;
+    }
+    return rate;
+}
+
+// Keep the nearest original on the grid even at a cut. Only the intervening
+// motion samples become holds. A pause starts a new grid without a backlog.
+inline SPSchedulePushResult spPushDisplayFrame(SPRateScheduler &scheduler, SPRateRequest rate,
+                                               SPScheduleInput input, bool discontinuity) {
+    if (discontinuity) scheduler.reset(rate, input.generation, {1, 2});
+    const bool cut = input.sceneCutBefore;
+    input.sceneCutBefore = false;
+    auto result = scheduler.push(input);
+    for (auto &event : result.events) {
+        if (event.action != SPScheduleAction::Interpolate) continue;
+        const int eighth = spNearestEighth(event.phase);
+        if (cut || eighth == 0 || eighth == 8) {
+            event.action = cut ? SPScheduleAction::Hold : SPScheduleAction::PresentSource;
+            if (cut) event.skipReason = SPScheduleSkipReason::SceneCut;
+            event.sourceIdentity = !cut && eighth == 8 ? event.frameB : event.frameA;
+            event.frameA = event.sourceIdentity;
+            event.frameB = 0;
+            event.phase = {};
+        } else {
+            event.phase = spMake(eighth, 8);
+        }
+    }
+    return result;
+}
+
+} // namespace sp

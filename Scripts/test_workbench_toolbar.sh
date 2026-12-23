@@ -17,5 +17,5 @@ toolbar=start+source.split(start,1)[1].split(end,1)[0]
 assert '// ACTUAL_TOOLBAR' in test
 pathlib.Path(sys.argv[2]).write_text(prefix+'\n'+test.replace('// ACTUAL_TOOLBAR', toolbar.replace('private ', '')))
 PY
-xcrun swiftc -parse-as-library "$ROOT/Apps/Mac/UI/Enhancement/LiveFPSOverlay.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
+xcrun swiftc -parse-as-library "$ROOT/Apps/Mac/UI/Enhancement/LiveFPSOverlay.swift" "$ROOT/Apps/Mac/UI/Enhancement/PerformanceTier.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
 "$TEST_DIR/test"

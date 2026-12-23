@@ -4,11 +4,15 @@ import CoreVideo
 @preconcurrency import ScreenCaptureKit
 
 enum CaptureStreamConfiguration {
-    static func make(width: Int, height: Int, biplanar: Bool, capFPS: Int, window: Bool = false) -> SCStreamConfiguration {
+    static func make(width: Int, height: Int, biplanar: Bool, capFPS: Int, window: Bool = false, sourceRect: CGRect? = nil) -> SCStreamConfiguration {
         let c = SCStreamConfiguration()
         c.width = width; c.height = height
         c.pixelFormat = biplanar ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         if #available(macOS 14.2, *), window { c.includeChildWindows = false }
+        if let sourceRect {
+            c.sourceRect = sourceRect
+            if window { c.ignoreShadowsSingleWindow = true }
+        }
         c.queueDepth = 3
         CaptureRatePolicy.configure(c, capFPS: capFPS)
         c.showsCursor = false; c.capturesAudio = false

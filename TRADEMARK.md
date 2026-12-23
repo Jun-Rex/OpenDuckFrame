@@ -1,11 +1,13 @@
 # OpenDuckFrame name and icon
 
-The [MIT license](LICENSE) permits using, changing and redistributing the code.
-It does not grant permission to imply that a separate product is an official
-OpenDuckFrame release or is endorsed by its maintainers.
+The [license](LICENSE) covers using, changing and redistributing the code for
+noncommercial purposes. It does not grant rights to the project name or icon, or
+permission to imply that a separate product is an official OpenDuckFrame release
+or is endorsed by its maintainers.
 
 You may refer to OpenDuckFrame in articles, tutorials, reviews and integrations,
-and redistribute unmodified releases with their attribution intact. Forks may
+and redistribute unmodified releases for noncommercial purposes with their
+attribution and license intact. Forks may
 retain the name while preparing contributions to this project.
 
 If you distribute a modified version as a separate product, use a distinct name

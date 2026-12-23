@@ -24,7 +24,9 @@ public:
         if (request.kind == SPRateKind::FixedFPS &&
             (request.fps.den <= 0 || request.fps.num <= 0 ||
              (__int128)request.fps.num > (__int128)240 * request.fps.den)) return false;
-        if (!scheduler_.reset(request, generation, spMake(1, 2))) return false;
+        SPRateRequest fileRate = request;
+        fileRate.fileMicrosecondClock = true;
+        if (!scheduler_.reset(fileRate, generation, spMake(1, 2))) return false;
         generation_ = generation;
         haveLast_ = false;
         return true;
@@ -41,10 +43,7 @@ public:
         result.reject = scheduled.reject;
         if (result.reject != SPScheduleReject::None) return result;
         for (const auto &event : scheduled.events) {
-            __int128 scaled = (__int128)event.pts.num * 1000000;
-            const __int128 den = event.pts.den;
-            // Nearest microsecond, symmetric around zero; no float clock drift.
-            scaled = scaled >= 0 ? (scaled + den / 2) / den : -((-scaled + den / 2) / den);
+            const __int128 scaled = spRoundedMicroseconds(event.pts);
             if (scaled > INT64_MAX || scaled < INT64_MIN || (haveLast_ && scaled <= lastUs_)) {
                 result.events.clear(); result.reject = SPScheduleReject::Overflow; return result;
             }

@@ -36,7 +36,35 @@ int main() { @autoreleasepool {
     int l=outY[16*outYS+4], r=outY[16*outYS+27], u=outUV[8*outUVS+8*2], v=outUV[8*outUVS+8*2+1];
     bool pixels=r>l+70 && abs(u-95)<5 && abs(v-165)<5;
     CVPixelBufferUnlockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+    // A displayed frame may outlive several more submissions. Recycle only
+    // released outputs and avoid leaking optional metadata between frames.
+    bool isolated=true, edges=true;
+    for (int i=0; i<4; ++i) {
+        if (i==0) CVBufferSetAttachment(source,CFSTR("test.frame"),CFSTR("first"),kCVAttachmentMode_ShouldPropagate);
+        else CVBufferRemoveAttachment(source,CFSTR("test.frame"));
+        CVPixelBufferLockBaseAddress(source,0);
+        memset(CVPixelBufferGetBaseAddressOfPlane(source,0),100+i,ys*16);
+        CVPixelBufferUnlockBaseAddress(source,0);
+        __block CVPixelBufferRef next=NULL;
+        BOOL accepted=[scale submit:source completion:^(CVPixelBufferRef out,NSError *){next=out;dispatch_semaphore_signal(done);}];
+        if (!accepted || dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC)) || !next) return 7;
+        isolated &= next!=result && CVBufferHasAttachment(next,CFSTR("test.frame"))==(i==0);
+        CVPixelBufferLockBaseAddress(next,kCVPixelBufferLock_ReadOnly);
+        auto *nextY=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(next,0);
+        auto *nextUV=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(next,1);
+        size_t stride=CVPixelBufferGetBytesPerRowOfPlane(next,0);
+        isolated &= abs(nextY[16*stride+16]-(100+i))<=1;
+        edges &= abs(nextY[0]-(100+i))<=1 && abs(nextY[31*stride+31]-(100+i))<=1 &&
+                 abs(nextUV[0]-95)<=1 && abs(nextUV[1]-165)<=1;
+        CVPixelBufferUnlockBaseAddress(next,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(next);
+    }
+    CVPixelBufferLockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+    isolated &= ((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(result,0))[16*outYS+4]==l;
+    CVPixelBufferUnlockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
     CVPixelBufferRelease(result);
+    if (!edges) { fprintf(stderr,"Uniform frame changed at the boundary\n"); return 9; }
+    if (!isolated) { fprintf(stderr,"Output pixels or attachments leaked across frames\n"); return 8; }
     CVBufferSetAttachment(source,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_2100_HLG,kCVAttachmentMode_ShouldPropagate);
     __block BOOL rejected=NO; dispatch_semaphore_t hdrDone=dispatch_semaphore_create(0);
     [scale submit:source completion:^(CVPixelBufferRef out,NSError *e){rejected=(out==NULL && e!=nil);if(out)CVPixelBufferRelease(out);dispatch_semaphore_signal(hdrDone);}];

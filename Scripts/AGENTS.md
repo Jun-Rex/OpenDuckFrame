@@ -10,6 +10,12 @@ Build inputs and target configuration live in [Apps/Mac/project.yml](../Apps/Mac
 - [check_repo.py](check_repo.py) includes tracked and non-ignored new files in path/credential scans.
 - [l10n.py](l10n.py) provides status, export/merge and `check --full` for localized strings.
 - `test_*.sh` wrappers cover specific policies or integrations. Read the selected script for prerequisites and side effects.
+- [test_offline_detail.sh](test_offline_detail.sh) runs the bundled ArtCNN model on small synthetic frames and checks that lost texture and tone come back.
+- [compile_detail_model.sh](compile_detail_model.sh) puts the compiled model next to a tool that upscales; the probe build and the test above call it.
+- [test_export_command.sh](test_export_command.sh) takes a built `odf` and a short local movie and checks exit codes, JSON output, a real export and the skip on a second run. It also runs [test_export_queue.sh](test_export_queue.sh), which drives the background worker without a GPU, server or share.
+- [test_export_logic.sh](test_export_logic.sh) checks downloads, copies, job records and the load limit without a GPU or the network.
+- [test_offline_cancel.sh](test_offline_cancel.sh) takes a local movie, stops a real 4K export at several moments and fails on a crash or a published file. It does not check temporary folders. Run it after changing how the export opens, uses or ends a system video session.
+- [test_offline_render_policy.sh](test_offline_render_policy.sh) checks offline geometry, timing and admission without a GPU. [build_offline_probe.sh](build_offline_probe.sh) builds `.build/SPOfflineRenderProbe` with Command Line Tools. Use `--info FILE` to inspect a movie. A successful render replaces the destination, so choose a dedicated output path.
 - `test_screen_capture_permission.sh` and `test_window_permission_prompt.sh` cover the permission gate and denied-access refresh button without changing macOS privacy settings.
 - [test_apple_live_size.sh](test_apple_live_size.sh) needs a built Debug app and Apple low-latency runtime support; it checks real inference and live activation without screen recording or physical presentation.
 - [test_static_tile_restore.sh](test_static_tile_restore.sh) needs a built Debug app and a Metal device; it checks static-tile restoration on synthetic buffers, not live capture or presentation.
@@ -33,6 +39,6 @@ Preserve upstream hashes, patch inputs, cancellation and failure reporting when 
 
 Read [RELEASING.md](../RELEASING.md) and [Distribution/AGENTS.md](../Distribution/AGENTS.md) before archive/export/notarization/publication work.
 AppStore scripts use Xcode embedding/signing. The local ad-hoc bundler is a separate lane.
-`community_release.py --publish` uploads assets and updates gh-pages; publishing needs current task authorization.
+`community_release.py` prepares signed files locally. Website publication needs current task authorization.
 Keep signing keys and account credentials in their existing secure stores.
 For script/document-only changes, run `./Scripts/check_public_repo.sh` with the documented check-tools Python environment.

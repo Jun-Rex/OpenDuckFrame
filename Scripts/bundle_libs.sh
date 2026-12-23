@@ -77,6 +77,8 @@ trap cleanup EXIT
 CLEAN_APP="$CLEAN_DIR/$(basename "$APP")"
 ditto --norsrc --noextattr --noqtn "$APP" "$CLEAN_APP"
 xattr -cr "$CLEAN_APP" 2>/dev/null || true
+# The shader plug-in also copies its .air intermediates, which record the build folder.
+find "$CLEAN_APP" -name '*.air' -delete
 BIN="$CLEAN_APP/Contents/MacOS/$APP_EXECUTABLE"
 FW="$CLEAN_APP/Contents/Frameworks"
 MAIN_INFO="$CLEAN_APP/Contents/Info.plist"
@@ -92,7 +94,7 @@ if { [ -n "$SPARKLE_FEED_URL" ] && [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; } ||
   echo "error: ODF_SPARKLE_FEED_URL and ODF_SPARKLE_PUBLIC_ED_KEY must be supplied together" >&2
   exit 2
 fi
-for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks SPUpdateUsageEnabled \
+for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks SPUpdateUsageEnabled ODFAppActivityEnabled \
                   SUEnableSystemProfiling \
                   SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   /usr/bin/plutil -remove "$update_key" "$MAIN_INFO" >/dev/null 2>&1 || true
@@ -106,8 +108,8 @@ if [ -n "$SPARKLE_FEED_URL" ]; then
   /usr/bin/plutil -insert SURequireSignedFeed -bool YES "$MAIN_INFO"
 fi
 
-# Update checks never carry installation statistics; every build ships the
-# neutral privacy manifest.
+# Local and Developer ID builds start neutral. Only the community packaging
+# step can add app activity to its separately signed staging copy.
 cp "$ROOT/Apps/Mac/Resources/PrivacyInfo.xcprivacy" \
    "$CLEAN_APP/Contents/Resources/PrivacyInfo.xcprivacy"
 

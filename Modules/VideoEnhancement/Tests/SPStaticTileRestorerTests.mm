@@ -2,10 +2,11 @@
 #import <Metal/Metal.h>
 #import <dlfcn.h>
 #import "SPStaticTileRestorer.h"
+#include <array>
 #include <cstdio>
 #include <functional>
 
-// Real GPU pass over synthetic BGRA buffers loaded from the built Debug app.
+// Real GPU passes over synthetic buffers loaded from the built Debug app.
 static CVPixelBufferRef makeBuffer(int width, int height, OSType format,
                                    const std::function<uint8_t(int, int)> &value) {
     CVPixelBufferRef buffer = NULL;
@@ -33,6 +34,221 @@ static int failures = 0;
 static void expect(bool condition, const char *what) {
     printf("%s %s\n", condition ? "PASS" : "FAIL", what);
     if (!condition) failures++;
+}
+
+static void testNV12(SPStaticTileRestorer *restorer, OSType format) {
+    constexpr int W = 68, H = 36; // 5 x 3 tiles, including a 4 x 4 corner.
+    using Pixels = std::array<uint8_t, W * (H + H / 2)>;
+    const bool full = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    printf("NV12 %s\n", full ? "420f" : "420v");
+    CFStringRef matrix = full ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    auto frame = [&](const Pixels &pixels, uint8_t padding) {
+        CVPixelBufferRef buffer = makeBuffer(W, H, format, {});
+        if (!buffer) return buffer;
+        CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, matrix, kCVAttachmentMode_ShouldPropagate);
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        for (int plane = 0; plane < 2; ++plane) {
+            auto *base = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+            size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+            for (int y = 0; y < (H >> plane); ++y) {
+                memcpy(base + y * stride, pixels.data() + (plane * H + y) * W, W);
+                memset(base + y * stride + W, padding, stride - W);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        return buffer;
+    };
+    auto matches = [&](CVPixelBufferRef buffer, const Pixels &expected) {
+        if (!buffer || CVPixelBufferGetPixelFormatType(buffer) != format ||
+            CVPixelBufferGetWidth(buffer) != W || CVPixelBufferGetHeight(buffer) != H ||
+            CVPixelBufferGetPlaneCount(buffer) != 2) return false;
+        CFTypeRef actual = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, NULL);
+        bool equal = actual && CFEqual(matrix, actual);
+        if (actual) CFRelease(actual);
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        for (int plane = 0; plane < 2; ++plane) {
+            auto *base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+            size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+            for (int y = 0; y < (H >> plane); ++y)
+                equal &= memcmp(base + y * stride, expected.data() + (plane * H + y) * W, W) == 0;
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        return equal;
+    };
+
+    Pixels previous, generated, expected;
+    for (size_t i = 0; i < previous.size(); ++i) {
+        previous[i] = (uint8_t)(37 * i + 19);
+        generated[i] = previous[i] ^ 0x93;
+    }
+    Pixels current = previous;
+    current[15 * W + 15] ^= 1;       // Y only
+    current[(H + 7) * W + 30] ^= 1;  // Cb only
+    current[(H + 7) * W + 47] ^= 1;  // Cr only
+    current[15 * W + W - 1] ^= 1;    // last luma column
+    current.back() ^= 1;             // last Cr byte of the partial corner
+    for (int row = 0; row < H + H / 2; ++row) for (int x = 0; x < W; ++x) {
+        // UV rows contain interleaved bytes and cover two luma rows each.
+        int y = row < H ? row : 2 * (row - H);
+        bool moving = (y < 16 && (x < 48 || x >= 64)) || (y >= 32 && x >= 64);
+        expected[row * W + x] = moving ? generated[row * W + x] : current[row * W + x];
+    }
+    CVPixelBufferRef a = frame(previous, 0), b = frame(current, 255), g = frame(generated, 85);
+    expect(a && b && g, "NV12 fixture allocation");
+    if (a && b && g) {
+        uint32_t restored = 0, total = 0;
+        CVPixelBufferRef held = [restorer copyRestoringNV12Generated:g previous:a current:b staticTiles:&restored totalTiles:&total];
+        expect(total == 15 && restored == 10, "one-bit Y, Cb or Cr changes invalidate only the touched tiles, ignoring padding");
+        expect(matches(held, expected), "both planes preserve generated motion and restore static pixels exactly, including edges and matrix");
+        CVPixelBufferRef still = [restorer copyRestoringNV12Generated:g previous:a current:a staticTiles:&restored totalTiles:&total];
+        expect(total == 15 && restored == total && matches(still, previous), "fully static output matches every source byte");
+        expect(matches(held, expected), "a later pass cannot overwrite a held output");
+        if (still) CVPixelBufferRelease(still);
+        if (held) CVPixelBufferRelease(held);
+        CVPixelBufferRef moved = [restorer copyRestoringNV12Generated:b previous:a current:g staticTiles:&restored totalTiles:&total];
+        expect(!moved && total == 15 && restored == 0, "fully changed NV12 pair keeps the generated frame");
+        if (moved) CVPixelBufferRelease(moved);
+
+        OSType other = full ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        CVPixelBufferRef small = makeBuffer(W / 2, H / 2, format, {});
+        CVPixelBufferRef different = makeBuffer(W, H, other, {});
+        restored = total = 99;
+        CVPixelBufferRef mismatch = [restorer copyRestoringNV12Generated:small previous:a current:b staticTiles:&restored totalTiles:&total];
+        expect(small && !mismatch && restored == 99 && total == 99, "half-size generated frame skips the NV12 pass");
+        CVPixelBufferRef mixed = [restorer copyRestoringNV12Generated:g previous:different current:b staticTiles:&restored totalTiles:&total];
+        expect(different && !mixed && restored == 99 && total == 99, "mixed NV12 ranges skip the pass");
+        CFStringRef otherMatrix = full ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+        CVBufferSetAttachment(g, kCVImageBufferYCbCrMatrixKey, otherMatrix, kCVAttachmentMode_ShouldPropagate);
+        CVPixelBufferRef wrongColor = [restorer copyRestoringNV12Generated:g previous:a current:b staticTiles:&restored totalTiles:&total];
+        expect(!wrongColor && restored == 99 && total == 99, "known 601 and 709 matrices cannot be combined");
+        CVBufferSetAttachment(g, kCVImageBufferYCbCrMatrixKey, matrix, kCVAttachmentMode_ShouldPropagate);
+        expect(matches(a, previous) && matches(b, current) && matches(g, generated), "all source and generated bytes and matrices stay unchanged");
+        for (CVPixelBufferRef buffer : {small, different, mismatch, mixed, wrongColor}) if (buffer) CVPixelBufferRelease(buffer);
+    }
+    for (CVPixelBufferRef buffer : {a, b, g}) if (buffer) CVPixelBufferRelease(buffer);
+}
+
+// Repeat a thin white stroke with a black outline on two different
+// backgrounds. Every tile moves. No full-tile counter can keep the output alive.
+static void testOutlinedStroke(SPStaticTileRestorer *restorer, OSType format) {
+    const bool planar = format != kCVPixelFormatType_32BGRA;
+    constexpr int W = 32, H = 16;
+    auto make = [&](int picture) {
+        CVPixelBufferRef buffer = makeBuffer(W, H, format, [](int,int) {return 0;});
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        auto *base = (uint8_t *)(planar ? CVPixelBufferGetBaseAddressOfPlane(buffer,0) : CVPixelBufferGetBaseAddress(buffer));
+        size_t stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer,0) : CVPixelBufferGetBytesPerRow(buffer);
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+            const bool text = x >= 4 && x < 10 && y >= 2 && y < 14;
+            const bool white = x == 6 || x == 7;
+            int value = text ? (white ? 235 : 16) : (picture == 0 ? 64 : 144);
+            if (picture == 2) value = white ? 165 : 85; // softened midpoint
+            // A moving checker can have equal source values but the
+            // opposite midpoint. Do not repaint it next to a letter.
+            if (picture <= 2 && y >= 6 && y < 10) {
+                if (x == 3) value = picture == 2 ? 38 : (y == 7 ? 235 : 225);
+                if (x == 10) value = picture == 2 ? 220 : (y == 7 ? 16 : 36);
+                if (x == 9) value = picture == 2 ? 95 : 128;
+            }
+            if (picture == 3) value = 128; // passing foreground
+            if (picture == 4) value = 155; // next frame without the caption
+            if (x < 2 && picture == 0) value = 16;
+            if (x < 2 && picture == 5) value = 235; // moving, high-contrast pattern
+            if (planar) base[y * stride + x] = value;
+            else {
+                uint8_t *p = base + y * stride + x * 4;
+                p[0] = p[1] = p[2] = value;
+                p[3] = 255;
+            }
+        }
+        if (planar) {
+            auto *uv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,1);
+            for (int y = 0; y < H/2; ++y)
+                memset(uv + y * CVPixelBufferGetBytesPerRowOfPlane(buffer,1), picture == 2 ? 133 : 128, W);
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        return buffer;
+    };
+    auto a = make(0), b = make(1), g = make(2), cover = make(3), next = make(4), patterned = make(5);
+    auto run = [&](CVPixelBufferRef current, CVPixelBufferRef midpoint) {
+        uint32_t restored = 99, total = 0;
+        auto result = planar
+            ? [restorer copyRestoringNV12Generated:midpoint previous:a current:current staticTiles:&restored totalTiles:&total]
+            : [restorer copyRestoringGenerated:midpoint previous:a current:current staticTiles:&restored totalTiles:&total];
+        expect(restored == 0 && total == 2, "partial stroke repair never counts as a still tile");
+        return result;
+    };
+    auto output = run(b, g);
+    expect(output != NULL, "stationary text survives a pan with no still tiles");
+    if (output) {
+        CVPixelBufferLockBaseAddress(output, kCVPixelBufferLock_ReadOnly);
+        auto *base = (uint8_t *)(planar ? CVPixelBufferGetBaseAddressOfPlane(output,0) : CVPixelBufferGetBaseAddress(output));
+        size_t stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(output,0) : CVPixelBufferGetBytesPerRow(output);
+        auto y = [&](int x) { return base[8 * stride + x * (planar ? 1 : 4)]; };
+        expect(y(6) == 235 && y(5) == 16 && y(1) == 85 && y(22) == 85, "restore strokes but leave motion alone");
+        expect(y(3) == 38 && y(10) == 220 && y(9) == 95, "coinciding background samples stay interpolated");
+        expect(base[7 * stride + 3 * (planar ? 1 : 4)] == 38 && base[7 * stride + 10 * (planar ? 1 : 4)] == 220,
+               "do not reverse the polarity of a moving black and white pattern");
+        if (planar) expect(((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(output,1))[6] == 133,
+                           "mixed tiles keep generated chroma");
+        CVPixelBufferUnlockBaseAddress(output, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(output);
+    }
+    auto occluded = run(b, cover), gone = run(next, g);
+    expect(!occluded && !gone, "don't paste through an occluder or bring a removed line back");
+    auto moving = run(patterned, g);
+    expect(!moving, "don't repaint a tile where dark and light swap places");
+    for (auto frame : {a,b,g,cover,next,occluded,gone,patterned,moving}) if (frame) CVPixelBufferRelease(frame);
+}
+
+// With detail on, a soft generated edge gains contrast, flat areas and static
+// tiles stay exact, and a fully moving pair still returns a picture.
+static void testDetail(SPStaticTileRestorer *restorer, OSType format) {
+    const int W = 128, H = 64;
+    const bool planar = format != kCVPixelFormatType_32BGRA;
+    auto gray = [&](const std::function<uint8_t(int, int)> &shade) {
+        CVPixelBufferRef buffer = makeBuffer(W, H, format, shade);
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        auto *base = (uint8_t *)(planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer));
+        const size_t row = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer), step = planar ? 1 : 4;
+        for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) memset(base + y * row + x * step, shade(x, y), step);
+        if (planar) memset(CVPixelBufferGetBaseAddressOfPlane(buffer, 1), 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * H / 2);
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        return buffer;
+    };
+    auto softEdge = [](int x, int) { return (uint8_t)(x < 40 ? 60 : x == 40 ? 90 : x == 41 ? 130 : 160); };
+    CVPixelBufferRef a = gray([](int x, int) { return (uint8_t)(x < 64 ? 60 : 100); });
+    CVPixelBufferRef b = gray([](int x, int) { return (uint8_t)(x < 64 ? 160 : 100); });
+    CVPixelBufferRef g = gray(softEdge);
+    uint32_t restored = 0, total = 0;
+    auto run = [&](CVPixelBufferRef current) {
+        return planar ? [restorer copyRestoringNV12Generated:g previous:a current:current staticTiles:&restored totalTiles:&total]
+                      : [restorer copyRestoringGenerated:g previous:a current:current staticTiles:&restored totalTiles:&total];
+    };
+    auto value = [&](CVPixelBufferRef buffer, int x, int y) {
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        const auto *base = (const uint8_t *)(planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, 0) : CVPixelBufferGetBaseAddress(buffer));
+        const size_t row = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) : CVPixelBufferGetBytesPerRow(buffer);
+        const int result = base[y * row + x * (planar ? 1 : 4) + (planar ? 0 : 1)];
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+        return result;
+    };
+    restorer.detail = 0.4f;
+    CVPixelBufferRef sharp = run(b);
+    expect(sharp != NULL && restored == 16, "detail keeps static tiles");
+    if (sharp) {
+        expect(value(sharp, 10, 30) == 60 && value(sharp, 55, 30) == 160, "flat areas do not change");
+        expect(value(sharp, 40, 30) == 89 && value(sharp, 41, 30) == 131 && value(sharp, 39, 30) == 57 && value(sharp, 42, 30) == 163,
+               "a softened edge regains contrast");
+        expect(value(sharp, 90, 30) == 100, "static tiles are the source");
+        CVPixelBufferRelease(sharp);
+    }
+    CVPixelBufferRef gone = gray([](int, int) { return (uint8_t)30; });
+    CVPixelBufferRef all = run(gone);
+    expect(all != NULL && restored == 0, "a fully moving picture also regains detail");
+    if (all) CVPixelBufferRelease(all);
+    restorer.detail = 0;
+    for (auto buffer : {a, b, g, gone}) if (buffer) CVPixelBufferRelease(buffer);
 }
 
 int main(int argc, const char **argv) { @autoreleasepool {
@@ -109,6 +325,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     expect(nonBGRA == NULL, "non-BGRA input is skipped");
 
     for (CVPixelBufferRef buffer : {a, b, g, moved, small, nv12}) if (buffer) CVPixelBufferRelease(buffer);
+    testDetail(restorer, kCVPixelFormatType_32BGRA);
+    testDetail(restorer, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    testNV12(restorer, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    testNV12(restorer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+    testOutlinedStroke(restorer, kCVPixelFormatType_32BGRA);
+    testOutlinedStroke(restorer, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    testOutlinedStroke(restorer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
     printf("%s\n", failures ? "static tile restore: FAILED" : "static tile restore: OK");
     return failures ? 1 : 0;
 } }

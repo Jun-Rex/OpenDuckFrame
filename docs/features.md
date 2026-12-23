@@ -6,16 +6,45 @@ supports that backend.
 
 ## Input and output
 
+This guide covers **0.21.0 (86)**. An older installed version may have fewer features.
+
+The workbench opens at 904 × 646 points unless it has a saved window size.
+The left column lists sources. The right
+column contains profiles, frame generation and scaling. In a narrower window
+these stack into a single column. Start and stop stay at the bottom.
+
+Use **Input** to choose a source and **Library** to compare engine requirements.
+**Settings** groups appearance and language together and lets you set the countdown.
+For a local movie, the workbench shows a timeline once the player knows the
+duration. Drag to preview the time and release to seek in the separate player window.
+
 Window and display inputs use ScreenCaptureKit. Local files use the player's
 decoding path. Window and display output follow their source; video-file output
 can use a selected display, including fullscreen output. Scaling and
 interpolation have separate controls. Profiles preserve common settings, and
 the FPS overlay reports observed output.
 
+**Select Area** on the workbench captures and enhances one part of a window or
+display, such as the video on a web page. Drag over it; Esc cancels. The enhanced
+picture covers only that area, and clicks still reach the app underneath. An area
+needs at least 160×90 pixels. Choosing another source returns to the whole picture.
+
+**Compare side by side** shows the original left of a line and the enhanced picture
+right of it, at the same moment. Drag the line to move it. It works for windows,
+displays and local movies, and costs a little extra processing.
+
+**Remember** next to a chosen window starts enhancement by itself the next time that
+app plays a video or runs a game in front, with the settings you were using. It stops
+when playback pauses or another app comes forward. The menu bar lists the remembered
+apps, and can pause or forget them. Browsers and players count as playing while they
+keep the display awake for a video. Settings remembered for IINA in earlier versions
+carry over.
+
 ## Frame generation
 
-New and reset default profiles use **Apple low latency, X2** when the macOS 26+
-runtime reports support. Other supported Macs retain **ODF-VFI fast X2**.
+New and reset default profiles use **Apple low latency** when the macOS 26+
+runtime reports support, matched to the display within this Mac's
+[performance tier](#performance-tiers). Other supported Macs retain **ODF-VFI fast X2**.
 Existing saved engine choices and legacy RIFE profiles remain unchanged.
 ODF-VFI runs with Metal on Apple silicon; resolution and quality affect throughput. It is a
 four-stage structural reduction of Practical-RIFE 4.25: the retained stages
@@ -25,25 +54,53 @@ scene. Profiles saved with RIFE 4.25 open with ODF-VFI; `rife-v4.25` remains
 the compatibility resource and profile ID, not a second selectable model.
 `fast` is the checked quality tier; `balanced` and `hq` remain experimental.
 
-The workbench offers target-FPS and multiplier modes. X2 / X3 / X4 are requests;
-frame budget, source cadence and display refresh rate determine actual
-presentation. Continuous caching is always on; there is no separate switch.
+The workbench shows the rates available for the selected input and engine.
+For example, 2× targets 48 FPS on a 24 FPS movie. Processing time and the
+display refresh rate may limit actual output. **Show FPS** displays a dash
+when a measurement is unavailable. For ODF-VFI or Apple FRC, select **FPS**
+to set a fixed rate. File playback limits fixed targets to 5× the source rate.
+Continuous caching is always on.
+
+**Match display** targets a rate the display can show evenly: 24 and 30 FPS video
+becomes 60 on a 60 Hz display, and up to 120 on a 120 Hz one. Every picture then stays
+on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac falls
+behind, the target drops to the next even rate instead of losing single pictures. For
+windows and displays it needs video frame rate detection; until a rate is detected, the
+target shows the multiplier. It waits for one more source picture than 2×, about 12 ms
+at 24 FPS. Choosing 2×, 4× or a fixed rate turns it off.
+
+For windows and displays, **Show FPS** also shows the delay from capture to display,
+the share of missed pictures and the likely reason: this Mac can't keep up, it is
+running hot, or Low Power Mode is on.
+
+When **Show FPS** is on, the workbench can also report the 95th percentile
+and the longest interval between distinct displayed frames in the past two
+seconds. A held image extends the next interval. The readout needs at least
+12 intervals spanning half a second and recent timing reports from a visible
+output. A warning takes priority in the same space.
+
+For live Apple low latency with Apple real-time super resolution, a full
+upscaling queue can drop a waiting intermediate frame to keep a newer
+original. With Efficient Duo at 4×, a short burst can borrow one more
+waiting slot if the measured processing time and thermal state allow it.
+The byte limit stays the same.
 
 The engine selector also offers Apple's system processors. Low latency targets
 real-time enhancement; FRC is designed for quality-oriented video processing.
 FRC can be used during playback here, but its throughput and added delay depend
 on the device, dimensions and content. Neither choice guarantees the target FPS.
-These options process playback/capture; they do not export an interpolated file.
+These options process playback and capture. To save a file, see
+[Exporting an enhanced copy](#exporting-an-enhanced-copy).
 
 | Engine | Workbench support |
 |---|---|
 | ODF-VFI | Default when Apple low latency is unavailable; target FPS or X2 / X3 / X4; fast / balanced / hq |
-| Apple low latency | macOS 26+ and runtime support; live window/display X2 or X4; local file X2 only. Fixed FPS and X3 are disabled |
-| Apple FRC | macOS 15.4+ and runtime support; live target FPS or X2 / X3 / X4, standard / quality; local files standard only, fixed FPS up to 3× source rate |
+| Apple low latency | macOS 26+ and runtime support; Match display; live window/display X2 or X4; local file X2. Other fixed rates and X3 are disabled |
+| Apple FRC | macOS 15.4+ and runtime support; live target FPS or X2 / X3 / X4, standard / quality; local files standard only, fixed FPS up to 5× source rate |
 
 Saved and named profiles retain the selected engine. Changing to low latency
-selects X2 when the previous rate is unsupported. Changing to file input restricts
-low latency to X2 and FRC to standard. Unsupported hardware or input is reported
+follows this Mac's performance tier, or keeps the X2 or X4 you chose yourself. Changing to file input restricts
+low latency to Match display or X2 and FRC to standard. Unsupported hardware or input is reported
 when preparing the engine; the previous committed plan is retained on failure.
 For live Apple low latency, inference fits the runtime dimension/pixel limits on
 macOS 27+ (a 720p pixel budget on macOS 26). A session can start at a size its
@@ -51,42 +108,94 @@ inference then rejects, as 16:10 displays did on macOS 27.2, so preparation runs
 real inference per candidate: the fitted size, then the largest size of the same
 aspect whose 32-pixel-aligned area fits the pixel limit, then the 720p budget. Each
 check waits at most one second; a timeout fails preparation instead of trying the
-next size. Generated frames are resized back to the captured
-source dimensions; original frames, timestamps and output geometry are preserved.
-The workbench reports the actual inference size. This resizing does not enable
-super resolution and can soften generated detail. File preparation is unchanged.
-For live input, generated frames that keep the source dimensions take the captured
-pixels in every 16×16 tile whose two source pictures are identical, so text and
-controls away from motion stay sharp. A tile with any changed pixel keeps the
-generated picture, so detail next to a moving area can still soften. The Fast X2
-window optimization fallback keeps its existing output and is not covered.
-For enhanced live output, Apple low latency requests a minimum 80 ms adaptive
-buffer, subject to the existing delay and memory caps. The presenter keeps the
-oldest eligible frame within two observed refresh periods, then catches up to
-the latest frame when all queued frames are stale. This reduces avoidable
-supersession at the cost of extra input delay; queue capacity remains bounded.
-It does not change the model or promise a fixed achieved FPS. RIFE, FRC and
-source-only presentation retain their existing policies.
+next size.
 
-The 0.4.3 development branch offers **Content timing → Automatic video** for
-Apple low-latency live window/display enhancement. General window remains the
-default, including migrated profiles. Automatic video estimates approximate
-24/25/30 FPS from agreement between interior picture regions; this is not decoder
-metadata and does not distinguish 23.976/24 or 29.97/30. It requests a 60 FPS capture
-ceiling while retaining the saved general-mode limit. Once locked, each rational
-video-time bucket selects the latest full capture and schedules interpolation at
-uniform phases. It does not recover missing source frames. While detection is
-unconfirmed it shows source pictures; still scenes retain an established lock.
-Small video areas, low motion, multiple central animations and other frame rates
-may not lock reliably. Use General window in those cases. Changing source,
-dimensions, plan or incompatible cadence retires the old timing context.
+Without upscaling, generated pictures return to the capture dimensions.
+Where the formats and sizes match, Apple low latency and Apple real-time
+super resolution can share a reduced input. This avoids converting or
+resizing the same picture twice. Compatible NV12 frames can pass directly
+between stages. The original timestamps still determine playback timing.
+Using fewer input pixels can soften detail.
 
-Automatic video requests 140 ms buffering within a 160 ms time cap and the existing
-byte limit. A pending capture adds up to half a source-frame interval of lookahead;
-the buffer value is not an end-to-end latency measurement. Audio is still played
-by the source app, so this mode can introduce audio/video offset. It does not
-affect file playback, other interpolation engines or the model weights.
-The player's Motion+ menu remains a separate off/double-rate FRC control.
+For live generated frames with matching dimensions, the app can restore
+unchanged 16×16 regions from the source. In moving regions it also looks for
+stable high-contrast strokes, such as white subtitles with a black outline.
+Motion behind the letters can still affect their edges. A later scaling step can still affect static text
+and edges. The Fast X2 window optimization path uses its own processing.
+
+Apple low latency uses an adaptive buffer for enhanced windows and displays.
+With video detection off, it requests a starting allowance of 80 ms,
+subject to time and memory limits.
+The app tracks how long frames take to process, how many are waiting and
+the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
+gradually after work settles. This affects newly arriving frames and leaves
+already scheduled presentation times in place.
+
+With Apple low latency, **Detect video frame rate** is available for window
+and display capture. New and reset Apple low-latency profiles enable it.
+Saved settings are preserved. The detector compares changes in
+several regions of the picture to estimate 24, 25 or 30 FPS. These are
+approximate rates. For example, 23.976 and 29.97 FPS video fall into the
+24 and 30 FPS groups. The option requests a 60 FPS capture ceiling and
+preserves the saved capture limit for use when detection is off.
+
+During initial detection, sessions started with the global window shortcut can
+interpolate using capture timestamps for up to 4.2 seconds or until the first lock,
+whichever comes first. Other sessions show source pictures
+until detection locks. Once locked, the
+processor selects the latest full capture for each video interval, or the only one
+while nothing but the video changes, and
+schedules intermediate frames at uniform phases. It keeps tracking when
+the picture changes so timing can follow small shifts in the video.
+When only parts of the picture are moving, the detector looks for repeated
+changes in at least two regions. When a paused video resumes, the detector
+checks the new pictures against the previous rate. It can keep that rate
+when the timing still matches, or release it if a faster video takes over.
+When capture slows toward 30 Hz, a 24 or 25 FPS movie can appear to run at
+30 FPS. The detector checks the timing of changes across multiple regions
+to reduce false switches, including when page controls keep updating.
+If animations obscure most of the video or the app keeps detecting the wrong rate, try
+turning detection off. Changing the source, dimensions, enhancement plan or
+cadence can reset detection.
+
+#### Performance tiers
+
+For windows and displays with Apple low latency, **Performance** sorts this Mac
+into one of three tiers from its GPU and memory. Automatic uses the detected
+tier; you can also pick one.
+
+| Tier | Typical Macs | What it does |
+|---|---|---|
+| Low | MacBook Air and other Macs with a base M1 to M4 | Up to 60 FPS. Begins with smaller generated frames when a test run is not fast enough, then restores detail once playback keeps up |
+| Medium | Base M5 and M6, most Pro chips, M1 Max | Up to 60 FPS at the largest size the system accepts |
+| High | M2 Max and later Max chips, 20-core M5 Pro, every Ultra; at least 24 GB of memory | Up to 120 FPS on a 120 Hz display with scaling off, otherwise 60 |
+
+These are the limits of **Match display**. Where no even rate fits, the tier uses 2×, or
+4× on the high tier. Choosing a rate yourself changes the control to **Custom** and keeps that
+choice. The rate follows the display showing the picture. For a 1080p file at 120 FPS,
+motion is estimated at three quarters of the size. The low tier's
+smaller start needs video frame rate detection, which is on by default. A tier is a starting point: every tier still reduces detail when
+generated frames repeatedly miss their time.
+
+Detection initially requests a 140 ms buffer within the 160 ms time cap and
+the existing byte limit. At 2× in the enhanced view, and at 4× without
+upscaling, the app can reduce that buffer to as little as 60 ms based on recent
+processing times. At 2× this includes Apple real-time super resolution. When upscaling is off or automatically skipped,
+**Automatic** interpolation detail can also reduce the processing size if
+intermediate frames repeatedly miss deadlines. After sustained headroom,
+the app tests a larger size before restoring detail. This leaves the original
+frames, output size and saved settings intact. A manually selected 720p
+limit stays in effect.
+
+A pending capture adds up to half a source-frame
+interval of lookahead. After two seconds in which only the video changes, each
+picture is used as soon as it arrives. When the enhanced window has been covered
+for a second, the app stops generating frames until it is visible again. End-to-end latency also depends on processing and
+presentation. Audio stays in the source app, so the picture may lag behind
+the sound. File playback uses the file's own timestamps.
+
+In the player, **Playback → Motion Boost → Quality Workbench…** opens the
+workbench for the current video. Choose the engine and start enhancement there.
 RIFE 4.26 and DistilDRBA remain hidden experimental backends.
 
 On M3 MacBook Air (Mac15,12 and Mac15,13), live **window** capture with
@@ -107,15 +216,99 @@ finish within their output budget are skipped; original-picture fallbacks keep
 playback moving, and repeated pictures do not count as new motion in the FPS
 overlay. Actual presentation remains limited by the Mac and display.
 
-For local files, waiting for a model is bounded by the available playout
-runway and at most one output interval. Missed synthetic frames keep the
-original picture, and late results are discarded instead of delaying source
-playback. This fallback preserves playback cadence; it does not guarantee
-the requested multiplier on a slower device.
+### Exporting an enhanced copy
+
+**Export Enhanced Video** is on the **Input** page and in the **File** menu. It reads
+every frame of an MP4, MOV, M4V, MKV or WebM and writes a new file, so nothing is skipped
+to keep up with playback. Choose or drop several videos to give them the same settings.
+
+- **Size.** Keep the original size or fit the picture inside 2560×1440 or
+  3840×2160. The bundled ArtCNN model enlarges each frame. The result is checked
+  against the original, so texture and tone stay true to it. The source can be at
+  most 1920×1080.
+- **Frame rate.** Keep it, double it, or choose 60 or 120 FPS. Apple frame rate conversion
+  adds the pictures in between and restores some of the sharpness it loses. At a cut it
+  repeats a neighbouring picture instead.
+- **Speed.** 2× or 4× slow motion with new pictures in between. It is saved without sound
+  or subtitles.
+- **Clean up.** On macOS 26 or later, **Remove noise** compares each picture with its
+  neighbours in the same scene before anything else. It suits night footage and heavy
+  film grain; a clean movie doesn't need it. **Remove compression blocks** suits small
+  or old downloads with visible squares and smeared edges. A model trained for this app
+  looks at three pictures at a time and corrects the middle one. It takes a little
+  fine detail out of a movie that already looks clean, so leave it off there.
+- **Format.** HEVC writes a 10-bit MP4. An enlarged web movie at 4K and 48 fps takes
+  about 20 GB an hour. ProRes 422 HQ writes a large MOV for editing.
+  Every sound track is kept. If MP4 can't hold one, such as MP3, it becomes AAC.
+  Text subtitles go into the movie. Styled ASS subtitles are also saved next to it, and
+  picture subtitles only there, under the same name.
+
+**Try 10 Seconds** exports a short part from the point on the slider and plays it over the
+original, with a line to drag between them. It also estimates the time and file size for
+the whole video.
+
+Exports run one after another in the background, together with those added by the
+[`odf` command](command-line.md#background-jobs). They go on after you quit the app. After
+a restart or a power cut, opening the app continues from the last finished part, usually
+less than a minute back. **Stop** discards the unfinished copy.
+
+HDR, interlaced and protected videos can't be exported yet. A file appears under its name
+only when it is complete.
+
+Scripts and AI assistants can export without the app window. See
+[Exporting from the command line](command-line.md).
+
+### Local movies
+
+When you turn on frame generation partway through a compatible H.264
+movie, the VideoToolbox decoder can check the pictures from the most recent
+keyframe without seeking. For stable avc1 streams, it keeps references to
+at most 192 compressed packets with a combined buffer limit of 2 MiB.
+Scan parsing starts only after you enable frame generation. No decoded
+pictures are cached for this check.
+
+A seek clears the history. If the history is incomplete or the format
+changes, the player can wait for the next keyframe. It uses the original
+frame rate until it confirms progressive video. Interlaced pictures remain
+ineligible.
+
+On compatible 8-bit NV12 material, Apple low latency and ODF-VFI check for
+abrupt changes in picture structure and color. At a high-confidence cut,
+the player holds an original picture through the gap between shots. This
+reduces the risk of generating a frame that mixes two scenes. The detector
+can miss cuts, especially in very dark or nearly uniform shots.
+
+Apple low latency requires full, uncropped 8-bit SDR BT.709 NV12 frames
+with even dimensions. It tries the original size first. On macOS 27 or later,
+if the device explicitly rejects that size for exceeding an edge length or
+pixel count limit, the app tests smaller sizes, starting with the largest
+candidate that fits. The test includes generating a midpoint and converting
+it back to the original NV12 dimensions and color range. Other preparation
+errors can still prevent interpolation.
+
+When a smaller size passes, only the generated frames need resizing back to
+the original dimensions. Moving edges may look softer. The decoded originals
+keep their resolution through interpolation. Scaling remains a separate step
+with its own input limits and output settings. The 720p interpolation budget
+in **Efficient Duo** applies only to windows and displays.
+
+The engine adapts buffers when required by the session. It checks for consistent
+camera motion and stable edges, such as outlined subtitles burned into the
+image. It can refine the midpoint where both source pictures support a
+correction, and restores some of the sharpness that generated pictures lose.
+Fast motion, occlusion and subsequent upscaling can still soften detail.
+
+During enhanced playback, the player smooths small variations in display
+timing when choosing which frame to present. The media clock and timestamps
+stay unchanged. For Apple low latency and ODF-VFI, the player uses recent
+processing times and queued frames to decide how long to wait for a generated
+picture. Under sustained load at 2×, it may hold the original and skip an
+intermediate frame to keep the next original on time. If the renderer needs
+to retry the same pending frame, it can reuse the existing upscaled result.
 
 ## Scaling and super resolution
 
-The workbench offers Apple low-latency and Apple video super resolution on
+The workbench offers Apple real-time and Apple video super resolution on
 supported macOS 26+ devices. Scaling is off by default. Apple video SR may need
 the system model to be downloaded and live capture currently requires frame
 generation to be off. File playback uses the existing independent-frame video SR
@@ -129,6 +322,47 @@ must be assessed on the source and device. Unsupported sizes or factors are
 reported rather than silently switching to another engine. SDR 8-bit is required.
 For file playback, Apple video SR currently requires a complete, uncropped NV12
 frame with supported 601 or 709 color metadata.
+
+### Frame generation with real-time super resolution
+
+**Frames + Upscale** and **Efficient Duo** are optional profiles for files,
+windows and displays. Their menu entries require Apple real-time super
+resolution. Both start at 2× frame generation using Apple low latency when
+available or ODF-VFI fast otherwise. The 2× setting refers to frame rate.
+The scaler chooses its own enlargement factor for the actual input size.
+
+| Initial setting | Frames + Upscale | Efficient Duo |
+|---|---|---|
+| Upscaler input limit | 720p (1280 × 720) | 480p (854 × 480) |
+| Automatic enlargement | Largest supported factor that fits | Smallest supported factor that fits |
+| Apple low-latency interpolation for windows and displays | Automatic | 720p processing budget |
+| Apple low-latency interpolation for files | [Original size first](#local-movies) | [Original size first](#local-movies) |
+
+Input dimensions are rounded down to multiples of four. A supported scale
+factor must produce even output dimensions within 3840 × 2160.
+
+For regular **Automatic (supported factor)** output, Apple real-time super
+resolution compares a valid target size with the dimensions of the original
+file or captured frame. If neither dimension would increase, it skips
+scaling and preserves the original dimensions. Frame generation can stay
+active. An unsupported size or a missing scale factor can still produce an
+error.
+
+The **Efficient Duo** setting, manual sizes and Apple video super resolution
+keep their existing sizing rules. Efficient Duo can trade detail for a lower
+processing load and may produce a smaller picture than the source. For 1080p
+or higher, compare **Film** with the original first. To restore regular sizing,
+select **Output size → Automatic (supported factor)**. The **Interpolation
+detail** setting for live sources remains independent.
+
+For local movies, Apple low-latency interpolation and Apple real-time super
+resolution prepare in parallel. Both must succeed before the player switches
+to the new processing plan. Output buffers can be reused after release.
+Scaled frames retain color information without inheriting the old crop or
+display dimensions. For live sources, the app can skip stale frames or work
+that cannot fit in the scaling queue before converting pixels.
+
+### Window sizing
 
 Window inputs can optionally resize the selected source window before capture;
 that requires Accessibility permission and a resizable window. The source video
@@ -178,3 +412,12 @@ Attribution records live in `Apps/Mac/Resources/Notices` and
 
 The [development status](workbench-status.md) preserves the original evidence
 and acceptance gaps behind these limitations.
+
+## Usage statistics and error reports
+
+Community builds packaged with this feature show two independent controls in
+**Settings → Privacy Settings**. Usage statistics start on. The first report
+requires the initial privacy notice to have been shown and dismissed, then
+about 30 seconds of active use. Error reports are optional and require explicit
+approval each time. Neither feature records or transmits video content. See
+[Privacy](../PRIVACY.md) for the data fields and retention period.

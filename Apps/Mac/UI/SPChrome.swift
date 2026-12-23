@@ -2747,6 +2747,21 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 #endif
 
     var onPlayPause: (() -> Void)?
+    private var onPlaylist: (() -> Void)?
+    func setPlaylistAvailable(_ available: Bool) {
+        playlistBtn.isHidden = !available
+    }
+    private let playlistBtn = SPIconButton(symbol: "list.bullet", pointSize: SPM.symAux, size: SPM.btnAux)
+
+    func configurePlaylist(title: String, action: @escaping () -> Void) {
+        onPlaylist = action
+        playlistBtn.setAccessibilityLabel(title)
+        playlistBtn.toolTip = title + "  ⇧⌘P"
+        playlistBtn.target = self
+        playlistBtn.action = #selector(playlistTapped)
+    }
+
+    @objc private func playlistTapped() { onPlaylist?() }
     var onSeekRelative: ((Double) -> Void)?
     var onScrubBegan: ((Double) -> Void)?
     var onScrubCoarse: ((Double) -> Void)?
@@ -2819,6 +2834,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     private var turboFrozenMotion: MotionPresentation?
     private var lastRenderedModel: ChromePresentation?
     private var motionCompact = false
+    private var shortMotionTitle = false
     private let track = SPProgressView()
     private let curLabel = NSTextField(labelWithString: "0:00")
     private let remLabel = NSTextField(labelWithString: "−0:00")
@@ -2965,7 +2981,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         }
 
         // Omitted feature chips never enter the view or layout hierarchy.
-        var installedViews: [NSView] = [track, playBtn, backBtn, fwdBtn]
+        var installedViews: [NSView] = [track, playBtn, backBtn, fwdBtn, playlistBtn]
         if SPFeatures.enhancements { installedViews += [motionChip] }
         installedViews += [xdrChip, hdrLabel, rateChip, muteBtn, volSlider, fsBtn,
                            curLabel, remLabel, bubble, previewCard]
@@ -3003,6 +3019,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         playBtn.onHoverChanged = handler
         backBtn.onHoverChanged = handler
         fwdBtn.onHoverChanged = handler
+        playlistBtn.onHoverChanged = handler
         muteBtn.onHoverChanged = handler
         fsBtn.onHoverChanged = handler
     }
@@ -3228,7 +3245,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     }
 
     func layoutChrome(in parentBounds: NSRect) {
-        frame = NSRect(x: 0, y: 0, width: parentBounds.width, height: SPM.scrimH)
+        frame = NSRect(x: parentBounds.minX, y: 0, width: parentBounds.width, height: SPM.scrimH)
         noAnim { scrim.frame = bounds }
 
         endHover(animated: false)
@@ -3290,7 +3307,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     // Only window width and the build's feature set determine compactness;
     // switching media, toggling an enhancement or updating FPS cannot hide it.
     private func regularControlsWidth() -> CGFloat {
-        let playbackWidth = SPM.btnMain + 2 * SPM.btnAux + 2 * SPM.gapIn
+        let playbackWidth = SPM.btnMain + 3 * (SPM.btnAux + SPM.gapIn)
         let transportWidth = 2 * SPM.btnAux + 2 * SPM.gapBtw
             + volSlider.regularVisualWidth + SPM.gapIn + regularRateWidth
         var featureWidth = SPM.gapIn + regularXDRWidth + SPM.gapBtw + hdrLabelSize.width
@@ -3309,14 +3326,14 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         // Reserve both tracks even in compact layouts to keep geometry stable.
         volSlider.setCompact(compactControls)
         volSlider.isHidden = false
-        if SPFeatures.enhancements {
-            motionChip.isHidden = compactControls
-        }
+        // In compact windows trade the two wide group gaps for a Motion+
+        // entry, retaining the full volume boost hit area and transport row.
+        let transportGap = compactControls && SPFeatures.enhancements ? SPM.gapIn : SPM.gapBtw
         xdrChip.isHidden = compactControls
         hdrLabel.isHidden = compactControls || latestHDRDescription == nil
         var rx = colX + colW
         fsBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        rx = fsBtn.frame.minX - SPM.gapBtw
+        rx = fsBtn.frame.minX - transportGap
         let volumeX = rx - volSlider.preferredVisualWidth
         let volumeFrame = NSRect(x: volumeX,
                                  y: byC - volSlider.trackCenterOffset,
@@ -3325,20 +3342,35 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         applyVolumeFrame(volumeFrame, animated: animateVolume)
         rx = volumeX - SPM.gapIn
         muteBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        rx = muteBtn.frame.minX - SPM.gapBtw
+        rx = muteBtn.frame.minX - transportGap
         rateChip.frame = NSRect(x: rx - regularRateWidth, y: byC - 10, width: regularRateWidth, height: 20)
         rx = rateChip.frame.minX - SPM.gapIn
-        if !compactControls {
-            if SPFeatures.enhancements {
-                let motionBudget = min(SPM.flexibleChipMaxW,
-                                       SPM.flexibleChipMinW + colW - regularControlsWidth())
-                // Remaining space is a cap, not a request to stretch the chip.
+        // Keep the entire transport visible even at the 480pt player minimum.
+        let inlineX = fwdBtn.frame.maxX + SPM.gapIn
+        let inline = rx - inlineX - SPM.btnAux - SPM.gapIn >= (SPFeatures.enhancements ? 80 : 0)
+        playlistBtn.frame = NSRect(x: inline ? inlineX : colX, y: inline ? byC - SPM.btnAux / 2 : SPM.bot + SPM.btnRow + SPM.gapRT + SPM.trackRow,
+                                   width: SPM.btnAux, height: SPM.btnAux)
+        if SPFeatures.enhancements {
+            let motionBudget = compactControls
+                ? rx - (inline ? playlistBtn.frame.maxX : fwdBtn.frame.maxX) - SPM.gapIn
+                : min(SPM.flexibleChipMaxW, SPM.flexibleChipMinW + colW - regularControlsWidth())
+            // The player minimum is 480pt. Only transient, smaller layout
+            // passes (e.g. when attaching the view) may need to hide it.
+            motionChip.isHidden = motionBudget < 44
+            let shortTitle = motionBudget < 80
+            if shortTitle != shortMotionTitle {
+                shortMotionTitle = shortTitle
+                applyMotionSmoothingAppearance()
+            }
+            if !motionChip.isHidden {
                 let motionWidth = motionChip.layoutWidth(min: SPM.flexibleChipMinW, max: motionBudget)
                 motionChip.frame = NSRect(x: rx - motionWidth, y: byC - 10,
                                           width: motionWidth, height: 20)
                 motionChip.fitAttributedTitleToWidth()
                 rx = motionChip.frame.minX - SPM.gapIn
             }
+        }
+        if !compactControls {
             // Brightness+ sits beside the flexible chip; the badge has a
             // larger group gap and keeps the same frame for HDR and SDR.
             xdrChip.frame = NSRect(x: rx - regularXDRWidth, y: byC - 10, width: regularXDRWidth, height: 20)
@@ -3466,9 +3498,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     }
 
     func setMotionSmoothing(_ presentation: MotionPresentation) {
-        guard presentation != motionPresentation else { return }
+        let previous = motionPresentation
         motionPresentation = presentation
-        guard !isHidden, turboFrozenMotion == nil else { return }
+        guard !isHidden, turboFrozenMotion == nil, !presentation.matchesControl(previous) else { return }
         applyMotionSmoothingAppearance()
         layoutRightControls()
     }
@@ -3477,15 +3509,12 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         guard SPFeatures.enhancements else { return }
         let motionPresentation = turboFrozenMotion ?? self.motionPresentation
         let isOn = motionPresentation.visualState == .on
-        let title: String
-        if motionPresentation.contentBypassed {
-            // Permanent content bypass says "Unavailable" and is disabled.
-            // This is the only always-visible state that may map localized
-            // non-Latin glyphs.
-            title = "Motion+ · " + L("chrome.blocked.title")
-        } else {
-
-            title = "Motion+"
+        let title = shortMotionTitle ? "M+" : "Motion+"
+        let stateLabel: String?
+        switch motionPresentation.visualState {
+        case .bypassed: stateLabel = L("chrome.a11y.unavailable")
+        case .preparing: stateLabel = L("chrome.memc.a11y.preparing")
+        case .off, .on: stateLabel = nil
         }
 
         let textColor: NSColor
@@ -3524,12 +3553,13 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 
             lampColor = dotColor
             let rich = NSMutableAttributedString(attributedString: SPChipButton.lampSlot())
-            rich.append(NSAttributedString(string: "  " + title, attributes: [.font: font, .foregroundColor: textColor]))
-            if let readout = motionPresentation.fpsReadout {
-                // Save the complete lamp/title before appending the atomic
-                // FPS suffix; a narrow chip hides that suffix as one unit.
-                compactRichTitle = NSAttributedString(attributedString: rich)
-
+            let name = (shortMotionTitle ? " " : "  ") + title
+            rich.append(NSAttributedString(string: name, attributes: [.font: font, .foregroundColor: textColor]))
+            // A narrow chip drops the status or measured FPS as one unit.
+            compactRichTitle = NSAttributedString(attributedString: rich)
+            if let stateLabel {
+                rich.append(NSAttributedString(string: " · " + stateLabel, attributes: [.font: font, .foregroundColor: textColor]))
+            } else if let readout = motionPresentation.fpsReadout {
                 let readoutColor = textColor.withAlphaComponent(0.85)
                 rich.append(NSAttributedString(string: " · ",
                                                attributes: [.font: font, .foregroundColor: readoutColor]))
@@ -3786,7 +3816,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     private func setTurboLocked(_ locked: Bool) {
         guard locked != turboLocked else { return }
         turboLocked = locked
-        for b in [backBtn, fwdBtn, rateChip] as [NSButton] {
+        for b in [backBtn, fwdBtn, playlistBtn, rateChip] as [NSButton] {
             b.isEnabled = !locked
             b.alphaValue = locked ? 0.4 : 1
         }

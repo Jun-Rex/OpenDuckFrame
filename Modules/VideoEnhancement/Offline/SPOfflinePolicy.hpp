@@ -1,0 +1,188 @@
+#pragma once
+#import "SPOfflineRender.h"
+#import <CoreMedia/CoreMedia.h>
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <vector>
+
+namespace sp::offline {
+struct FileID {
+    dev_t device;
+    ino_t inode;
+    bool operator==(const FileID &) const = default;
+};
+
+enum class Publication { exclusive, replace, numbered };
+inline Publication publication(FileID source, std::optional<FileID> initial, std::optional<FileID> current) {
+    if (current == source || current != initial) return Publication::numbered;
+    return initial ? Publication::replace : Publication::exclusive;
+}
+
+inline NSString *numberedName(NSString *name, NSUInteger number) {
+    NSString *stem = [name.stringByDeletingPathExtension stringByAppendingFormat:@" %lu", (unsigned long)number];
+    return name.pathExtension.length ? [stem stringByAppendingPathExtension:name.pathExtension] : stem;
+}
+
+// A P010 chroma sample covers a 2x2 luma block. Do not round a partial block.
+inline bool validAperture(CGSize coded, CGRect rect) {
+    auto aligned = [](double v) { return v >= 0 && std::fmod(v, 2) == 0; };
+    return rect.size.width > 0 && rect.size.height > 0 &&
+        aligned(rect.origin.x) && aligned(rect.origin.y) && aligned(rect.size.width) && aligned(rect.size.height) &&
+        CGRectGetMaxX(rect) <= coded.width && CGRectGetMaxY(rect) <= coded.height;
+}
+
+inline CGSize target(CGSize display, SPOfflineUpscale height) {
+    if (display.width <= 0 || display.height <= 0) return CGSizeZero;
+    double scale = 1;
+    if (height != SPOfflineUpscaleNone) {
+        if (height != SPOfflineUpscale1440 && height != SPOfflineUpscale2160) return CGSizeZero;
+        scale = std::min(double(height) * 16.0 / (9 * display.width), double(height) / display.height);
+        if (scale <= 1) return CGSizeZero;
+    }
+    auto even = [scale](double v) { return 2 * std::round(v * scale / 2); };
+    return CGSizeMake(even(display.width), even(display.height));
+}
+
+// The bundled detail model doubles sizes up to 1920 x 1080. Repeat it while the target needs more.
+inline int detailPasses(CGSize source, CGSize target) {
+    int passes = 0;
+    for (; !passes || ((source.width < target.width || source.height < target.height) &&
+                       source.width <= 1920 && source.height <= 1080); ++passes)
+        source = {source.width * 2, source.height * 2};
+    return passes;
+}
+
+inline NSInteger mediaError(bool protectedContent, bool hdr, bool interlaced) {
+    if (protectedContent) return SPOfflineErrorProtected;
+    if (hdr) return SPOfflineErrorHDR;
+    return interlaced ? SPOfflineErrorInterlaced : 0;
+}
+
+inline NSInteger planError(CGSize coded, CGSize display, SPOfflineUpscale height, bool twice) {
+    if (!height && !twice) return SPOfflineErrorNothingToDo;
+    if (coded.width > (height ? 1920 : 8192) || coded.height > (height ? 1080 : 4320))
+        return SPOfflineErrorUnsupportedSize;
+    const CGSize size = target(display, height);
+    if (CGSizeEqualToSize(size, CGSizeZero)) return SPOfflineErrorNothingToDo;
+    if (size.width < 2 || size.height < 2) return SPOfflineErrorUnsupportedSize;
+    return 0;
+}
+
+inline double remainingSeconds(double elapsedAfterWarmup, double warmupFraction, double fraction) {
+    if (elapsedAfterWarmup < 3 || fraction <= warmupFraction) return -1;
+    return elapsedAfterWarmup * (1 - fraction) / (fraction - warmupFraction);
+}
+
+enum class Mode { none, generate, repeat };
+struct Step { Mode mode; CMTime pts; float phase = 0; bool next = false; };
+inline Step between(CMTime a, CMTime b, bool twice, bool cut, double nominalFPS = 0) {
+    if (!twice || CMTimeCompare(b, a) <= 0) return {Mode::none, kCMTimeInvalid};
+    CMTime delta = CMTimeSubtract(b, a);
+    double maxGap = nominalFPS > 0 ? std::max(0.25, 1.5 / nominalFPS) : 0.25;
+    if (CMTimeGetSeconds(delta) > maxGap) return {Mode::none, kCMTimeInvalid};
+    // Double the time base before halving an odd tick interval (e.g. 1001/30000).
+    CMTime half = delta.timescale <= INT32_MAX / 2 ? CMTimeMake(delta.value, delta.timescale * 2)
+                                                 : CMTimeMultiplyByRatio(delta, 1, 2);
+    return {cut ? Mode::repeat : Mode::generate, CMTimeAdd(a, half)};
+}
+
+inline CMTimeRange clipRange(CMTime total, double start, double seconds) {
+    if (!std::isfinite(start) || !std::isfinite(seconds) || start < 0 || seconds < 0 ||
+        start >= CMTimeGetSeconds(total)) return kCMTimeRangeInvalid;
+    CMTime begin = CMTimeMakeWithSeconds(start, 600000);
+    CMTime end = seconds > 0 && start + seconds < CMTimeGetSeconds(total)
+        ? CMTimeAdd(begin, CMTimeMakeWithSeconds(seconds, 600000)) : total;
+    return CMTimeCompare(begin, end) < 0 ? CMTimeRangeFromTimeToTime(begin, end) : kCMTimeRangeInvalid;
+}
+
+inline bool fractionalRate(double fps) {
+    for (int n : {24, 30, 48, 60, 120})
+        if (std::abs(fps - n * 1000.0 / 1001) < 0.001) return true;
+    return false;
+}
+
+inline double outputFPS(double fps, SPOfflineRate rate) {
+    if (rate == SPOfflineRate60 || rate == SPOfflineRate120)
+        return fractionalRate(fps) ? double(rate) * 1000.0 / 1001 : double(rate);
+    return (fps > 0 ? fps : 30) * (rate == SPOfflineRateTwice ? 2 : 1);
+}
+
+inline bool supportsRate(double fps, SPOfflineRate rate, NSInteger slow) {
+    if (slow != 1 && slow != 2 && slow != 4) return false;
+    if (rate == SPOfflineRateOriginal || rate == SPOfflineRateTwice) return true;
+    if ((rate != SPOfflineRate60 && rate != SPOfflineRate120) || fps <= 0) return false;
+    // Compare nominal NTSC rates as a ratio of integers at the 20x boundary.
+    const double factor = fractionalRate(fps) ? int(rate) * slow / std::round(fps * 1.001)
+                                              : int(rate) * slow / fps;
+    return factor >= 1.98 && factor <= 20;
+}
+
+struct Grid {
+    double fps;
+    SPOfflineRate rate;
+    int slow;
+    CMTime start;
+
+    CMTime output(CMTime time) const {
+        return CMTimeAdd(start, CMTimeMultiply(CMTimeSubtract(time, start), slow));
+    }
+
+    // Half-open pairs share no ticks. Seek and resume use the same absolute grid.
+    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false) const {
+        CMTime left = output(a), right = output(b);
+        if (CMTimeCompare(right, left) <= 0) return {};
+        auto mode = between(a, b, true, cut || last, fps).mode;
+        std::vector<Step> steps;
+        auto add = [&](CMTime time) {
+            double phase = CMTimeGetSeconds(CMTimeSubtract(time, left)) / CMTimeGetSeconds(CMTimeSubtract(right, left));
+            steps.push_back({CMTimeCompare(time, left) == 0 || mode == Mode::none ? Mode::none : mode,
+                             time, float(phase), !last && phase > .5});
+        };
+        if (rate == SPOfflineRate60 || rate == SPOfflineRate120) {
+            int unit = fractionalRate(fps) ? 1001 : 1000;
+            int scale = int(rate) * 1000;
+            CMTime offset = CMTimeSubtract(CMTimeMaximum(left, start), start);
+            int64_t ticks = CMTimeConvertScale(offset, scale, kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
+            for (int64_t i = (ticks + unit - 1) / unit; ; ++i) {
+                CMTime time = CMTimeAdd(start, CMTimeMake(i * unit, scale));
+                if (CMTimeCompare(time, right) >= 0) break;
+                add(time);
+                if (mode == Mode::none) break;
+            }
+        } else {
+            int count = mode == Mode::none ? 1 : slow * (rate == SPOfflineRateTwice ? 2 : 1);
+            CMTime delta = CMTimeSubtract(right, left);
+            for (int i = 0; i < count; ++i) {
+                CMTime offset = delta.timescale <= INT32_MAX/count ? CMTimeMake(delta.value*i, delta.timescale*count)
+                                                                   : CMTimeMultiplyByRatio(delta, i, count);
+                add(CMTimeAdd(left, offset));
+            }
+        }
+        return steps;
+    }
+};
+
+/// `source` is the size being enlarged and `sourceRate` its video data rate in bits per second.
+inline double videoRate(CGSize size, double fps, SPOfflineCodec codec, CGSize source, double sourceRate) {
+    const double pixels = size.width * size.height * fps;
+    // ProRes 422 HQ nominal rate is about 220 Mb/s at 1080p29.97.
+    if (codec != SPOfflineCodecHEVC10) return pixels * 220e6 / (1920 * 1080 * 29.97);
+    // HEVC Main10 quality budget: 0.24 bits/pixel/frame (~60 Mb/s at UHD30).
+    // Enlarging adds pixels but little detail. Half the budget at twice the
+    // width scores 0.3 to 1.7 VMAF points lower, unless the source itself is dense
+    // with grain, which shows in its own data rate.
+    const double full = pixels * 0.24;
+    const double scale = std::sqrt(size.width * size.height / (source.width * source.height));
+    return std::clamp(4 * sourceRate, full / std::max(1.0, scale), full);
+}
+
+inline int64_t estimateBytes(double videoBits, double audioBits, double seconds) {
+    // Allow for variable bitrate and container overhead in the temporary file.
+    return std::ceil((videoBits + audioBits) * seconds / 8 * 1.15);
+}
+
+inline NSInteger spaceError(int64_t required, int64_t available) {
+    return available < required ? SPOfflineErrorDiskSpace : 0;
+}
+} // namespace sp::offline

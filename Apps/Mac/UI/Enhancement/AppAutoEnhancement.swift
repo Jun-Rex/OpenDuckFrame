@@ -1,0 +1,273 @@
+import AppKit
+import IOKit.pwr_mgt
+@preconcurrency import ScreenCaptureKit
+
+/// Picture settings remembered for one app. The selected movie, its window and the
+/// user's other profiles belong to the original, manual session.
+struct AppRule: Codable, Equatable {
+    let bundle: String
+    let name: String
+    private(set) var quality: EnhancementProfile
+
+    static func isTemporary(_ configID: String?) -> Bool { configID?.hasPrefix("auto:") == true }
+
+    init(bundle: String, name: String, profile: EnhancementProfile) {
+        self.bundle = bundle
+        self.name = name
+        var copy = EnhancementProfile()
+        copy.configID = "auto:" + bundle
+        copy.configName = name
+        copy.interpolationEnabled = profile.interpolationEnabled
+        copy.interpolationEngineID = profile.interpolationEngineID
+        copy.interpolationQuality = profile.interpolationQuality
+        copy.modelID = profile.modelID
+        copy.rate = profile.rate
+        copy.automaticVideoCadence = profile.automaticVideoCadence
+        copy.lowLatencyProcessingPreset = profile.lowLatencyProcessingPreset
+        copy.tierID = profile.tierID
+        copy.captureLimit = profile.captureLimit
+        copy.scaleEnabled = profile.scaleEnabled
+        copy.scaleEngineID = profile.scaleEngineID
+        copy.scaleQualityID = profile.scaleQualityID
+        copy.srInputPreset = profile.srInputPreset
+        copy.efficientScaling = profile.efficientScaling
+        copy.outputWidth = profile.outputWidth
+        copy.outputHeight = profile.outputHeight
+        quality = copy
+    }
+}
+
+struct AppRules: Equatable {
+    var paused = false
+    private(set) var apps: [AppRule] = []
+
+    func rule(for bundle: String?) -> AppRule? { apps.first { $0.bundle == bundle } }
+
+    mutating func set(_ rule: AppRule) {
+        if let index = apps.firstIndex(where: { $0.bundle == rule.bundle }) { apps[index] = rule } else { apps.append(rule) }
+    }
+
+    mutating func remove(_ bundle: String) {
+        apps.removeAll { $0.bundle == bundle }
+        if apps.isEmpty { paused = false }
+    }
+
+    /// Changes to global appearance also apply after the temporary
+    /// session ends. Never copy the temporary source or picture settings back.
+    static func saveAppearance(_ appearance: String, in previous: inout EnhancementProfile?) throws {
+        guard var manual = previous, manual.appearance != appearance else { return }
+        manual.appearance = appearance
+        try EnhancementProfileStore.save(manual)
+        previous = manual
+    }
+
+    private static var folder: URL { EnhancementProfileStore.fileURL().deletingLastPathComponent() }
+    private static var url: URL { folder.appendingPathComponent("AppAutoEnhancement.json") }
+    /// Written before 0.21.0, when IINA was the only app. Read once, then replaced.
+    private static var iinaURL: URL { folder.appendingPathComponent("IINAAutoEnhancement.json") }
+
+    private static func object(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    // Read the picture settings through the store, which also updates rules saved by older versions.
+    private static func rule(bundle: String, name: String, picture: Any?) -> AppRule? {
+        guard let picture, let body = try? JSONSerialization.data(withJSONObject: picture),
+              let quality = EnhancementProfileStore.decode(body, fallbackName: name),
+              quality.interpolationEnabled || quality.scaleEnabled else { return nil }
+        return AppRule(bundle: bundle, name: name, profile: quality)
+    }
+
+    static func load() -> Self {
+        var rules = Self()
+        if let saved = object(url) {
+            rules.paused = saved["paused"] as? Bool ?? false
+            for app in saved["apps"] as? [[String: Any]] ?? [] {
+                guard let bundle = app["bundle"] as? String, !bundle.isEmpty, let name = app["name"] as? String,
+                      let rule = rule(bundle: bundle, name: name, picture: app["quality"]) else { continue }
+                rules.set(rule)
+            }
+        } else if let saved = object(iinaURL),
+                  let rule = rule(bundle: AppWindow.iina, name: "IINA", picture: saved["quality"]) {
+            rules.paused = saved["paused"] as? Bool ?? false
+            rules.set(rule)
+        }
+        return rules
+    }
+
+    static func save(_ rules: Self) throws {
+        struct File: Encodable { let paused: Bool; let apps: [AppRule] }
+        let files = FileManager.default
+        if rules.apps.isEmpty {
+            for old in [url, iinaURL] where files.fileExists(atPath: old.path) { try files.removeItem(at: old) }
+            return
+        }
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try JSONEncoder().encode(File(paused: rules.paused, apps: rules.apps)).write(to: url, options: .atomic)
+        if files.fileExists(atPath: iinaURL.path) { try files.removeItem(at: iinaURL) }
+    }
+}
+
+/// Whether an app is showing video or running a game right now.
+enum AppActivity {
+    /// Players and browsers keep the display awake while a movie plays and let go when it
+    /// pauses, so a page of text in a remembered browser never starts enhancement.
+    static func playsVideo(_ pid: pid_t) -> Bool {
+        var result: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&result) == kIOReturnSuccess,
+              let all = result?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return false }
+        return holdsDisplay(all, pid: pid)
+    }
+
+    static func holdsDisplay(_ all: [NSNumber: [[String: Any]]], pid: pid_t) -> Bool {
+        let types = [kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionTypeNoDisplaySleep]
+        return all.contains { owner, assertions in
+            assertions.contains {
+                let holder = ($0["AssertionOnBehalfOfPID"] as? NSNumber) ?? owner
+                return holder.int32Value == pid && ($0[kIOPMAssertionLevelKey] as? NSNumber)?.intValue ?? 0 > 0 &&
+                    types.contains($0[kIOPMAssertionTypeKey] as? String ?? "")
+            }
+        }
+    }
+
+    /// Games rarely say anything about the display. Their category does.
+    @MainActor static func isGame(_ app: NSRunningApplication) -> Bool {
+        guard let url = app.bundleURL, let info = Bundle(url: url)?.infoDictionary else { return false }
+        return (info["LSApplicationCategoryType"] as? String)?.hasSuffix("games") == true || info["GCSupportsGameMode"] as? Bool == true
+    }
+}
+
+struct AppWindow: Equatable {
+    static let iina = "com.colliderli.iina"
+    private static let extensions = Set(SPDefaultPlayer.formats.filter(\.isVideo).flatMap(\.exts))
+    let id: CGWindowID
+    let pid: pid_t
+    let bundle: String
+
+    enum Match: Equatable {
+        case none, ambiguous, single(AppWindow)
+    }
+
+    static func isMovie(_ title: String?) -> Bool {
+        guard let title, !title.contains("/") else { return false }
+        return extensions.contains((title as NSString).pathExtension.lowercased())
+    }
+
+    /// IINA names its movie windows after the file, which also tells them from its other
+    /// windows. Every other app is judged by what it is doing.
+    var namesMovies: Bool { bundle == Self.iina }
+
+    /// A floating, minimized or off-Space movie still makes the choice
+    /// ambiguous, even though it cannot itself be picked automatically.
+    static func movies(_ windows: [TargetOverlayPolicy.WindowMetadata], pid: pid_t) -> [TargetOverlayPolicy.WindowMetadata] {
+        windows.filter { $0.owner == pid && $0.id != 0 && ($0.alpha ?? 1) > 0 && isMovie($0.name) }
+    }
+
+    static func match(_ windows: [TargetOverlayPolicy.WindowMetadata], pid: pid_t, bundle: String) -> Match {
+        // Same minimum as the manual picker. Screen sharing itself can add
+        // a small level-zero indicator in front of the movie.
+        let visible = windows.filter {
+            $0.owner == pid && $0.id != 0 && $0.layer == 0 && $0.onscreen && ($0.alpha ?? 1) > 0 &&
+                $0.bounds.width >= 100 && $0.bounds.height >= 80
+        }
+        guard bundle == iina else {
+            // Fullscreen browsers keep their toolbar in a second, short window.
+            let pictures = visible.filter { $0.bounds.width >= 320 && $0.bounds.height > 160 }
+            guard let first = pictures.first else { return .none }
+            return pictures.count == 1 ? .single(.init(id: first.id, pid: pid, bundle: bundle)) : .ambiguous
+        }
+        let candidates = movies(windows, pid: pid)
+        guard let movie = candidates.first else { return .none }
+        guard candidates.count == 1 else { return .ambiguous }
+        guard visible.count == 1, visible.first?.id == movie.id else { return .none }
+        return .single(.init(id: movie.id, pid: pid, bundle: bundle))
+    }
+
+    @MainActor static func windows(pid: pid_t) -> [TargetOverlayPolicy.WindowMetadata]? {
+        guard ScreenCapturePermission.shared.hasAccess,
+              let records = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return records.compactMap {
+            guard ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid else { return nil }
+            return TargetOverlayPolicy.normalizeWindow($0)
+        }
+    }
+
+    /// Nothing to pick while a remembered app shows neither a movie nor a game.
+    @MainActor static func foreground(_ bundle: String) -> Match {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundle,
+              bundle == iina || AppActivity.playsVideo(app.processIdentifier) || AppActivity.isGame(app),
+              let windows = windows(pid: app.processIdentifier) else { return .none }
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: bundle).count == 1 else { return .ambiguous }
+        return match(windows, pid: app.processIdentifier, bundle: bundle)
+    }
+
+    func isMovieWindow(in windows: [TargetOverlayPolicy.WindowMetadata]) -> Bool {
+        windows.contains { $0.id == id && $0.owner == pid && $0.layer == 0 && Self.isMovie($0.name) }
+    }
+
+    func verifies(_ window: SCWindow) -> Bool {
+        window.windowID == id && window.owningApplication?.processID == pid &&
+            window.owningApplication?.bundleIdentifier == bundle && window.windowLayer == 0 &&
+            window.isOnScreen && (!namesMovies || Self.isMovie(window.title))
+    }
+}
+
+/// Keep one lookup in flight. A manual stop applies to this window only, while
+/// a menu pause is saved with the rules and survives relaunch.
+struct AppWatch {
+    private(set) var ticket: UUID?
+    private(set) var stopped: AppWindow?
+    private var candidate: AppWindow?
+    private var choicePID: pid_t?
+    private var quietSince: TimeInterval?
+
+    /// IINA may keep a closed window offscreen. Remember other movies even
+    /// while one is selected, so closing it never authorizes the next one.
+    mutating func track(_ target: AppWindow, in windows: [TargetOverlayPolicy.WindowMetadata]) -> TargetOverlayPolicy.WindowMetadata? {
+        if target.namesMovies, AppWindow.movies(windows, pid: target.pid).contains(where: { $0.id != target.id }) {
+            choicePID = target.pid
+        }
+        return windows.first { $0.id == target.id && $0.owner == target.pid }
+    }
+
+    mutating func observe(_ match: AppWindow.Match, frontPID: pid_t?, bundle: String) -> AppWindow? {
+        guard ticket == nil else { return nil }
+        // Only IINA reuses a window for the next movie. Elsewhere a second window that
+        // closes again leaves a clear choice.
+        if bundle != AppWindow.iina { choicePID = nil }
+        switch match {
+        case .none:
+            candidate = nil
+            // The viewer stopped this movie. The next one in the same window is a new choice.
+            if bundle != AppWindow.iina, stopped?.pid == frontPID { stopped = nil }
+        case .ambiguous:
+            candidate = nil
+            choicePID = frontPID
+        case .single(let window):
+            guard window != stopped, choicePID != window.pid else { return nil }
+            // Wait for the same window in two observations across player startup.
+            guard candidate == window else { candidate = window; return nil }
+            ticket = UUID()
+            return window
+        }
+        return nil
+    }
+
+    func needsChoice(_ pid: pid_t?) -> Bool { choicePID != nil && choicePID == pid }
+
+    /// Seeking and changing quality drop the signal for a moment, so wait before stopping.
+    mutating func ended(playing: Bool, now: TimeInterval) -> Bool {
+        guard !playing else { quietSince = nil; return false }
+        let start = quietSince ?? now
+        quietSince = start
+        return now - start >= 3
+    }
+
+    mutating func cancel(stopping window: AppWindow? = nil) {
+        ticket = nil
+        candidate = nil
+        quietSince = nil
+        if let window { stopped = window }
+    }
+}

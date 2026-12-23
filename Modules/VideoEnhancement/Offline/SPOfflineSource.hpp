@@ -1,0 +1,62 @@
+#pragma once
+#import "SPOfflineInternal.hpp"
+#import "SPOfflinePublication.hpp"
+#import "SPOfflineProgress.hpp"
+#include <vector>
+
+@interface SPOfflineTrack ()
+@property(nonatomic, copy) NSString *type, *language, *title, *codec, *sidecarExtension;
+@property(nonatomic) BOOL defaultTrack;
+@property(nonatomic) SPOfflineTrackHandling handling;
+@property(nonatomic) int index;
+@property(nonatomic) AVAssetTrack *assetTrack;
+@end
+
+@interface SPOfflineMediaInfo ()
+@property(nonatomic, copy) NSArray<SPOfflineTrack *> *tracks;
+@property(nonatomic) CGSize displaySize;
+@property(nonatomic) double nominalFrameRate, duration, videoRate, audioRate;
+@property(nonatomic) BOOL hasAudio;
+@property(nonatomic) NSURL *matroskaURL;
+@property(nonatomic) NSDictionary *sourceIdentity;
+- (NSError *)checkSource;
+@property(nonatomic) CGAffineTransform transform;
+@property(nonatomic) CMTime movieEnd, videoEnd;
+@property(nonatomic) CMTime frameDuration, firstPTS;
+@property(nonatomic) BOOL truncatedSegment;
+@property(nonatomic) CMTimeScale timeScale;
+@end
+
+@protocol SPOfflineSamples
+- (CMSampleBufferRef)copyNextSampleBuffer CF_RETURNS_RETAINED;
+@property(nonatomic, readonly) NSError *error;
+@end
+
+namespace sp::offline {
+struct AuxiliaryTrack {
+    AVAssetReaderTrackOutput *reader = nil;
+    AVAssetWriterInput *writer = nil;
+    id<SPOfflineSamples> samples = nil;
+    bool done = false;
+};
+struct Sidecar {
+    NSURL *file;
+    NSString *language;
+};
+struct SourceTracks {
+    std::vector<AuxiliaryTrack> inputs;
+    std::vector<Sidecar> sidecars;
+    NSError *open(SPOfflineMediaInfo *info, AVAssetReader *reader, AVAssetWriter *writer,
+                  NSURL *directory, CMTimeRange range, std::atomic_bool *cancelled);
+    NSURL *publish(OutputFiles &files, SPOfflineRequest *request, NSArray<NSURL *> **urls);
+};
+NSError *inspectMatroska(SPOfflineMediaInfo *info, NSURL *url);
+SPOfflineTrack *assetTrackInfo(AVAssetTrack *track);
+bool containerAccepts(AVFileType container, CMFormatDescriptionRef format, AVMediaType type);
+}
+
+@interface SPOfflineMatroska : NSObject
+- (NSError *)open:(SPOfflineMediaInfo *)info range:(CMTimeRange)range attributes:(NSDictionary *)attributes
+        cancelled:(std::atomic_bool *)cancelled;
+- (sp::offline::Frame)nextFrame:(NSError **)error;
+@end

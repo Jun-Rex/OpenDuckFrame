@@ -8,7 +8,7 @@ static NSError *SPSRError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"app.openduckframe.apple-low-sr" code:code userInfo:@{NSLocalizedDescriptionKey: message}];
 }
 
-static CVPixelBufferRef SPSRCreate(size_t width, size_t height, OSType format, NSDictionary *required) {
+static CVPixelBufferPoolRef SPSRCreatePool(size_t width, size_t height, OSType format, NSDictionary *required) {
     NSDictionary *local = @{
         (id)kCVPixelBufferWidthKey: @(width), (id)kCVPixelBufferHeightKey: @(height),
         (id)kCVPixelBufferPixelFormatTypeKey: @(format), (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -17,10 +17,25 @@ static CVPixelBufferRef SPSRCreate(size_t width, size_t height, OSType format, N
     CFDictionaryRef resolved = NULL;
     NSArray *list = required ? @[required, local] : @[local];
     if (CVPixelBufferCreateResolvedAttributesDictionary(kCFAllocatorDefault, (__bridge CFArrayRef)list, &resolved) != kCVReturnSuccess || !resolved) return NULL;
+    CVPixelBufferPoolRef pool = NULL;
+    CVReturn status = CVPixelBufferPoolCreate(NULL, NULL, resolved, &pool);
+    CFRelease(resolved);
+    return status == kCVReturnSuccess ? pool : NULL;
+}
+
+static CVPixelBufferRef SPSRNewBuffer(CVPixelBufferPoolRef pool) {
+    // Outstanding outputs are owned by the bounded display/file queue. Never
+    // recycle one while a caller or the compositor is still holding it.
     CVPixelBufferRef result = NULL;
-    CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, resolved, &result);
-    if (resolved) CFRelease(resolved);
-    return status == kCVReturnSuccess ? result : NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &result) != kCVReturnSuccess) return NULL;
+    CVBufferRemoveAllAttachments(result);
+    return result;
+}
+
+static void SPSRRemoveSourceGeometry(CVPixelBufferRef buffer) {
+    CVBufferRemoveAttachment(buffer, kCVImageBufferCleanApertureKey);
+    CVBufferRemoveAttachment(buffer, kCVImageBufferPreferredCleanApertureKey);
+    CVBufferRemoveAttachment(buffer, kCVImageBufferDisplayDimensionsKey);
 }
 
 static OSType SPSRFormat(NSDictionary *attributes, NSArray<NSNumber *> *supported) {
@@ -51,10 +66,11 @@ static void SPSREndProcessor(id processor) {
 @implementation SPAppleLowLatencySR {
     dispatch_queue_t _queue;
     id _processor;
-    NSDictionary *_sourceAttributes, *_destinationAttributes;
+    NSDictionary *_sourceAttributes;
+    CVPixelBufferPoolRef _sourcePool, _destinationPool;
     VTPixelTransferSessionRef _transfer;
-    OSType _sourceFormat, _destinationFormat;
-    int _width, _height, _outWidth, _outHeight;
+    OSType _sourceFormat;
+    int _width, _height;
     uint64_t _epoch;
     BOOL _inflight;
 }
@@ -65,7 +81,11 @@ static void SPSREndProcessor(id processor) {
     return self;
 }
 
-- (void)dealloc { if (_transfer) CFRelease(_transfer); }
+- (void)dealloc {
+    if (_transfer) CFRelease(_transfer);
+    if (_sourcePool) CFRelease(_sourcePool);
+    if (_destinationPool) CFRelease(_destinationPool);
+}
 
 + (BOOL)isSupported {
     if (@available(macOS 26.0, *)) return VTLowLatencySuperResolutionScalerConfiguration.isSupported;
@@ -92,8 +112,16 @@ static void SPSREndProcessor(id processor) {
 }
 
 + (NSSize)automaticOutputForWidth:(int)width height:(int)height {
+    return [self outputForWidth:width height:height smallestFirst:NO];
+}
+
++ (NSSize)efficientOutputForWidth:(int)width height:(int)height {
+    return [self outputForWidth:width height:height smallestFirst:YES];
+}
+
++ (NSSize)outputForWidth:(int)width height:(int)height smallestFirst:(BOOL)smallestFirst {
     NSArray<NSNumber *> *factors = [[self supportedFactorsForWidth:width height:height]
-        sortedArrayUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { return [b compare:a]; }];
+        sortedArrayUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { return smallestFirst ? [a compare:b] : [b compare:a]; }];
     for (NSNumber *number in factors) {
         double factor = number.doubleValue, w = width * factor, h = height * factor;
         int outW = (int)llround(w), outH = (int)llround(h);
@@ -142,11 +170,22 @@ static void SPSREndProcessor(id processor) {
         }
         @synchronized (self) {
             if (_processor || _inflight || _epoch != prepareEpoch) { SPSREndProcessor(processor); if (error) *error = SPSRError(1, @"超分会话状态已改变。 "); return NO; }
+            CVPixelBufferPoolRef inputPool = SPSRCreatePool(width, height, sourceFormat, config.sourcePixelBufferAttributes);
+            CVPixelBufferPoolRef outputPool = SPSRCreatePool((size_t)round(outWidth), (size_t)round(outHeight), destFormat, config.destinationPixelBufferAttributes);
+            if (!inputPool || !outputPool) {
+                if (inputPool) CFRelease(inputPool);
+                if (outputPool) CFRelease(outputPool);
+                SPSREndProcessor(processor);
+                if (error) *error = SPSRError(11, @"无法分配超分输出缓冲。 ");
+                return NO;
+            }
+            if (_sourcePool) CFRelease(_sourcePool);
+            if (_destinationPool) CFRelease(_destinationPool);
+            _sourcePool = inputPool; _destinationPool = outputPool;
             _processor = processor;
             _sourceAttributes = [config.sourcePixelBufferAttributes copy];
-            _destinationAttributes = [config.destinationPixelBufferAttributes copy];
-            _sourceFormat = sourceFormat; _destinationFormat = destFormat;
-            _width = width; _height = height; _outWidth = (int)round(outWidth); _outHeight = (int)round(outHeight);
+            _sourceFormat = sourceFormat;
+            _width = width; _height = height;
             ++_epoch;
         }
         return YES;
@@ -178,23 +217,27 @@ static void SPSREndProcessor(id processor) {
         BOOL invalidated;
         @synchronized (self) { invalidated = seen != self->_epoch; }
         if (invalidated) { finish(NULL, nil); return; }
-        CVPixelBufferRef adapted = SPSRCreate(self->_width, self->_height, self->_sourceFormat, self->_sourceAttributes);
         if (!self->_transfer) VTPixelTransferSessionCreate(kCFAllocatorDefault, &self->_transfer);
         CFTypeRef sourceMatrix = CVBufferCopyAttachment(source, kCVImageBufferYCbCrMatrixKey, NULL);
         BOOL outputIsYUV = self->_sourceFormat != kCVPixelFormatType_32BGRA;
         BOOL configured = self->_transfer && SPConfigureFileColorTransfer(self->_transfer, source, outputIsYUV && sourceMatrix != NULL);
         if (sourceMatrix) CFRelease(sourceMatrix);
-        if (!adapted || !configured || VTPixelTransferSessionTransferImage(self->_transfer, source, adapted) != noErr) {
-            if (adapted) CVPixelBufferRelease(adapted);
-            finish(NULL, SPSRError(10, @"低延迟超分输入格式转换失败。 ")); return;
+        if (!configured) { finish(NULL, SPSRError(10, @"低延迟超分输入格式转换失败。 ")); return; }
+        // Size and format alone do not guarantee VT's extended pixel requirements.
+        BOOL direct = !self.allowsInputResize && CVPixelBufferGetPixelFormatType(source) == self->_sourceFormat &&
+            CVPixelBufferGetWidth(source) == (size_t)self->_width && CVPixelBufferGetHeight(source) == (size_t)self->_height &&
+            CVPixelBufferGetIOSurface(source) &&
+            CVPixelBufferIsCompatibleWithAttributes(source, (__bridge CFDictionaryRef)self->_sourceAttributes);
+        CVPixelBufferRef adapted = direct ? CVPixelBufferRetain(source) : SPSRNewBuffer(self->_sourcePool);
+        if (!direct) {
+            if (!adapted || VTPixelTransferSessionTransferImage(self->_transfer, source, adapted) != noErr) {
+                if (adapted) CVPixelBufferRelease(adapted);
+                finish(NULL, SPSRError(10, @"低延迟超分输入格式转换失败。 ")); return;
+            }
+            CVBufferPropagateAttachments(source, adapted);
+            if (self.allowsInputResize) SPSRRemoveSourceGeometry(adapted);
         }
-        CVBufferPropagateAttachments(source, adapted);
-        if (self.allowsInputResize) {
-            CVBufferRemoveAttachment(adapted, kCVImageBufferCleanApertureKey);
-            CVBufferRemoveAttachment(adapted, kCVImageBufferPreferredCleanApertureKey);
-            CVBufferRemoveAttachment(adapted, kCVImageBufferDisplayDimensionsKey);
-        }
-        CVPixelBufferRef output = SPSRCreate(self->_outWidth, self->_outHeight, self->_destinationFormat, self->_destinationAttributes);
+        CVPixelBufferRef output = SPSRNewBuffer(self->_destinationPool);
         if (!output) { CVPixelBufferRelease(adapted); finish(NULL, SPSRError(11, @"无法分配超分输出缓冲。 ")); return; }
         CVBufferPropagateAttachments(source, output);
         if (@available(macOS 26.0, *)) {
@@ -208,7 +251,11 @@ static void SPSREndProcessor(id processor) {
                 dispatch_async(self->_queue, ^{
                     CVPixelBufferRelease(adapted);
                     if (local) { CVPixelBufferRelease(output); finish(NULL, local); }
-                    else finish(output, nil);
+                    else {
+                        // VT propagates input attachments again during inference.
+                        SPSRRemoveSourceGeometry(output);
+                        finish(output, nil);
+                    }
                 });
             }];
             return;

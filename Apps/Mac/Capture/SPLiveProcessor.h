@@ -38,6 +38,7 @@ typedef NS_ENUM(NSInteger, SPLiveScaleEngine) {
 typedef NS_ENUM(NSInteger, SPLiveViewMode) {
     SPLiveViewEnhanced = 0,
     SPLiveViewOriginal = 1,
+    /// The original left of the divider, the enhanced picture right of it, at the same moment.
     SPLiveViewCompare = 2,
 };
 
@@ -49,6 +50,10 @@ FOUNDATION_EXPORT BOOL SPAirBetaEnabled(void);
 FOUNDATION_EXPORT NSSize SPAirBetaProcessingSize(int captureWidth, int captureHeight);
 FOUNDATION_EXPORT NSString *_Nullable SPAirBetaSizingReason(int captureWidth, int captureHeight);
 FOUNDATION_EXPORT BOOL SPWindowNativeFits(double taskMs, double refreshHz);
+/// The rate a display shows evenly for a video, at most `maxRatio` pictures from each source picture.
+/// NO when the display has no such rate.
+FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, double maxRatio,
+                                          int64_t *numerator, int64_t *denominator);
 
 /// Synchronous spatial scaler. Callers serialize access on their own worker queue.
 @interface SPSpatialScaler : NSObject
@@ -76,6 +81,8 @@ FOUNDATION_EXPORT BOOL SPWindowNativeFits(double taskMs, double refreshHz);
 @property (nonatomic) SPLiveScaleEngine scaleEngine;
 @property (nonatomic, copy) NSString *scaleQualityID;
 @property (nonatomic) int srInputPreset;
+/// Opt-in minimum supported factor for automatic Apple low-latency SR output.
+@property (nonatomic) BOOL efficientSuperResolution;
 /// Exact live-window source guard; all zero for ordinary capture.
 @property (nonatomic) int requiredSourceWidth;
 @property (nonatomic) int requiredSourceHeight;
@@ -98,14 +105,27 @@ FOUNDATION_EXPORT BOOL SPWindowNativeFits(double taskMs, double refreshHz);
 @property (nonatomic) BOOL rifeStreamEnabled;
 /// Opt-in visible 24/25/30 FPS estimation and retiming for live Apple low latency.
 @property (nonatomic) BOOL automaticVideoCadence;
+/// Global window shortcut only. Use capture timestamps during bounded initial detection.
+@property (nonatomic) BOOL interpolateDuringStartup;
 /// Live Apple inference budget: 0 preserves API limits, 720 favors throughput.
 @property (nonatomic) int lowLatencyProcessingPreset;
+/// For Macs with little to spare: begin at the smaller size unless the
+/// full one takes under half of a 24 FPS picture. Detail returns once playback keeps up.
+@property (nonatomic) BOOL startsLight;
+/// Run X4 while the display showing the picture reaches 95 Hz and X2 elsewhere,
+/// also when the picture moves to another display.
+@property (nonatomic) BOOL followsDisplayRate;
+/// Match a detected movie to the output display. Keep the multiplier for other content.
+@property (nonatomic) BOOL matchesDisplayRate;
+@property (nonatomic) double displayMatchRatio;
 @end
 
 @interface SPLiveResolvedPlan : NSObject
 @property (nonatomic) BOOL committed;
 @property (nonatomic) BOOL interpolationActive;
 @property (nonatomic) BOOL scaleActive;
+/// Automatic Apple SR would reduce or merely restore the source size.
+@property (nonatomic, readonly) BOOL sourceDetailPreserved;
 @property (nonatomic, copy) NSString *engineID;
 @property (nonatomic, copy) NSString *modelID;
 @property (nonatomic, copy) NSString *scaleEngineID;
@@ -149,6 +169,8 @@ FOUNDATION_EXPORT BOOL SPWindowNativeFits(double taskMs, double refreshHz);
 - (void)setGeneration:(uint64_t)generation;
 - (void)setDiagnosticsConfig:(uint64_t)config epoch:(uint64_t)epoch;
 - (void)setSurfaceToken:(uint64_t)token;
+/// Divider position for SPLiveViewCompare, from 0 (all enhanced) to 1 (all original).
+@property (atomic) double compareSplit;
 /// Fill the selected target content rectangle for same-geometry window output.
 - (void)setFollowTargetContent:(BOOL)follow;
 /// Per-instance window recipe. A false return leaves this view on its ordinary path.

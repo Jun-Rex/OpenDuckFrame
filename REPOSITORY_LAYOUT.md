@@ -71,6 +71,7 @@ locations and distribution channels are described in [RELEASING.md](RELEASING.md
 
 ## Current compilation boundaries
 
+The `odf` command compiles `Apps/Mac/CLI` and ships inside the directly distributed app.
 The `OpenDuckFrame` app compiles `Apps/Mac/UI`, most of `Apps/Mac/Capture`,
 `Apps/Mac/CaptionsHost`, and `Modules/Captions`. Selected Apple SR and animation
 adapters from `Capture` compile into the media framework, as listed explicitly

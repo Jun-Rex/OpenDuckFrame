@@ -59,12 +59,12 @@ struct PresentOutcome {
 // The run must be unbroken: a timed present, a present that could not be seen (hidden,
 // occluded, not yet exposed, GPU failure), a visibility change or a change of display
 // restarts it. Events of an earlier source, or older than the last break, never count.
-// The flag belongs to the display the run was seen on. It only lifts the cover and
-// explains the missing FPS; stall recovery keeps running on presented counts.
+// The flag belongs to the display the run was seen on. The visible sequence
+// is progress evidence for stall recovery only. It cannot measure screen FPS.
 class UntimedPresentTracker {
     mutable std::mutex mutex_;
     TimedDisplayHistory *history_ = &TimedDisplayHistory::shared();
-    uint64_t epoch_ = 0, generation_ = 0, breakSequence_ = 0;
+    uint64_t epoch_ = 0, generation_ = 0, breakSequence_ = 0, visibleSequence_ = 0;
     uint32_t display_ = 0, streak_ = 0;
     bool unavailable_ = false, revealRequested_ = false;
     bool current(uint64_t epoch, uint64_t generation) const {
@@ -77,7 +77,7 @@ public:
     // source. Returns the epoch that events of this source carry.
     uint64_t reset(uint64_t generation) {
         std::lock_guard<std::mutex> lock(mutex_);
-        ++epoch_; generation_ = generation; breakSequence_ = 0; display_ = 0; streak_ = 0;
+        ++epoch_; generation_ = generation; breakSequence_ = 0; visibleSequence_ = 0; display_ = 0; streak_ = 0;
         unavailable_ = false; revealRequested_ = false;
         return epoch_;
     }
@@ -86,6 +86,10 @@ public:
     bool unavailable(uint32_t display) const {
         std::lock_guard<std::mutex> lock(mutex_);
         return unavailable_ && display && display == display_;
+    }
+    uint64_t visibleSequence(uint32_t display) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return unavailable_ && display && display == display_ ? visibleSequence_ : 0;
     }
     // Any timed present of the current source ends the fallback, visible or not.
     void timed(uint64_t epoch, uint64_t generation, uint64_t sequence, uint32_t display) {
@@ -111,7 +115,8 @@ public:
         if (!display || history_->contains(display)) return false;
         std::lock_guard<std::mutex> lock(mutex_);
         if (!current(epoch, generation) || sequence <= breakSequence_) return false;
-        if (display != display_) { display_ = display; streak_ = 0; unavailable_ = false; revealRequested_ = false; }
+        if (display != display_) { display_ = display; visibleSequence_ = 0; streak_ = 0; unavailable_ = false; revealRequested_ = false; }
+        visibleSequence_ = std::max(sequence, visibleSequence_);
         if (streak_ < revealCount) ++streak_;
         if (streak_ >= revealCount) unavailable_ = true;
         if (!unavailable_ || revealRequested_) return false;

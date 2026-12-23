@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-12",
+  "name": "OpenDuckFrame",
+  "generation_method": "Built-in image_gen, text-to-image",
+  "prompt": "generation-prompt.txt",
+  "source_image": "OpenDuckFrame-original.png",
+  "source_size": [
+    1254,
+    1254
+  ],
+  "original_alpha": "fully opaque",
+  "files": [
+    {
+      "path": "OpenDuckFrame-original.png",
+      "bytes": 1682447,
+      "sha256": "8fb18bb188a2f2d59b7a2d271b88bd7cbbf29a7660f339fae14609c7430e9867"
+    },
+    {
+      "path": "generation-prompt.txt",
+      "bytes": 1643,
+      "sha256": "1e2f422d3e5168254f0e5b1e08d603ee8324e5aa1549dc3622f36956474a28c4"
+    }
+  ]
+}

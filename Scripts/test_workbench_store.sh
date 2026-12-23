@@ -15,6 +15,7 @@ size_controls='let selectedEngine ='+handler.split('let selectedEngine =',1)[1].
 test=test.replace('// ACTUAL_SOURCE_WINDOW_CONTROL_CHANGE',size_controls)
 selected_source=source.split('private var hasSelectedSource: Bool {',1)[1].split('    private func updateSourceChrome',1)[0].rsplit('}',1)[0]
 enhancing=source.split('private var isEnhancing: Bool {',1)[1].split('    private func refreshActions()',1)[0].rsplit('}',1)[0]
+presentation=source.split('private func presentActions(selected: Bool, running: Bool) {',1)[1].split('    private var isEnhancing:',1)[0].rsplit('}',1)[0]
 actions=source.split('private func refreshActions() {',1)[1].split('    private func row(',1)[0].rsplit('}',1)[0]
 start_handler=source.split('@objc private func start() {',1)[1].split('    @objc private func startDelayedWindow()',1)[0].rsplit('}',1)[0]
 delay_handler=source.split('@objc private func startDelayedWindow() {',1)[1].split('    private func hideScreenCountdown()',1)[0].rsplit('}',1)[0]
@@ -25,12 +26,15 @@ engine_name=source.split('private static func engineDisplayName(_ engine: String
 test=test.replace('// ACTUAL_SELECTED_SOURCE',selected_source)
 test=test.replace('// ACTUAL_IS_ENHANCING',enhancing)
 test=test.replace('// ACTUAL_WORKBENCH_ACTIONS',actions)
+test=test.replace('// ACTUAL_WORKBENCH_PRESENTATION',presentation)
 test=test.replace('// ACTUAL_START_HANDLER',start_handler)
 test=test.replace('// ACTUAL_DELAY_HANDLER',delay_handler)
 test=test.replace('// ACTUAL_FORM_DIFFERENCE',form_difference)
 test=test.replace('// ACTUAL_REFRESH_PLAN_LABEL',refresh_plan)
+rate_summary=source.split('private func updateRateSummary() {',1)[1].split('    private func reloadQualityItems()',1)[0].rsplit('}',1)[0]
+test=test.replace('// ACTUAL_RATE_SUMMARY',rate_summary)
 test=test.replace('// ACTUAL_ENGINE_DISPLAY_NAME',engine_name)
 pathlib.Path(sys.argv[2]).write_text(prefix+'\n'+test)
 PY
-xcrun swiftc -parse-as-library "$ROOT/Apps/Mac/UI/Enhancement/LiveFPSOverlay.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
+xcrun swiftc -parse-as-library "$ROOT/Apps/Mac/UI/Enhancement/LiveFPSOverlay.swift" "$ROOT/Apps/Mac/UI/Enhancement/PerformanceTier.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
 "$TEST_DIR/test"

@@ -34,7 +34,8 @@ struct SPFileScaleTicket {
 };
 struct SPFileBufferGuard {
     CVPixelBufferRef buffer = NULL;
-    ~SPFileBufferGuard() { if (buffer) CVPixelBufferRelease(buffer); }
+    void reset() { if (buffer) CVPixelBufferRelease(buffer); buffer = NULL; }
+    ~SPFileBufferGuard() { reset(); }
 };
 
 // Pure output-mode policy.  A HDR attachment requires a retry only on an EDR
@@ -267,18 +268,28 @@ enum class SPDoviFrameMode : uint8_t {
     // nextDrawable can block for hundreds of milliseconds while occluded or
     // saturated. renderPixelBuffer and clearToBlack return after admission.
     // The queue is latest-wins: a newer frame replaces queued work, and a
-    // temporary drawable failure is retried after 100 ms until presentation or
-    // replacement. SP_RENDER_INLINE retains a synchronous diagnostic fallback.
+    // temporary drawable failure backs off to 100 ms before parking.
+    // SP_RENDER_INLINE retains a synchronous diagnostic fallback.
     dispatch_queue_t _submitQueue;
     std::mutex _submitMtx;
+    // Last in lock order. Only invalidation and the actual Metal commit meet
+    // here. Never acquire other locks, register handlers or wait on GPU inside.
+    std::mutex _commitMtx;
     std::mutex _fileScaleMtx;
     SPFileLanczosScaler *_fileLanczosScaler;
     NSString *_fileScaleStatus;
     std::atomic<uint64_t> _fileScaleEpoch;
     std::atomic<bool> _fileScaleGlobalBusy;
+    dispatch_semaphore_t _fileScaleWaiter; // _fileScaleMtx; seek can interrupt the submit queue
     std::atomic<int> _fileViewMode;
+    std::atomic<double> _compareSplit;
     CVPixelBufferRef _submitPendingBuf;
     CVPixelBufferRef _submitPendingOriginal;
+    // Belongs exclusively to the pending submission, never keyed by PTS or pointer.
+    // Keep the original pair and subtitle snapshot untouched for the next encode.
+    SPFileBufferGuard _submitPendingScaled;
+    uint64_t _submitPendingScaleEpoch;
+    uint64_t _submitRetryGeneration;
     bool _submitPendingClear;
     bool _submitDrainScheduled;
     int _submitRetryCount;
@@ -361,6 +372,8 @@ enum class SPSubmitOutcome {
     StaleEpoch,
     ConfigGenRace,
     OutputModeSwitch,
+    ScaleBusy,
+    DrawableUnavailable,
     Transient,
 };
 
@@ -511,6 +524,7 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
         _fileScaleEpoch.store(1);
         _fileScaleGlobalBusy.store(false);
         _fileViewMode.store(-1);
+        _compareSplit.store(0.5);
         _spLogId = logId;
         _layer = layer;
         int64_t tDev0 = 0;
@@ -835,10 +849,15 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
 - (BOOL)isReady { return _pipeline != nil; }
 
 - (void)setFileLanczosScaler:(SPFileLanczosScaler *)scaler {
-    std::lock_guard<std::mutex> lock(_fileScaleMtx);
+    std::scoped_lock lock(_submitMtx, _fileScaleMtx);
     _fileLanczosScaler = scaler;
     _fileScaleStatus = @"";
-    _fileScaleEpoch.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> fence(_commitMtx);
+        _fileScaleEpoch.fetch_add(1);
+    }
+    _submitPendingScaled.reset();
+    if (_fileScaleWaiter) dispatch_semaphore_signal(_fileScaleWaiter);
 }
 
 - (NSDictionary<NSString *,id> *)fileScalerDiagnostics {
@@ -874,6 +893,7 @@ static bool spRenderInlineMode(void) {
         if (_submitPendingOriginal) { CVPixelBufferRelease(_submitPendingOriginal); _submitPendingOriginal=NULL; }
         _submitPendingSubTex = nil;
         _submitPendingPresented = nil;
+        _submitPendingScaled.reset();
         _submitPendingClear = true;
         _submitPendingEpoch = _submitSessionEpoch.load(std::memory_order_relaxed);
         _submitPendingSpeculative = false;
@@ -890,11 +910,10 @@ static bool spRenderInlineMode(void) {
     if (wakeNow) dispatch_async(_submitQueue, ^{ [self spDrainSubmits]; });
 }
 
-- (void)discardPendingSubmits {
-    {
-    std::lock_guard<std::mutex> lk(_submitMtx);
-
-    _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+// Requires _submitMtx and _fileScaleMtx. Epoch changes are already published.
+- (void)spClearPendingSubmitsLocked {
+    _submitPendingScaled.reset();
+    if (_fileScaleWaiter) dispatch_semaphore_signal(_fileScaleWaiter);
     if (_submitPendingBuf) {
         CVPixelBufferRelease(_submitPendingBuf);
         _submitPendingBuf = NULL;
@@ -907,8 +926,17 @@ static bool spRenderInlineMode(void) {
     _submitAcceptedInEpoch = 0;
     _submitParked = false;
     _submitRetryCount = 0;
-    }
+}
 
+- (void)discardPendingSubmits {
+    {
+        std::scoped_lock lk(_submitMtx, _fileScaleMtx);
+        {
+            std::lock_guard<std::mutex> fence(_commitMtx);
+            _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        [self spClearPendingSubmitsLocked];
+    }
     if (_textureCache) CVMetalTextureCacheFlush(_textureCache, 0);
 }
 
@@ -969,6 +997,9 @@ static bool spRenderInlineMode(void) {
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
     if (!enc) return SPSubmitOutcome::Transient;
     [enc endEncoding];
+    std::unique_lock<std::mutex> fence(_commitMtx, std::try_to_lock);
+    if (!fence.owns_lock()) return SPSubmitOutcome::ConfigGenRace;
+    if (taskEpoch != _submitSessionEpoch.load()) return SPSubmitOutcome::StaleEpoch;
     [cmd presentDrawable:drawable];
     [cmd commit];
     return SPSubmitOutcome::Committed;
@@ -1632,12 +1663,22 @@ static bool spRenderInlineMode(void) {
 
 #pragma mark - Rendering
 
+- (void)setCompareSplit:(double)split { _compareSplit.store(split); }
+
 - (void)setFileViewMode:(int)mode {
     if (mode < -1 || mode > 2) return;
-    if (_fileViewMode.exchange(mode) != mode) {
-        _fileScaleEpoch.fetch_add(1);
-        [self discardPendingSubmits];
+    {
+        std::scoped_lock lk(_submitMtx, _fileScaleMtx);
+        if (_fileViewMode.load() == mode) return;
+        {
+            std::lock_guard<std::mutex> fence(_commitMtx);
+            _fileViewMode.store(mode);
+            _fileScaleEpoch.fetch_add(1);
+            _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+        [self spClearPendingSubmitsLocked];
     }
+    if (_textureCache) CVMetalTextureCacheFlush(_textureCache, 0);
 }
 
 - (BOOL)renderPixelBuffer:(CVPixelBufferRef)buffer {
@@ -1673,6 +1714,8 @@ static bool spRenderInlineMode(void) {
         if (speculative && _submitAcceptedInEpoch != 0) return NO;
         if (_submitPendingBuf) CVPixelBufferRelease(_submitPendingBuf);
         if (_submitPendingOriginal) CVPixelBufferRelease(_submitPendingOriginal);
+        _submitPendingScaled.reset();
+        _submitPendingScaleEpoch = _fileScaleEpoch.load();
         _submitPendingBuf = CVPixelBufferRetain(buffer);
         _submitPendingOriginal = original ? CVPixelBufferRetain(original) : NULL;
         _submitPendingClear = false;
@@ -1702,13 +1745,20 @@ static bool spRenderInlineMode(void) {
 }
 
 - (void)setSubmitsSuspended:(BOOL)suspended {
-    _submitsSuspended.store(suspended, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(_submitMtx);
+    if (_submitsSuspended.load() == suspended) return;
+    {
+        std::lock_guard<std::mutex> fence(_commitMtx);
+        _submitsSuspended.store(suspended, std::memory_order_relaxed);
+    }
+    if (suspended) _submitPendingScaled.reset();
 }
 
 - (void)spDrainSubmits {
     for (;;) @autoreleasepool {
         CVPixelBufferRef buf = NULL;
-        SPFileBufferGuard originalGuard;
+        SPFileBufferGuard originalGuard, scaled;
+        uint64_t scaleEpoch = 0;
         bool clear = false;
         id<MTLTexture> subTex = nil;
         CGRect subRect = CGRectZero;
@@ -1731,6 +1781,8 @@ static bool spRenderInlineMode(void) {
             }
             buf = _submitPendingBuf;
             _submitPendingBuf = NULL;
+            std::swap(scaled.buffer, _submitPendingScaled.buffer);
+            scaleEpoch = _submitPendingScaleEpoch;
             originalGuard.buffer = _submitPendingOriginal;
             _submitPendingOriginal = NULL;
             clear = _submitPendingClear;
@@ -1752,6 +1804,7 @@ static bool spRenderInlineMode(void) {
             outcome = [self clearToBlackOutcomeWithEpoch:taskEpoch];
         } else {
             outcome = [self renderPixelBufferOutcome:buf original:originalGuard.buffer
+                                              scaled:&scaled scaleEpoch:scaleEpoch
                                         pairedSubTex:subTex
                                        pairedSubRect:subRect
                                            taskEpoch:taskEpoch ptsUs:ptsUs
@@ -1767,6 +1820,10 @@ static bool spRenderInlineMode(void) {
             }
             std::lock_guard<std::mutex> lk(_submitMtx);
 
+            if (taskEpoch != _submitSessionEpoch.load() || (buf && scaleEpoch != _fileScaleEpoch.load())) {
+                if (buf) CVPixelBufferRelease(buf);
+                continue;
+            }
             if (!_submitPendingBuf && !_submitPendingClear) {
                 _submitPendingBuf = buf;
                 _submitPendingOriginal = originalGuard.buffer; originalGuard.buffer=NULL;
@@ -1777,6 +1834,21 @@ static bool spRenderInlineMode(void) {
                 _submitPendingSpeculative = speculative;
                 _submitPendingPTSUs = ptsUs;
                 _submitPendingPresented = presented;
+                if (outcome == SPSubmitOutcome::ScaleBusy) {
+                    // The retired job's completion kicks the drain under this same
+                    // mutex. If it already finished, retry now instead of losing the wake.
+                    if (!_fileScaleGlobalBusy.load()) continue;
+                    _submitDrainScheduled = false;
+                    return;
+                }
+                if (buf && _submitsSuspended.load()) {
+                    _submitDrainScheduled = false;
+                    return;
+                }
+                if (_submitRetryCount < 50) {
+                    std::swap(_submitPendingScaled.buffer, scaled.buffer);
+                    _submitPendingScaleEpoch = scaleEpoch;
+                }
                 if (waitsForOutputMode) {
 
                     return;
@@ -1788,8 +1860,19 @@ static bool spRenderInlineMode(void) {
                         dispatch_async(_submitQueue, ^{ [self spDrainSubmits]; });
                     } else {
                         _submitRetryDelayed = true;
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-                                       _submitQueue, ^{ [self spDrainSubmits]; });
+                        // A short drawable shortage should not cost six 60 Hz frames.
+                        // Back off to the normal interval if the layer stays unavailable.
+                        int delayMs = 100;
+                        if (outcome == SPSubmitOutcome::DrawableUnavailable && _submitPendingScaled.buffer && _submitRetryCount <= 3)
+                            delayMs = 8 << (_submitRetryCount - 1);
+                        const uint64_t generation = ++_submitRetryGeneration;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), _submitQueue, ^{
+                            {
+                                std::lock_guard<std::mutex> lock(self->_submitMtx);
+                                if (!self->_submitRetryDelayed || generation != self->_submitRetryGeneration) return;
+                            }
+                            [self spDrainSubmits];
+                        });
                     }
                     return;
                 }
@@ -1819,19 +1902,22 @@ static bool spRenderInlineMode(void) {
                     speculative:(BOOL)speculative presented:(void (^)(double))presented {
     id<MTLTexture> liveSubTex;
     CGRect liveSubRect;
+    uint64_t taskEpoch, scaleEpoch;
     {
-
         std::lock_guard<std::mutex> lk(_submitMtx);
         if (speculative && _submitAcceptedInEpoch != 0) return NO;
         _submitAcceptedInEpoch++;
         liveSubTex = _subtitleTexture;
         liveSubRect = _subtitleRect;
+        taskEpoch = _submitSessionEpoch.load(std::memory_order_relaxed);
+        scaleEpoch = _fileScaleEpoch.load();
     }
+    SPFileBufferGuard scaled;
     return [self renderPixelBufferOutcome:buffer original:original
+                                   scaled:&scaled scaleEpoch:scaleEpoch
                              pairedSubTex:liveSubTex
                             pairedSubRect:liveSubRect
-                                taskEpoch:_submitSessionEpoch.load(
-                                              std::memory_order_relaxed) ptsUs:ptsUs
+                                taskEpoch:taskEpoch ptsUs:ptsUs
                               speculative:speculative presented:presented] ==
            SPSubmitOutcome::Committed;
 }
@@ -1839,6 +1925,7 @@ static bool spRenderInlineMode(void) {
 // Encode the retained frame and its immutable DV attachments. Failure reasons
 // distinguish stale epochs, output transitions, transient failures and commits.
 - (SPSubmitOutcome)renderPixelBufferOutcome:(CVPixelBufferRef)buffer original:(CVPixelBufferRef)original
+                                     scaled:(SPFileBufferGuard *)scaled scaleEpoch:(uint64_t)scaleEpoch
                                pairedSubTex:(id<MTLTexture>)subTex
                               pairedSubRect:(CGRect)subRect
                                   taskEpoch:(uint64_t)taskEpoch ptsUs:(int64_t)ptsUs
@@ -1858,18 +1945,23 @@ static bool spRenderInlineMode(void) {
         fileScaler = _fileLanczosScaler;
         fileEpoch = _fileScaleEpoch.load();
     }
-    SPFileBufferGuard scaled;
+    if (scaleEpoch != fileEpoch) return SPSubmitOutcome::StaleEpoch;
     if (fileScaler && fileView != 1) {
-        {
-            std::lock_guard<std::mutex> lock(_cfgMtx);
-            if (_hasHdr || _doviMappingEnabled || _doviIPT) {
-                std::lock_guard<std::mutex> statusLock(_fileScaleMtx);
-                if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 的 8 位 NV12 视频。";
-                return SPSubmitOutcome::Transient;
-            }
+        std::lock_guard<std::mutex> lock(_cfgMtx);
+        if (_hasHdr || _doviMappingEnabled || _doviIPT) {
+            std::lock_guard<std::mutex> statusLock(_fileScaleMtx);
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 的 8 位 NV12 视频。";
+            return SPSubmitOutcome::Transient;
         }
+    }
+    if (fileScaler && fileView != 1 && !scaled->buffer) {
         auto ticket = std::make_shared<SPFileScaleTicket>();
-        if (_fileScaleGlobalBusy.exchange(true)) return SPSubmitOutcome::Transient;
+        {
+            std::lock_guard<std::mutex> lock(_fileScaleMtx);
+            if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
+            if (_fileScaleGlobalBusy.exchange(true)) return SPSubmitOutcome::ScaleBusy;
+            _fileScaleWaiter = ticket->done;
+        }
         __weak SPMetalRenderer *weakRenderer = self;
         BOOL accepted = [fileScaler submit:buffer ptsUs:ptsUs completion:^(CVPixelBufferRef output, NSError *error) {
             ticket->output = output;
@@ -1879,26 +1971,33 @@ static bool spRenderInlineMode(void) {
             dispatch_semaphore_signal(ticket->done);
             if (renderer) [renderer kickSubmitDrain];
         }];
-        if (!accepted) { _fileScaleGlobalBusy.store(false); return SPSubmitOutcome::Transient; }
-        while (dispatch_semaphore_wait(ticket->done, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
-            if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
+        // Invalidation signals this exact waiter even when the retired GPU job
+        // has not finished. Only its completion may release the global slot.
+        if (accepted) dispatch_semaphore_wait(ticket->done, DISPATCH_TIME_FOREVER);
+        {
+            std::lock_guard<std::mutex> lock(_fileScaleMtx);
+            if (_fileScaleWaiter == ticket->done) _fileScaleWaiter = nil;
         }
+        if (!accepted) { _fileScaleGlobalBusy.store(false); return SPSubmitOutcome::Transient; }
         if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
         if (!ticket->output) {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
             if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = ticket->error ?: @"文件缩放处理失败。";
             return SPSubmitOutcome::Transient;
         }
-        scaled.buffer = ticket->output;
+        scaled->buffer = ticket->output;
         ticket->output = NULL;
-        buffer = scaled.buffer;
         {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
             if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"";
         }
     }
 
+    if (_submitsSuspended.load()) return SPSubmitOutcome::Transient;
+    if (scaled->buffer) buffer = scaled->buffer;
     std::unique_lock<std::mutex> cfgLock(_cfgMtx);
+    if (fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
+    if (scaled->buffer && (_hasHdr || _doviMappingEnabled || _doviIPT)) return SPSubmitOutcome::Transient;
     if (!_pipeline || !_textureCache) {
 
         if (!_pipeline && _textureCache) {
@@ -2088,10 +2187,10 @@ static bool spRenderInlineMode(void) {
     cfgLock.unlock();
     id<CAMetalDrawable> drawable = [_layer nextDrawable];
     if (!drawable) {
-        return SPSubmitOutcome::Transient;
+        return SPSubmitOutcome::DrawableUnavailable;
     }
     cfgLock.lock();
-    if (taskEpoch != _submitSessionEpoch.load(std::memory_order_relaxed)) {
+    if (taskEpoch != _submitSessionEpoch.load(std::memory_order_relaxed) || fileEpoch != _fileScaleEpoch.load()) {
 
         return SPSubmitOutcome::StaleEpoch;
     }
@@ -2265,7 +2364,8 @@ static bool spRenderInlineMode(void) {
     if (cmpYTex && splitEnabled) {
 
         NSUInteger dw = drawable.texture.width, dh = drawable.texture.height;
-        NSUInteger midX = dw / 2;
+        // Neither side may be empty: a zero-width scissor is invalid.
+        NSUInteger midX = std::clamp<NSUInteger>((NSUInteger)std::llround(_compareSplit.load() * dw), 1, dw - 1);
         [enc setScissorRect:(MTLScissorRect){0, 0, midX, dh}];
         [enc setFragmentTexture:cmpYTex atIndex:0];
         [enc setFragmentTexture:cmpUVTex atIndex:1];
@@ -2404,11 +2504,9 @@ static bool spRenderInlineMode(void) {
     }
 #endif
     if (presented) [drawable addPresentedHandler:^(id<MTLDrawable> d) { presented(d.presentedTime); }];
-    [cmd presentDrawable:drawable];
 
     CVMetalTextureRef elYRef = texGuard.refs[6], elUVRef = texGuard.refs[7];
     CVMetalTextureRef cmpElYRef = texGuard.refs[8], cmpElUVRef = texGuard.refs[9];
-    texGuard.armed = false;
     BOOL usedSpec = (activePipeline != fallbackPipeline);
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
         CFRelease(yRef);
@@ -2436,23 +2534,30 @@ static bool spRenderInlineMode(void) {
             }
         }
     }];
-    [cmd commit];
+    {
+        // Registration can re-enter the renderer. Validate only afterwards and
+        // keep the guard responsible for textures if this command is abandoned.
+        std::unique_lock<std::mutex> fence(_commitMtx, std::try_to_lock);
+        if (!fence.owns_lock()) return SPSubmitOutcome::ConfigGenRace;
+        if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
+        if (_submitsSuspended.load()) return SPSubmitOutcome::Transient;
+        texGuard.armed = false;
+        [cmd presentDrawable:drawable];
+        [cmd commit];
+        if (!speculative) _committedFrames.fetch_add(1, std::memory_order_relaxed);
+    }
 
-    if (!speculative &&
-        taskEpoch == _submitSessionEpoch.load(std::memory_order_relaxed)) {
-        _committedFrames.fetch_add(1, std::memory_order_relaxed);
-        if (_doviMappingEnabled) {
-            _doviStatusEpoch = taskEpoch;
-            _doviSelection = displaySelection;
-            _doviHasLevel1 = frameDovi && frameDovi->values[sp::dovi_gpu::HasLevel1] > .5f;
-            _doviFrameMode = frameDovi
-                ? (frameDovi->values[sp::dovi_gpu::NeedsEnhancement] > .5f ? SPDoviFrameMode::RpuWithEnhancement
-                                                                           : SPDoviFrameMode::Rpu)
-                : _doviIPT ? SPDoviFrameMode::FixedIPT
-                : (missingEnhancement ||
-                   CVBufferGetAttachment(buffer, kSPDoviMissingEnhancement, nullptr) == kCFBooleanTrue)
-                    ? SPDoviFrameMode::MissingEnhancement : SPDoviFrameMode::BaseLayer;
-        }
+    if (!speculative && _doviMappingEnabled) {
+        _doviStatusEpoch = taskEpoch;
+        _doviSelection = displaySelection;
+        _doviHasLevel1 = frameDovi && frameDovi->values[sp::dovi_gpu::HasLevel1] > .5f;
+        _doviFrameMode = frameDovi
+            ? (frameDovi->values[sp::dovi_gpu::NeedsEnhancement] > .5f ? SPDoviFrameMode::RpuWithEnhancement
+                                                                       : SPDoviFrameMode::Rpu)
+            : _doviIPT ? SPDoviFrameMode::FixedIPT
+            : (missingEnhancement ||
+               CVBufferGetAttachment(buffer, kSPDoviMissingEnhancement, nullptr) == kCFBooleanTrue)
+                ? SPDoviFrameMode::MissingEnhancement : SPDoviFrameMode::BaseLayer;
     }
 
     cfgLock.unlock();

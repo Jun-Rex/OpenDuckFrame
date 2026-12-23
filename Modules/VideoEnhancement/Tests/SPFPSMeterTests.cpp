@@ -29,7 +29,30 @@ int main() {
     shuffled.resetOutput(); bool endpointReset=shuffled.outputRate(base+60000000LL)<0;
     sp::FPSMeter late; late.presented(0,base,1,false,false,true);late.presented(1,base+1600000000LL,2,false,false,true);
     late.presented(0,base,1,false,false,true); bool oldRejected=late.outputRate(base+1600000000LL)<0;
-    bool ok=inputOK&&outputOK&&ignored&&stale&&reset&&duplicate&&reorder&&reversedCounted&&duplicateBounded&&endpointReset&&oldRejected;
+    sp::FPSMeter timing;
+    bool intervalsOK = timing.intervals(base).count == 0;
+    // 19 intervals of 25 ms and one of 75 ms. Held, redrawn and invisible
+    // callbacks inside the long gap must not make it look smooth.
+    for(int i=0;i<=19;++i) timing.presented(i,base+i*25000000LL,i+1,false,false,true);
+    intervalsOK &= timing.intervals(base+475000000).count == 0;
+    timing.presented(20,base+500000000,21,true,false,true);
+    timing.presented(19,base+515000000,20,false,false,true);
+    timing.presented(21,base+525000000,22,false,false,false);
+    timing.presented(22,base+550000000,23,false,false,true);
+    auto burst = timing.intervals(base+550000000);
+    intervalsOK &= burst.count == 20 && burst.p95Ms == 25 && burst.maxMs == 75;
+    timing.presented(24,base+635000000,25,false,false,true);
+    timing.presented(23,base+610000000,24,false,false,true); // reordered callbacks
+    auto two = timing.intervals(base+635000000);
+    intervalsOK &= two.count == 22 && two.p95Ms == 60 && two.maxMs == 75;
+    intervalsOK &= !timing.intervals(base+635000000-1).count;
+    intervalsOK &= !timing.intervals(base+1200000000).count;
+    for(int i=0;i<=700;++i) timing.presented(i+25,base+700000000+i*3000000LL,i+26,false,false,true);
+    auto trimmed = timing.intervals(base+2800000000LL);
+    intervalsOK &= trimmed.count == 511 && trimmed.p95Ms == 3 && trimmed.maxMs == 3;
+    timing.resetOutput();
+    intervalsOK &= !timing.intervals(base+2800000000LL).count;
+    bool ok=intervalsOK&&inputOK&&outputOK&&ignored&&stale&&reset&&duplicate&&reorder&&reversedCounted&&duplicateBounded&&endpointReset&&oldRejected;
     std::printf("{\"ok\":%s,\"inputPTS\":%s,\"physicalOutput\":%s,\"holdsRedrawOccludedExcluded\":%s,\"staleCleared\":%s,\"generationReset\":%s}\n",ok?"true":"false",inputOK&&duplicate?"true":"false",outputOK?"true":"false",ignored?"true":"false",stale?"true":"false",reset?"true":"false");
     return ok?0:1;
 }

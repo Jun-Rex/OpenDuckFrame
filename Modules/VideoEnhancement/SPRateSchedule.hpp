@@ -25,6 +25,8 @@ struct SPRateRequest {
     // Live presentation may reuse a source within half an output period.
     // File conversion retains exact motion timestamps by default.
     bool reuseSources = false;
+    // A decoded file's PTS and its output queue share a microsecond clock.
+    bool fileMicrosecondClock = false;
 };
 
 struct SPScheduleInput {
@@ -127,6 +129,12 @@ inline int spCmp(SPRational a, SPRational b) {
     return 0;
 }
 
+inline __int128 spRoundedMicroseconds(SPRational pts) {
+    const __int128 value = (__int128)pts.num * 1000000;
+    const __int128 den = pts.den;
+    return value >= 0 ? (value + den / 2) / den : -((-value + den / 2) / den);
+}
+
 inline bool spSub(SPRational a, SPRational b, SPRational &out) {
     __int128 n = (__int128)a.num * b.den - (__int128)b.num * a.den;
     __int128 d = (__int128)a.den * b.den;
@@ -182,6 +190,19 @@ public:
         anchor_ = {};
         lastPts_ = {};
         return true;
+    }
+
+    // A live display change preserves the last accepted pair endpoint.
+    // Its reused tick can already occupy the new grid's first position.
+    void retargetLive(SPRateRequest rate) {
+        request_ = rate;
+        if (!havePrevious_ || rate.kind != SPRateKind::FixedFPS) return;
+        anchor_ = previous_.pts;
+        haveAnchor_ = true;
+        nextIndex_ = 1;
+        SPRational next{};
+        if (spFixedTarget(anchor_, nextIndex_, rate.fps, next) && spCmp(next, lastPts_) <= 0)
+            ++nextIndex_;
     }
 
     void cancel() { cancelled_ = true; }
@@ -354,7 +375,11 @@ private:
         while (guard++ < 8192) {
             SPRational t{};
             if (!spFixedTarget(anchor_, nextIndex_, request_.fps, t)) return false;
-            const int againstB = spCmp(t, b.pts);
+            // Match the file queue's exact slot before deciding to wait for C.
+            // Keep t rational so the grid and interior phases never drift.
+            const bool sameFileSlot = request_.fileMicrosecondClock &&
+                spRoundedMicroseconds(t) == spRoundedMicroseconds(b.pts);
+            const int againstB = sameFileSlot ? 0 : spCmp(t, b.pts);
             if (againstB > 0) {
                 if (request_.reuseSources && lastReusedIdentity_ != b.identity) {
                     SPRational untilTick{}, span{}, period{}, halfPeriod{};
@@ -387,7 +412,7 @@ private:
                 }
             }
             if (againstB == 0) {
-                if (!emitSource(b, out)) return false;
+                if (!emitSourceAt(b, sameFileSlot ? t : b.pts, out)) return false;
                 nextIndex_ += 1;
                 return true;
             }
@@ -438,8 +463,32 @@ inline bool spDetectSceneCut(const uint8_t *a, const uint8_t *b, int count) {
         mad += delta;
         if (delta > 40) strong += 1;
     }
-    const double mean = (double)mad / (double)count;
-    return mean > 48.0 && strong * 20 > count * 11;
+    if (mad > 48LL * count && strong * 20LL > count * 11LL) return true;
+
+    // The live sampler supplies an 8x8 grid. Two unchanged black edges
+    // dilute the score of a letterboxed or pillarboxed film by a quarter.
+    // Only discount one pair, and only for changes in both directions so
+    // a global exposure step does not trigger this extra cut rule.
+    constexpr int active = 64 - 2 * 8;
+    if (count != 64 || mad <= 48 * active || strong * 20 <= 11 * active) return false;
+    auto black = [&](int i) { return a[i] <= 20 && a[i] == b[i]; };
+    bool rows = true, columns = true;
+    for (int i = 0; i < 8; ++i) {
+        rows = rows && black(i) && black(56 + i);
+        columns = columns && black(i * 8) && black(i * 8 + 7);
+        if (!rows && !columns) return false;
+    }
+    // A pan across a repeating pattern can swap light and dark areas.
+    // Require a third of the active sample mass to change luma buckets.
+    int brighter = 0, bins[8]{};
+    for (int i = 0; i < count; ++i) {
+        brighter += b[i] - a[i] > 40;
+        ++bins[a[i] / 32];
+        --bins[b[i] / 32];
+    }
+    int moved = 0;
+    for (int delta : bins) if (delta > 0) moved += delta;
+    return brighter >= 8 && strong - brighter >= 8 && moved >= active / 3;
 }
 
 inline bool spPhaseFitsFloat(SPRational phase, float &out) {

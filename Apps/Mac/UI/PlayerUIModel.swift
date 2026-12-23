@@ -1,17 +1,16 @@
 import Foundation // TimeInterval（SeekBurstCadence）
 
-// Core exposes requested, available, and active as independent runtime facts.
-// The UI consumes this normalized model so buttons and menus cannot derive
-// conflicting states. Content bypasses render as Off while retaining the
-// request within the current media item; opening another item resets it.
-// Transient preparation and seek bypasses retain the On appearance.
+// The current request controls what a click does, while the visible state
+// describes what the engine is actually doing for this video.
 struct MotionPresentation: Equatable {
-    enum VisualState: Equatable {
-        case off
-        case on
+    enum VisualState: Equatable { case off, preparing, on, bypassed }
+
+    var visualState: VisualState {
+        guard requested else { return .off }
+        guard isAvailable, !contentBypassed else { return .bypassed }
+        return isActive ? .on : .preparing
     }
 
-    let visualState: VisualState
     let hasMedia: Bool
     let isAvailable: Bool
     let isActive: Bool
@@ -29,12 +28,11 @@ struct MotionPresentation: Equatable {
          coverage: Double = 0, status: String,
          unavailabilityDescription: String = "") {
         self.requested = hasMedia && requested
-        self.outputFPS = hasMedia ? outputFPS : 0
-        self.sourceFPS = hasMedia ? sourceFPS : 0
-        self.coverage = hasMedia ? coverage : 0
+        self.outputFPS = hasMedia && outputFPS.isFinite && outputFPS > 0 ? outputFPS : 0
+        self.sourceFPS = hasMedia && sourceFPS.isFinite && sourceFPS > 0 ? sourceFPS : 0
+        self.coverage = hasMedia && coverage.isFinite ? coverage : 0
         self.hasMedia = hasMedia
         self.contentBypassed = hasMedia && contentBypassed
-        self.visualState = hasMedia && requested && !contentBypassed ? .on : .off
         self.isAvailable = available
         self.isActive = hasMedia && active
         self.status = hasMedia ? status : L("chrome.memc.status.noMedia")
@@ -48,25 +46,39 @@ struct MotionPresentation: Equatable {
 
     enum Light: Equatable { case red, orange, green }
     var light: Light? {
-        guard hasMedia, requested else { return nil }
-        if !isAvailable || contentBypassed { return .red }
-        if !isActive || coverage < 0.9 { return .orange }
-        return .green
+        switch visualState {
+        case .off: return nil
+        case .preparing: return .orange
+        case .bypassed: return .red
+        case .on: return coverage < 0.9 ? .orange : .green
+        }
+    }
+
+    // Keep ordinary video playback's measured FPS visible. A pending or
+    // bypassed request must not present the previous plan's FPS as its own.
+    private var displayedFPS: Double {
+        guard visualState == .off || visualState == .on else { return 0 }
+        return outputFPS.rounded(.toNearestOrEven)
     }
 
     var fpsReadout: String? {
-        guard hasMedia else { return nil }
-        let fps = outputFPS
-        guard fps > 0 else { return nil }
-        return String(format: "%.0f", fps)
+        guard displayedFPS > 0 else { return nil }
+        return String(format: "%.0f", displayedFPS)
     }
 
     var fpsReadoutDigits: Int {
         guard let readout = fpsReadout else { return 0 }
-
-        guard isControlEnabled else { return readout.count }
         let doubled = sourceFPS > 0 ? String(format: "%.0f", sourceFPS * 2).count : 0
         return max(readout.count, doubled)
+    }
+
+    // Updates to decode diagnostics, lookahead, or fractional meter samples
+    // should not cause title measurement and AppKit row layout.
+    func matchesControl(_ other: MotionPresentation) -> Bool {
+        hasMedia == other.hasMedia && visualState == other.visualState && light == other.light
+            && sourceFPS == other.sourceFPS && displayedFPS == other.displayedFPS
+            && unavailabilityDescription == other.unavailabilityDescription
+            && isAvailable == other.isAvailable && contentBypassed == other.contentBypassed
     }
 
     var sourceFPSText: String? {
@@ -77,44 +89,49 @@ struct MotionPresentation: Equatable {
         return text
     }
 
-    var selectedModeTag: Int { visualState == .on ? 1 : 0 }
-    var isControlEnabled: Bool { hasMedia && isAvailable && !contentBypassed }
+    // The chip either opens the workbench or cancels an existing request.
+    // Neither action requires the currently selected engine to be available.
+    var isControlEnabled: Bool { hasMedia }
 
     func isMenuItemEnabled(tag: Int) -> Bool {
-        tag == 0 || isControlEnabled
+        hasMedia && (tag == 0 ? requested : tag == 1)
     }
 
-    // Shared by the control, menu, and accessibility help. Diagnostic status
-    // and coverage statistics stay out of this single-sentence explanation; the
-    // source frame rate is appended because the chip shows only the output.
-    var toolTip: String {
-        guard let source = sourceFPSText else { return baseToolTip }
-        return L("chrome.memc.tooltip.withSourceFPS", baseToolTip, source)
-    }
-
-    private var baseToolTip: String {
+    private var explanation: String {
         guard hasMedia else { return L("chrome.memc.tooltip.noMedia") }
-        guard isAvailable else { return L("chrome.memc.tooltip.unavailable") }
-        guard !contentBypassed else {
+        if contentBypassed {
             return unavailabilityDescription.isEmpty
                 ? L("chrome.memc.tooltip.unknown") : unavailabilityDescription
         }
-        guard visualState == .on else { return L("chrome.memc.tooltip.off") }
-        guard isActive else { return L("chrome.memc.tooltip.on") }
-        return coverage < 0.9 ? L("chrome.memc.tooltip.partial")
-                              : L("chrome.memc.tooltip.active")
+        switch visualState {
+        case .off: return L("chrome.memc.tooltip.off")
+        case .preparing: return L("chrome.memc.tooltip.on")
+        case .bypassed: return L("chrome.memc.tooltip.unavailable")
+        case .on:
+            return coverage < 0.9 ? L("chrome.memc.tooltip.partial") : L("chrome.memc.tooltip.active")
+        }
+    }
+
+    var toolTip: String {
+        guard hasMedia else { return explanation }
+        let action = requested ? "Motion+ → " + L("menu.motion.off") : L("menu.qualityWorkbench") + "…"
+        return action + "\n" + menuToolTip
     }
 
     var accessibilityValue: String {
-        guard hasMedia, isAvailable, !contentBypassed else {
-            return L("chrome.a11y.unavailable")
+        guard hasMedia else { return L("chrome.a11y.unavailable") }
+        switch visualState {
+        case .off: return L("chrome.memc.a11y.notEnabled")
+        case .preparing: return L("chrome.memc.a11y.preparing")
+        case .bypassed: return L("chrome.a11y.unavailable")
+        case .on: return coverage < 0.9 ? L("chrome.memc.a11y.partial") : L("chrome.a11y.on")
         }
-        guard visualState == .on else { return L("chrome.memc.a11y.notEnabled") }
-        guard isActive else { return L("chrome.memc.a11y.preparing") }
-        return coverage < 0.9 ? L("chrome.memc.a11y.partial") : L("chrome.a11y.on")
     }
 
-    var menuToolTip: String { toolTip }
+    var menuToolTip: String {
+        guard let source = sourceFPSText else { return explanation }
+        return L("chrome.memc.tooltip.withSourceFPS", explanation, source)
+    }
 }
 
 enum PlayerCommand: Equatable {

@@ -44,9 +44,23 @@ SPFrameSelectionDecision spEvaluateSteadyFrame(
     }
 
     if (context.hasSelectedFrame && !filtersToSeekTarget &&
-        context.lateReplaceThresholdUs > 0 &&
-        candidate.ptsUs + context.lateReplaceThresholdUs > context.presentUs) {
-        return {SPFrameSelectionAction::HoldFuture};
+        context.lateReplaceThresholdUs > 0) {
+        // At one output frame per refresh, one missed display callback can
+        // leave us a full tick behind indefinitely. Recover on a due original
+        // or a confirmed run of late generated frames at the panel cadence.
+        const auto expiredThrough = (__int128)context.presentUs - context.lateReplaceThresholdUs;
+        const auto tick = context.mediaRefreshUs;
+        const auto spacing = (__int128)candidate.ptsUs - context.selectedSyntheticPtsUs;
+        // Allow for fractional rates and timestamp rounding. If the output
+        // outruns the display, keep its normal frame selection cadence.
+        // Up to three generated slots can arrive together for one pair.
+        // Do not exhaust a single arriving batch when supply is irregular.
+        const bool catchUp = (!candidate.synthetic || context.generatedCatchUpDepth > 3) &&
+                             context.selectedSyntheticPtsUs >= 0 && tick > 0 &&
+                             spacing >= tick - tick / 20 && spacing <= (__int128)tick + tick / 20 &&
+                             context.selectedSyntheticPtsUs <= (__int128)context.presentUs - tick;
+        if (!catchUp && candidate.ptsUs > expiredThrough)
+            return {SPFrameSelectionAction::HoldFuture};
     }
     return {SPFrameSelectionAction::Select, filtersToSeekTarget};
 }

@@ -2,6 +2,13 @@
 
 Thank you for helping improve OpenDuckFrame.
 
+## License of contributions
+
+The project is published under the [PolyForm Noncommercial License 1.0.0](LICENSE),
+and commercial use needs permission. By submitting a change you license it to the
+project under the MIT license, so it can be included on these terms and in versions
+licensed for commercial use, and you confirm that you have the right to do so.
+
 ## Before opening a change
 
 - Keep changes focused on the shipping player or its public build pipeline.

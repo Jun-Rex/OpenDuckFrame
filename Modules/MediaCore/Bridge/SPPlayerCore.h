@@ -129,6 +129,7 @@ NS_SWIFT_UI_ACTOR
 // Nonpositive values mean that there is no current reliable sample.
 @property (nonatomic, readonly) double observedInputFPS;
 @property (nonatomic, readonly) double observedPhysicalOutputFPS;
+@property (nonatomic, readonly) NSDictionary<NSString *, NSNumber *> *observedFrameIntervals;
 /// Approximate video lateness relative to the player media clock, in milliseconds;
 /// negative means no current valid observation.
 @property (nonatomic, readonly) double observedVideoDelayMs;
@@ -148,16 +149,24 @@ NS_SWIFT_UI_ACTOR
 - (void)cancelPreparedFileLanczos;
 - (void)disableFileLanczos;
 @property (nonatomic, readonly) BOOL fileLanczosActive;
+/// Automatic real-time SR would shrink or reconstruct at native size. The
+/// file plan remains selected, but its scaler is not installed in the renderer.
+@property (nonatomic, readonly) BOOL fileSourceDetailPreserved;
+/// Actual provider geometry, or zero when the selected engine does not report it.
+@property (nonatomic, readonly) CGSize fileInferenceSize;
 @property (nonatomic, readonly) int fileLanczosWidth;
 @property (nonatomic, readonly) int fileLanczosHeight;
 @property (nonatomic, readonly, copy) NSString *fileLanczosStatus;
 @property (nonatomic, readonly, copy) NSDictionary<NSString *, id> *fileScalerDiagnostics;
 
 @property (nonatomic, readonly) double frameInterpolationCoverage;
+@property (nonatomic, readonly) double frameInterpolationMissed;
 
 - (void)setMotionCompareEnabled:(BOOL)enabled;
 /// 0 enhanced, 1 original, 2 side-by-side; source is bound to each output frame.
 - (void)setFileViewMode:(int)mode;
+/// Divider position for file view mode 2, from 0 (left edge) to 1.
+- (void)setCompareSplit:(double)split;
 
 @property (nonatomic, readonly, copy, nullable) NSString *currentFilePath;
 

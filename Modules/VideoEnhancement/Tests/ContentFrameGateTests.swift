@@ -125,7 +125,7 @@ import CoreVideo
         for chinese in [true, false] {
             let label = LiveFPSOverlay.text(stats:stats,now:10,receipt:9,generation:7,config:13,running:true,paused:false,
                 committed:true,interpolation:true,canObserve:true,outputObservable:true,chinese:chinese)
-            precondition(label.contains(chinese ? "内容≈ 30.0" : "Content≈ 30.0"))
+            precondition(label.contains(chinese ? "内容 ≈30.0" : "Content ≈30.0"))
         }
         print("ContentFrameGate: 24/30/120, keepalive, point, quantization, chroma, generation, size, snapshot release, HUD, BGRA and 420v pass")
     }

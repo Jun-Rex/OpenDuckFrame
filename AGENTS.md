@@ -34,7 +34,7 @@ Contribution and release requirements live in [CONTRIBUTING.md](CONTRIBUTING.md)
 Processing is local. Preserve user media, source permissions, profiles and playback state.
 When replacing an installed app, verify signing identity and actual permission usability as described in [Mac permission continuity](Apps/Mac/AGENTS.md#permission-continuity-when-replacing-an-app).
 The workbench offers ODF-VFI, Apple low-latency interpolation and Apple frame-rate conversion (FRC). New and reset default profiles use Apple low latency where the runtime supports it, otherwise ODF-VFI; preserve explicit saved engine choices and legacy profile migration. ODF-VFI is a four-stage structural reduction of RIFE 4.25 using upstream weights without retraining. The internal `rife-v4.25` profile and resource identifiers remain for compatibility. Existing backend and experiment code has a wider scope.
-Automatic hardware/configuration detection is deferred. Keep new recommendations or automatic tuning within an explicit task.
+The low, medium and high performance tiers ([PerformanceTier.swift](Apps/Mac/UI/Enhancement/PerformanceTier.swift)) are chosen from GPU cores, Metal family and memory. Model names in the interface only describe typical members; never decide by them. Keep other automatic tuning within an explicit task.
 Preserve internal SP symbols and existing interfaces unless the task calls for their migration.
 
 ## Hardware optimization scope
@@ -42,6 +42,14 @@ Preserve internal SP symbols and existing interfaces unless the task calls for t
 Optimize the product for supported devices, not for the owner's particular computer. A personal test machine is a validation sample, not a product requirement. Do not add per-owner performance recipes, device-model whitelists or fixed capture/processing sizes copied from that machine's screen.
 Use shared processing paths and capability-based limits: actual input geometry, available APIs, memory budgets and measured processing/presentation performance. Genuine platform compatibility restrictions must follow documented API requirements; keep them separate from performance tuning. Do not fix an existing device-specific optimization merely by adding another model identifier to its whitelist.
 Keep performance and quality claims limited to the hardware, inputs and settings actually tested. One successful device test does not establish support or stable FPS for a whole chip family. These rules guide future changes; they do not authorize unrelated removal or refactoring of existing optimizations.
+
+## User-facing update copy
+
+This section is for maintainers preparing a release. Contributors leave update copy out of a pull request.
+
+Gemini must write every user-facing update title, changelog entry, in-app update note and release announcement for OpenDuckFrame, in every language. This includes translations, summaries and revisions. Codex may supply verified facts, check accuracy and apply formatting. Never draft, translate or rewrite the copy yourself, even as a fallback, or ask Gemini only to review your own draft.
+
+Before signing or publishing, follow the [Gemini writing and verification steps](RELEASING.md#user-facing-update-copy). If Gemini is unavailable or its final wording cannot be verified, pause the affected release step and report the gap. Development and testing can continue.
 
 ## Git collaboration
 

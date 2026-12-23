@@ -20,7 +20,7 @@ except ModuleNotFoundError as error:
 
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_ORIGINAL = ROOT.parent / "Branding/OpenDuckFrame-20261103/OpenDuckFrame-1024.png"
+DEFAULT_ORIGINAL = ROOT.parent / "Branding/OpenDuckFrame-20261212/OpenDuckFrame-original.png"
 DEFAULT_MASTER = ROOT / "OpenDuckFrame-StaticMaster-1024.png"
 DEFAULT_OUTPUT = ROOT / "AppIcon.appiconset"
 DEFAULT_MANIFEST = ROOT / "export-manifest.json"

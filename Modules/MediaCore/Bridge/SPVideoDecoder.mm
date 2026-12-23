@@ -1,5 +1,6 @@
 #include "SPVideoDecoder.h"
 #include "SPVideoColorMetadata.hpp"
+#include "SPAVCScanHistory.hpp"
 #include "SPAnnexBStartCode.hpp"
 #include <VideoToolbox/VideoToolbox.h>
 #include <CoreMedia/CMFormatDescription.h>
@@ -694,6 +695,7 @@ private:
     int hevcTidPackets_;
     int64_t nrDropped_;
 
+    sp::AVCScanHistory scanHistory_;
     AVCodecParserContext *interpolationScanParser_;
     AVCodecContext *interpolationScanContext_;
     AVCodecParameters *interpolationScanParameters_;
@@ -945,6 +947,7 @@ static bool spCodecIsProgressiveOnlyForMEMC(AVCodecID codec) {
 - (void)setInterpolationScanEnabled:(BOOL)enabled
                     codecParameters:(const AVCodecParameters *)par {
     if (!enabled) {
+        if (interpolationScanEnabled_) scanHistory_.clear();
         if (interpolationScanParser_) {
             av_parser_close(interpolationScanParser_);
             interpolationScanParser_ = nullptr;
@@ -1673,6 +1676,8 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
     codedParameterSetsScratch_.clear();
     codedSPSFingerprint_ = 0;
     codedHEVCConfig_ = SPHEVCScanConfig::Unknown;
+    codedBaselineHEVCConfig_ = SPHEVCScanConfig::Unknown;
+    codedBaselineHadSets_ = false;
     codedConfigTainted_ = false;
     codedInterlacedSeen_ =
         par->field_order != AV_FIELD_UNKNOWN &&
@@ -1763,6 +1768,11 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
             bitstreamNALLengthSize_);
         if (initialSets.valid && !initialSets.bytes.empty()) {
             [self observeCodedParameterSets:initialSets.bytes baseline:YES];
+            if (codecType == kCMVideoCodecType_H264 && !codedConfigCanChangeInBand_ &&
+                !codedInterlacedSeen_ && codedBaselineHadSets_ && bitstreamNALLengthSize_ == 4 &&
+                par->extradata_size >= 7 && par->extradata[0] == 1) {
+                scanHistory_.configure(spBytesFp(par->extradata, size_t(par->extradata_size)));
+            }
         } else if (codecType == kCMVideoCodecType_HEVC &&
                    !codedConfigCanChangeInBand_) {
             // A valid hev1/Annex-B stream may intentionally carry no parameter
@@ -2122,8 +2132,36 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
     return interpolationScanEnabled_ && interpolationScanInterlaced_;
 }
 
+// Only the decoder thread reaches this point, after a committed On and
+// after any pending flush. Prime the parser, never the hardware decoder or
+// the reorder queue. We still require a fresh verdict for the current AU.
+- (void)primeInterpolationScanBefore:(const AVPacket *)pkt {
+    if (interpolationScanAwaitingRandomAccess_ && interpolationScanParser_ &&
+        !interpolationScanInterlaced_ && interpolationScanParameterSetFp_ &&
+        interpolationScanParameters_->codec_id == AV_CODEC_ID_H264 &&
+        scanHistory_.canPrime(*pkt, interpolationScanExtradataFp_)) {
+        for (size_t i = 0; i < scanHistory_.size(); ++i) {
+            [self inspectPacketForInterpolation:scanHistory_[i]];
+            if (interpolationScanInterlaced_) break;
+            if (!interpolationCurrentPacketScanCovered_) {
+                // A partial replay cannot authorize the remainder of the GOP.
+                interpolationScanKnown_ = false;
+                interpolationScanAwaitingRandomAccess_ = true;
+                interpolationScanSafeFromPTSUs_ = INT64_MAX;
+                (void)[self rebuildInterpolationScanParser];
+                break;
+            }
+        }
+        interpolationCurrentPacketScanCovered_ = false;
+    }
+    scanHistory_.clear();
+}
+
 - (SPDecodedVideoOutput)decodePacketOutput:(const AVPacket *)pkt {
-    lastError_.store(0);
+    // A configuration-only packet can have no payload. Even a PPS-only
+    // change can leave the SPS fingerprint unchanged.
+    if (pkt && pkt->side_data_elems) scanHistory_.configure(0);
+    if (lastError_.exchange(0) || !pkt || pkt->size <= 0) scanHistory_.clear();
 
     if (!pkt || pkt->size <= 0) {
         [self waitAsyncIfNeeded];
@@ -2200,6 +2238,15 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
                 // earlier positive progressive authorization.
                 codedConfigTainted_ = true;
             }
+    }
+
+    // Only a stable avc1 sample description can use the retained history.
+    if (codedConfigTainted_ || codedInterlacedSeen_) {
+        scanHistory_.configure(0);
+    } else if (!interpolationScanEnabled_) {
+        scanHistory_.retain(*pkt);
+    } else if (scanHistory_.size()) {
+        [self primeInterpolationScanBefore:pkt];
     }
 
     // Parse the original compressed packet (Annex-B or length-prefixed) after
@@ -2405,6 +2452,7 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
 }
 
 - (void)flush {
+    scanHistory_.clear();
     [self waitAsyncIfNeeded];
 
     if (interpolationScanEnabled_ && !interpolationScanInterlaced_ &&
@@ -2433,6 +2481,7 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
 }
 
 - (void)shutdown {
+    scanHistory_.configure(0);
     [self waitAsyncIfNeeded];
     [self setInterpolationScanEnabled:NO codecParameters:nullptr];
     if (session_) {

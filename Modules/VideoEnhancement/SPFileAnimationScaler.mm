@@ -1,5 +1,6 @@
 #import "SPFileAnimationScaler.h"
 #import "SPFileColorTransfer.h"
+#import "SPFileOutputPool.hpp"
 #import "SPAnime4K.h"
 #import "SPArtCNNSR.h"
 #import "SPRealCUGAN.h"
@@ -15,6 +16,7 @@ static NSError *SPFileAnimationError(NSInteger code, NSString *message) {
     SPRealCUGAN *_cugan;
     SPArtCNNSR *_artCNN;
     VTPixelTransferSessionRef _toRGB, _toNV12;
+    SPFileOutputPool _rgbPool, _nv12Pool;
     int _width, _height;
     std::atomic<bool> _busy;
 }
@@ -88,9 +90,8 @@ static NSError *SPFileAnimationError(NSInteger code, NSString *message) {
     if(!configured) {
         _busy.store(false);completion(NULL,SPFileAnimationError(9,@"无法确定或设置文件的色彩信息。"));return YES;
     }
-    NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
-    CVPixelBufferRef rgb=NULL;
-    if(CVPixelBufferCreate(kCFAllocatorDefault,_width,_height,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&rgb)!=kCVReturnSuccess||!rgb) {
+    CVPixelBufferRef rgb=_rgbPool.createRaw(kCVPixelFormatType_32BGRA,_width,_height);
+    if(!rgb) {
         _busy.store(false);completion(NULL,SPFileAnimationError(5,@"动画超分输入画面分配失败。"));return YES;
     }
     CVBufferPropagateAttachments(source,rgb);
@@ -107,15 +108,8 @@ static NSError *SPFileAnimationError(NSInteger code, NSString *message) {
     SPFRCEngineCompletion finish=^(uint64_t token,CVPixelBufferRef output,double elapsed,NSError *failure){
         (void)token;(void)elapsed;
         if(!output||failure){if(output)CVPixelBufferRelease(output);CVPixelBufferRelease(source);self->_busy.store(false);completion(NULL,failure ?: SPFileAnimationError(7,@"动画超分处理失败。"));return;}
-        CVPixelBufferRef nv12=NULL;
-        CVReturn created=CVPixelBufferCreate(kCFAllocatorDefault,self->_width*2,self->_height*2,format,(__bridge CFDictionaryRef)attrs,&nv12);
-        if(nv12){
-            CVBufferPropagateAttachments(source,nv12);
-            CVBufferRemoveAttachment(nv12,kCVImageBufferCleanApertureKey);
-            CVBufferRemoveAttachment(nv12,kCVImageBufferPreferredCleanApertureKey);
-            CVBufferRemoveAttachment(nv12,kCVImageBufferDisplayDimensionsKey);
-        }
-        OSStatus status=(created==kCVReturnSuccess&&nv12)?VTPixelTransferSessionTransferImage(self->_toNV12,output,nv12):-1;
+        CVPixelBufferRef nv12=self->_nv12Pool.create(source,self->_width*2,self->_height*2);
+        OSStatus status=nv12?VTPixelTransferSessionTransferImage(self->_toNV12,output,nv12):-1;
         CVPixelBufferRelease(output);
         if(status!=noErr){if(nv12)CVPixelBufferRelease(nv12);CVPixelBufferRelease(source);self->_busy.store(false);completion(NULL,SPFileAnimationError(8,@"动画超分输出格式转换失败。"));return;}
         CVPixelBufferRelease(source);self->_busy.store(false);completion(nv12,nil);

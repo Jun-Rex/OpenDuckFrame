@@ -1,6 +1,7 @@
 #import "SPFileLanczosScaler.h"
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <atomic>
+#import "SPFileOutputPool.hpp"
 
 static NSError *SPFileScaleError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"OpenDuckFrame.FileLanczos" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
@@ -13,6 +14,7 @@ static NSError *SPFileScaleError(NSInteger code, NSString *message) {
     MPSImageLanczosScale *_chroma;
     CVMetalTextureCacheRef _cache;
     int _width, _height;
+    SPFileOutputPool _fileOutputPool;
     std::atomic<bool> _busy;
 }
 
@@ -27,6 +29,10 @@ static NSError *SPFileScaleError(NSInteger code, NSString *message) {
     _queue = [device newCommandQueue];
     _luma = [[MPSImageLanczosScale alloc] initWithDevice:device];
     _chroma = [[MPSImageLanczosScale alloc] initWithDevice:device];
+    // Extend boundary samples. Zero padding darkens the perimeter and shifts
+    // chroma away from neutral even on a completely uniform frame.
+    _luma.edgeMode = MPSImageEdgeModeClamp;
+    _chroma.edgeMode = MPSImageEdgeModeClamp;
     if (!_queue || !_luma || !_chroma || CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, device, NULL, &_cache) != kCVReturnSuccess) {
         if (error) *error = SPFileScaleError(2, @"Lanczos 图像处理器准备失败。");
         return nil;
@@ -62,15 +68,10 @@ static NSError *SPFileScaleError(NSInteger code, NSString *message) {
         completion(NULL, SPFileScaleError(7, @"文件 Lanczos 暂不支持带裁切区域的视频。"));
         return YES;
     }
-    NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
-    CVPixelBufferRef output = NULL;
-    if (CVPixelBufferCreate(kCFAllocatorDefault, _width, _height, format, (__bridge CFDictionaryRef)attrs, &output) != kCVReturnSuccess || !output) {
+    CVPixelBufferRef output = _fileOutputPool.create(source, _width, _height);
+    if (!output) {
         _busy.store(false); completion(NULL, SPFileScaleError(4, @"无法分配缩放输出。")); return YES;
     }
-    CVBufferPropagateAttachments(source, output);
-    CVBufferRemoveAttachment(output, kCVImageBufferCleanApertureKey);
-    CVBufferRemoveAttachment(output, kCVImageBufferPreferredCleanApertureKey);
-    CVBufferRemoveAttachment(output, kCVImageBufferDisplayDimensionsKey);
     CVMetalTextureRef refs[4] = { NULL, NULL, NULL, NULL };
     const MTLPixelFormat pixelFormats[2] = { MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm };
     BOOL valid = YES;
