@@ -4,6 +4,7 @@
 <p align="center">Choose a window, a display, or a video. Make it smoother. Make it clearer.</p>
 <h3 align="center"><a href="https://openduckframe.cn/en/#download">Download free at openduckframe.cn</a></h3>
 <p align="center"><a href="https://openduckframe.cn/en/">Website</a> · <a href="https://openduckframe.cn/en/#guides">Guides</a> · <a href="https://openduckframe.cn/en/changelog/">Release notes</a> · <a href="https://openduckframe.cn/feedback/?lang=en">Feedback</a></p>
+<p align="center"><a href="https://rex.openduckframe.cn/en/"><img src="docs/images/rex.webp" alt="" width="24" align="center"></a> <a href="https://rex.openduckframe.cn/en/"><b>More work and Skills by Rex</b></a></p>
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 <p align="center">Apple silicon · macOS 14+ · <a href="LICENSE">Source available, commercial use by permission</a></p>
 
@@ -254,6 +255,12 @@ resolution, engine and observed output rate. Review logs and screenshots for pri
 [CONTRIBUTING.md](CONTRIBUTING.md) covers development and checks;
 [SECURITY.md](SECURITY.md) explains private vulnerability reporting.
 See [CHANGELOG.md](CHANGELOG.md) for changes.
+
+## Author
+
+OpenDuckFrame is made by Rex. See more at [rex.openduckframe.cn](https://rex.openduckframe.cn/en/), including
+agent Skills that install into Claude Code, Codex and other AI tools with one command,
+and an AI model fingerprint detector.
 
 ## License and acknowledgments
 

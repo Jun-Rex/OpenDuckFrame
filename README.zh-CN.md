@@ -4,6 +4,7 @@
 <p align="center">选一个窗口、一块屏幕或一个视频，实时补帧与超分。</p>
 <h3 align="center"><a href="https://openduckframe.cn/#download">去官网免费下载</a></h3>
 <p align="center"><a href="https://openduckframe.cn/">官网</a> · <a href="https://openduckframe.cn/#guides">使用教程</a> · <a href="https://openduckframe.cn/changelog/">更新日志</a> · <a href="https://openduckframe.cn/feedback/">反馈</a></p>
+<p align="center"><a href="https://rex.openduckframe.cn/"><img src="docs/images/rex.webp" alt="" width="24" align="center"></a> <a href="https://rex.openduckframe.cn/"><b>作者 Rex 的作品与 Skills</b></a></p>
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 <p align="center">Apple 芯片 · macOS 14+ · <a href="LICENSE">源码公开，商用须授权</a></p>
 
@@ -170,6 +171,11 @@ docs/              上手、功能与项目说明
 
 开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题的私下反馈方式见 [SECURITY.md](SECURITY.md)，
 版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+## 作者
+
+小黄鸭由 Rex 开发。他的其他作品都在[个人主页 rex.openduckframe.cn](https://rex.openduckframe.cn/)：
+一条命令就能装进 Claude Code、Codex 等 AI 工具的 Skills，还有 AI 模型指纹检测工具。
 
 ## 许可证与致谢
 
