@@ -754,9 +754,14 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
     for (int preset : {wanted, 720}) {
         request.srInputPreset = preset;
         const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
-        // Loading and timing the model is for nothing where twice the input is no larger than the picture.
-        if (NSEqualSizes(input, tried) || (input.width * 2 <= width && input.height * 2 <= height)) continue;
+        if (NSEqualSizes(input, tried)) continue;
         tried = input;
+        // A picture that would end up no larger keeps its size, so don't load and time the model for it.
+        if (input.width * 2 <= width && input.height * 2 <= height) {
+            request.sourceDetailPreserved = preset == wanted;
+            if (request.sourceDetailPreserved) return nil;
+            continue;
+        }
         SPArtCNNSR *model = [[SPArtCNNSR alloc] initWithResourceBundle:NSBundle.mainBundle];
         if ([model prepareWidth:(int)input.width height:(int)input.height
                        features:request.scaleEngine == SPLiveScaleArtCNN32 ? 32 : 16 error:nil] &&

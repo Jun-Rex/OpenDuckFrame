@@ -386,12 +386,12 @@ that cannot fit in the scaling queue before converting pixels.
 
 The **Animation** profile doubles the frame rate with Apple low latency and enlarges
 with **Animation upscaling**, a bundled ArtCNN model that keeps outlines and flat
-colors clean. It always enlarges to 2×, from at most 1920×1080. Before it starts, the
+colors clean. It enlarges to 2×, from at most 1920×1080. Before it starts, the
 app times the model on this Mac. If it would need more than half of the available time,
 a window or display is first reduced to 720p. If that is still too slow, or a movie file
 is, Apple real-time super resolution takes over, and the status line names the one at work.
-A window or display that would end up no larger, such as a whole Retina display, keeps its size.
 That one needs macOS 26. On earlier systems the picture keeps its size and still gets the added frames.
+So does a window or display that would end up no larger, such as a whole 4K or 5K display.
 
 Animation is often drawn at 12 or 8 pictures a second and repeats each drawing. Live
 enhancement adds pictures between the drawings it receives. An export with **Content**

@@ -3515,14 +3515,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         guard !area.isEmpty else { return }
         cancelCountdown()
         if case let .window(_, owner) = target { NSRunningApplication(processIdentifier: owner)?.activate(options: []) }
-        else {
-            window?.orderOut(nil)
-            appBelow()?.activate(options: [])
-        }
+        else { window?.orderOut(nil) }
         regionTarget = target
         RegionPicker.show(over: area) { [weak self] region in
             guard let self else { return }
             if !isEnhancing { showWorkbench() }
+            else if case .display = target { appBelow()?.activate(options: []) }
             guard let region, capture.target == target else { return }
             setRegion(region)
         }
@@ -4953,7 +4951,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let short = !untimed && fpsOutputObservable && liveHealth.missed >= 0.05
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
-            : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier or capture window size.", " 实际输出低于请求。可降低倍率或缩小采集窗口。") : "")
+            : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier, or use Select Area to enhance only a part.", " 实际输出低于请求。可降低倍率，或用「框选区域」只增强一部分。") : "")
         let output = FPSPresentation.rate(stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
                                           now: ProcessInfo.processInfo.systemUptime, receipt: lastStatsReceipt)
         let rate = FooterMetrics.output(output, untimed: untimed)
@@ -5910,7 +5908,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         recordPlanEvent("countdown_started", extra: ["selectedEngine": snapshot.interpolationEngineID, "selectedModel": snapshot.modelID])
         statusLabel.stringValue = selectedKind == "file"
             ? EnhancementText.t("Starting in 3 seconds.", "3 秒后开始。")
-            : EnhancementText.t("Starting in 3 seconds. Switch to the source window now.", "3 秒后开始，请切到来源窗口。")
+            : (selectedKind == "display"
+                ? EnhancementText.t("Starting in 3 seconds. Switch to the app you want to enhance now.", "3 秒后开始，请切到要增强的应用。")
+                : EnhancementText.t("Starting in 3 seconds. Switch to the source window now.", "3 秒后开始，请切到来源窗口。"))
         statusLabel.textColor = .secondaryLabelColor
         updateCountdownDisplay()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
