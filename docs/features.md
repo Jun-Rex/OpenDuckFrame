@@ -127,9 +127,9 @@ Apple low latency uses an adaptive buffer for enhanced windows and displays.
 With **Content** set to **Other**, it requests a starting allowance of 80 ms,
 subject to time and memory limits. **Game** has no such floor: the buffer follows
 the measured time from capture to a finished picture. On a Mac that can't keep up,
-the app reduces the detail of generated frames, then waits up to 120 ms. If most of
-them are still too late, it plays only the original frames without added delay and
-tries again after a minute, then after longer breaks.
+the app reduces the detail of generated frames unless the picture is enlarged, then waits
+up to 120 ms. If most of them are still too late, it plays only the original frames
+without added delay and tries again after a minute. Each failed attempt doubles the break.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves

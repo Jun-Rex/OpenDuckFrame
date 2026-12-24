@@ -602,8 +602,8 @@ static void testGameOnBaseMac() {
         require((std::string(pacing.state) == "limited") == !fits, "a buffer that is too short went unnoticed");
         require(delay <= 102, "waited longer than the work needs");
     }
-    // Converting a picture that the next one will replace only holds up the pictures behind it.
-    // Play each of them against the display: whatever is turned away could never have been shown.
+    // Converting a picture that comes too late only holds up the pictures behind it. Play each of them
+    // against the display: whatever is turned away could only have been shown in the original's place.
     int shown = 0, spared = 0;
     for (int phase = 0; phase < 17; ++phase) for (int late = -40; late <= 40; ++late) {
         const double target = 200, next = target + tick, ready = target - display + late;
@@ -618,13 +618,25 @@ static void testGameOnBaseMac() {
             if (visible) break;
             queue.clear();
         }
-        const bool kept = reachesScreen(std::llround(ready * 1e6), std::llround(display * 1e6),
-                                        std::llround(target * 1e6), std::llround(tick * 1e6));
+        const bool kept = reachesScreen(std::llround(ready * 1e6), std::llround(display * 1e6), std::llround(next * 1e6));
         require(kept || !visible, "turned away a picture that would have been shown");
         shown += visible;
         spared += !kept;
     }
     require(shown > 0 && spared > 0, "display replay covered one side only");
+    // The original behind a late picture leaves in time for the first refresh after its moment, at any
+    // phase of the display. Waiting for the late one's own moment would cost it that turn.
+    int missed = 0;
+    for (const double lead : {36.3, 19.7}) for (int phase = 0; phase < 17; ++phase) {
+        const double target = 200, next = target + tick, slot = next + phase * tick / 17;
+        const int64_t until = waitUntil(std::llround(target * 1e6), std::llround(lead * 1e6), std::llround(next * 1e6));
+        require(until <= std::llround(target * 1e6), "waited past the moment of the picture itself");
+        require(until <= std::llround((slot - lead) * 1e6), "an original lost its turn to a picture that never came");
+        missed += target > slot - lead;
+        require(until == std::llround(target * 1e6) || until == std::llround((next - lead) * 1e6), "left earlier than needed");
+    }
+    require(missed > 0, "waiting longer would have been harmless");
+    require(waitUntil(200, 0, 216) == 200, "changed the wait before the display was measured");
     // Reduced detail, a longer wait, then nothing but originals: the last step needs most pictures lost, and for seconds.
     for (const int lost : {3, 4, 15, 16}) {
         VideoDetailMonitor monitor;
@@ -635,6 +647,30 @@ static void testGameOnBaseMac() {
         monitor.observe(4000, 30, 120, 3 * lost, true, 60, 90, 0, true, 20, true);
         require(!monitor.hopeless, "one good second must count");
     }
+    // Fewer pictures than the game itself makes ends it too, whatever got lost. That was 21 of 30 on the Air.
+    for (const int onScreen : {21, 26, 28, 60}) {
+        VideoDetailMonitor monitor;
+        auto change = DetailChange::keep;
+        for (int i = 0; i <= 3; ++i) change = monitor.observe(i * 1000, 30, i * 30, 0, true, 60, 90, 0, true, 20, true, 100 + i * 30, 50 + i * onScreen);
+        require((monitor.hopeless >= 3 && change == DetailChange::reduce) == (onScreen < 27), "worse than no enhancement went unnoticed");
+        // A display that reports no times says nothing about what it shows.
+        monitor.observe(4000, 30, 120, 0, true, 60, 90, 0, true, 20, true);
+        require(!monitor.hopeless, "judged a display without times");
+        monitor.observe(5000, 30, 150, 0, true, 60, 90, 0, true, 20, true, 400, 0);
+        require(!monitor.hopeless, "took the first count for one second");
+    }
+    // One longer wait comes first. A break after another failure is twice as long, up to 16 minutes,
+    // but a game that ran well for longer than its last break starts over.
+    GameRelief relief;
+    require(relief.limitSeconds(.09) == .09 && !relief.overloaded(1000, 9), "gave up without a longer wait");
+    require(relief.limitSeconds(.09) == .12 && !relief.overloaded(2000, 2) && !relief.resting(2000), "gave up too early");
+    double at = 5000;
+    for (const double minutes : {1, 2, 4, 8, 16, 16}) {
+        require(relief.overloaded(at, 3) && relief.restMs == minutes * 60000, "wrong length of a break");
+        require(relief.resting(at + relief.restMs - 1) && !relief.resting(at + relief.restMs), "a break did not end");
+        at = relief.restUntilMs + 10000;
+    }
+    require(relief.overloaded(relief.restUntilMs + 17 * 60000, 3) && relief.restMs == 60000, "good play did not count");
     // A slow picture now and then must not keep the lighter setting for good. Steady losses must.
     for (const int lost : {1, 2}) {
         VideoDetailMonitor monitor;

@@ -25,10 +25,14 @@ inline uint64_t queueSlots(uint64_t pictureBytes, uint64_t budget, uint64_t memo
     return std::clamp<uint64_t>(std::max(budget / size, std::min(wanted, memory / 16 / size)), 3, 32);
 }
 
-// The next picture takes the screen once it is due. A generated one that cannot get there
-// first is lost, so do not spend the queue's time on converting it. Any clock, one unit.
-inline bool reachesScreen(int64_t now, int64_t lead, int64_t target, int64_t step) {
-    return now + lead < target + step;
+// The next picture takes the screen once it is due. A generated one that cannot get there first would
+// only take that turn away, so do not spend the queue's time on converting it. Any clock, one unit.
+inline bool reachesScreen(int64_t now, int64_t lead, int64_t next) { return now + lead < next; }
+
+// How long an original waits for the generated picture before it, without missing its own turn.
+// Zero lead: not measured yet.
+inline int64_t waitUntil(int64_t target, int64_t lead, int64_t next) {
+    return lead > 0 ? std::min(target, next - lead) : target;
 }
 
 // Sample work for a locked video clock, not display callbacks. A late batch
@@ -44,26 +48,35 @@ struct VideoDetailMonitor {
     double startMs = -1;
     uint64_t startPlanned = 0, startMisses = 0;
     int overloaded = 0, spare = 0;
-    int hopeless = 0; // seconds in a row that lost more than half of the added pictures
+    int hopeless = 0; // seconds in a row in which a game was hardly better off, or worse, than without
+    uint64_t startCaptured = 0, startShown = 0;
 
+    // `captured` and `shown` count every picture of a game: different ones from the source, and all on
+    // the screen. Leave them at zero while the display does not report what it shows.
     DetailChange observe(double nowMs, int fps, uint64_t planned, uint64_t misses,
                          bool reduced, double readyMs, double budgetMs, int thermal,
-                         bool matching = false, double groupMs = 0, bool game = false) {
+                         bool matching = false, double groupMs = 0, bool game = false,
+                         uint64_t captured = 0, uint64_t shown = 0) {
         const double elapsed = nowMs - startMs;
-        if (startMs < 0 || elapsed > 1500 || elapsed < 0 || planned < startPlanned || misses < startMisses) {
-            *this = {nowMs, planned, misses};
+        if (startMs < 0 || elapsed > 1500 || elapsed < 0 || planned < startPlanned || misses < startMisses ||
+            captured < startCaptured || shown < startShown) {
+            *this = {nowMs, planned, misses, 0, 0, 0, captured, shown};
             return DetailChange::keep;
         }
         if (elapsed < 1000) return DetailChange::keep;
         const uint64_t count = planned - startPlanned, lost = misses - startMisses;
+        // Fewer pictures than the game itself makes: worse than no enhancement.
+        const bool worse = startCaptured && (shown - startShown) * 10 < (captured - startCaptured) * 9;
         startMs = nowMs;
         startPlanned = planned;
         startMisses = misses;
+        startCaptured = captured;
+        startShown = shown;
         const bool moving = fps > 0 && count >= 0.65 * fps * elapsed / 1000;
         // A saturated engine may produce no completed timing samples.
         const bool tooSlow = matching && groupMs * fps > 1000;
-        overloaded = moving && (tooSlow || ((!reduced || matching) && lost * 8 >= count)) ? overloaded + 1 : 0;
-        hopeless = moving && lost * 2 > count ? hopeless + 1 : 0;
+        overloaded = moving && (tooSlow || worse || ((!reduced || matching) && lost * 8 >= count)) ? overloaded + 1 : 0;
+        hopeless = moving && (worse || lost * 2 > count) ? hopeless + 1 : 0;
         // A game keeps a much smaller budget, so there the work itself decides. It has no room
         // for the odd slow picture either, and one in thirty does not mean pressure.
         const bool roomy = game ? readyMs * fps < 700 : readyMs + 500.0 / fps + 32 < budgetMs;
@@ -72,6 +85,29 @@ struct VideoDetailMonitor {
         if (overloaded >= 3) return DetailChange::reduce;
         if (spare >= 30) return DetailChange::restore;
         return DetailChange::keep;
+    }
+};
+
+// What a game does once nothing lighter is left. First each picture may take a little longer. If that
+// doesn't help, only originals are shown for a while, without delay. A break is twice as long as the
+// last one, unless the game ran well for longer than that in between.
+struct GameRelief {
+    bool waitsLonger = false;
+    double restMs = 0, restUntilMs = 0;
+
+    bool resting(double nowMs) const { return nowMs < restUntilMs; }
+    double limitSeconds(double interactive) const { return waitsLonger ? 0.120 : interactive; }
+
+    // Returns true when a break starts. After the first call the caller watches afresh.
+    bool overloaded(double nowMs, int hopelessSeconds) {
+        if (!waitsLonger) {
+            waitsLonger = true;
+            return false;
+        }
+        if (hopelessSeconds < 3) return false;
+        restMs = nowMs - restUntilMs > restMs ? 60000 : std::min(960000.0, restMs * 2);
+        restUntilMs = nowMs + restMs;
+        return true;
     }
 };
 

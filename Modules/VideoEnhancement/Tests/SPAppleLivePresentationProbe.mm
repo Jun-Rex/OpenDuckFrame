@@ -286,7 +286,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             final[@"presentationIntervals"]=intervals;
             const NSInteger expectedPhases=native ? 0 : captures.count*(multiplier-1);
             NSArray *keys=@[@"sourceMissingDrops",@"sourceConversionDrops",@"sourcePolicyDrops",@"sourceStaleDrops",
-                @"sourceDueMergeDrops",@"sourceSlotEvictionDrops",@"lateReadyDrops",@"staleReadyDrops",@"pendingExpiredDrops",
+                @"sourceDueMergeDrops",@"sourceSlotEvictionDrops",@"lateReadyDrops",@"staleReadyDrops",@"missedSlotDrops",@"pendingExpiredDrops",
                 @"dueMergeDrops",@"slotEvictionDrops",@"queueDrops",@"inflightLimitDropsLifetime",@"engineUnavailableDropsLifetime",
                 @"engineSubmissionRejectedDropsLifetime",@"clockRetiredPhaseDropsLifetime",@"syntheticFail",@"sceneSkips",@"staticHoldPhases"];
             NSDictionary *failures=s[@"presentationFailuresLifetime"];

@@ -61,11 +61,16 @@ private enum WorkbenchStyle {
     }
     static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率，或用「框选区域」只增强一部分。",
                                     en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier, or Select Area to enhance only a part.")
+    static let gameRestText = (zh: "电脑暂时跟不上，先放原画面，稍后自动再试。也可以用「框选区域」只增强一部分。",
+                               en: "This Mac can't keep up, so it shows the original for now and tries again later. Or use Select Area to enhance only a part.")
     static func runtime(_ value: String) -> String { runtime(value, chinese: chinese) }
     static func english(_ value: String) -> String { runtime(value, chinese: false) }
     private static func runtime(_ value: String, chinese: Bool) -> String {
         if value == LiveRuntimeStatus.interactiveBudgetWarning || value == budgetWarningText.zh || value == budgetWarningText.en {
             return chinese ? budgetWarningText.zh : budgetWarningText.en
+        }
+        if [LiveRuntimeStatus.gameRestWarning, gameRestText.zh, gameRestText.en].contains(value) {
+            return chinese ? gameRestText.zh : gameRestText.en
         }
         let messages: [(String, String)] = [
             ("正在捕获", "Capturing"), ("正在捕获（BGRA，将转换）", "Capturing (BGRA)"),
@@ -4576,13 +4581,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         processor.statusHandler = { [weak self] text, failed, requestID in
             guard let self, self.profile.sourceKind != "file" else { return }
             guard requestID == 0 ? self.liveApply.pending == nil : requestID == self.liveApply.serial else { return }
-            if text == LiveRuntimeStatus.interactiveBudgetWarning && self.nativePassthroughIsCurrent() {
+            let budget = LiveRuntimeStatus.budgetWarnings.contains(text)
+            if budget && self.nativePassthroughIsCurrent() {
                 self.clearObsoleteBudgetWarningIfNeeded()
                 return
             }
             self.statusLabel.stringValue = EnhancementText.runtime(text)
-            self.statusLabel.textColor = text == LiveRuntimeStatus.interactiveBudgetWarning ? .systemOrange
-                : (failed ? .systemRed : .labelColor)
+            self.statusLabel.textColor = budget ? .systemOrange : (failed ? .systemRed : .labelColor)
             self.refreshActions()
         }
         processor.planHandler = { [weak self] state, engine, model, reason, requestID in
@@ -4871,9 +4876,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func clearObsoleteBudgetWarningIfNeeded() {
-        let warning = EnhancementText.runtime(LiveRuntimeStatus.interactiveBudgetWarning)
-        if LiveRuntimeStatus.shouldClearDisplayedWarning(statusLabel.stringValue, localizedWarning: warning,
-                                                         nativeCurrent: nativePassthroughIsCurrent()) {
+        if LiveRuntimeStatus.budgetWarnings.contains(where: {
+            LiveRuntimeStatus.shouldClearDisplayedWarning(statusLabel.stringValue, localizedWarning: EnhancementText.runtime($0),
+                                                          nativeCurrent: nativePassthroughIsCurrent())
+        }) {
             statusLabel.stringValue = EnhancementText.t("Enhancement running", "增强运行")
             statusLabel.textColor = .labelColor
         }
@@ -4949,8 +4955,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         // A missing presentation clock alone is not evidence of a low output rate.
         let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
         let short = !untimed && fpsOutputObservable && liveHealth.missed >= 0.05
+        let lowest = stats["favorsLatency"] as? Bool == true && stats["rateRequestedMultiplier"] as? Int == 2
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
+            : short && lowest ? EnhancementText.t(" Output is below the requested rate. Use Select Area to enhance only a part.", " 实际输出低于请求。可用「框选区域」只增强一部分。")
             : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier, or use Select Area to enhance only a part.", " 实际输出低于请求。可降低倍率，或用「框选区域」只增强一部分。") : "")
         let output = FPSPresentation.rate(stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
                                           now: ProcessInfo.processInfo.systemUptime, receipt: lastStatsReceipt)
