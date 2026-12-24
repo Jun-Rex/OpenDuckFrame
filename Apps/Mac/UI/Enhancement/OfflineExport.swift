@@ -18,7 +18,7 @@ import UniformTypeIdentifiers
         case "interlaced": return EnhancementText.t("Interlaced videos can't be exported yet.", "暂时不能导出隔行扫描的视频。")
         case "unsupported_size": return EnhancementText.t("This picture size can't be upscaled. Keep the original size and try again.", "这个画面尺寸不能放大，请选「原尺寸」再试。")
         case "unsupported_rate": return EnhancementText.t("This video doesn't suit that frame rate. Choose another.", "这个视频不适合所选的帧率，请换一个。")
-        case "disk_space": return EnhancementText.t("Not enough space. Keep 4 GB free on the startup disk, or save to another disk.", "空间不够。启动磁盘要留出 4 GB，或者存到别的磁盘。")
+        case "disk_space": return EnhancementText.t("Not enough space. It needs over twice the new file's size, plus 4 GB.", "空间不够，要有新文件两倍多的空间，再加 4 GB。请腾出空间或换个磁盘。")
         case "writing": return EnhancementText.t("Couldn't save the video here. Choose another folder.", "没法存到这里，请换个文件夹。")
         case "destination_unavailable": return EnhancementText.t("The folder to save in isn't connected.", "要存的文件夹没有连上。")
         case "download": return EnhancementText.t("The download didn't finish. Try again.", "下载没有完成，请再试一次。")

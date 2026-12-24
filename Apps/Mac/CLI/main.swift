@@ -206,7 +206,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
     case 6: return ("unsupported_size", "Upscaling takes movies up to 1920×1080."
                     + (SPOfflineRender.supportsFrameDoubling ? " Use --size original to double the frame rate only." : ""))
     case 8: return ("unsupported_rate", "This frame rate and slowdown do not fit the source frame rate.")
-    case 9: return ("disk_space", "Not enough disk space. macOS also needs 4 GB on the startup disk.")
+    case 9: return ("disk_space", "Not enough disk space. An export needs over twice the new file's size, plus 4 GB on the startup disk.")
     case 11: return ("writing", "The movie can't be saved there.")
     case 12: return ("stopped", "Stopped.")
     case 13: return ("source_changed", "The source movie has changed.")
