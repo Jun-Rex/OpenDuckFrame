@@ -10080,7 +10080,7 @@ presentationHost:(int64_t)presentationHost
     const uint64_t planned = game ? _epochScheduled - _epochStaticHoldPhases - _nativeBudgetSkippedPhases : _epochScheduled;
     const uint64_t misses = game ? _epochDeadline + _epochTurnedAway : _pendingExpiredDrops + _lateReadyDrops + _inflightLimitDrops;
     uint64_t captured = 0, shown = 0;
-    if (game && !self.outputPreview.presentationTimingUnavailable) {
+    if (game && !(self.outputPreview.windowVisibleSnapshot ? self.outputPreview : self.preview).presentationTimingUnavailable) {
         std::lock_guard<std::mutex> lock(_inMx);
         captured = _copiedFrames; shown = _epochPhysicalSource + _epochPhysicalSynthetic;
     }
