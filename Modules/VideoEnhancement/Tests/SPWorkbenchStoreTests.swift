@@ -619,7 +619,8 @@ private final class SourceSizeControls {
    baseline.sourceKind = sourceKind
    outputChanges.profile = baseline
    outputChanges.profile.outputDisplayID = 9
-   precondition(outputChanges.hasChanges(relativeTo: baseline), "Output display changes must expose Apply")
+   precondition(outputChanges.hasChanges(relativeTo: baseline) == (sourceKind == "file"),
+     "A whole display is enhanced in place, so only video files have an output display")
    outputChanges.profile = baseline
    outputChanges.profile.outputFullscreen = true
    precondition(outputChanges.hasChanges(relativeTo: baseline) == (sourceKind == "file"),

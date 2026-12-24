@@ -16,6 +16,15 @@ inline double videoQueueSeconds(uint64_t slots, double fps) {
     return usable / fps;
 }
 
+// Pictures the playout queue may hold. Counted in bytes alone, a large display gets three. That
+// is too few to wait for the next capture and the work on it, so every added picture is late.
+// Allow 1/15 s of output besides the two in flight, within 1/16 of the Mac's memory.
+inline uint64_t queueSlots(uint64_t pictureBytes, uint64_t budget, uint64_t memory, double fps) {
+    const uint64_t size = std::max<uint64_t>(pictureBytes, 1);
+    const uint64_t wanted = uint64_t(std::ceil(fps / 15)) + 2;
+    return std::clamp<uint64_t>(std::max(budget / size, std::min(wanted, memory / 16 / size)), 3, 32);
+}
+
 // Sample work for a locked video clock, not display callbacks. A late batch
 // must not claim multiple seconds of pressure, and an idle gap is not a win.
 enum class DetailChange { keep, reduce, restore };

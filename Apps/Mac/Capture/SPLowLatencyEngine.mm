@@ -448,7 +448,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     // The video detector accepts up to 30 fps. Match the BGRA display queue.
     const double fps = std::min(60.0, hz);
     const double tick = 1.0 / fps;
-    const uint64_t slots = bytes / ((uint64_t)width * height * 4);
+    const uint64_t slots = sp::queueSlots((uint64_t)width * height * 4, bytes, NSProcessInfo.processInfo.physicalMemory, fps);
     const double queue = sp::videoQueueSeconds(slots, fps);
     if (queue >= 0.140) return self;
 

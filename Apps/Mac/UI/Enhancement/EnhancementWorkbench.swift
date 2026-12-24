@@ -59,8 +59,8 @@ private enum WorkbenchStyle {
         interpolating ? t("Frame generation · Original size", "正在补帧 · 保留原尺寸")
                       : t("Original size · Upscaling skipped", "保留原尺寸 · 已跳过超分")
     }
-    static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率或缩小采集窗口。",
-                                    en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier or a smaller capture window.")
+    static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率，或用「框选区域」只增强一部分。",
+                                    en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier, or Select Area to enhance only a part.")
     static func runtime(_ value: String) -> String { runtime(value, chinese: chinese) }
     static func english(_ value: String) -> String { runtime(value, chinese: false) }
     private static func runtime(_ value: String, chinese: Bool) -> String {
@@ -3515,7 +3515,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         guard !area.isEmpty else { return }
         cancelCountdown()
         if case let .window(_, owner) = target { NSRunningApplication(processIdentifier: owner)?.activate(options: []) }
-        else { window?.orderOut(nil) }
+        else {
+            window?.orderOut(nil)
+            appBelow()?.activate(options: [])
+        }
         regionTarget = target
         RegionPicker.show(over: area) { [weak self] region in
             guard let self else { return }
@@ -3523,6 +3526,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             guard let region, capture.target == target else { return }
             setRegion(region)
         }
+    }
+
+    /// A display is enhanced only behind another app, and none comes forward when the workbench closes.
+    private func appBelow() -> NSRunningApplication? {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let owners = rows.filter { $0[kCGWindowLayer as String] as? Int == 0 }.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }
+        return owners.first { $0 != own }.flatMap(NSRunningApplication.init(processIdentifier:))
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
     }
 
     private func setRegion(_ region: CGRect?) {
@@ -6216,8 +6228,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 + EnhancementText.t("May reduce large inputs and download a system model.", "可能先缩小大画面、下载系统模型。")
                 + (automatic ? EnhancementText.t(" Switches to Apple real-time super resolution if this Mac can't keep up.", "这台 Mac 跟不上播放时，会改用苹果实时超分。") : "")
         } else if profile.scaleEngineID == ScalerSelection.animation {
-            srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. Switches to Apple real-time super resolution if this Mac can't keep up.",
-                                                        "放大到 2 倍。这台 Mac 跟不上播放时，会改用苹果实时超分。")
+            srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. A picture that is already large enough keeps its size. Switches to Apple real-time super resolution if this Mac can't keep up.",
+                                                        "放大到 2 倍，画面已经够大时保留原尺寸。这台 Mac 跟不上播放时，会改用苹果实时超分。")
         } else {
             srInputHint.stringValue = realtimeScaleHint()
         }
@@ -6248,7 +6260,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         sizePopup.item(at: 0)?.title = EnhancementText.t("Automatic", "自动")
         sizePopup.item(at: 5)?.title = EnhancementText.t("Automatic (supported factor)", "自动（支持的倍率）")
         scaleQualityRow?.isHidden = true
-        displayRow?.isHidden = profile.sourceKind == "window"
+        // Windows and displays are enhanced where they are.
+        displayRow?.isHidden = profile.sourceKind != "file"
         let fixed = multiplierControl.selectedSegment >= 0
             && multiplierControl.tag(forSegment: multiplierControl.selectedSegment) == WorkbenchRate.fixedTag
         targetRateRow?.isHidden = !fixed
@@ -7084,7 +7097,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             || profile.sourceWindowPreset != baseline.sourceWindowPreset
             || profile.outputWidth != baseline.outputWidth
             || profile.outputHeight != baseline.outputHeight
-            || (profile.sourceKind != "window" && profile.outputDisplayID != baseline.outputDisplayID)
+            || (profile.sourceKind == "file" && profile.outputDisplayID != baseline.outputDisplayID)
             || (profile.sourceKind == "file" && profile.outputFullscreen != baseline.outputFullscreen)
         hasPendingFormChanges = formDiffers
         refreshActions()
@@ -8069,8 +8082,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             if case .window = target { followsWindow = !fullscreen }
             else { followsWindow = capture.region != nil && !fullscreen }
             outputFollowsWindow = followsWindow
-            // Fullscreen viewing already fills the output; avoid transparent-window composition.
-            let opaque = interactionAvailable ? false : (explicitViewer || (windowTarget ? r7Flag("--odf-r7-opaque") : true))
+            // Under an opaque window, browsers count as hidden and stop their pictures, so a whole display would freeze.
+            let opaque = !interactionAvailable && (explicitViewer || r7Flag("--odf-r7-opaque"))
             panel.isOpaque = opaque
             panel.backgroundColor = opaque ? .black : .clear
             outputPreview.layer?.isOpaque = opaque

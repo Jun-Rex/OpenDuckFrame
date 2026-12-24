@@ -73,8 +73,8 @@ static PacingTrace replay(double fps, int hz, bool automatic, bool spikes, bool 
     return result;
 }
 
-// Feed real scheduler PTS through the same changing 160 MiB byte limit as
-// the live processor. Test raw host deadlines before any display rounding.
+// Feed real scheduler PTS through a changing limit of 160 MiB, without the
+// extra room for one pair. Test raw host deadlines before any display rounding.
 static void testVariableRate(int width, int height, int multiplier, int videoHz, int uiHz) {
     using namespace sp;
     SPRateRequest request;
@@ -82,7 +82,7 @@ static void testVariableRate(int width, int height, int multiplier, int videoHz,
     SPRateScheduler scheduler;
     require(scheduler.reset(request, 1, {1, 2}), "variable rate setup");
     LivePacing pacing;
-    const int slots = std::clamp((160 << 20) / (width * height * 4), 3, 32);
+    const int slots = int(queueSlots(uint64_t(width) * height * 4, 160 << 20, 0, 60));
     const auto ns = [](SPRational pts) { return pts.num * 1000000000LL / pts.den; };
     int64_t last = 0, previous = 0;
     double interval = 1000. / videoHz;
@@ -584,7 +584,29 @@ static void testGameNative() {
     std::puts("X2 60 -> 120 -> 60: one native bypass and one exit");
 }
 
+// A whole display is a large picture, and comparing doubles it. Whatever its size in bytes, the queue
+// must last from one capture to the next plus the work on the pair and one display slot.
+static void testLargeDisplay() {
+    using namespace sp;
+    constexpr uint64_t budget = 160 << 20;
+    struct Picture { uint64_t width, height, planes; };
+    for (auto [width, height, planes] : {Picture{2940, 1912, 2}, {3456, 2234, 1}, {3840, 2160, 1},
+                                         {5120, 2160, 1}, {5120, 2880, 1}, {6016, 3384, 1}}) {
+        const uint64_t bytes = width * height * 4 * planes;
+        for (uint64_t memory : {8ull << 30, 16ull << 30, 64ull << 30}) {
+            const auto at60 = queueSlots(bytes, budget, memory, 60), at120 = queueSlots(bytes, budget, memory, 120);
+            require(videoQueueSeconds(at60, 60) >= 1. / 30 + 0.025 + 0.016, "24 FPS film got no added pictures");
+            require((at60 - 2) / 60. >= 1. / 60 + 0.025 + 0.012, "30 FPS game got no added pictures");
+            require((at120 - 2) / 120. >= 1. / 120 + 0.012 + 0.012, "60 FPS game got no added pictures");
+            require(std::max(at60, at120) * bytes <= std::max(budget, memory / 16), "queue took too much memory");
+        }
+        require(queueSlots(bytes, budget, 0, 60) == std::max<uint64_t>(budget / bytes, 3), "bytes alone changed");
+    }
+    require(queueSlots(1920 * 1080 * 4, budget, 16ull << 30, 60) == 20, "ordinary windows changed");
+}
+
 int main() {
+    testLargeDisplay();
     testGameNative();
     testGame();
     testMatchedLoad();

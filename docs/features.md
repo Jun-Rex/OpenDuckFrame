@@ -6,7 +6,7 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.22.0 (87)**. An older installed version may have fewer features.
+This guide covers **0.22.1 (88)**. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
@@ -390,6 +390,7 @@ colors clean. It always enlarges to 2×, from at most 1920×1080. Before it star
 app times the model on this Mac. If it would need more than half of the available time,
 a window or display is first reduced to 720p. If that is still too slow, or a movie file
 is, Apple real-time super resolution takes over, and the status line names the one at work.
+A window or display that would end up no larger, such as a whole Retina display, keeps its size.
 That one needs macOS 26. On earlier systems the picture keeps its size and still gets the added frames.
 
 Animation is often drawn at 12 or 8 pictures a second and repeats each drawing. Live

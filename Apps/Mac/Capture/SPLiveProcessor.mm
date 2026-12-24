@@ -754,7 +754,8 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
     for (int preset : {wanted, 720}) {
         request.srInputPreset = preset;
         const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
-        if (NSEqualSizes(input, tried)) continue;
+        // Loading and timing the model is for nothing where twice the input is no larger than the picture.
+        if (NSEqualSizes(input, tried) || (input.width * 2 <= width && input.height * 2 <= height)) continue;
         tried = input;
         SPArtCNNSR *model = [[SPArtCNNSR alloc] initWithResourceBundle:NSBundle.mainBundle];
         if ([model prepareWidth:(int)input.width height:(int)input.height
@@ -5952,9 +5953,6 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 // Keep the request for future resizes, but never downsample a
                 // source just to upscale it to an equal or smaller image.
                 copy.sourceDetailPreserved = YES;
-            } else if (artCNNSR && targetWidth < captureWidth && targetHeight < captureHeight) {
-                [artCNNSR invalidate]; artCNNSR = nil;
-                copy.sourceDetailPreserved = YES;
             } else {
                 if (SPLiveIsNative2xScaleEngine(copy.scaleEngine)) {
                     if (fabsf(scale - 2.0f) > 0.0001f) error = SPLiveError(39, @"该动画超分当前使用 2× 来源尺寸。");
@@ -7877,13 +7875,12 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     int h = _resolved.outputHeight > 0 ? _resolved.outputHeight : (_height > 0 ? _height : 1080);
     uint64_t planes = _request.viewMode == SPLiveViewCompare ? 2ull : 1ull;
     uint64_t bytes = (uint64_t)w * (uint64_t)h * 4ull * planes;
-    if (bytes < 1) bytes = 1;
-    NSUInteger cap = (NSUInteger)([self r8QueueByteBudget] / bytes);
     // The existing insert-then-evict path transiently has one extra slot.
-    // Diagnostic budgets reserve it while preserving the regular path.
-    if ([self r8CanExperiment] && cap > 3) cap -= 1;
-    if (cap < 3) cap = 3;
-    if (cap > 32) cap = 32;
+    // Diagnostic budgets are exact and reserve it while preserving the regular path.
+    const BOOL experiment = [self r8CanExperiment];
+    NSUInteger cap = (NSUInteger)sp::queueSlots(bytes, [self r8QueueByteBudget],
+        experiment ? 0 : NSProcessInfo.processInfo.physicalMemory, [self outputFramesPerSecond]);
+    if (experiment && cap > 3) cap -= 1;
     return cap;
 }
 
