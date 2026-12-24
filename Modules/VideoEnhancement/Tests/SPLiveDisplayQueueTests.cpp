@@ -4,6 +4,7 @@
 #include "SPAirDisplayPolicyB.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 static void require(bool condition, const char *message) {
     if (!condition) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
