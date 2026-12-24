@@ -59,13 +59,18 @@ private enum WorkbenchStyle {
         interpolating ? t("Frame generation · Original size", "正在补帧 · 保留原尺寸")
                       : t("Original size · Upscaling skipped", "保留原尺寸 · 已跳过超分")
     }
-    static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率或缩小采集窗口。",
-                                    en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier or a smaller capture window.")
+    static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率，或用「框选区域」只增强一部分。",
+                                    en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier, or Select Area to enhance only a part.")
+    static let gameRestText = (zh: "电脑暂时跟不上，先放原画面，稍后自动再试。也可以用「框选区域」只增强一部分。",
+                               en: "This Mac can't keep up, so it shows the original for now and tries again later. Or use Select Area to enhance only a part.")
     static func runtime(_ value: String) -> String { runtime(value, chinese: chinese) }
     static func english(_ value: String) -> String { runtime(value, chinese: false) }
     private static func runtime(_ value: String, chinese: Bool) -> String {
         if value == LiveRuntimeStatus.interactiveBudgetWarning || value == budgetWarningText.zh || value == budgetWarningText.en {
             return chinese ? budgetWarningText.zh : budgetWarningText.en
+        }
+        if [LiveRuntimeStatus.gameRestWarning, gameRestText.zh, gameRestText.en].contains(value) {
+            return chinese ? gameRestText.zh : gameRestText.en
         }
         let messages: [(String, String)] = [
             ("正在捕获", "Capturing"), ("正在捕获（BGRA，将转换）", "Capturing (BGRA)"),
@@ -3520,9 +3525,19 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         RegionPicker.show(over: area) { [weak self] region in
             guard let self else { return }
             if !isEnhancing { showWorkbench() }
+            else if case .display = target { appBelow()?.activate(options: []) }
             guard let region, capture.target == target else { return }
             setRegion(region)
         }
+    }
+
+    /// A display is enhanced only behind another app, and none comes forward when the workbench closes.
+    private func appBelow() -> NSRunningApplication? {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let owners = rows.filter { $0[kCGWindowLayer as String] as? Int == 0 }.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }
+        return owners.first { $0 != own }.flatMap(NSRunningApplication.init(processIdentifier:))
+            ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
     }
 
     private func setRegion(_ region: CGRect?) {
@@ -4566,13 +4581,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         processor.statusHandler = { [weak self] text, failed, requestID in
             guard let self, self.profile.sourceKind != "file" else { return }
             guard requestID == 0 ? self.liveApply.pending == nil : requestID == self.liveApply.serial else { return }
-            if text == LiveRuntimeStatus.interactiveBudgetWarning && self.nativePassthroughIsCurrent() {
+            let budget = LiveRuntimeStatus.budgetWarnings.contains(text)
+            if budget && self.nativePassthroughIsCurrent() {
                 self.clearObsoleteBudgetWarningIfNeeded()
                 return
             }
             self.statusLabel.stringValue = EnhancementText.runtime(text)
-            self.statusLabel.textColor = text == LiveRuntimeStatus.interactiveBudgetWarning ? .systemOrange
-                : (failed ? .systemRed : .labelColor)
+            self.statusLabel.textColor = budget ? .systemOrange : (failed ? .systemRed : .labelColor)
             self.refreshActions()
         }
         processor.planHandler = { [weak self] state, engine, model, reason, requestID in
@@ -4861,9 +4876,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func clearObsoleteBudgetWarningIfNeeded() {
-        let warning = EnhancementText.runtime(LiveRuntimeStatus.interactiveBudgetWarning)
-        if LiveRuntimeStatus.shouldClearDisplayedWarning(statusLabel.stringValue, localizedWarning: warning,
-                                                         nativeCurrent: nativePassthroughIsCurrent()) {
+        if LiveRuntimeStatus.budgetWarnings.contains(where: {
+            LiveRuntimeStatus.shouldClearDisplayedWarning(statusLabel.stringValue, localizedWarning: EnhancementText.runtime($0),
+                                                          nativeCurrent: nativePassthroughIsCurrent())
+        }) {
             statusLabel.stringValue = EnhancementText.t("Enhancement running", "增强运行")
             statusLabel.textColor = .labelColor
         }
@@ -4939,9 +4955,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         // A missing presentation clock alone is not evidence of a low output rate.
         let untimed = (stats["outputPresentationUntimed"] as? Bool) == true
         let short = !untimed && fpsOutputObservable && liveHealth.missed >= 0.05
+        let lowest = stats["favorsLatency"] as? Bool == true && stats["rateRequestedMultiplier"] as? Int == 2
         let hint = limited
             ? EnhancementText.t(" Requested rate exceeds the display refresh rate.", " 请求帧率超过显示器刷新率。")
-            : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier or capture window size.", " 实际输出低于请求。可降低倍率或缩小采集窗口。") : "")
+            : short && lowest ? EnhancementText.t(" Output is below the requested rate. Use Select Area to enhance only a part.", " 实际输出低于请求。可用「框选区域」只增强一部分。")
+            : (short ? EnhancementText.t(" Output is below the requested rate. Reduce the multiplier, or use Select Area to enhance only a part.", " 实际输出低于请求。可降低倍率，或用「框选区域」只增强一部分。") : "")
         let output = FPSPresentation.rate(stats["overlayPresentedFPS"] as? Double, observing: fpsOutputObservable,
                                           now: ProcessInfo.processInfo.systemUptime, receipt: lastStatsReceipt)
         let rate = FooterMetrics.output(output, untimed: untimed)
@@ -5898,7 +5916,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         recordPlanEvent("countdown_started", extra: ["selectedEngine": snapshot.interpolationEngineID, "selectedModel": snapshot.modelID])
         statusLabel.stringValue = selectedKind == "file"
             ? EnhancementText.t("Starting in 3 seconds.", "3 秒后开始。")
-            : EnhancementText.t("Starting in 3 seconds. Switch to the source window now.", "3 秒后开始，请切到来源窗口。")
+            : (selectedKind == "display"
+                ? EnhancementText.t("Starting in 3 seconds. Switch to the app you want to enhance now.", "3 秒后开始，请切到要增强的应用。")
+                : EnhancementText.t("Starting in 3 seconds. Switch to the source window now.", "3 秒后开始，请切到来源窗口。"))
         statusLabel.textColor = .secondaryLabelColor
         updateCountdownDisplay()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -6216,8 +6236,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 + EnhancementText.t("May reduce large inputs and download a system model.", "可能先缩小大画面、下载系统模型。")
                 + (automatic ? EnhancementText.t(" Switches to Apple real-time super resolution if this Mac can't keep up.", "这台 Mac 跟不上播放时，会改用苹果实时超分。") : "")
         } else if profile.scaleEngineID == ScalerSelection.animation {
-            srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. Switches to Apple real-time super resolution if this Mac can't keep up.",
-                                                        "放大到 2 倍。这台 Mac 跟不上播放时，会改用苹果实时超分。")
+            srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. A picture that is already large enough keeps its size. Switches to Apple real-time super resolution if this Mac can't keep up.",
+                                                        "放大到 2 倍，画面已经够大时保留原尺寸。这台 Mac 跟不上播放时，会改用苹果实时超分。")
         } else {
             srInputHint.stringValue = realtimeScaleHint()
         }
@@ -6248,7 +6268,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         sizePopup.item(at: 0)?.title = EnhancementText.t("Automatic", "自动")
         sizePopup.item(at: 5)?.title = EnhancementText.t("Automatic (supported factor)", "自动（支持的倍率）")
         scaleQualityRow?.isHidden = true
-        displayRow?.isHidden = profile.sourceKind == "window"
+        // Windows and displays are enhanced where they are.
+        displayRow?.isHidden = profile.sourceKind != "file"
         let fixed = multiplierControl.selectedSegment >= 0
             && multiplierControl.tag(forSegment: multiplierControl.selectedSegment) == WorkbenchRate.fixedTag
         targetRateRow?.isHidden = !fixed
@@ -7084,7 +7105,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             || profile.sourceWindowPreset != baseline.sourceWindowPreset
             || profile.outputWidth != baseline.outputWidth
             || profile.outputHeight != baseline.outputHeight
-            || (profile.sourceKind != "window" && profile.outputDisplayID != baseline.outputDisplayID)
+            || (profile.sourceKind == "file" && profile.outputDisplayID != baseline.outputDisplayID)
             || (profile.sourceKind == "file" && profile.outputFullscreen != baseline.outputFullscreen)
         hasPendingFormChanges = formDiffers
         refreshActions()

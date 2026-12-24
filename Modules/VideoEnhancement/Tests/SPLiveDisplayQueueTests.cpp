@@ -4,6 +4,7 @@
 #include "SPAirDisplayPolicyB.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 static void require(bool condition, const char *message) {
     if (!condition) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
@@ -73,8 +74,8 @@ static PacingTrace replay(double fps, int hz, bool automatic, bool spikes, bool 
     return result;
 }
 
-// Feed real scheduler PTS through the same changing 160 MiB byte limit as
-// the live processor. Test raw host deadlines before any display rounding.
+// Feed real scheduler PTS through a changing limit of 160 MiB, without the
+// extra room for one pair. Test raw host deadlines before any display rounding.
 static void testVariableRate(int width, int height, int multiplier, int videoHz, int uiHz) {
     using namespace sp;
     SPRateRequest request;
@@ -82,7 +83,7 @@ static void testVariableRate(int width, int height, int multiplier, int videoHz,
     SPRateScheduler scheduler;
     require(scheduler.reset(request, 1, {1, 2}), "variable rate setup");
     LivePacing pacing;
-    const int slots = std::clamp((160 << 20) / (width * height * 4), 3, 32);
+    const int slots = int(queueSlots(uint64_t(width) * height * 4, 160 << 20, 0, 60));
     const auto ns = [](SPRational pts) { return pts.num * 1000000000LL / pts.den; };
     int64_t last = 0, previous = 0;
     double interval = 1000. / videoHz;
@@ -584,7 +585,130 @@ static void testGameNative() {
     std::puts("X2 60 -> 120 -> 60: one native bypass and one exit");
 }
 
+// A MacBook Air with M3 enhancing its whole 60 Hz display. Measured there: 47 ms of work on each pair of
+// a 30 FPS game, and a picture must be ready 35 ms before the display shows it.
+static void testGameOnBaseMac() {
+    using namespace sp;
+    const double tick = 1000. / 60, lead = tick, work = 47, display = 35;
+    for (const double limit : {90., 116.7}) {
+        LivePacing pacing;
+        double delay = 0;
+        for (int i = 0; i < 90; ++i) {
+            const double now = 1000 + i * 2 * tick;
+            if (i > 2) pacing.recordReady(now - 4 * tick, work);
+            delay = pacing.advance(now, 0, limit, lead, work, display, tick, 0, 0, false, 0, true);
+        }
+        const bool fits = lead + work + display <= delay;
+        require(fits == (limit > 100), "waiting longer must be what lets the pictures through");
+        require((std::string(pacing.state) == "limited") == !fits, "a buffer that is too short went unnoticed");
+        require(delay <= 102, "waited longer than the work needs");
+    }
+    // Converting a picture that comes too late only holds up the pictures behind it. Play each of them
+    // against the display: whatever is turned away could only have been shown in the original's place.
+    int shown = 0, spared = 0;
+    for (int phase = 0; phase < 17; ++phase) for (int late = -40; late <= 40; ++late) {
+        const double target = 200, next = target + tick, ready = target - display + late;
+        std::vector<DisplayQueueFrame> queue{{{2, 60}, std::llround(next * 1e6), 2, true}};
+        bool visible = false;
+        for (double slot = target - tick + phase; slot < target + 4 * tick && !queue.empty(); slot += tick) {
+            if (ready <= slot - display && queue.front().frameID == 2 && !visible && queue.size() == 1)
+                queue.insert(queue.begin(), {{1, 60}, std::llround(target * 1e6), 1, true});
+            const auto pick = chooseDisplayFrame(queue, std::llround(slot * 1e6));
+            if (pick == queue.size()) continue;
+            visible = queue[pick].frameID == 1;
+            if (visible) break;
+            queue.clear();
+        }
+        const bool kept = reachesScreen(std::llround(ready * 1e6), std::llround(display * 1e6), std::llround(next * 1e6));
+        require(kept || !visible, "turned away a picture that would have been shown");
+        shown += visible;
+        spared += !kept;
+    }
+    require(shown > 0 && spared > 0, "display replay covered one side only");
+    // The original behind a late picture leaves in time for the first refresh after its moment, at any
+    // phase of the display. Waiting for the late one's own moment would cost it that turn.
+    int missed = 0;
+    for (const double lead : {36.3, 19.7}) for (int phase = 0; phase < 17; ++phase) {
+        const double target = 200, next = target + tick, slot = next + phase * tick / 17;
+        const int64_t until = waitUntil(std::llround(target * 1e6), std::llround(lead * 1e6), std::llround(next * 1e6));
+        require(until <= std::llround(target * 1e6), "waited past the moment of the picture itself");
+        require(until <= std::llround((slot - lead) * 1e6), "an original lost its turn to a picture that never came");
+        missed += target > slot - lead;
+        require(until == std::llround(target * 1e6) || until == std::llround((next - lead) * 1e6), "left earlier than needed");
+    }
+    require(missed > 0, "waiting longer would have been harmless");
+    require(waitUntil(200, 0, 216) == 200, "changed the wait before the display was measured");
+    // Reduced detail, a longer wait, then nothing but originals: the last step needs most pictures lost, and for seconds.
+    for (const int lost : {3, 4, 15, 16}) {
+        VideoDetailMonitor monitor;
+        auto change = DetailChange::keep;
+        for (int i = 0; i <= 3; ++i) change = monitor.observe(i * 1000, 30, i * 30, i * lost, true, 60, 90, 0, true, 20, true);
+        require((change == DetailChange::reduce) == (lost >= 4), "wrong threshold for a lighter setting");
+        require((monitor.hopeless >= 3) == (lost > 15), "gave up on a game that still gains pictures");
+        monitor.observe(4000, 30, 120, 3 * lost, true, 60, 90, 0, true, 20, true);
+        require(!monitor.hopeless, "one good second must count");
+    }
+    // Fewer pictures than the game itself makes ends it too, whatever got lost. That was 21 of 30 on the Air.
+    for (const int onScreen : {21, 26, 28, 60}) {
+        VideoDetailMonitor monitor;
+        auto change = DetailChange::keep;
+        for (int i = 0; i <= 3; ++i) change = monitor.observe(i * 1000, 30, i * 30, 0, true, 60, 90, 0, true, 20, true, 100 + i * 30, 50 + i * onScreen);
+        require((monitor.hopeless >= 3 && change == DetailChange::reduce) == (onScreen < 27), "worse than no enhancement went unnoticed");
+        // A display that reports no times says nothing about what it shows.
+        monitor.observe(4000, 30, 120, 0, true, 60, 90, 0, true, 20, true);
+        require(!monitor.hopeless, "judged a display without times");
+        monitor.observe(5000, 30, 150, 0, true, 60, 90, 0, true, 20, true, 400, 0);
+        require(!monitor.hopeless, "took the first count for one second");
+    }
+    // One longer wait comes first. A break after another failure is twice as long, up to 16 minutes,
+    // but a game that ran well for longer than its last break starts over.
+    GameRelief relief;
+    require(relief.limitSeconds(.09) == .09 && !relief.overloaded(1000, 9), "gave up without a longer wait");
+    require(relief.limitSeconds(.09) == .12 && !relief.overloaded(2000, 2) && !relief.resting(2000), "gave up too early");
+    double at = 5000;
+    for (const double minutes : {1, 2, 4, 8, 16, 16}) {
+        require(relief.overloaded(at, 3) && relief.restMs == minutes * 60000, "wrong length of a break");
+        require(relief.resting(at + relief.restMs - 1) && !relief.resting(at + relief.restMs), "a break did not end");
+        at = relief.restUntilMs + 10000;
+    }
+    require(relief.overloaded(relief.restUntilMs + 17 * 60000, 3) && relief.restMs == 60000, "good play did not count");
+    // A slow picture now and then must not keep the lighter setting for good. Steady losses must.
+    for (const int lost : {1, 2}) {
+        VideoDetailMonitor monitor;
+        auto change = DetailChange::keep;
+        for (int i = 0; i <= 30; ++i) change = monitor.observe(i * 1000, 60, i * 60, i * lost * 2, true, 8, 60, 0, true, 8, true);
+        require((change == DetailChange::restore) == (lost == 1), "game detail returns at the wrong loss");
+    }
+    std::printf("base Mac: %d of %d late pictures could still be shown, %d spared the work\n", shown, 17 * 81, spared);
+}
+
+// A whole display is a large picture, and comparing doubles it. Whatever its size in bytes, the queue
+// must last from one capture to the next plus the work on the pair and one display slot.
+static void testLargeDisplay() {
+    using namespace sp;
+    constexpr uint64_t budget = 160 << 20;
+    struct Picture { uint64_t width, height, planes; };
+    for (auto [width, height, planes] : {Picture{2940, 1912, 2}, {3456, 2234, 1}, {3840, 2160, 1}, {3840, 2160, 2},
+                                         {5120, 2160, 1}, {5120, 2880, 1}, {5120, 2880, 2}, {6016, 3384, 1}, {6016, 3384, 2}}) {
+        const uint64_t bytes = width * height * 4 * planes;
+        for (uint64_t memory : {8ull << 30, 16ull << 30, 64ull << 30}) {
+            const auto at60 = queueSlots(bytes, budget, memory, 60), at120 = queueSlots(bytes, budget, memory, 120);
+            require(std::max(at60, at120) * bytes <= std::max(budget, memory / 16), "queue took too much memory");
+            // With 8 GB, comparing a whole 5K or 6K display shows few added pictures rather than take more.
+            if (planes == 2 && width >= 5120 && memory <= 8ull << 30) continue;
+            require(videoQueueSeconds(at60, 60) >= 1. / 30 + 0.025 + 0.016, "24 FPS film got no added pictures");
+            // A game sends each picture 36 ms ahead of its moment on a 60 Hz display.
+            require(videoQueueSeconds(at60, 60) >= 1. / 60 + 0.045 + 0.036, "30 FPS game got no added pictures");
+            require(videoQueueSeconds(at120, 120) >= 1. / 120 + 0.012 + 0.012, "60 FPS game got no added pictures");
+        }
+        require(queueSlots(bytes, budget, 0, 60) == std::max<uint64_t>(budget / bytes, 3), "bytes alone changed");
+    }
+    require(queueSlots(1920 * 1080 * 4, budget, 16ull << 30, 60) == 20, "ordinary windows changed");
+}
+
 int main() {
+    testLargeDisplay();
+    testGameOnBaseMac();
     testGameNative();
     testGame();
     testMatchedLoad();

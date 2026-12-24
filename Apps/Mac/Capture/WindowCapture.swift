@@ -943,7 +943,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
             }
         } else {
             let pixelSize = pixelSize(of: filter)
-            chosen = restartSize ?? CaptureResizePolicy.Size(width: pixelSize.width, height: pixelSize.height)
+            chosen = displayPixels() ?? restartSize ?? CaptureResizePolicy.Size(width: pixelSize.width, height: pixelSize.height)
         }
         confirmedResizeSize = chosen
         startStream(filter: filter, width: chosen.width, height: chosen.height, biplanar: true, generation: generation)
@@ -1069,6 +1069,14 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         }
     }
 
+    /// A display filter keeps the size it was made with, while the display can change its resolution.
+    private func displayPixels() -> CaptureResizePolicy.Size? {
+        guard case let .display(id) = target, let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return nil }
+        let bounds = CGDisplayBounds(id)
+        return CaptureResizePolicy.target(screenRect: bounds, contentRect: bounds,
+                                          scaleFactor: Double(mode.pixelWidth) / Double(mode.width))
+    }
+
     private func pixelSize(of filter: SCContentFilter) -> (width: Int, height: Int) {
         let scale = CGFloat(max(filter.pointPixelScale, 1))
         var width = Int((filter.contentRect.width * scale).rounded())
@@ -1176,16 +1184,23 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     }
     private func startResizeMonitoringIfNeeded(stream: SCStream, generation: UInt64) {
         stopResizeMonitoring(note: "new stream")
-        if let plan = regionPlan {
-            // Cropped attachments alone cannot tell us that the parent resized.
+        let plan = regionPlan
+        if plan != nil || displayPixels() != nil {
+            // Neither cropped attachments nor those of a whole display tell that the source changed its size.
             let timer = DispatchSource.makeTimerSource(queue: .main)
             let interval = DispatchTimeInterval.nanoseconds(Int(CaptureResizePolicy.quietNs))
             timer.schedule(deadline: .now() + interval, repeating: interval)
             timer.setEventHandler { [weak self, weak stream] in
                 guard let self, let stream, self.stream === stream, self.currentGeneration == generation,
-                      let filter = self.filter, let bounds = self.sourceContentBounds() else { return }
-                self.geometryLock.lock(); let scale = self.regionScale ?? plan.scale; self.geometryLock.unlock()
-                guard bounds.size != plan.contentSize || scale != plan.scale else { return }
+                      let filter = self.filter else { return }
+                var scale: CGFloat?
+                if let plan {
+                    guard let bounds = self.sourceContentBounds() else { return }
+                    self.geometryLock.lock(); scale = self.regionScale ?? plan.scale; self.geometryLock.unlock()
+                    guard bounds.size != plan.contentSize || scale != plan.scale else { return }
+                } else {
+                    guard let size = self.displayPixels(), size != self.confirmedResizeSize else { return }
+                }
                 self.stopStream()
                 self.commit(filter: filter, selection: self.selection, scale: scale)
             }

@@ -71,11 +71,11 @@ struct EnhancementFailure: Equatable {
                 return ("The selected engine can't enhance this video. Choose another in Engine & quality.",
                         "所选引擎不能增强这个视频，请在「引擎与画质」里换一个。")
             case .display:
-                return ("This display has too many pixels for frame generation. Choose a single window instead.",
-                        "屏幕分辨率太高，没法补帧。请改选单个窗口。")
+                return ("This display has too many pixels for frame generation. Use Select Area to enhance only a part.",
+                        "屏幕分辨率太高，没法补帧。请用「框选区域」只增强一部分。")
             case .window:
-                return ("This picture is too large for frame generation. Make the window smaller and try again.",
-                        "画面太大，没法补帧。请把窗口缩小一些再试。")
+                return ("This picture is too large for frame generation. Make the window smaller, or use Select Area to enhance only a part.",
+                        "画面太大，没法补帧。请把窗口缩小一些，或用「框选区域」只增强一部分。")
             }
         case (.engine, true):
             return ("Upscaling didn't start. Try again, or turn off upscaling.", "超分没能启动。请再试一次，或先关掉超分。")

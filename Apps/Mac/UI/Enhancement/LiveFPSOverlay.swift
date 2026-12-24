@@ -181,6 +181,9 @@ struct LiveHealth {
 
 enum LiveRuntimeStatus {
     static let interactiveBudgetWarning = "互动预算已用尽，赶不上的帧会计入覆盖率"
+    /// A game that is too much for this Mac. Until the next attempt it plays without added pictures.
+    static let gameRestWarning = "游戏暂时只放原画面"
+    static let budgetWarnings = [interactiveBudgetWarning, gameRestWarning]
     static func nativePassthroughIsCurrent(stats: [String: Any], now: TimeInterval, receipt: TimeInterval,
                                            generation: UInt64, config: UInt64, running: Bool, paused: Bool,
                                            committed: Bool, interpolation: Bool, pending: Bool) -> Bool {

@@ -6,7 +6,7 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.22.0 (87)**. An older installed version may have fewer features.
+This guide covers **0.22.1 (88)**. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
@@ -126,7 +126,10 @@ and edges. The Fast X2 window optimization path uses its own processing.
 Apple low latency uses an adaptive buffer for enhanced windows and displays.
 With **Content** set to **Other**, it requests a starting allowance of 80 ms,
 subject to time and memory limits. **Game** has no such floor: the buffer follows
-the measured time from capture to a finished picture.
+the measured time from capture to a finished picture. On a Mac that can't keep up,
+the app reduces the detail of generated frames unless the picture is enlarged, then waits
+up to 120 ms. If most of them are still too late, it plays only the original frames
+without added delay and tries again after a minute. Each failed attempt doubles the break.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves
@@ -386,11 +389,12 @@ that cannot fit in the scaling queue before converting pixels.
 
 The **Animation** profile doubles the frame rate with Apple low latency and enlarges
 with **Animation upscaling**, a bundled ArtCNN model that keeps outlines and flat
-colors clean. It always enlarges to 2×, from at most 1920×1080. Before it starts, the
+colors clean. It enlarges to 2×, from at most 1920×1080. Before it starts, the
 app times the model on this Mac. If it would need more than half of the available time,
 a window or display is first reduced to 720p. If that is still too slow, or a movie file
 is, Apple real-time super resolution takes over, and the status line names the one at work.
 That one needs macOS 26. On earlier systems the picture keeps its size and still gets the added frames.
+So does a window or display that would end up no larger, such as a whole 4K or 5K display.
 
 Animation is often drawn at 12 or 8 pictures a second and repeats each drawing. Live
 enhancement adds pictures between the drawings it receives. An export with **Content**
