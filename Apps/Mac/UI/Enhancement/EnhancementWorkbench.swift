@@ -8082,8 +8082,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             if case .window = target { followsWindow = !fullscreen }
             else { followsWindow = capture.region != nil && !fullscreen }
             outputFollowsWindow = followsWindow
-            // Under an opaque window, browsers count as hidden and stop their pictures, so a whole display would freeze.
-            let opaque = !interactionAvailable && (explicitViewer || r7Flag("--odf-r7-opaque"))
+            // Fullscreen viewing already fills the output; avoid transparent-window composition.
+            let opaque = interactionAvailable ? false : (explicitViewer || (windowTarget ? r7Flag("--odf-r7-opaque") : true))
             panel.isOpaque = opaque
             panel.backgroundColor = opaque ? .black : .clear
             outputPreview.layer?.isOpaque = opaque

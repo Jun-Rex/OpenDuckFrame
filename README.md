@@ -161,6 +161,7 @@ little delay. The buffer shrinks again when processing settles.
 
 **Content** is available with Apple low latency on window and display inputs. For a game,
 choose **Game**: the buffer follows this Mac's measured processing time, so controls feel closer.
+If this Mac can't keep up even with reduced detail, the game's own frames play without added delay and the app tries again later.
 **Video** suits web video. It tracks the movie when the capture speed varies.
 It estimates 24, 25 or 30 FPS and initially requests a 140 ms buffer, subject
 to limits. At 2×, and at 4× without upscaling, the app can shorten the buffer as processing settles,

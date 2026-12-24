@@ -348,6 +348,8 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 + (NSDictionary<NSString *, id> *)runPendingReplacementContract;
 + (NSDictionary<NSString *, id> *)runRejectedPTSContract;
 + (NSDictionary<NSString *, id> *)runPresentationBudgetContract;
+/// A game this Mac can't keep up with: one longer wait, then only originals for a while.
++ (NSDictionary<NSString *, id> *)runGameOverloadContract;
 /// CPU-only production-queue budget, recovery and stale callback contract.
 + (NSDictionary<NSString *, id> *)runR9FRCBudgetContract;
 @end

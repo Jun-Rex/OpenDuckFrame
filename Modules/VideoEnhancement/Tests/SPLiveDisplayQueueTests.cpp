@@ -584,6 +584,67 @@ static void testGameNative() {
     std::puts("X2 60 -> 120 -> 60: one native bypass and one exit");
 }
 
+// A MacBook Air with M3 enhancing its whole 60 Hz display. Measured there: 47 ms of work on each pair of
+// a 30 FPS game, and a picture must be ready 35 ms before the display shows it.
+static void testGameOnBaseMac() {
+    using namespace sp;
+    const double tick = 1000. / 60, lead = tick, work = 47, display = 35;
+    for (const double limit : {90., 116.7}) {
+        LivePacing pacing;
+        double delay = 0;
+        for (int i = 0; i < 90; ++i) {
+            const double now = 1000 + i * 2 * tick;
+            if (i > 2) pacing.recordReady(now - 4 * tick, work);
+            delay = pacing.advance(now, 0, limit, lead, work, display, tick, 0, 0, false, 0, true);
+        }
+        const bool fits = lead + work + display <= delay;
+        require(fits == (limit > 100), "waiting longer must be what lets the pictures through");
+        require((std::string(pacing.state) == "limited") == !fits, "a buffer that is too short went unnoticed");
+        require(delay <= 102, "waited longer than the work needs");
+    }
+    // Converting a picture that the next one will replace only holds up the pictures behind it.
+    // Play each of them against the display: whatever is turned away could never have been shown.
+    int shown = 0, spared = 0;
+    for (int phase = 0; phase < 17; ++phase) for (int late = -40; late <= 40; ++late) {
+        const double target = 200, next = target + tick, ready = target - display + late;
+        std::vector<DisplayQueueFrame> queue{{{2, 60}, std::llround(next * 1e6), 2, true}};
+        bool visible = false;
+        for (double slot = target - tick + phase; slot < target + 4 * tick && !queue.empty(); slot += tick) {
+            if (ready <= slot - display && queue.front().frameID == 2 && !visible && queue.size() == 1)
+                queue.insert(queue.begin(), {{1, 60}, std::llround(target * 1e6), 1, true});
+            const auto pick = chooseDisplayFrame(queue, std::llround(slot * 1e6));
+            if (pick == queue.size()) continue;
+            visible = queue[pick].frameID == 1;
+            if (visible) break;
+            queue.clear();
+        }
+        const bool kept = reachesScreen(std::llround(ready * 1e6), std::llround(display * 1e6),
+                                        std::llround(target * 1e6), std::llround(tick * 1e6));
+        require(kept || !visible, "turned away a picture that would have been shown");
+        shown += visible;
+        spared += !kept;
+    }
+    require(shown > 0 && spared > 0, "display replay covered one side only");
+    // Reduced detail, a longer wait, then nothing but originals: the last step needs most pictures lost, and for seconds.
+    for (const int lost : {3, 4, 15, 16}) {
+        VideoDetailMonitor monitor;
+        auto change = DetailChange::keep;
+        for (int i = 0; i <= 3; ++i) change = monitor.observe(i * 1000, 30, i * 30, i * lost, true, 60, 90, 0, true, 20, true);
+        require((change == DetailChange::reduce) == (lost >= 4), "wrong threshold for a lighter setting");
+        require((monitor.hopeless >= 3) == (lost > 15), "gave up on a game that still gains pictures");
+        monitor.observe(4000, 30, 120, 3 * lost, true, 60, 90, 0, true, 20, true);
+        require(!monitor.hopeless, "one good second must count");
+    }
+    // A slow picture now and then must not keep the lighter setting for good. Steady losses must.
+    for (const int lost : {1, 2}) {
+        VideoDetailMonitor monitor;
+        auto change = DetailChange::keep;
+        for (int i = 0; i <= 30; ++i) change = monitor.observe(i * 1000, 60, i * 60, i * lost * 2, true, 8, 60, 0, true, 8, true);
+        require((change == DetailChange::restore) == (lost == 1), "game detail returns at the wrong loss");
+    }
+    std::printf("base Mac: %d of %d late pictures could still be shown, %d spared the work\n", shown, 17 * 81, spared);
+}
+
 // A whole display is a large picture, and comparing doubles it. Whatever its size in bytes, the queue
 // must last from one capture to the next plus the work on the pair and one display slot.
 static void testLargeDisplay() {
@@ -599,8 +660,9 @@ static void testLargeDisplay() {
             // With 8 GB, comparing a whole 5K or 6K display shows few added pictures rather than take more.
             if (planes == 2 && width >= 5120 && memory <= 8ull << 30) continue;
             require(videoQueueSeconds(at60, 60) >= 1. / 30 + 0.025 + 0.016, "24 FPS film got no added pictures");
-            require((at60 - 2) / 60. >= 1. / 60 + 0.025 + 0.012, "30 FPS game got no added pictures");
-            require((at120 - 2) / 120. >= 1. / 120 + 0.012 + 0.012, "60 FPS game got no added pictures");
+            // A game sends each picture 36 ms ahead of its moment on a 60 Hz display.
+            require(videoQueueSeconds(at60, 60) >= 1. / 60 + 0.045 + 0.036, "30 FPS game got no added pictures");
+            require(videoQueueSeconds(at120, 120) >= 1. / 120 + 0.012 + 0.012, "60 FPS game got no added pictures");
         }
         require(queueSlots(bytes, budget, 0, 60) == std::max<uint64_t>(budget / bytes, 3), "bytes alone changed");
     }
@@ -609,6 +671,7 @@ static void testLargeDisplay() {
 
 int main() {
     testLargeDisplay();
+    testGameOnBaseMac();
     testGameNative();
     testGame();
     testMatchedLoad();

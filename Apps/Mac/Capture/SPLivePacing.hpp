@@ -8,7 +8,7 @@
 
 namespace sp {
 
-// Automatic video closes a bucket within one X2 output tick of capture.
+// Automatic video closes a bucket within one X2 output tick of capture, a game not even that.
 // The display link takes a frame roughly a tick before presentation.
 // Neither interval owns another queued frame. Keep small queues conservative.
 inline double videoQueueSeconds(uint64_t slots, double fps) {
@@ -25,6 +25,12 @@ inline uint64_t queueSlots(uint64_t pictureBytes, uint64_t budget, uint64_t memo
     return std::clamp<uint64_t>(std::max(budget / size, std::min(wanted, memory / 16 / size)), 3, 32);
 }
 
+// The next picture takes the screen once it is due. A generated one that cannot get there
+// first is lost, so do not spend the queue's time on converting it. Any clock, one unit.
+inline bool reachesScreen(int64_t now, int64_t lead, int64_t target, int64_t step) {
+    return now + lead < target + step;
+}
+
 // Sample work for a locked video clock, not display callbacks. A late batch
 // must not claim multiple seconds of pressure, and an idle gap is not a win.
 enum class DetailChange { keep, reduce, restore };
@@ -38,6 +44,7 @@ struct VideoDetailMonitor {
     double startMs = -1;
     uint64_t startPlanned = 0, startMisses = 0;
     int overloaded = 0, spare = 0;
+    int hopeless = 0; // seconds in a row that lost more than half of the added pictures
 
     DetailChange observe(double nowMs, int fps, uint64_t planned, uint64_t misses,
                          bool reduced, double readyMs, double budgetMs, int thermal,
@@ -56,9 +63,12 @@ struct VideoDetailMonitor {
         // A saturated engine may produce no completed timing samples.
         const bool tooSlow = matching && groupMs * fps > 1000;
         overloaded = moving && (tooSlow || ((!reduced || matching) && lost * 8 >= count)) ? overloaded + 1 : 0;
-        // A game keeps a much smaller budget, so there the work itself decides.
+        hopeless = moving && lost * 2 > count ? hopeless + 1 : 0;
+        // A game keeps a much smaller budget, so there the work itself decides. It has no room
+        // for the odd slow picture either, and one in thirty does not mean pressure.
         const bool roomy = game ? readyMs * fps < 700 : readyMs + 500.0 / fps + 32 < budgetMs;
-        spare = moving && reduced && !tooSlow && !lost && thermal < 2 && readyMs > 0 && roomy ? spare + 1 : 0;
+        const bool calm = game ? lost * 30 <= count : !lost;
+        spare = moving && reduced && !tooSlow && calm && thermal < 2 && readyMs > 0 && roomy ? spare + 1 : 0;
         if (overloaded >= 3) return DetailChange::reduce;
         if (spare >= 30) return DetailChange::restore;
         return DetailChange::keep;
