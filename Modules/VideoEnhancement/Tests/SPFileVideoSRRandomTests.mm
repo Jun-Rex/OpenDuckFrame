@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import "SPFileAppleVideoSRScaler.h"
+#include <atomic>
 #include <initializer_list>
 #include <cmath>
 static CVPixelBufferRef source(int frame,int color,BOOL full){
@@ -44,6 +45,22 @@ static BOOL recycledAttachments() {
  }
  return ok;
 }
+// Changing another setting prepares a second one while the first still works.
+static BOOL bestTimeKept() {
+ auto make=[]{return [[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:480 sourceHeight:270 outputWidth:1920 outputHeight:1080 error:nil];};
+ SPFileAppleVideoSRScaler *first=make(); if(!first||!(first.secondsPerFrame>0))return NO;
+ static std::atomic<bool> stop{false}; dispatch_group_t work=dispatch_group_create();
+ dispatch_group_async(work,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+  for(int i=0;!stop&&i<2000;i++){
+   CVPixelBufferRef input=source(i%3,0,NO); dispatch_semaphore_t done=dispatch_semaphore_create(0);
+   if([first submit:input ptsUs:1000000+i*33333 completion:^(CVPixelBufferRef b,NSError *e){(void)e;if(b)CVPixelBufferRelease(b);dispatch_semaphore_signal(done);}])
+    dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_SEC));
+   CVPixelBufferRelease(input);
+  }
+ });
+ BOOL ok=YES; for(int i=0;i<3;i++){SPFileAppleVideoSRScaler *next=make();ok &=next&&next.secondsPerFrame<=first.secondsPerFrame;}
+ stop=true; dispatch_group_wait(work,DISPATCH_TIME_FOREVER); return ok;
+}
 int main(){@autoreleasepool{
  BOOL all=YES;
  for(int color=0;color<3;color++)for(int full=0;full<2;full++){
@@ -67,6 +84,6 @@ int main(){@autoreleasepool{
   BOOL colorOK=abs(yuv[0]-120)<=8&&abs(yuv[1]-85)<=8&&abs(yuv[2]-200)<=8;BOOL ok=valid&&randomOnly&&colorOK&&badPTS&&badColor;all &=ok;
   printf("{\"ok\":%s,\"matrix\":\"%s\",\"range\":\"%s\",\"frames\":3,\"colorYUV\":[%d,%d,%d],\"random\":%lu,\"sequential\":%lu,\"history\":%lu,\"temporal\":false,\"badPTSRejected\":%s,\"badColorRejected\":%s,\"scope\":\"actual VT Random scaler source and synthetic patterns; no file GUI/drawable/AV\"}\n",ok?"true":"false",color==2?"601-ebu":(color==1?"601":"709"),full?"full":"video",yuv[0],yuv[1],yuv[2],(unsigned long)[d[@"random"] unsignedIntegerValue],(unsigned long)[d[@"sequential"] unsignedIntegerValue],(unsigned long)[d[@"history"] unsignedIntegerValue],badPTS?"true":"false",badColor?"true":"false");
  }
- BOOL bounded=boundedOutputPool(), attachments=recycledAttachments();printf("{\"boundedOutputPool\":%s,\"recycledAttachments\":%s}\n",bounded?"true":"false",attachments?"true":"false");
- return all&&bounded&&attachments?0:1;
+ BOOL bounded=boundedOutputPool(), attachments=recycledAttachments(), best=bestTimeKept();printf("{\"boundedOutputPool\":%s,\"recycledAttachments\":%s,\"bestTimeKept\":%s}\n",bounded?"true":"false",attachments?"true":"false",best?"true":"false");
+ return all&&bounded&&attachments&&best?0:1;
 }}

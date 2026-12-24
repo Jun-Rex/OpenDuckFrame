@@ -3,7 +3,9 @@
 #import "SPPlayerCore.h"
 #import "SPFileRifeEngine.h"
 #import "SPFileDistilEngine.h"
+#import "SPFileAppleVideoSRScaler.h"
 #import <dlfcn.h>
+#include <initializer_list>
 
 @interface HeadlessFileProvider : NSObject <SPFileFrameProvider>
 @property BOOL shouldFail;
@@ -36,6 +38,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
     BOOL apple=argc==3 && strcmp(argv[2],"apple")==0;
     BOOL metalfx=argc==3 && strcmp(argv[2],"metalfx")==0;
     BOOL videoSR=argc==3 && strcmp(argv[2],"videosr")==0;
+    BOOL videoSRAuto=argc==3 && strcmp(argv[2],"videosr-auto")==0;
     NSString *engine=argc==4?[NSString stringWithUTF8String:argv[2]]:(apple?@"apple.low-sr":(metalfx?@"metalfx.spatial":(videoSR?@"apple.video-sr":@"lanczos")));
     NSBundle *resources=argc==4?[NSBundle bundleWithPath:[NSString stringWithUTF8String:argv[3]]]:NSBundle.mainBundle;
     int outputWidth=argc==4?320:((apple||metalfx||videoSR)?1920:640), outputHeight=argc==4?192:((apple||metalfx||videoSR)?1080:384);
@@ -53,6 +56,24 @@ int main(int argc,const char **argv) { @autoreleasepool {
         [core stop];return 4;
     }
     __block BOOL prepared=NO,finished=NO;__block NSString *reason=@"";
+    if(videoSRAuto) {
+        // Apple video SR has to give way when it can't follow the movie.
+        SPFileAppleVideoSRScaler *model=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:core.videoInfo.width sourceHeight:core.videoInfo.height outputWidth:0 outputHeight:0 error:&error];
+        const double needed=model.secondsPerFrame*24;model=nil;bool ok=needed>0;
+        // Added frames have to be enlarged as well.
+        for(double pictures:{1.0,2.0,5.0}) {
+            prepared=finished=NO;core.fileScalerPictures=pictures;
+            [core prepareFileScalerWidth:0 height:0 engine:@"apple.video-sr" variant:@"none" resourceBundle:resources completion:^(BOOL ok,NSString *message){prepared=ok;reason=message;finished=YES;}];
+            const bool active=awaitCondition(^BOOL{return finished;},20) && prepared && [core activatePreparedFileLanczos] && core.fileLanczosActive;
+            // Preparing it again may find a somewhat better time, never a worse one.
+            const bool stays=[core.fileScalerID isEqualToString:@"apple.video-sr"],gives=[core.fileScalerID isEqualToString:@"apple.low-sr"];
+            const bool right=active && (needed*pictures<=0.9 ? stays : needed*pictures>1.5 ? gives : stays||gives);
+            printf("{\"ok\":%s,\"pictures\":%.0f,\"shareOfTimeNeeded\":%.2f,\"scaler\":\"%s\",\"output\":\"%dx%d\"}\n",right?"true":"false",pictures,needed*pictures,core.fileScalerID.UTF8String,core.fileLanczosWidth,core.fileLanczosHeight);
+            ok=ok && right;
+        }
+        if(!ok)fprintf(stderr,"%s\n",reason.UTF8String);
+        [core stop];return ok?0:6;
+    }
     [core prepareFileScalerWidth:outputWidth height:outputHeight engine:engine variant:@"none" resourceBundle:resources completion:^(BOOL ok,NSString *message){prepared=ok;reason=message;finished=YES;}];
     if(!awaitCondition(^BOOL{return finished;},15) || !prepared) { fprintf(stderr,"prepare: %s\n",reason.UTF8String);[core stop];return 5; }
     bool committed=[core activatePreparedFileLanczos] && core.fileLanczosActive && core.fileLanczosWidth==outputWidth && core.fileLanczosHeight==outputHeight;

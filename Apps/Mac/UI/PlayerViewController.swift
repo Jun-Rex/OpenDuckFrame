@@ -3631,8 +3631,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         return committed
     }
 
-    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
+        core.fileScalerPictures = pictures
         workbenchScalerPreparationGeneration &+= 1
         let generation = workbenchScalerPreparationGeneration
         if ["apple.low-sr", "artcnn.c4f16"].contains(engine) && width == 0 && height == 0 {
@@ -3647,6 +3648,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             guard input.width > 0, input.height > 0, output.width > 0, output.height > 0,
                   output.width / input.width == output.height / input.height else {
                 completion(false, "苹果视频超分不支持当前输入尺寸或倍率。"); return
+            }
+            // It would reduce this movie first and add nothing. The real-time one keeps the original size.
+            if automatic, Int(output.width) <= sourceWidth, Int(output.height) <= sourceHeight {
+                core.prepareFileScalerWidth(0, height: 0, engine: "apple.low-sr", variant: "optional", completion: completion)
+                return
             }
             let factor = Int32(output.width / input.width)
             let originalCore = ObjectIdentifier(core)

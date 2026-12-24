@@ -115,7 +115,8 @@ Both entries are disabled unless the Mac supports Apple real-time super
 resolution on macOS 26 or later. Both use Apple low latency for frame
 generation where available. Your default and saved profiles stay unchanged.
 **Apple video super resolution** is a separate option. Turn off frame generation
-to use it on a window or display.
+to use it on a window or display. When the Mac can't keep up with it at an
+automatic output size, the real-time one takes over.
 
 **Check the output against the original.** For example, if a 1920 × 1080
 movie has a valid automatic target of 1920 × 1080, Apple real-time super
@@ -126,7 +127,7 @@ whenever neither target dimension increases. Frame generation can continue.
 To lift it, set **Output size** to **Automatic (supported factor)**. For live
 sources, you can also open **Engine & quality** and set **Interpolation detail**
 to **Automatic**. If enhancement is running, click **Apply Changes**.
-Manual output sizes and Apple video super resolution follow their own sizing rules.
+Manual output sizes follow their own sizing rules.
 
 Automatically resizing the source window requires Accessibility access.
 You can play a file fullscreen on a selected display.

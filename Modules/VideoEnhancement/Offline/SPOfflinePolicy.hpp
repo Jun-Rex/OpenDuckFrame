@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace sp::offline {
@@ -212,5 +213,20 @@ inline int64_t estimateBytes(double videoBits, double audioBits, double seconds)
 
 inline NSInteger spaceError(int64_t required, int64_t available) {
     return available < required ? SPOfflineErrorDiskSpace : 0;
+}
+
+// macOS keeps its swap files here. When memory and this space both run out, the Mac can freeze and restart.
+constexpr const char *swapVolume = "/System/Volumes/VM";
+constexpr int64_t swapReserve = 4'000'000'000, swapMinimum = 2'000'000'000;
+
+// A short export takes too little to matter. One that goes on may use the space down to where it would pause.
+inline int64_t roomForSwap(int64_t bytes, bool resumed) {
+    return std::min(bytes, resumed ? swapMinimum : swapReserve);
+}
+
+// The volumes of a disk share its free space: disk3s5 and disk3s6 are both on disk3.
+inline std::string_view wholeDisk(std::string_view device) {
+    const size_t number = device.find_first_of("0123456789");
+    return number == std::string_view::npos ? device : device.substr(0, device.find('s', number));
 }
 } // namespace sp::offline

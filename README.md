@@ -122,7 +122,7 @@ With **Frames + Upscale** at its initial settings, the app skips upscaling
 if neither target dimension exceeds the source. Output stays at the original
 size and frame generation can continue. **Efficient Duo** still uses its
 smaller input, so the result can lose detail or be smaller than the source.
-Manual output sizes and Apple video super resolution keep their own rules.
+Manual output sizes keep their own rules.
 
 To lift the 480p cap, choose **Scale → Output size → Automatic (supported factor)**.
 The separate 720p setting is under **Engine & quality → Interpolation detail**.

@@ -28,7 +28,7 @@ private struct Profile: Equatable {
     var providerSync: Bool?, scalerSync: Bool?
     var providerCancels = 0, scalerCancels = 0, commits = 0, outputs = 0
     var commitOK = true
-    var variant: String?
+    var variant: String?, pictures: Double?
 
     func workbenchPrepareFileLowLatency(completion: @escaping Reply) {
         provider = completion
@@ -36,8 +36,8 @@ private struct Profile: Equatable {
     }
     func workbenchPrepareFileRife(modelID: String, quality: String, completion: @escaping Reply) { provider = completion }
     func workbenchPrepareFileDistil(completion: @escaping Reply) { provider = completion }
-    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, completion: @escaping Reply) {
-        self.variant = variant
+    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, completion: @escaping Reply) {
+        self.variant = variant; self.pictures = pictures
         scaler = completion
         if let scalerSync { completion(scalerSync, "scaler") }
     }
@@ -77,8 +77,9 @@ private struct Profile: Equatable {
 
     func apply(_ player: Player) {
         selection = player
-        let mode = 2, numerator: Int64 = 0, denominator: Int64 = 1
+        let mode = 2, numerator: Int64 = 0, denominator: Int64 = 1, pictures = 2.0
         let request = profile, planned = 2, rematching: Int? = nil
+        let stays = rematching != nil || startedFromPlayer
         func unchanged() -> Bool { rematching != nil || profile == request }
         // ACTUAL_FILE_REQUEST
     }
@@ -94,7 +95,7 @@ private struct Profile: Equatable {
                 let previous = workbench.fileApplied
                 workbench.apply(player)
                 precondition(player.provider != nil && player.scaler != nil, "Both Apple preparations must start before either callback")
-                precondition(player.variant == workbench.profile.fileScaleVariant)
+                precondition(player.variant == workbench.profile.fileScaleVariant && player.pictures == 2)
                 let first = providerFirst ? player.provider! : player.scaler!
                 let last = providerFirst ? player.scaler! : player.provider!
                 first(failedStep != 1, "first")
@@ -171,6 +172,16 @@ private struct Profile: Equatable {
             player.provider!(true, "")
             player.scaler!(true, "")
             precondition(player.commits == 1 && player.outputs == 1)
+        }
+
+        do {
+            // A click in the player enhances where it is and never moves its window.
+            let workbench = Workbench(), player = Player()
+            workbench.startedFromPlayer = true
+            workbench.apply(player)
+            player.provider!(true, "")
+            player.scaler!(true, "")
+            precondition(player.commits == 1 && player.outputs == 0 && !workbench.startedFromPlayer)
         }
 
         for (engine, scaler) in [("rife.metal", "apple.low-sr"), ("distildrba.coreml", "apple.low-sr"),

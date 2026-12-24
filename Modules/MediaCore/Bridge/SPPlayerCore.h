@@ -145,6 +145,8 @@ NS_SWIFT_UI_ACTOR
 - (void)prepareFileLanczosWidth:(int)width height:(int)height completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant completion:(void (^)(BOOL ready, NSString *message))completion;
+/// Pictures the scaler gets for each one in the movie: more than one with added frames. Set it before preparing.
+@property (nonatomic) double fileScalerPictures;
 - (BOOL)activatePreparedFileLanczos;
 - (void)cancelPreparedFileLanczos;
 - (void)disableFileLanczos;

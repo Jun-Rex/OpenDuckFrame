@@ -790,6 +790,10 @@ enum ScalerSelection {
         default: EnhancementText.t("Apple real-time super resolution", "苹果实时超分")
         }
     }
+    /// The status says so when the real-time upscaler had to take over from the chosen one.
+    @MainActor static func status(_ text: String, running: String?, chosen: String) -> String {
+        running == ids[0] && chosen != ids[0] ? text + " · " + EnhancementText.t("Apple real-time SR", "苹果实时超分") : text
+    }
 
     static func normalize(_ profile: inout EnhancementProfile) {
         if !profile.usesEfficientScaling { profile.efficientScaling = nil }
@@ -3377,8 +3381,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                        "scale|apple.low-sr", symbol: "arrow.up.left.and.arrow.down.right", color: .systemGreen,
                        enabled: SPAppleLowLatencySR.isSupported()),
             libraryRow(ScalerSelection.title("apple.video-sr"),
-                       EnhancementText.t("May need a model download. Turn off frame generation for windows and displays.",
-                                         "首次使用可能需要下载模型。增强窗口或显示器时，请先关闭补帧。"),
+                       EnhancementText.t("May need a model download. Turn off frame generation for windows and displays. Switches to the real-time one if this Mac can't keep up.",
+                                         "首次使用可能需要下载模型。增强窗口或显示器时，请先关闭补帧。这台 Mac 跟不上播放时，会改用苹果实时超分。"),
                        "scale|apple.video-sr", symbol: "video", color: .systemIndigo, enabled: SPAppleVideoSR.isSupported()),
             libraryRow(ScalerSelection.title(ScalerSelection.animation),
                        SPAppleLowLatencySR.isSupported()
@@ -4223,10 +4227,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     statusLabel.stringValue = EnhancementText.t("Detecting frame rate…", "正在识别帧率…")
                 } else if current && plan.interpolationActive && !native {
                     statusLabel.stringValue = plan.scaleActive
-                        ? EnhancementText.t("Generating frames and upscaling", "正在补帧和超分")
+                        ? ScalerSelection.status(EnhancementText.t("Generating frames and upscaling", "正在补帧和超分"),
+                                                 running: plan.scaleEngineID, chosen: applied.scaleEngineID)
                         : EnhancementText.t("Frame generation on", "正在补帧")
                 } else if current && plan.scaleActive {
-                    statusLabel.stringValue = EnhancementText.t("Upscaling", "正在超分")
+                    statusLabel.stringValue = ScalerSelection.status(EnhancementText.t("Upscaling", "正在超分"),
+                                                                     running: plan.scaleEngineID, chosen: applied.scaleEngineID)
                 } else if native && plan.interpolationActive {
                     statusLabel.stringValue = EnhancementText.t("Native frame rate", "原帧率播放")
                 }
@@ -4536,10 +4542,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                             self.statusLabel.stringValue = EnhancementText.originalSizeStatus(interpolating: player.workbenchMotionPlusActive)
                         } else if player.workbenchMotionPlusActive {
                             self.statusLabel.stringValue = player.workbenchFileLanczosActive
-                                ? EnhancementText.t("Frame generation + upscaling", "补帧和超分已开启")
+                                ? ScalerSelection.status(EnhancementText.t("Frame generation + upscaling", "补帧和超分已开启"),
+                                                         running: player.workbenchFileScalerID, chosen: (self.fileApplied ?? self.profile).scaleEngineID)
                                 : EnhancementText.t("Frame generation on", "正在补帧")
                         } else {
-                            self.statusLabel.stringValue = EnhancementText.t("Upscaling", "正在超分")
+                            self.statusLabel.stringValue = ScalerSelection.status(EnhancementText.t("Upscaling", "正在超分"),
+                                running: player.workbenchFileScalerID, chosen: (self.fileApplied ?? self.profile).scaleEngineID)
                         }
                         self.statusLabel.textColor = .labelColor
                     } else if player.workbenchMotionPlusRequested && !warning.isEmpty {
@@ -6202,9 +6210,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         sizePopup.isEnabled = profile.scaleEngineID != ScalerSelection.animation
         srInputRow?.isHidden = profile.sourceKind == "file" || profile.usesEfficientScaling
         if profile.scaleEngineID == "apple.video-sr" {
-            srInputHint.stringValue = profile.sourceKind == "file"
-                ? EnhancementText.t("Apple video SR may reduce large inputs and download a system model.", "苹果视频超分可能先缩小大画面并下载系统模型。")
-                : EnhancementText.t("Apple video SR may reduce large inputs and download a system model. Turn off frame generation for window or display capture.", "苹果视频超分可能先缩小大画面并下载系统模型；采集窗口或显示器时请关闭帧生成。")
+            // A size set by hand is kept, so only automatic sizes can switch.
+            let automatic = profile.outputWidth == 0 && profile.outputHeight == 0
+            srInputHint.stringValue = (profile.sourceKind == "file" ? "" : EnhancementText.t("Turn off frame generation first. ", "请先关闭补帧。"))
+                + EnhancementText.t("May reduce large inputs and download a system model.", "可能先缩小大画面、下载系统模型。")
+                + (automatic ? EnhancementText.t(" Switches to Apple real-time super resolution if this Mac can't keep up.", "这台 Mac 跟不上播放时，会改用苹果实时超分。") : "")
         } else if profile.scaleEngineID == ScalerSelection.animation {
             srInputHint.stringValue = EnhancementText.t("Enlarges to 2×. Switches to Apple real-time super resolution if this Mac can't keep up.",
                                                         "放大到 2 倍。这台 Mac 跟不上播放时，会改用苹果实时超分。")
@@ -6713,19 +6723,21 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
         }
         let mode: Int, numerator: Int64, denominator: Int64
+        var pictures = 1.0 // for each one in the movie
         let screen = stays ? player.view.window?.screen : selectedScreen()
         let planned = filePlanRate(request, player: player, hz: rematching?.hz ?? screen?.maximumFramesPerSecond ?? 0)
         if !request.interpolationEnabled {
             mode = 2; numerator = 0; denominator = 1
         } else {
             switch planned {
-            case .multiplier(let value): mode = value; numerator = 0; denominator = 1
+            case .multiplier(let value): mode = value; numerator = 0; denominator = 1; pictures = Double(value)
             case .fixedFPS(let n, let d):
                 guard WorkbenchRate.fileAllows(request.rate, input: player.workbenchSourceFPS) else {
                     fileApplyError = EnhancementText.t("For file playback choose a fixed rate up to 5× the source rate.", "文件固定帧率最多为来源帧率的 5 倍。")
                     statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
                 }
                 mode = 1; numerator = n; denominator = d
+                pictures = Double(n) / Double(d) / player.workbenchSourceFPS
             }
         }
         if request.interpolationEnabled && request.interpolationEngineID == "distildrba.coreml" {
@@ -6819,7 +6831,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             guard self.filePreparing, self.filePrepareToken == token else { return }
             guard request.scaleEnabled else { completion(true, ""); return }
             player.workbenchPrepareFileScaler(engine: request.scaleEngineID, variant: request.fileScaleVariant,
-                                              width: request.outputWidth, height: request.outputHeight, completion: completion)
+                                              width: request.outputWidth, height: request.outputHeight,
+                                              pictures: pictures, completion: completion)
         }
         func afterInterpolation(_ ready: Bool, _ message: String) {
             guard self.filePreparing, self.filePrepareToken == token else { return }

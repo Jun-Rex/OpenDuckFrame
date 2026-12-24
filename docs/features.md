@@ -258,8 +258,9 @@ Exports run one after another in the background, together with those added by th
 a restart or a power cut, opening the app continues from the last finished part, usually
 less than a minute back. It works more slowly then, in case the export was too much for
 the Mac, and gives up if the Mac goes down again. An export needs about 2 GB of memory, up
-to 4 GB for a 4K movie, and pauses while the Mac has run out of it. **Stop** discards the
-unfinished copy.
+to 4 GB for a 4K movie, and pauses while the Mac has run out of it. macOS needs free space on
+the startup disk when that happens, so a long export that would leave less than 4 GB there
+doesn't start. **Stop** discards the unfinished copy.
 
 **HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
 including the source's static mastering and light-level metadata when available.
@@ -335,6 +336,9 @@ to fit the supported factor and a 3200×1800 live output box. File input is simi
 reduced when needed. Reducing an input can lose detail; actual quality and speed
 must be assessed on the source and device. Unsupported sizes or factors are
 reported rather than silently switching to another engine. SDR 8-bit is required.
+Apple video SR needs tens of milliseconds for a picture even on the fastest Macs. With automatic
+output the app times it first. If it can't follow the source, added frames included, Apple
+real-time super resolution takes over, and the status line names the one at work.
 For file playback, Apple video SR currently requires a complete, uncropped NV12
 frame with supported 601 or 709 color metadata.
 
@@ -356,14 +360,14 @@ The scaler chooses its own enlargement factor for the actual input size.
 Input dimensions are rounded down to multiples of four. A supported scale
 factor must produce even output dimensions within 3840 × 2160.
 
-For regular **Automatic (supported factor)** output, Apple real-time super
-resolution compares a valid target size with the dimensions of the original
-file or captured frame. If neither dimension would increase, it skips
-scaling and preserves the original dimensions. Frame generation can stay
+For regular **Automatic (supported factor)** output, Apple's upscalers
+compare a valid target size with the dimensions of the original
+file or captured frame. If neither dimension would increase, they skip
+scaling and preserve the original dimensions. Frame generation can stay
 active. An unsupported size or a missing scale factor can still produce an
 error.
 
-The **Efficient Duo** setting, manual sizes and Apple video super resolution
+The **Efficient Duo** setting and manual sizes
 keep their existing sizing rules. Efficient Duo can trade detail for a lower
 processing load and may produce a smaller picture than the source. For 1080p
 or higher, compare **Film** with the original first. To restore regular sizing,
