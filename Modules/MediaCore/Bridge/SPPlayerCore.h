@@ -167,6 +167,8 @@ NS_SWIFT_UI_ACTOR
 
 @property (nonatomic, readonly) double frameInterpolationCoverage;
 @property (nonatomic, readonly) double frameInterpolationMissed;
+/// Pictures per second while a movie runs below its requested rate because this Mac can't keep up, otherwise 0.
+@property (nonatomic, readonly) double frameInterpolationReducedFPS;
 
 - (void)setMotionCompareEnabled:(BOOL)enabled;
 /// 0 enhanced, 1 original, 2 side-by-side; source is bound to each output frame.

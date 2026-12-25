@@ -61,6 +61,7 @@ private final class SourceSizeControls {
  final class Player {
   var workbenchMotionPlusActive = false
   var workbenchSourceFPS: Double = 24
+  var workbenchReducedFPS = 0.0
   var workbenchIsPlaying = true
   var workbenchPlaybackEnded = false
   var workbenchMotionPlusRequested = false
@@ -68,6 +69,8 @@ private final class SourceSizeControls {
   var workbenchSourceDetailPreserved = false
  }
  var fileScaleNote = ""
+ var fileRateNote = ""
+ var fileRate: RateRequest?
  final class Label {
   var stringValue = ""
   var textColor: NSColor?
@@ -605,6 +608,30 @@ private final class SourceSizeControls {
   precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: "") == "Frame generation on")
   precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: true, note: "") == "Original size · Upscaling skipped")
   precondition(EnhancementText.movieStatus(scaling: "Upscaling", interpolating: false, originalSize: false, note: "") == "Upscaling")
+
+  // A Mac that can't carry 24 to 60 says what it does instead, in the target and in the status.
+  let slowMovie = WorkbenchActionControls()
+  slowMovie.profile.sourceKind = "file"
+  slowMovie.profile.interpolationEnabled = true
+  slowMovie.profile.interpolationEngineID = "apple.lowlatency"
+  slowMovie.profile.rate = .fixedFPS(numerator: 60, denominator: 1)
+  slowMovie.filePlayer = WorkbenchActionControls.Player()
+  slowMovie.fileRate = slowMovie.profile.rate
+  slowMovie.updateRateSummary()
+  precondition(slowMovie.rateSummary.stringValue.contains("24 → 60 FPS"))
+  slowMovie.filePlayer?.workbenchReducedFPS = 48
+  slowMovie.fileRateNote = "why"
+  slowMovie.updateRateSummary()
+  precondition(slowMovie.rateSummary.stringValue.contains("24 → 48 FPS") && slowMovie.rateSummary.toolTip == "why")
+  slowMovie.fileRate = .multiplier(2)
+  slowMovie.updateRateSummary()
+  precondition(slowMovie.rateSummary.stringValue.contains("24 → 60 FPS"), "A plan not applied yet keeps its own target")
+  let doubled = EnhancementText.reducedRate(from: 60, to: 47.952, source: 23.976)
+  let originals = EnhancementText.reducedRate(from: 60, to: 24, source: 24)
+  precondition(doubled.contains("60 FPS") && doubled.contains("47.95") && originals.contains("original rate"))
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: "", rate: doubled) == "Frame generation on · " + doubled)
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: false, note: "", rate: originals) == originals)
+  precondition(EnhancementText.movieStatus(scaling: "Upscaling", interpolating: false, originalSize: false, note: "", rate: originals) == "Upscaling · " + originals)
 
   let activeFile = WorkbenchActionControls()
   activeFile.profile.sourceKind = "file"

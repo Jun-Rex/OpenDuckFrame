@@ -59,6 +59,7 @@ struct SPBudgetEntry {
     int64_t sourceSlotUs = 0;
     bool sourceEmitted = false;
     bool usesFileCadence = false;
+    bool offGrid = false; // plays at its own time, so an even part of the grid would skip it
     std::vector<SPFileCadenceEvent> scheduledBetween;
     std::vector<CVPixelBufferRef> generatedBetween;
     int64_t submitUs = 0;
@@ -461,6 +462,10 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         return double(_activeFileRate.fps.num) / _activeFileRate.fps.den / _media.videoFps;
     return _activeFileRate.multiplier;
 }
+- (double)reducedFileFPS {
+    std::lock_guard<std::mutex> lock(_mtx);
+    return _fileDisplay.reducedFPS(_activeFileRate, _media.videoFps);
+}
 - (size_t)pendingSourceFrameCount {
     std::lock_guard<std::mutex> lock(_mtx);
 
@@ -494,11 +499,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         _chainEnded = false;
         _filledOnce = false;
         _pairsMissed = 0;
-        _coverageWindow.clear();
-        _coverageWindowCovered = _coverageWindowMissed = 0;
-        _emitWindow.clear();
-        _emitBenefitSum = _emitBenefitCoveredSum = 0.0;
-        _emitToggles = 0;
+        [self clearCoverageLocked];
         _emitLastCovered = -1;
         _emitLastBenefit = 0.0f;
         _kpiMissedSeen = 0;
@@ -512,6 +513,14 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
                          info.videoWidth, info.videoHeight, info.videoFps, _bufferSeconds, _bufferSecondsRequested,
                          spBudgetPhysicalMemory() / 1073741824.0, _bytesPerFrame / 1048576.0, _ringCapacity, _memoryCap,
                          (int)_memoryFits, _memoryRequiredGB);
+}
+
+- (void)clearCoverageLocked {
+    _coverageWindow.clear();
+    _coverageWindowCovered = _coverageWindowMissed = 0;
+    _emitWindow.clear();
+    _emitBenefitSum = _emitBenefitCoveredSum = 0.0;
+    _emitToggles = 0;
 }
 
 #pragma mark - Status
@@ -601,11 +610,24 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 
 - (void)applyFileBudgetLocked:(SPBudgetEntry &)entry {
     if (_fileDisplay.divisor == 1 || !entry.usesFileCadence) return;
-    if (!_fileDisplay.divisor) {
+    if (_fileDisplay.divisor < 1) {
+        entry.offGrid = true;
         entry.scheduledSource = true;
         entry.sourceSlotUs = entry.ptsUs;
         entry.scheduledBetween.clear();
-    } else {
+        // Only a pair the engine accepts has an interval.
+        if (_fileDisplay.divisor == SPFileDisplayBudget::doubled && entry.eligible && entry.deltaUs > 0 && !entry.pair.cut) {
+            SPFileCadenceEvent middle;
+            middle.ptsUs = entry.ptsUs + entry.deltaUs / 2;
+            middle.action = SPScheduleAction::Interpolate;
+            middle.frameA = entry.seq;
+            middle.frameB = entry.seq + 1;
+            middle.phase = {1, 2};
+            entry.scheduledBetween.push_back(middle);
+            entry.pair.eligible = true;
+            entry.pair.state = SPBudgetPairState::Idle;
+        }
+    } else if (!entry.offGrid) {
         entry.scheduledSource &= _fileDisplay.keep(entry.sourceSlotUs, _activeFileRate.fps);
         auto &slots = entry.scheduledBetween;
         slots.erase(std::remove_if(slots.begin(), slots.end(), [&](const auto &event) {
@@ -620,8 +642,9 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 
 - (void)recordFileGroupLocked:(int64_t)elapsedUs period:(double)periodUs {
     const int previous = _fileDisplay.divisor;
-    _fileDisplay.completed(_fileWait, elapsedUs, periodUs, _activeFileRate);
+    _fileDisplay.completed(_fileWait, elapsedUs, periodUs, _activeFileRate, _media.videoFps);
     if (previous == _fileDisplay.divisor) return;
+    [self clearCoverageLocked];
     // Decode can be seconds ahead. Retire only work that has not started.
     for (auto &entry : _ring) {
         if (entry.pair.state != SPBudgetPairState::InFlight && entry.pair.state != SPBudgetPairState::Ready)
@@ -638,7 +661,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     const double rate = std::max(_live.playbackRate->load(), 0.01);
     const double sourceInterval = FileInferenceBudget::sourcePeriod(_media.frameIntervalUs,
                                                                      _activeFileProvider ? e.deltaUs : 0);
-    const double outputInterval = _activeFileRate.kind == SPRateKind::FixedFPS
+    const double outputInterval = _activeFileRate.kind == SPRateKind::FixedFPS && _fileDisplay.divisor > 0
         ? (1000000.0 * _activeFileRate.fps.den / _activeFileRate.fps.num) / rate
         : sourceInterval / (std::max(_activeFileRate.multiplier, 2) * rate);
     if (firstPair) {
@@ -1280,6 +1303,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             prev.pair.eligible = true;
             prev.pair.cut = cutBefore;
             prev.deltaUs = delta;
+            if (_fileDisplay.played(_fileWait, delta / std::max(rc.playbackRate, 0.01))) [self clearCoverageLocked];
             probePrev = metal != nil && prev.probeTex != nil && prev.probeCommitted;
             prevProbe = prev.probeTex;
         } else {
@@ -1589,7 +1613,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         ctx.paused = _live.paused->load();
 
         const size_t depth = _queueDepth ? _queueDepth() : 0;
-        const double outputInterval = _activeFileRate.kind == SPRateKind::FixedFPS
+        const double outputInterval = _activeFileRate.kind == SPRateKind::FixedFPS && _fileDisplay.divisor > 0
             ? (1000000.0 * _activeFileRate.fps.den / _activeFileRate.fps.num) / rate
             : (ctx.pairIntervalSec * 1e6) / std::max(_activeFileRate.multiplier, 2);
         ctx.headOffsetSec = (double)spBudgetRunwayUs(depth, (int64_t)llround(outputInterval)) / 1e6;

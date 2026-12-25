@@ -63,10 +63,20 @@ private enum WorkbenchStyle {
         if interpolating { return t("Frame generation", "正在补帧") + " · " + reason }
         return size + " · " + (note.isEmpty ? t("Upscaling skipped", "已跳过超分") : reason)
     }
-    /// A playing movie. `scaling` is empty unless the upscaler runs.
-    static func movieStatus(scaling: String, interpolating: Bool, originalSize: Bool, note: String) -> String {
-        if originalSize || (scaling.isEmpty && !note.isEmpty) { return originalSizeStatus(interpolating: interpolating, note: note) }
-        return scaling.isEmpty ? t("Frame generation on", "正在补帧") : scaling
+    /// A playing movie. `scaling` is empty unless the upscaler runs, `rate` unless frame generation fell short.
+    static func movieStatus(scaling: String, interpolating: Bool, originalSize: Bool, note: String, rate: String = "") -> String {
+        let running: String
+        if originalSize || (scaling.isEmpty && !note.isEmpty) { running = originalSizeStatus(interpolating: interpolating, note: note) }
+        else if !scaling.isEmpty { running = scaling }
+        else { running = interpolating || rate.isEmpty ? t("Frame generation on", "正在补帧") : "" }
+        return [running, rate].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    /// This Mac could not carry the rate a movie was asked for, and plays it at a lower one for now.
+    static func reducedRate(from wanted: Double, to rate: Double, source: Double) -> String {
+        let goal = WorkbenchRate.formatted(wanted), now = WorkbenchRate.formatted(rate)
+        return rate > source
+            ? t("This Mac can't keep up with \(goal) FPS, so it runs at \(now) and tries again later", "电脑跟不上 \(goal) 帧，先补到 \(now) 帧，稍后自动再试")
+            : t("This Mac can't keep up with \(goal) FPS, so it plays the original rate and tries again later", "电脑跟不上 \(goal) 帧，先按原帧率播放，稍后自动再试")
     }
     static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率，或用「框选区域」只增强一部分。",
                                     en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier, or Select Area to enhance only a part.")
@@ -1740,6 +1750,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private var liveApplyFailure = ""
     /// The rate the playing file was given.
     private var fileRate: RateRequest?
+    private var shownReducedFPS = 0.0
     /// Set when the applied plan went on without its upscaler.
     private var fileScaleFailure = ""
     /// What the size menus were last checked for.
@@ -4552,6 +4563,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     self.budgetLabel.stringValue = self.fpsSwitch.state == .on && player.workbenchFPSVisible
                         ? FooterMetrics.timing(player.workbenchFrameIntervals) : ""
                     self.budgetLabel.textColor = .secondaryLabelColor
+                    if player.workbenchReducedFPS != self.shownReducedFPS {
+                        self.shownReducedFPS = player.workbenchReducedFPS
+                        self.refreshPlanLabel()
+                        self.updateRateSummary()
+                    }
                     let warning = player.workbenchMotionPlusStatus
                     if !self.fileApplyError.isEmpty {
                         self.statusLabel.stringValue = self.fileApplyError
@@ -4575,12 +4591,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         } else if !player.workbenchIsPlaying {
                             self.statusLabel.stringValue = EnhancementText.t("Playback paused", "已暂停播放")
                         } else {
-                            let interpolating = player.workbenchMotionPlusActive
+                            let adding = player.workbenchReducedFPS == 0 || player.workbenchReducedFPS > player.workbenchSourceFPS
+                            let interpolating = player.workbenchMotionPlusActive && adding
                             self.statusLabel.stringValue = EnhancementText.movieStatus(
                                 scaling: player.workbenchFileLanczosActive ? ScalerSelection.status(
                                     interpolating ? EnhancementText.t("Frame generation + upscaling", "补帧和超分已开启") : EnhancementText.t("Upscaling", "正在超分"),
                                     running: player.workbenchFileScalerID, chosen: (self.fileApplied ?? self.profile).scaleEngineID) : "",
-                                interpolating: interpolating, originalSize: preserved, note: self.fileScaleNote)
+                                interpolating: interpolating, originalSize: preserved, note: self.fileScaleNote, rate: self.fileRateNote)
                         }
                         self.statusLabel.textColor = .labelColor
                     } else if player.workbenchMotionPlusRequested && !warning.isEmpty {
@@ -6975,6 +6992,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         return selectedFilePlayer()?.workbenchScaleTooSlow == true ? SPScaleNoteSlow : fileScaleFailure
     }
 
+    /// Why this movie runs below the rate it was asked for.
+    private var fileRateNote: String {
+        guard let player = selectedFilePlayer(), player.workbenchReducedFPS > 0, case let .fixedFPS(n, d) = fileRate else { return "" }
+        return EnhancementText.reducedRate(from: Double(n) / Double(d), to: player.workbenchReducedFPS, source: player.workbenchSourceFPS)
+    }
+
     private func fileStatus() -> String {
         if !fileApplyError.isEmpty { return fileApplyError }
         if profile.scaleEnabled && !ScalerSelection.contains(profile.scaleEngineID) { return EnhancementText.t("This scaler is not connected to file playback yet.", "这个缩放引擎尚未接入文件播放。") }
@@ -6989,6 +7012,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if player?.workbenchMotionPlusRequested == true {
             let name = Self.engineDisplayName(active.interpolationEngineID, model: active.modelID)
             switch fileRate ?? active.rate {
+            case _ where !fileRateNote.isEmpty: details.append(name + " · " + fileRateNote)
             case .multiplier(let value): details.append("\(name) \(value)×")
             case let .fixedFPS(n, d): details.append("\(name) \(WorkbenchRate.formatted(Double(n) / Double(d))) FPS")
             }
@@ -7151,7 +7175,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 let selected = fileApplied ?? profile
                 let name = Self.engineDisplayName(selected.interpolationEngineID, model: selected.modelID)
                     + (selected.interpolationEngineID == "rife.metal" ? " · \(selected.interpolationQuality)" : "")
-                live = [EnhancementText.t("Active", "生效") + " " + name, EnhancementText.runtime(fileScaleNote)].filter { !$0.isEmpty }.joined(separator: " · ")
+                live = [EnhancementText.t("Active", "生效") + " " + name, EnhancementText.runtime(fileScaleNote), fileRateNote].filter { !$0.isEmpty }.joined(separator: " · ")
             } else if player?.workbenchMotionPlusRequested == true {
                 live = EnhancementText.t("Preparing or waiting for compatible frames", "正在准备或等待兼容画面")
             } else if player?.workbenchFileLanczosActive == true {
@@ -7363,7 +7387,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let hz = outputHz
         let rate = profile.rate(onDisplayHz: Double(hz))
         let matched = profile.matchesDisplay ? fps.flatMap { displayTarget(source: $0, for: profile, hz: hz) } : nil
-        let target = matched.map { WorkbenchRate.target($0, input: fps) ?? 0 } ?? WorkbenchRate.target(rate, input: fps)
+        var target = matched.map { WorkbenchRate.target($0, input: fps) ?? 0 } ?? WorkbenchRate.target(rate, input: fps)
+        let reduced = file && fileRate == matched ?? rate ? selectedFilePlayer()?.workbenchReducedFPS ?? 0 : 0
+        if reduced > 0 { target = reduced }
         let goal = EnhancementText.t("Target", "目标")
         var label = ""
         if let target {
@@ -7389,7 +7415,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         rateSummary.isHidden = label.isEmpty
         if label != rateSummary.stringValue { rateSummary.stringValue = label }
-        rateSummary.toolTip = EnhancementText.t("Requested rate. Actual output depends on the source, processing speed and display.",
+        rateSummary.toolTip = reduced > 0 ? fileRateNote : EnhancementText.t("Requested rate. Actual output depends on the source, processing speed and display.",
                                                  "这里显示请求的帧率，实际输出取决于片源、处理速度和显示器。")
     }
 

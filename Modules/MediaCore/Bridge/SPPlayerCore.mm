@@ -4266,6 +4266,11 @@ static BOOL spThumbsEnabled(void) {
     return _generator ? [_generator missedRatio] : -1;
 }
 
+- (double)frameInterpolationReducedFPS {
+    if (_frameInterpolationModeValue.load() == (int)SPFrameInterpolationModeOff) return 0;
+    return _generator ? [_generator reducedFileFPS] : 0;
+}
+
 - (BOOL)frameInterpolationActive {
     return _frameInterpolationActiveValue.load();
 }

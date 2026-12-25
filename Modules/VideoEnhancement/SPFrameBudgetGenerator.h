@@ -39,6 +39,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (atomic) BOOL pausesFileFrames;
 /// Requested output slots per source for sizing the player's motion queue.
 @property (nonatomic, readonly) double fileCadenceMultiplier;
+/// Pictures per second while this Mac can't carry the requested fixed rate, otherwise 0.
+@property (nonatomic, readonly) double reducedFileFPS;
 /// Pending provider changes take effect only on the next mode reset. nil selects Apple FRC.
 - (void)setPendingFileProvider:(nullable id<SPFileFrameProvider>)provider;
 /// Decode thread: consumes the +1 source frame unless returning Interrupted,
