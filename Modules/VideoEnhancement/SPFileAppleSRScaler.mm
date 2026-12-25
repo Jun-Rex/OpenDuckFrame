@@ -70,6 +70,10 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
     if (!prepared) _engine = [[SPAppleLowLatencySR alloc] init];
     _engine.allowsInputResize = (int)input.width != sourceWidth || (int)input.height != sourceHeight;
     if (!prepared && ![_engine prepareWidth:(int)input.width height:(int)input.height scale:(float)x error:error]) return nil;
+    // Only a size set by hand still gets here with halves that are too slow.
+    if (limit > 0 && _engine.secondsPerFrame > limit) {
+        [_engine invalidate]; if (error) *error = SPFileSRError(1, @"苹果实时超分不支持当前视频尺寸或倍率。"); return nil;
+    }
     if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &_outputTransfer) != noErr || !_outputTransfer) {
         [_engine invalidate]; if (error) *error=SPFileSRError(3,@"无法准备文件超分输出格式转换。 "); return nil;
     }

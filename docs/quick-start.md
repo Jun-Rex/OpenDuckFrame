@@ -119,10 +119,12 @@ generation where available. Your default and saved profiles stay unchanged.
 to use it on a window or display. When the Mac can't keep up with it at an
 automatic output size, the real-time one takes over.
 
-**Check the output against the original.** For example, if a 1920 × 1080
-movie has a valid automatic target of 1920 × 1080, Apple real-time super
-resolution skips scaling and keeps the original dimensions. This applies
-whenever neither target dimension increases. Frame generation can continue.
+**Check the output against the original.** For example, with its initial 720p
+input, Apple real-time super resolution can produce 1920 × 1080. A window that is
+at least that large keeps its original dimensions, and frame generation continues.
+To enlarge a 1080p video that fills a larger window, set **SR input size** to
+**1080p**. If this Mac can't keep up, the status line says so and frame
+generation goes on without upscaling.
 
 **Efficient Duo** keeps the 480p cap and can produce a smaller, softer picture.
 To lift it, set **Output size** to **Automatic (supported factor)**. For live

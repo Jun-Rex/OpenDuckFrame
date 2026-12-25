@@ -757,8 +757,8 @@ static double SPLiveScaledRate(SPLivePlanRequest *request, double sourceFPS) {
         : SPLiveSourceRate(request, sourceFPS) * MAX(2, request.multiplier));
 }
 
-// A model that can't follow playback only delays it. Try the wanted input, then 720p.
-// If neither leaves half of the time free, the request goes on with Apple's upscaler.
+// A model that can't follow playback only delays it. Try the wanted input, then the smaller ones.
+// If none leaves half of the time free, the request goes on with Apple's upscaler.
 static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int height, double sourceFPS) {
     const double rate = SPLiveScaledRate(request, sourceFPS);
     const int wanted = request.srInputPreset;
@@ -766,7 +766,8 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
     request.chosenScaleEngine = request.scaleEngine;
     request.chosenSRInput = wanted;
     NSSize tried = NSZeroSize;
-    for (int preset : {wanted, 720}) {
+    for (int preset : {wanted, 1080, 720}) {
+        if (wanted && preset > wanted) continue; // 0 keeps the captured size, so everything is smaller.
         request.srInputPreset = preset;
         const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
         if (NSEqualSizes(input, tried)) continue;
@@ -781,7 +782,7 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
         const BOOL prepared = [model prepareWidth:(int)input.width height:(int)input.height
                                          features:request.scaleEngine == SPLiveScaleArtCNN32 ? 32 : 16 error:nil];
         if (prepared && model.secondsPerFrame * rate <= 0.5) return model;
-        request.scaleNote = prepared ? SPScaleNoteSlow : SPScaleNoteFailed;
+        request.scaleNote = prepared ? SPScaleNoteSlow : (input.width > 1920 || input.height > 1080 ? SPScaleNoteSize : SPScaleNoteFailed);
         [model invalidate];
     }
     request.scaleEngine = SPLiveScaleAppleLowLatencySR;
@@ -826,7 +827,7 @@ static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int wid
     NSError *failure = nil;
     NSSize tried = NSZeroSize;
     for (int preset : {wanted, 1080, 720}) {
-        if (wanted && preset > wanted) continue; // 0 keeps the captured size, so everything is smaller.
+        if (wanted && preset > wanted) continue;
         request.srInputPreset = preset;
         const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
         if (NSEqualSizes(input, tried)) continue;

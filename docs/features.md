@@ -6,7 +6,7 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.22.1 (88)**. An older installed version may have fewer features.
+This guide covers **0.22.2 (89)**. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
@@ -338,8 +338,13 @@ Automatic output chooses a supported factor within the current 3840×2160 output
 budget. Live input defaults to a 720p maximum box; video SR may reduce it further
 to fit the supported factor and a 3200×1800 live output box. File input is similarly
 reduced when needed. Reducing an input can lose detail; actual quality and speed
-must be assessed on the source and device. Unsupported sizes or factors are
-reported rather than silently switching to another engine. SDR 8-bit is required.
+must be assessed on the source and device. SDR 8-bit is required.
+
+If the chosen upscaling can't run, frame generation starts without it and the status line
+says why: the size is out of range, this Mac can't keep up, or the engine didn't start.
+The same happens when it stops during playback. Input and output sizes that Apple real-time
+super resolution can't handle are dimmed in their menus.
+
 Apple video SR needs tens of milliseconds for a picture even on the fastest Macs. With automatic
 output the app times it first. If it can't follow the source, added frames included, Apple
 real-time super resolution takes over, and the status line names the one at work.
@@ -364,12 +369,28 @@ The scaler chooses its own enlargement factor for the actual input size.
 Input dimensions are rounded down to multiples of four. A supported scale
 factor must produce even output dimensions within 3840 × 2160.
 
+#### 1080p input
+
+A 1080p video that fills a 2560 × 1440 or larger window is already larger than what the
+720p input can produce, so upscaling is skipped. Set **SR input size** to **1080p** to enlarge
+it from 1920 × 1080 to 2880 × 1620 instead. Apple real-time super resolution takes at most
+1280 pixels on the longer side at 1.5× on the Mac tested, so the app upscales the left and right halves
+together and joins them. Both halves read past the seam, and it stays invisible.
+
+This takes more than twice as long as 720p. The app times it before enhancement starts, and
+uses it only if it needs at most half of the available time. Otherwise it goes on with the
+720p input, or with the original size if that can't enlarge the picture. On an M5 Max a picture
+took about 7 ms, enough for 24 or 30 FPS video at 2×, but not for 60 FPS video at 2×.
+Content that is sharper than 1080p, such as text on a web page, loses detail this way.
+
+Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough.
+Slower Macs keep the previous behavior.
+
 For regular **Automatic (supported factor)** output, Apple's upscalers
 compare a valid target size with the dimensions of the original
 file or captured frame. If neither dimension would increase, they skip
 scaling and preserve the original dimensions. Frame generation can stay
-active. An unsupported size or a missing scale factor can still produce an
-error.
+active.
 
 The **Efficient Duo** setting and manual sizes
 keep their existing sizing rules. Efficient Duo can trade detail for a lower
@@ -379,8 +400,8 @@ select **Output size → Automatic (supported factor)**. The **Interpolation
 detail** setting for live sources remains independent.
 
 For local movies, Apple low-latency interpolation and Apple real-time super
-resolution prepare in parallel. Both must succeed before the player switches
-to the new processing plan. Output buffers can be reused after release.
+resolution prepare in parallel, and the player switches to the new processing
+plan once both have replied. If only upscaling fails, frame generation starts alone. Output buffers can be reused after release.
 Scaled frames retain color information without inheriting the old crop or
 display dimensions. For live sources, the app can skip stale frames or work
 that cannot fit in the scaling queue before converting pixels.

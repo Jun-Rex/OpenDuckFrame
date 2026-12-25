@@ -88,6 +88,28 @@ static BOOL checkAutomaticDetail(int width, int height) {
     return ok;
 }
 
+// A 1080p movie is enlarged whole when the halves fit the time, and says so when they don't.
+static BOOL checkFull(void) {
+    if ([SPAppleLowLatencySR automaticOutputForWidth:1920 height:1080].width < 1) return YES;
+    auto make=^(int width,int height,int outWidth,int outHeight,NSString *variant,double limit) {
+        return [[SPFileAppleSRScaler alloc] initWithSourceWidth:width sourceHeight:height outputWidth:outWidth outputHeight:outHeight
+                                                       variant:variant secondsPerFrame:limit error:NULL];
+    };
+    CVPixelBufferRef source=detailFrame(1920,1080);
+    SPFileAppleSRScaler *fast=make(1920,1080,0,0,@"none",1), *slow=make(1920,1080,0,0,@"none",1e-6);
+    BOOL ok=!fast.usesNativePassthrough && !fast.tooSlow && runAutomatic(fast,source,2880,1620) &&
+        slow.usesNativePassthrough && slow.tooSlow && slow.outputWidth==1920;
+    // 720p would reduce this one first.
+    SPFileAppleSRScaler *between=make(1600,900,0,0,@"none",1), *reduced=make(1600,900,0,0,@"none",1e-6);
+    ok=ok && between.outputWidth==2400 && !between.tooSlow && reduced.outputWidth==1920 && !reduced.usesNativePassthrough;
+    // Larger movies would lose detail, one session is enough for 720p, and Efficient keeps its cap.
+    ok=ok && make(2560,1440,0,0,@"none",1).usesNativePassthrough && make(1280,720,0,0,@"none",1e-6).outputWidth==1920 &&
+        make(1920,1080,0,0,@"efficient",1).outputWidth<1920;
+    ok=ok && make(1920,1080,2880,1620,@"none",1) && !make(1920,1080,2880,1620,@"none",1e-6);
+    CVPixelBufferRelease(source);
+    return ok;
+}
+
 int main(int argc,const char **argv) { @autoreleasepool {
     if (argc!=2) return 2;
     AVURLAsset *asset=[AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]] options:nil];
@@ -126,6 +148,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     BOOL lowAuto=checkAutomaticDetail(1920,1080);
     BOOL detail4K=checkAutomaticDetail(3840,2160);
     BOOL upscaled720=checkAutomaticDetail(1280,720);
+    BOOL full=checkFull();
+    printf("{\"fullHDInHalves\":%s}\n",full?"true":"false");
     CVPixelBufferRef fullHD=detailFrame(1920,1080);
     NSSize videoInput=[SPAppleVideoSR automaticInputForWidth:1920 height:1080];
     NSSize videoOutput=[SPAppleVideoSR automaticOutputForWidth:(int)videoInput.width height:(int)videoInput.height];
@@ -133,6 +157,6 @@ int main(int argc,const char **argv) { @autoreleasepool {
     SPFileAppleVideoSRScaler *autoVideo=videoReady ? [[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:1920 sourceHeight:1080 outputWidth:0 outputHeight:0 error:&error] : nil;
     BOOL videoAuto=videoReady && runAutomatic(autoVideo,fullHD,(int)videoOutput.width,(int)videoOutput.height);
     if(fullHD) CVPixelBufferRelease(fullHD);
-    CFRelease(sample); BOOL ok=completed&&valid&&invalidRejected&&lowAuto&&detail4K&&upscaled720&&videoAuto&&ordering&&efficient&&manual;
+    CFRelease(sample); BOOL ok=completed&&valid&&invalidRejected&&lowAuto&&detail4K&&upscaled720&&videoAuto&&ordering&&efficient&&manual&&full;
     printf("{\"ok\":%s,\"supported\":%s,\"decodedNV12\":true,\"output\":\"1920x1080 NV12\",\"invalidPTSRejected\":%s,\"automaticLowFrom1080\":%s,\"automaticVideoFrom1080\":%s,\"videoModelReady\":%s,\"scope\":\"actual Apple SR frames and NV12 conversion; no UI, drawable, sustained playback or A/V sync\"}\n",ok?"true":"false",supported?"true":"false",invalidRejected?"true":"false",lowAuto?"true":"false",videoAuto?"true":"false",videoReady?"true":"false"); return ok?0:6;
 } }
