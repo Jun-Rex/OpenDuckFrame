@@ -30,19 +30,46 @@ inline void spFileEighthPhase(SPFileCadenceEvent &event) {
     event.phase = spMake(eighth, 8);
 }
 
-// Keep a subset of the requested grid under sustained pressure. A zero
-// divisor means no display divisor can still double the source.
+// Under sustained pressure keep an even part of the requested grid. When none
+// still doubles the source, as at 24 to 60, add one picture in the middle of each
+// pair instead, and only then play the originals alone. A lower step gets a second to
+// prove itself, or another app busy for a moment would take a movie from 120 to 24.
 struct SPFileDisplayBudget {
+    static constexpr int doubled = 0, original = -1;
     int divisor = 1;
     int64_t anchorUs = 0;
+    double heldUs = 0, retryUs = 0;
 
-    void completed(FileInferenceBudget &wait, int64_t elapsedUs, double periodUs, const SPRateRequest &rate) {
+    void completed(FileInferenceBudget &wait, int64_t elapsedUs, double periodUs, const SPRateRequest &rate, double sourceFPS) {
         wait.completed(elapsedUs, periodUs);
-        if (rate.kind != SPRateKind::FixedFPS || !wait.pressured() || !divisor) return;
+        if (rate.kind != SPRateKind::FixedFPS || !wait.pressured() || divisor == original || (divisor != 1 && heldUs < 1e6)) return;
         const double hz = double(rate.fps.num) / rate.fps.den;
-        const auto lower = spDisplayTarget(1e6 / periodUs, hz, hz * periodUs / (1e6 * (divisor + 1)));
-        divisor = lower.num ? int(std::lround(hz * lower.den / lower.num)) : 0;
+        const auto lower = divisor == doubled ? SPRational{0, 1}
+            : spDisplayTarget(1e6 / periodUs, hz, hz * periodUs / (1e6 * (divisor + 1)));
+        if (divisor == 1) retryUs = heldUs >= 60e6 || !retryUs ? 10e6 : std::min(2 * retryUs, 960e6);
+        if (lower.num) divisor = int(std::lround(hz * lower.den / lower.num));
+        // At 30 to 60 doubling is no less work.
+        else divisor = divisor != doubled && hz > 2.02 * sourceFPS * divisor ? doubled : original;
+        heldUs = 0;
         wait.reset();
+    }
+
+    // Another app may hold the engine up for only a few seconds. Go back to the whole grid
+    // after ten, and wait twice as long whenever that proves too much again within a minute.
+    bool played(FileInferenceBudget &wait, double periodUs) {
+        heldUs += periodUs;
+        if (divisor == 1 || heldUs < retryUs) return false;
+        divisor = 1;
+        heldUs = 0;
+        wait.reset();
+        return true;
+    }
+
+    // Pictures per second while the plan runs below its rate, otherwise 0.
+    double reducedFPS(const SPRateRequest &rate, double sourceFPS) const {
+        if (rate.kind != SPRateKind::FixedFPS || divisor == 1) return 0;
+        return divisor > 1 ? double(rate.fps.num) / rate.fps.den / divisor
+            : divisor == doubled ? 2 * sourceFPS : sourceFPS;
     }
 
     bool keep(int64_t ptsUs, SPRational fps) const {

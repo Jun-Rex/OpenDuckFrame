@@ -39,7 +39,8 @@ may ask once more for any of them the app uses.
 On a fresh installation or when resetting the default preset, frame generation
 uses Apple low latency matched to the display when macOS 26+ and the runtime support it.
 A 24 FPS movie then becomes 60 FPS, or 120 on a 120 Hz display and a
-[high-tier Mac](features.md#performance-tiers). Other
+[high-tier Mac](features.md#performance-tiers). Where 60 is too much for the Mac, a movie file
+runs at 48. Other
 supported devices use ODF-VFI, fast quality and X2. Window output follows the
 source, and scaling is off. **Performance** shows the tier
 this Mac was given and lets you choose another.

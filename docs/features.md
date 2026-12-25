@@ -6,7 +6,7 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.22.2 (89)**. An older installed version may have fewer features.
+This guide covers **0.22.3 (90)**. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
@@ -64,7 +64,10 @@ Continuous caching is always on.
 **Match display** targets a rate the display can show evenly: 24 and 30 FPS video
 becomes 60 on a 60 Hz display, and up to 120 on a 120 Hz one. Every picture then stays
 on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac falls
-behind, the target drops to the next even rate instead of losing single pictures. For
+behind, the target drops to the next even rate instead of losing single pictures. A movie
+file with no even rate left, such as 24 FPS on a 60 Hz display, runs at 2× instead, or at
+its own rate if that is still too much. The full target is tried again after ten seconds, then
+after longer waits. The workbench shows the current target and the reason. For
 windows and displays it needs **Content** set to **Video**; until a rate is detected, the
 target shows the multiplier. It waits for one more source picture than 2×, about 12 ms
 at 24 FPS. Choosing 2×, 4× or a fixed rate turns it off.
@@ -177,7 +180,8 @@ tier; you can also pick one.
 These are the limits of **Match display**. Where no even rate fits, the tier uses 2×, or
 4× on the high tier. Choosing a rate yourself changes the control to **Custom** and keeps that
 choice. The rate follows the display showing the picture. For a 1080p file at 120 FPS,
-motion is estimated at three quarters of the size. The low tier's
+motion is estimated at three quarters of the size. An M3 MacBook Air needed about 50 ms to
+bring each 42 ms of a 1080p, 24 FPS file to 60 FPS, so it plays such files at 48. The low tier's
 smaller start needs **Content** set to **Video**, the default. A tier is a starting point: every tier still reduces detail when
 generated frames repeatedly miss their time.
 

@@ -3734,6 +3734,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
     var workbenchInterpolationCoverage: Double { core?.frameInterpolationCoverage ?? 0 }
     var workbenchInterpolationMissed: Double { core?.frameInterpolationMissed ?? -1 }
+    /// What a movie runs at while this Mac can't carry the rate it was asked for, otherwise 0.
+    var workbenchReducedFPS: Double { core?.frameInterpolationReducedFPS ?? 0 }
     var workbenchIsPlaying: Bool { core?.isPlaying ?? false }
     var workbenchPlaybackEnded: Bool { core?.state == .ended }
     func workbenchTogglePlayback() { perform(.togglePlayback) }

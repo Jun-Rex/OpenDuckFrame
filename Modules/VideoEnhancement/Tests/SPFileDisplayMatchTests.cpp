@@ -52,27 +52,76 @@ static void grid(int n, int d, int hz) {
     }
 }
 
+static void checkBudget() {
+    constexpr double film = 41667;
+    SPRateRequest rate;
+    rate.kind = SPRateKind::FixedFPS;
+    FileInferenceBudget wait;
+    SPFileDisplayBudget budget;
+    const auto slow = [&](double source = 24) {
+        for (int i = 0; i < 2; ++i) budget.completed(wait, int64_t(1.2e6 / source), 1e6 / source, rate, source);
+    };
+    const auto play = [&](double seconds) {
+        for (int i = 0; i < seconds * 24; ++i) assert(!budget.played(wait, film));
+    };
+    // 120 still has an even half. Below that, one picture in the middle of each pair beats none.
+    rate.fps = {120, 1};
+    budget.anchorUs = 12345678;
+    budget.completed(wait, 50000, film, rate, 24);
+    assert(budget.divisor == 1 && budget.reducedFPS(rate, 24) == 0);
+    budget.completed(wait, 50000, film, rate, 24);
+    assert(budget.divisor == 2 && budget.reducedFPS(rate, 24) == 60);
+    for (int k = 0; k < 120; ++k)
+        assert(budget.keep(budget.anchorUs + (1000000LL*k+60)/120, rate.fps) == (k%2 == 0));
+    budget.completed(wait, 18000, film, rate, 24);
+    assert(budget.divisor == 2);
+    // Every lower step gets a second to prove itself.
+    slow();
+    assert(budget.divisor == 2);
+    play(1);
+    slow();
+    assert(budget.divisor == budget.doubled && budget.reducedFPS(rate, 24) == 48);
+    play(1);
+    slow();
+    assert(budget.divisor == budget.original && budget.reducedFPS(rate, 24) == 24);
+    play(1);
+    slow();
+    assert(budget.divisor == budget.original);
+
+    // The whole grid comes back after ten seconds, then after twice as long each time it fails soon.
+    const auto secondsUntilRetry = [&] {
+        double played = 0;
+        while (!budget.played(wait, film)) played += film;
+        assert(budget.divisor == 1 && !wait.pressured());
+        return int(std::lround(played / 1e6));
+    };
+    rate.fps = {60, 1};
+    budget = {}; wait.reset();
+    for (int seconds : {10, 20, 40, 80, 160, 320, 640, 960, 960}) {
+        slow();
+        assert(budget.divisor == budget.doubled);
+        assert(secondsUntilRetry() == seconds);
+    }
+    play(61);
+    slow();
+    assert(secondsUntilRetry() == 10);
+
+    // Doubling is no less work than 30 to 60.
+    budget = {}; wait.reset();
+    slow(30);
+    assert(budget.divisor == budget.original);
+
+    rate.kind = SPRateKind::Multiplier;
+    budget = {}; wait.reset();
+    slow();
+    assert(budget.divisor == 1 && budget.reducedFPS(rate, 24) == 0);
+}
+
 int main() {
     assert(spFileRateAllowed({120, 1}, 24000./1001));
     assert(!spFileRateAllowed({121, 1}, 24));
     assert(!spFilePairAllowed({120, 1}, 50000));
-    SPFileDisplayBudget budget;
-    FileInferenceBudget wait;
-    SPRateRequest rate;
-    rate.kind = SPRateKind::FixedFPS;
-    rate.fps = {120, 1};
-    budget.anchorUs = 12345678;
-    budget.completed(wait, 50000, 41667, rate);
-    assert(budget.divisor == 1);
-    budget.completed(wait, 50000, 41667, rate);
-    assert(budget.divisor == 2);
-    for (int k = 0; k < 120; ++k)
-        assert(budget.keep(budget.anchorUs + (1000000LL*k+60)/120, rate.fps) == (k%2 == 0));
-    budget.completed(wait, 18000, 41667, rate);
-    assert(budget.divisor == 2);
-    budget.completed(wait, 50000, 41667, rate);
-    budget.completed(wait, 50000, 41667, rate);
-    assert(budget.divisor == 0);
+    checkBudget();
     for (int hz : {60, 120}) for (int n : {24, 25, 30, 24000, 30000})
         grid(n, n > 1000 ? 1001 : 1, hz);
     puts("File display grids, eighths, seek and cuts passed");
