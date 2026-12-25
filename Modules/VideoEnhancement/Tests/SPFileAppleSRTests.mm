@@ -91,14 +91,14 @@ static BOOL checkAutomaticDetail(int width, int height) {
 // A 1080p movie is enlarged whole when the halves fit the time, and says so when they don't.
 static BOOL checkFull(void) {
     if ([SPAppleLowLatencySR automaticOutputForWidth:1920 height:1080].width < 1) return YES;
-    auto make=^(int width,int height,int outWidth,int outHeight,NSString *variant,double limit) {
+    auto make=^(int width,int height,int outWidth,int outHeight,NSString *variant,double rate) {
         return [[SPFileAppleSRScaler alloc] initWithSourceWidth:width sourceHeight:height outputWidth:outWidth outputHeight:outHeight
-                                                       variant:variant secondsPerFrame:limit error:NULL];
+                                                       variant:variant picturesPerSecond:rate besideFrameGeneration:NO error:NULL];
     };
     CVPixelBufferRef source=detailFrame(1920,1080);
-    SPFileAppleSRScaler *fast=make(1920,1080,0,0,@"none",1), *slow=make(1920,1080,0,0,@"none",1e-6);
+    SPFileAppleSRScaler *fast=make(1920,1080,0,0,@"none",1), *slow=make(1920,1080,0,0,@"none",1e6);
     // 720p would reduce this one first.
-    SPFileAppleSRScaler *between=make(1600,900,0,0,@"none",1), *reduced=make(1600,900,0,0,@"none",1e-6);
+    SPFileAppleSRScaler *between=make(1600,900,0,0,@"none",1), *reduced=make(1600,900,0,0,@"none",1e6);
     // Larger movies would lose detail, one session is enough for 720p, and Efficient keeps its cap.
     NSDictionary *checks=@{
         @"fast":@(!fast.usesNativePassthrough && !fast.tooSlow && runAutomatic(fast,source,2880,1620)),
@@ -106,9 +106,9 @@ static BOOL checkFull(void) {
         @"between":@(between.outputWidth==3200 && !between.tooSlow),
         @"reduced":@(reduced.outputWidth==1920 && !reduced.usesNativePassthrough),
         @"larger":@(make(2560,1440,0,0,@"none",1).usesNativePassthrough),
-        @"720p":@(make(1280,720,0,0,@"none",1e-6).outputWidth==1920),
+        @"720p":@(make(1280,720,0,0,@"none",1e6).outputWidth==1920),
         @"efficient":@(make(1920,1080,0,0,@"efficient",1).outputWidth<1920),
-        @"manual":@(make(1920,1080,2880,1620,@"none",1) && !make(1920,1080,2880,1620,@"none",1e-6)),
+        @"manual":@(make(1920,1080,2880,1620,@"none",1) && !make(1920,1080,2880,1620,@"none",1e6)),
     };
     CVPixelBufferRelease(source);
     BOOL ok=YES;

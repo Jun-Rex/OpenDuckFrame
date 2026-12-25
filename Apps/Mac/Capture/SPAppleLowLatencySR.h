@@ -20,8 +20,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSSize)efficientOutputForWidth:(int)width height:(int)height NS_SWIFT_NAME(efficientOutput(width:height:));
 /// File playback can reduce a decoded frame during the existing pixel transfer.
 @property (nonatomic) BOOL allowsInputResize;
+/// Set before preparing when frame generation will run at the same time. A picture is then timed
+/// with both at work.
+@property (nonatomic) BOOL besideFrameGeneration;
 /// Measured while preparing a picture that takes two halves, otherwise 0.
 @property (nonatomic, readonly) double secondsPerFrame;
+/// What an added frame took meanwhile, or 0 without `besideFrameGeneration`.
+@property (nonatomic, readonly) double generationSeconds;
+/// Whether it can deliver this many pictures a second, live or, for a player, ahead of time.
+/// A single session is not timed and always can.
+- (BOOL)keepsUpWith:(double)picturesPerSecond ahead:(BOOL)ahead;
 /// Called off the UI and live scheduling queues. A failed prepare leaves no session.
 - (BOOL)prepareWidth:(int)width height:(int)height scale:(float)scale error:(NSError *_Nullable *_Nullable)error;
 /// At most one job is in flight. The source is retained until the callback and

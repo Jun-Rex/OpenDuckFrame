@@ -377,11 +377,12 @@ it from 1920 × 1080 to 2880 × 1620 instead. Apple real-time super resolution t
 1280 pixels on the longer side at 1.5× on the Mac tested, so the app upscales the left and right halves
 together and joins them. Both halves read past the seam, and it stays invisible.
 
-This takes more than twice as long as 720p. The app times it before enhancement starts, and
-uses it only if it needs at most half of the available time. Otherwise it goes on with the
-720p input, or with the original size if that can't enlarge the picture. On an M5 Max a picture
-took about 7 ms, enough for 24 or 30 FPS video at 2×, but not for 60 FPS video at 2×. When the
-rate shows only after the start, upscaling stops a few seconds later and the status line says why.
+This takes more than twice as long as 720p. The app times it before enhancement starts, together
+with frame generation if both are on, and uses it only if that leaves enough time. Otherwise it
+goes on with the 720p input, or with the original size if that can't enlarge the picture. On an
+M5 Max a picture took about 7 ms, or 8 ms beside frame generation: enough for 24 or 30 FPS video
+at 60 FPS, but not for 60 FPS video at 2×. When the rate shows only after the start, upscaling
+stops a few seconds later and the status line says why.
 Content that is sharper than 1080p, such as text on a web page, loses detail this way.
 
 Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough.

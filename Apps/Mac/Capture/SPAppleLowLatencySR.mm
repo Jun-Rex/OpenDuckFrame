@@ -1,10 +1,15 @@
 #import "SPAppleLowLatencySR.h"
 #import "SPFileColorTransfer.h"
+#import "SPLowLatencyEngine.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <VideoToolbox/VTFrameProcessor_LowLatencySuperResolutionScaler.h>
 #import <cmath>
+#include <algorithm>
+#include <atomic>
 #include <initializer_list>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 static NSError *SPSRError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"app.openduckframe.apple-low-sr" code:code userInfo:@{NSLocalizedDescriptionKey: message}];
@@ -94,6 +99,27 @@ static BOOL SPSRCopyColumns(CVPixelBufferRef from, int fromX, CVPixelBufferRef t
 static void SPSREndProcessors(NSArray *processors) {
     if (@available(macOS 15.4, *)) for (VTFrameProcessor *processor in processors) [processor endSession];
 }
+
+// A plan that still runs, or another app, slows a measurement down. What this Mac did once, it can do again.
+static double SPSRProvenSeconds(NSString *work, double seconds) {
+    static NSMutableDictionary<NSString *, NSNumber *> *proven;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ proven = [NSMutableDictionary dictionary]; });
+    @synchronized (proven) {
+        const double best = MIN(seconds, proven[work] ? proven[work].doubleValue : INFINITY);
+        proven[work] = @(best);
+        return best;
+    }
+}
+
+static void SPSRSleepUntil(uint64_t when) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (when > now) usleep((useconds_t)((when - now) / NSEC_PER_USEC));
+}
+
+@interface SPLowLatencyEngine (SPSRTiming)
+- (nullable NSError *)verifyPreparedSession:(double *)elapsed phaseCount:(int)count;
+@end
 
 @implementation SPAppleLowLatencySR {
     dispatch_queue_t _queue;
@@ -253,7 +279,7 @@ static int SPSRHalfWidth(int width) {
             _width = width; _height = height; _sessionWidth = session; _scale = scale;
             ++_epoch;
         }
-        _secondsPerFrame = 0;
+        _secondsPerFrame = _generationSeconds = 0;
         if (halves && ![self measure:error]) { [self invalidate]; return NO; }
         return YES;
     }
@@ -261,31 +287,77 @@ static int SPSRHalfWidth(int width) {
     return NO;
 }
 
-// A flat picture takes as long as any other. The first one also loads the model.
+// One flat picture; it takes as long as any other.
+- (double)timePicture:(CVPixelBufferRef)sample index:(int)index error:(NSError **)error {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block double seconds = 0;
+    __block NSError *failure = nil;
+    const BOOL accepted = [self submitSource:sample pts:CMTimeMake(index, 60) token:0 completion:^(uint64_t, CVPixelBufferRef output, double elapsed, NSError *problem) {
+        if (output) CVPixelBufferRelease(output);
+        else failure = problem ?: SPSRError(7, @"低延迟超分模型准备失败。 ");
+        seconds = elapsed;
+        dispatch_semaphore_signal(done);
+    }];
+    if (!accepted || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)))
+        failure = SPSRError(7, @"低延迟超分模型准备失败。 ");
+    if (failure && error) *error = failure;
+    return failure ? 0 : seconds;
+}
+
+// Alone, the best of a few pictures is what the size needs: the Neural Engine sleeps in between and may be
+// busy with something else. Beside frame generation the usual time counts, waiting included. Half a second
+// then runs like a movie at 24 that is shown at 60; without its pauses, one would always wait for the other.
 - (BOOL)measure:(NSError **)error {
     CVPixelBufferRef sample = NULL;
     CVPixelBufferCreate(NULL, _width, _height, kCVPixelFormatType_32BGRA,
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}, &sample);
-    __block NSError *failure = sample ? nil : SPSRError(11, @"无法分配超分输出缓冲。 ");
-    double best = INFINITY;
-    for (int i = 0; i < 5 && !failure; ++i) {
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block double seconds = INFINITY;
-        BOOL accepted = [self submitSource:sample pts:CMTimeMake(i, 60) token:0 completion:^(uint64_t, CVPixelBufferRef output, double elapsed, NSError *problem) {
-            if (output) CVPixelBufferRelease(output);
-            else failure = problem ?: SPSRError(7, @"低延迟超分模型准备失败。 ");
-            seconds = elapsed;
-            dispatch_semaphore_signal(done);
-        }];
-        if (!accepted || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
-            failure = SPSRError(7, @"低延迟超分模型准备失败。 "); break;
+    if (!sample) { if (error) *error = SPSRError(11, @"无法分配超分输出缓冲。 "); return NO; }
+    // It belongs to the app, and this file also to the media framework.
+    Class generatorClass = _besideFrameGeneration ? NSClassFromString(@"SPLowLatencyEngine") : Nil;
+    SPLowLatencyEngine *generator = [generatorClass isSupported] ? [[generatorClass alloc] init] : nil;
+    if (![generator prepareLiveWidth:_width height:_height frames:1 error:nil]) generator = nil;
+    std::vector<double> times;
+    auto generation = std::make_shared<std::vector<double>>();
+    // The first picture also loads the model.
+    BOOL ok = [self timePicture:sample index:0 error:error] > 0;
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    dispatch_group_t group = dispatch_group_create();
+    if (ok && generator) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint64_t next = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        double seconds = 0;
+        while (!stop->load() && ![generator verifyPreparedSession:&seconds phaseCount:1]) {
+            generation->push_back(seconds);
+            SPSRSleepUntil(next += NSEC_PER_SEC / 36);
         }
-        if (i) best = MIN(best, seconds);
+    });
+    uint64_t next = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 1; ok && i <= (generator ? 30 : 4); ++i) {
+        const double seconds = [self timePicture:sample index:i error:error];
+        ok = seconds > 0;
+        times.push_back(seconds);
+        if (generator) SPSRSleepUntil(next += NSEC_PER_SEC / 60);
     }
-    if (sample) CVPixelBufferRelease(sample);
-    _secondsPerFrame = failure ? 0 : best;
-    if (failure && error) *error = failure;
-    return !failure;
+    stop->store(true);
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    [generator invalidate];
+    CVPixelBufferRelease(sample);
+    if (!ok) return NO;
+    std::sort(times.begin(), times.end());
+    std::sort(generation->begin(), generation->end());
+    NSString *work = [NSString stringWithFormat:@"%dx%d %g", _width, _height, _scale];
+    _generationSeconds = generation->empty() ? 0 : SPSRProvenSeconds([work stringByAppendingString:@" generation"], (*generation)[generation->size() / 2]);
+    _secondsPerFrame = generation->empty() ? SPSRProvenSeconds(work, times.front())
+        : SPSRProvenSeconds([work stringByAppendingString:@" beside generation"], times[times.size() / 2]);
+    return YES;
+}
+
+// Live, an added frame waits for one after the other, so both have to fit. A player works ahead and lets
+// them overlap. An M5 Max needs about 0.83 at 60 pictures a second, half of them added, and keeps up. An M3
+// with 1600×900 needs 1.1 and loses a third of the added frames, but plays even 1080p files without a loss.
+- (BOOL)keepsUpWith:(double)picturesPerSecond ahead:(BOOL)ahead {
+    const double share = _secondsPerFrame * picturesPerSecond;
+    if (_generationSeconds <= 0) return share <= 0.5;
+    return ahead ? share <= 0.9 : share + _generationSeconds * picturesPerSecond / 2 <= 0.95;
 }
 
 // Called on the queue with the whole picture in the session's format. Each half writes

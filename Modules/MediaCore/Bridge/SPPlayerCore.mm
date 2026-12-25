@@ -4089,20 +4089,18 @@ static BOOL spThumbsEnabled(void) {
     const int64_t samplePTS = _lastFramePTSUs;
     const double sourceFPS = _videoFps > 0 ? _videoFps : 30;
     const double pictures = MAX(1, _fileScalerPictures);
-    // The real-time upscaler must leave half of the time free.
-    const double realtime = 0.5 / (sourceFPS * pictures);
     id<MTLDevice> device = _renderer.device;
     CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameBuffer);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         SPFileLanczosScaler *candidate = nil;
         if ([engine isEqualToString:@"apple.low-sr"]) {
-            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant secondsPerFrame:realtime error:&error];
+            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant picturesPerSecond:sourceFPS*pictures besideFrameGeneration:pictures>1 error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
             SPFileAppleVideoSRScaler *video=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
             // When it can't follow the movie, the real-time upscaler takes over.
             if (video && width==0 && height==0 && video.secondsPerFrame*sourceFPS*pictures>0.9)
-                candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" secondsPerFrame:realtime error:&error];
+                candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:sourceFPS*pictures besideFrameGeneration:pictures>1 error:&error];
             else candidate=video;
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
             candidate=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
@@ -4112,7 +4110,7 @@ static BOOL spThumbsEnabled(void) {
                 // Doubled frames must leave half of the time free. Otherwise Apple's upscaler takes over.
                 SPFileAnimationScaler *animation=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:nil];
                 if (animation && animation.secondsPerFrame*sourceFPS*2<=0.5) candidate=animation;
-                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"optional" secondsPerFrame:realtime error:&error];
+                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:sourceFPS*pictures besideFrameGeneration:pictures>1 error:&error];
             } else if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
             else candidate=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:&error];
         } else {

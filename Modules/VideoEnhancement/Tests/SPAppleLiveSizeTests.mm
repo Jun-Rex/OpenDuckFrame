@@ -268,7 +268,20 @@ static NSDictionary *runDisplayMoves(void) {
 - (void)failAsyncScaleOnQueue:(NSString *)reason;
 @end
 
+// Changes everywhere like a movie; its rate is not recognized from a small moving object.
+static CVPixelBufferRef moviePicture(int width, int height, int index) {
+    CVPixelBufferRef picture=source(width,height,index*6);
+    CVPixelBufferLockBaseAddress(picture,0);
+    uint8_t *base=(uint8_t *)CVPixelBufferGetBaseAddress(picture);
+    const size_t stride=CVPixelBufferGetBytesPerRow(picture);
+    for (int y=0; y<height; ++y) if (y<=height/3 || y>=height*2/3)
+        for (int x=0; x<width; ++x) ((uint32_t *)(base+y*stride))[x]=0xff000000u|(32+(x/32+y/32+index)%2*12)*0x010101u;
+    CVPixelBufferUnlockBaseAddress(picture,0);
+    return picture;
+}
+
 // Frame generation must run whatever becomes of upscaling, and the plan says why a picture keeps its size.
+// Films get what an M5 Max uses on a 120 Hz display, and upscaling must not make the added frames late.
 static NSDictionary *runUpscale(NSString *name, int width, int height, int preset, int outWidth, int outHeight,
                                 int fps, BOOL interpolate, BOOL breaks, BOOL (^expected)(SPLiveResolvedPlan *plan)) {
     SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
@@ -276,18 +289,18 @@ static NSDictionary *runUpscale(NSString *name, int width, int height, int prese
     SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
     r.interpolationEnabled=interpolate; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
     r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
-    r.displayRefreshHz=120; r.automaticVideoCadence=r.interpolateDuringStartup=fps<=30;
+    r.displayRefreshHz=120; r.automaticVideoCadence=r.interpolateDuringStartup=r.matchesDisplayRate=fps<=30; r.displayMatchRatio=2.5;
     r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=preset;
     r.outputWidth=outWidth; r.outputHeight=outHeight;
     [p updateRequest:r];
     // Drawing these takes longer than a frame, so do it first to keep the rate.
     NSMutableArray *pictures=[NSMutableArray array];
-    for(int i=0;i<8;++i) [pictures addObject:CFBridgingRelease(source(width,height,i*6))];
+    for(int i=0;i<24;++i) [pictures addObject:CFBridgingRelease(moviePicture(width,height,i))];
     __block int pts=0;
     auto play=^(int frames, BOOL (^until)(void)) {
         uint64_t next=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         for(int i=0;i<frames && !until();++i) {
-            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%8] ptsNum:pts ptsDen:fps host:mach_absolute_time() generation:1];
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%pictures.count] ptsNum:pts ptsDen:fps host:mach_absolute_time() generation:1];
             ++pts; next+=1000000000/fps;
             const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (next>now) usleep((useconds_t)((next-now)/1000)); else next=now;
@@ -300,12 +313,18 @@ static NSDictionary *runUpscale(NSString *name, int width, int height, int prese
         play(fps*8, ^BOOL{ return p.resolvedPlan.committed && p.resolvedPlan.scaleNote.length>0; });
         recovered=p.resolvedPlan.committed && p.resolvedPlan.scaleNote.length && !p.resolvedPlan.scaleActive;
     }
-    const int before=[p.stats[@"syntheticOK"] intValue];
-    play(fps*2, ^BOOL{ return NO; });
+    // Once the movie is recognized, 24 becomes 60 and the added frames are the most.
+    if (p.resolvedPlan.scaleActive && interpolate && fps<=30) play(fps*10, ^BOOL{ return [p.stats[@"detectedVideoFPS"] intValue]==fps; });
+    play(fps, ^BOOL{ return NO; });
+    NSDictionary *was=p.stats;
+    play(fps*3, ^BOOL{ return NO; });
     NSDictionary *s=p.stats;
+    auto during=^int(NSString *key) { return [s[key] intValue]-[was[key] intValue]; };
+    const int made=during(@"syntheticOK"), lost=during(@"pendingExpiredDrops")+during(@"lateReadyDrops")+during(@"queueDrops");
     SPLiveResolvedPlan *plan=p.resolvedPlan;
-    BOOL generates=!interpolate || (plan.interpolationActive && [s[@"syntheticOK"] intValue]>before);
-    NSDictionary *result=@{@"case":name, @"ok":@(recovered && generates && expected(plan)), @"generates":@(generates),
+    BOOL generates=!interpolate || (plan.interpolationActive && made>0), inTime=!plan.scaleActive || lost*4<=made;
+    NSDictionary *result=@{@"case":name, @"ok":@(recovered && generates && inTime && expected(plan)), @"generates":@(generates),
+        @"made":@(made), @"lost":@(lost), @"neededMs":s[@"r9RequiredBudgetMs"] ?: @0, @"allowedMs":s[@"r9AllowedBudgetMs"] ?: @0,
         @"scaleActive":@(plan.scaleActive), @"output":[NSString stringWithFormat:@"%dx%d",plan.outputWidth,plan.outputHeight],
         @"srInput":[NSString stringWithFormat:@"%@x%@",s[@"srInputWidth"],s[@"srInputHeight"]],
         @"note":plan.scaleNote ?: @"", @"error":plan.unavailableReason ?: @"", @"scaleMs":s[@"scaleP95ms"] ?: @0,

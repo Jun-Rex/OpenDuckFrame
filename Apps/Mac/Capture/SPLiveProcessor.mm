@@ -841,11 +841,12 @@ static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int wid
         // Never reduce a picture just to enlarge it to its own size or less. Smaller inputs end up smaller still.
         if (output.width <= width && output.height <= height) break;
         SPAppleLowLatencySR *engine = [[SPAppleLowLatencySR alloc] init];
+        engine.besideFrameGeneration = request.interpolationEnabled;
         if (![engine prepareWidth:(int)input.width height:(int)input.height scale:(float)(output.width / input.width) error:&failure]) {
             note = SPScaleNoteFailed;
             continue;
         }
-        if (engine.secondsPerFrame * rate <= 0.5) {
+        if ([engine keepsUpWith:rate ahead:NO]) {
             if (preset != wanted && !request.scaleReplaced) {
                 request.scaleReplaced = YES;
                 request.chosenScaleEngine = request.scaleEngine;
@@ -5931,13 +5932,14 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     return _haveInterval && _intervalHost > 0 ? 1e9 / SPHostToNs(_intervalHost) : 0;
 }
 
-// An upscaler chosen for a movie can be too slow for such a video. The margin above the limit at the
+// An upscaler chosen for a movie can be too slow for such a video. A fifth above the limit at the
 // start keeps one odd measurement from starting this over.
 - (void)recheckScaleRate {
-    const double seconds = _appleSR ? _appleSR.secondsPerFrame : _artCNNSR.secondsPerFrame;
-    if (seconds <= 0 || _videoDetectedFPS || _srFailed || _preparing || _asyncPrepareFailed || !_sessionReady || !SPLiveDisplayMatching(_request)) return;
+    if ((_appleSR ? _appleSR.secondsPerFrame : _artCNNSR.secondsPerFrame) <= 0 || _videoDetectedFPS || _srFailed || _preparing || _asyncPrepareFailed || !_sessionReady || !SPLiveDisplayMatching(_request)) return;
     const double fps = [self sourceFPSForRequest:_request];
-    if (fps > 0 && seconds * SPLiveScaledRate(_request, fps) > 0.6) [self startAsyncEngine:_request];
+    if (fps <= 0) return;
+    const double rate = SPLiveScaledRate(_request, fps) / 1.2;
+    if (!(_appleSR ? [_appleSR keepsUpWith:rate ahead:NO] : _artCNNSR.secondsPerFrame * rate <= 0.5)) [self startAsyncEngine:_request];
 }
 
 - (void)startAsyncEngine:(SPLivePlanRequest *)request {
@@ -6101,8 +6103,9 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 } else {
                     if (!appleSR) {
                         appleSR = [[SPAppleLowLatencySR alloc] init];
+                        appleSR.besideFrameGeneration = copy.interpolationEnabled;
                         if (![appleSR prepareWidth:width height:height scale:scale error:&scaleError]) appleSR = nil;
-                        else if (appleSR.secondsPerFrame * SPLiveScaledRate(copy, sourceFPS) > 0.5) {
+                        else if (![appleSR keepsUpWith:SPLiveScaledRate(copy, sourceFPS) ahead:NO]) {
                             [appleSR invalidate];
                             appleSR = nil;
                             copy.sourceDetailPreserved = YES;
@@ -8040,6 +8043,10 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     NSUInteger cap = (NSUInteger)sp::queueSlots(bytes, [self r8QueueByteBudget],
         experiment ? 0 : NSProcessInfo.processInfo.physicalMemory, [self outputFramesPerSecond]);
     if (experiment && cap > 3) cap -= 1;
+    // Upscaled halves are large pictures that take longer. Hold as many as the delay may last.
+    if (_appleSR.secondsPerFrame > 0 && !experiment)
+        cap = MAX(cap, (NSUInteger)MIN(ceil([self delayLimitSeconds] * [self outputFramesPerSecond]) + 2,
+                                       NSProcessInfo.processInfo.physicalMemory / 16 / bytes));
     return cap;
 }
 
