@@ -8,7 +8,7 @@
     }
 }
 
-private let SPScaleNoteOutput = "output", SPScaleNoteFailed = "failed"
+private let SPScaleNoteOutput = "output", SPScaleNoteFailed = "failed", SPScaleNoteSize = "size", SPScaleNoteUnsupported = "unsupported", SPScaleNoteFormat = "format"
 
 private struct Profile: Equatable {
     var interpolationEnabled = true, scaleEnabled = true, outputFullscreen = false
@@ -149,6 +149,16 @@ private struct Profile: Equatable {
             workbench.apply(player)
             player.scaler!(false, "准备已取消，原设置保持不变。")
             precondition(!workbench.filePreparing && player.commits == 2)
+        }
+
+        // Trying again helps only when nothing about the movie or the Mac rules it out.
+        for (message, note) in [("苹果实时超分不支持当前视频尺寸或倍率。", SPScaleNoteSize), ("低延迟超分需要 macOS 26 或更高版本。", SPScaleNoteUnsupported),
+                                ("文件缩放当前仅支持 SDR 的 8 位 NV12 视频。", SPScaleNoteFormat), ("低延迟超分模型准备失败。", SPScaleNoteFailed)] {
+            let workbench = Workbench(), player = Player()
+            workbench.apply(player)
+            player.provider!(true, "")
+            player.scaler!(false, message)
+            precondition(player.commits == 1 && workbench.fileScaleFailure == note, message)
         }
 
         for change in ["file", "player", "profile", "commit rejected"] {

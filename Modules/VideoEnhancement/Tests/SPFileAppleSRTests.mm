@@ -97,16 +97,22 @@ static BOOL checkFull(void) {
     };
     CVPixelBufferRef source=detailFrame(1920,1080);
     SPFileAppleSRScaler *fast=make(1920,1080,0,0,@"none",1), *slow=make(1920,1080,0,0,@"none",1e-6);
-    BOOL ok=!fast.usesNativePassthrough && !fast.tooSlow && runAutomatic(fast,source,2880,1620) &&
-        slow.usesNativePassthrough && slow.tooSlow && slow.outputWidth==1920;
     // 720p would reduce this one first.
     SPFileAppleSRScaler *between=make(1600,900,0,0,@"none",1), *reduced=make(1600,900,0,0,@"none",1e-6);
-    ok=ok && between.outputWidth==2400 && !between.tooSlow && reduced.outputWidth==1920 && !reduced.usesNativePassthrough;
     // Larger movies would lose detail, one session is enough for 720p, and Efficient keeps its cap.
-    ok=ok && make(2560,1440,0,0,@"none",1).usesNativePassthrough && make(1280,720,0,0,@"none",1e-6).outputWidth==1920 &&
-        make(1920,1080,0,0,@"efficient",1).outputWidth<1920;
-    ok=ok && make(1920,1080,2880,1620,@"none",1) && !make(1920,1080,2880,1620,@"none",1e-6);
+    NSDictionary *checks=@{
+        @"fast":@(!fast.usesNativePassthrough && !fast.tooSlow && runAutomatic(fast,source,2880,1620)),
+        @"slow":@(slow.usesNativePassthrough && slow.tooSlow && slow.outputWidth==1920),
+        @"between":@(between.outputWidth==3200 && !between.tooSlow),
+        @"reduced":@(reduced.outputWidth==1920 && !reduced.usesNativePassthrough),
+        @"larger":@(make(2560,1440,0,0,@"none",1).usesNativePassthrough),
+        @"720p":@(make(1280,720,0,0,@"none",1e-6).outputWidth==1920),
+        @"efficient":@(make(1920,1080,0,0,@"efficient",1).outputWidth<1920),
+        @"manual":@(make(1920,1080,2880,1620,@"none",1) && !make(1920,1080,2880,1620,@"none",1e-6)),
+    };
     CVPixelBufferRelease(source);
+    BOOL ok=YES;
+    for (NSString *name in checks) if (![checks[name] boolValue]) { ok=NO; printf("1080p in halves failed: %s\n",name.UTF8String); }
     return ok;
 }
 

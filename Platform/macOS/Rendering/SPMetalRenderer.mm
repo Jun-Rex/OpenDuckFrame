@@ -1946,15 +1946,17 @@ static bool spRenderInlineMode(void) {
         fileEpoch = _fileScaleEpoch.load();
     }
     if (scaleEpoch != fileEpoch) return SPSubmitOutcome::StaleEpoch;
-    if (fileScaler && fileView != 1) {
+    // A picture that can't be upscaled is shown at its own size, so playback and frame generation go on.
+    BOOL scales = fileScaler && fileView != 1;
+    if (scales) {
         std::lock_guard<std::mutex> lock(_cfgMtx);
         if (_hasHdr || _doviMappingEnabled || _doviIPT) {
             std::lock_guard<std::mutex> statusLock(_fileScaleMtx);
             if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 的 8 位 NV12 视频。";
-            return SPSubmitOutcome::Transient;
+            scales = NO;
         }
     }
-    if (fileScaler && fileView != 1 && !scaled->buffer) {
+    if (scales && !scaled->buffer) {
         auto ticket = std::make_shared<SPFileScaleTicket>();
         {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
@@ -1980,16 +1982,12 @@ static bool spRenderInlineMode(void) {
         }
         if (!accepted) { _fileScaleGlobalBusy.store(false); return SPSubmitOutcome::Transient; }
         if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
-        if (!ticket->output) {
-            std::lock_guard<std::mutex> lock(_fileScaleMtx);
-            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = ticket->error ?: @"文件缩放处理失败。";
-            return SPSubmitOutcome::Transient;
-        }
         scaled->buffer = ticket->output;
         ticket->output = NULL;
         {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
-            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"";
+            if (fileEpoch == _fileScaleEpoch.load())
+                _fileScaleStatus = scaled->buffer ? @"" : ticket->error ?: @"文件缩放处理失败。";
         }
     }
 

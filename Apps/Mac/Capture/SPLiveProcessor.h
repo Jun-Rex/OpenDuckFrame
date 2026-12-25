@@ -42,11 +42,14 @@ typedef NS_ENUM(NSInteger, SPLiveViewMode) {
     SPLiveViewCompare = 2,
 };
 
-/// Maximum-box preset: 0 keeps capture size, otherwise 480, 720 or 1080.
 /// Why the picture keeps its size although upscaling was asked for. File playback says the same.
 FOUNDATION_EXPORT NSString *const SPScaleNoteSlow;
 FOUNDATION_EXPORT NSString *const SPScaleNoteOutput;
 FOUNDATION_EXPORT NSString *const SPScaleNoteFailed;
+FOUNDATION_EXPORT NSString *const SPScaleNoteSize;
+FOUNDATION_EXPORT NSString *const SPScaleNoteUnsupported;
+FOUNDATION_EXPORT NSString *const SPScaleNoteFormat;
+/// Maximum-box preset: 0 keeps capture size, otherwise 480, 720 or 1080.
 FOUNDATION_EXPORT NSSize SPLiveSRInputSize(int width, int height, int preset);
 FOUNDATION_EXPORT BOOL SPLiveCanPrepareMetalFX(int width, int height);
 /// Private beta gates and shared sizing bridge. Ordinary builds return disabled.

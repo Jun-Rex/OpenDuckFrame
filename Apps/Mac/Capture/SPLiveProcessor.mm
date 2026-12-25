@@ -739,8 +739,9 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
 NSString *const SPScaleNoteSlow = @"这台 Mac 跟不上这个尺寸的超分";
 NSString *const SPScaleNoteOutput = @"超分做不出所选的输出尺寸，可改成自动";
 NSString *const SPScaleNoteFailed = @"超分没能启动，可再试一次";
-static NSString *const SPScaleNoteSize = @"这个画面尺寸不能超分";
-static NSString *const SPScaleNoteUnsupported = @"这台 Mac 用不了所选的超分";
+NSString *const SPScaleNoteSize = @"这个画面尺寸不能超分";
+NSString *const SPScaleNoteUnsupported = @"这台 Mac 用不了所选的超分";
+NSString *const SPScaleNoteFormat = @"这种画面格式不能超分";
 static NSString *const SPScaleNoteStopped = @"超分中途停了，可再试一次";
 
 // Movies run at up to 30. Other content can run at 60, so expect that until it is measured.
@@ -786,7 +787,7 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
         [model invalidate];
     }
     request.scaleEngine = SPLiveScaleAppleLowLatencySR;
-    request.srInputPreset = 720;
+    request.srInputPreset = wanted ? MAX(wanted, 720) : 0;
     // That needs macOS 26. Before, the picture keeps its size and the added frames stay.
     request.sourceDetailPreserved = !SPAppleLowLatencySR.isSupported;
     return nil;
@@ -814,7 +815,7 @@ static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, i
     request.chosenScaleEngine = request.scaleEngine;
     request.chosenSRInput = request.srInputPreset;
     request.scaleEngine = SPLiveScaleAppleLowLatencySR;
-    request.srInputPreset = 720;
+    if (request.srInputPreset) request.srInputPreset = MAX(request.srInputPreset, 720);
     return nil;
 }
 
@@ -5914,6 +5915,15 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             @"delay": @(_airDelayAlignmentEvents != nullptr), @"stats": @(_airCurrentStatsCalls != nullptr) } };
 }
 
+// Zero while unknown. Video mode only generates for the movie rates it recognizes, so scrolling or
+// player controls don't count there. Elsewhere one odd interval says less than the last two seconds.
+- (double)sourceFPSForRequest:(SPLivePlanRequest *)request {
+    if (request.automaticVideoCadence && request.interpolationEnabled) return _videoDetectedFPS;
+    const double fps = _fpsMeter.inputArrivalRate((int64_t)(CACurrentMediaTime() * 1e9));
+    if (fps > 0) return fps;
+    return _haveInterval && _intervalHost > 0 ? 1e9 / SPHostToNs(_intervalHost) : 0;
+}
+
 - (void)startAsyncEngine:(SPLivePlanRequest *)request {
     BOOL windowOptimizationEligible = NO;
 #if ODF_AIR_BETA_DIAGNOSTIC
@@ -5967,7 +5977,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     int height = _height;
     SPLivePlanRequest *copy = [request copy];
     const SPLiveViewMode view = _request.viewMode;
-    const double sourceFPS = _haveInterval && _intervalHost > 0 ? 1e9 / SPHostToNs(_intervalHost) : 0;
+    const double sourceFPS = [self sourceFPSForRequest:copy];
     NSString *engine = copy.engineID.length ? copy.engineID : @"apple.frc";
     NSObject *sessionJournal = _airTraceSessionActive ? _airTraceKeeperJournal : nil;
     const BOOL sessionRecordingSealed = _airTraceRecordingSaturated;
@@ -5992,6 +6002,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                             self->_resolved.unavailableReason = modelError.localizedDescription;
                             [self publishStatus:modelError.localizedDescription failed:YES];
                             [self publishPlanState:0 reason:modelError.localizedDescription];
+                            [self continueWithoutScale];
                             [self followDisplayRate];
                         } else [self updateRequest:copy];
                     });
@@ -6159,6 +6170,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 self->_resolved.unavailableReason = reason;
                 [self publishStatus:reason failed:YES];
                 [self publishPlanState:0 reason:reason];
+                if (!copy.scaleGaveUp) [self continueWithoutScale];
                 if (!copy.followsDisplayRate) [self followDisplayRate];
                 return;
             }
@@ -9173,8 +9185,13 @@ presentationHost:(int64_t)presentationHost
     }
     _srPendingBytes = 0;
     [self publishStatus:reason failed:YES];
-    if (_stopped || !_request.interpolationEnabled) return;
-    // Every later picture would wait for the upscaler. Prepare again without it.
+    [self continueWithoutScale];
+}
+
+// Every later picture would wait for the upscaler. Prepare again without it, unless another
+// plan is already on its way. This runs again if that one fails.
+- (void)continueWithoutScale {
+    if (!_srFailed || _stopped || _preparing) return;
     SPLivePlanRequest *next = [_request copy];
     next.scaleGaveUp = YES;
     [self startAsyncEngine:next];

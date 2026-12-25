@@ -595,9 +595,16 @@ private final class SourceSizeControls {
   precondition(protectedDisplay.statusLabel.stringValue == "Frame generation · This Mac can't upscale this size fast enough")
   precondition(protectedDisplay.planLabel.stringValue.contains("fast enough") && protectedDisplay.statusLabel.textColor != .systemRed)
   for note in ["这台 Mac 跟不上这个尺寸的超分", "这个画面尺寸不能超分", "超分做不出所选的输出尺寸，可改成自动",
-               "这台 Mac 用不了所选的超分", "超分没能启动，可再试一次", "超分中途停了，可再试一次"] {
+               "这台 Mac 用不了所选的超分", "这种画面格式不能超分", "超分没能启动，可再试一次", "超分中途停了，可再试一次"] {
    precondition(EnhancementText.english(note) != note, "Missing English for \(note)")
+   // A movie refreshes its status every second. The reason must stay.
+   for original in [false, true] {
+    precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: original, note: note).hasSuffix(EnhancementText.runtime(note)))
+   }
   }
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: "") == "Frame generation on")
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: true, note: "") == "Original size · Upscaling skipped")
+  precondition(EnhancementText.movieStatus(scaling: "Upscaling", interpolating: false, originalSize: false, note: "") == "Upscaling")
 
   let activeFile = WorkbenchActionControls()
   activeFile.profile.sourceKind = "file"
