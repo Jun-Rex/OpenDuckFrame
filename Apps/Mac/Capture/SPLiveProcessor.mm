@@ -4160,6 +4160,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     int64_t _lastSeenHost; // when the output was last on screen
     uint64_t _unseenPhases;
     sp::VideoCadenceStartup _videoStartup;
+    int64_t _videoSamplingHost; // when recognition began
     sp::VideoCadenceRetimer _videoRetimer;
     SPLiveInbound _videoPending;
     uint64_t _videoRetimedFrames, _videoCoalescedInputs;
@@ -5627,6 +5628,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         if (_airPerformanceEnabled && request.interpolationEnabled) { [self airPerformanceUsePassthrough:reason]; return; }
         [self publishStatus:reason failed:YES];
         [self publishPlanState:0 reason:reason];
+        if (!request.scaleGaveUp) [self continueWithoutScale];
         if (!request.followsDisplayRate) [self followDisplayRate];
         return;
     }
@@ -5915,13 +5917,27 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             @"delay": @(_airDelayAlignmentEvents != nullptr), @"stats": @(_airCurrentStatsCalls != nullptr) } };
 }
 
-// Zero while unknown. Video mode only generates for the movie rates it recognizes, so scrolling or
-// player controls don't count there. Elsewhere one odd interval says less than the last two seconds.
+// Zero while unknown. Video mode expects a movie, so scrolling or player controls don't count as its
+// rate. A video at 60 is never recognized, but matching the display doubles it too, so its rate counts
+// once recognition had its time. Elsewhere one odd interval says less than the last two seconds.
 - (double)sourceFPSForRequest:(SPLivePlanRequest *)request {
-    if (request.automaticVideoCadence && request.interpolationEnabled) return _videoDetectedFPS;
     const double fps = _fpsMeter.inputArrivalRate((int64_t)(CACurrentMediaTime() * 1e9));
+    if (request.automaticVideoCadence && request.interpolationEnabled) {
+        const BOOL unrecognized = !_videoDetectedFPS && _videoSamplingHost && SPLiveDisplayMatching(request) &&
+            SPHostToNs(SPHostNow() - _videoSamplingHost) > sp::VideoCadenceDetector::startupLimitNs;
+        return unrecognized ? MAX(0, fps) : _videoDetectedFPS;
+    }
     if (fps > 0) return fps;
     return _haveInterval && _intervalHost > 0 ? 1e9 / SPHostToNs(_intervalHost) : 0;
+}
+
+// An upscaler chosen for a movie can be too slow for such a video. The margin above the limit at the
+// start keeps one odd measurement from starting this over.
+- (void)recheckScaleRate {
+    const double seconds = _appleSR ? _appleSR.secondsPerFrame : _artCNNSR.secondsPerFrame;
+    if (seconds <= 0 || _videoDetectedFPS || _srFailed || _preparing || _asyncPrepareFailed || !_sessionReady || !SPLiveDisplayMatching(_request)) return;
+    const double fps = [self sourceFPSForRequest:_request];
+    if (fps > 0 && seconds * SPLiveScaledRate(_request, fps) > 0.6) [self startAsyncEngine:_request];
 }
 
 - (void)startAsyncEngine:(SPLivePlanRequest *)request {
@@ -5985,7 +6001,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     [self publishStatus:@"正在准备引擎" failed:NO];
     [self publishPlanState:1 reason:@"正在准备引擎，当前画面仍用上一份已生效的计划"];
     dispatch_async(_prepareQ, ^{
-        if (copy.scaleEnabled && copy.scaleEngine == SPLiveScaleAppleVideoSR) {
+        if (copy.scaleEnabled && copy.scaleEngine == SPLiveScaleAppleVideoSR && !copy.scaleGaveUp) {
             NSSize input = SPLiveSRInputSizeForRequest(width, height, copy);
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
             NSSize output = automatic ? [SPAppleVideoSR automaticOutputForWidth:(int)input.width height:(int)input.height] : NSMakeSize(copy.outputWidth, copy.outputHeight);
@@ -6214,6 +6230,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             self->_resolved.requestedSummary = reason;
             [self publishStatus:reason failed:YES];
             [self publishPlanState:0 reason:reason];
+            [self continueWithoutScale];
             return;
         }
 #if ODF_AIR_BETA_DIAGNOSTIC
@@ -10529,6 +10546,7 @@ presentationHost:(int64_t)presentationHost
         _videoRequestRevision = ++_videoIngressRevision;
     }
     _videoDetectedFPS = 0; _videoContext = 0;
+    _videoSamplingHost = enabled ? SPHostNow() : 0;
     [self resetVideoOutputTimeline];
 }
 
@@ -10610,6 +10628,7 @@ presentationHost:(int64_t)presentationHost
         _pumpQueued = NO;
     }
     [self retimeVideoBatch:batch];
+    [self recheckScaleRate];
     if (SPR7Passthrough() || !_request.interpolationEnabled) {
         // Coalesce only already-buffered frames of the current source. Pick
         // the greatest valid PTS rather than blindly trusting callback order.

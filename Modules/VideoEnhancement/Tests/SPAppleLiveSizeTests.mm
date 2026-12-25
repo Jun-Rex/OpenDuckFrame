@@ -354,6 +354,35 @@ static NSDictionary *runUpscaleChanges(void) {
     [p stop]; return result;
 }
 
+// A video at 60 is never recognized as a movie, so the halves run at first. They must give way
+// once its rate is clear, and only once.
+static NSDictionary *runUnrecognizedRate(void) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
+    r.displayRefreshHz=120; r.automaticVideoCadence=r.matchesDisplayRate=YES; r.displayMatchRatio=2.5;
+    r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=1080;
+    NSMutableArray *pictures=[NSMutableArray array];
+    for(int i=0;i<8;++i) [pictures addObject:CFBridgingRelease(source(2560,1440,i*6))];
+    [p updateRequest:r];
+    BOOL began=NO; NSMutableSet *plans=[NSMutableSet set]; double cost=0;
+    for(int i=0;i<60*11;++i) {
+        [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[i%8] ptsNum:i ptsDen:60 host:mach_absolute_time() generation:1];
+        usleep(16000);
+        if (!p.resolvedPlan.committed) continue;
+        [plans addObject:@(p.resolvedPlan.configVersion)];
+        if (p.resolvedPlan.scaleActive) { began=YES; cost=[p.stats[@"scaleP95ms"] doubleValue]; }
+    }
+    SPLiveResolvedPlan *plan=p.resolvedPlan;
+    // A Mac with twice the speed needed could go on.
+    BOOL ok=plan.interpolationActive && plans.count<=2 && (plan.scaleActive ? cost<5 : plan.scaleNote.length>0);
+    NSDictionary *result=@{@"case":@"60 FPS video while matching the display", @"ok":@(ok), @"began":@(began), @"plans":@(plans.count),
+        @"scaleActive":@(plan.scaleActive), @"note":plan.scaleNote ?: @"", @"scaleMs":@(cost), @"arrivalFPS":p.stats[@"pumpArrivalRate"] ?: @0};
+    [p stop]; return result;
+}
+
 static NSArray *runUpscales(void) {
     BOOL (^enlarged)(SPLiveResolvedPlan *)=^BOOL(SPLiveResolvedPlan *plan) {
         // A slower Mac keeps the size, but never without a reason.
@@ -372,6 +401,7 @@ static NSArray *runUpscales(void) {
         runUpscale(@"upscaler fails during playback",2560,1440,1080,0,0,24,YES,YES,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
         runUpscale(@"upscaler alone fails during playback",1280,720,720,0,0,24,NO,YES,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
         runUpscaleChanges(),
+        runUnrecognizedRate(),
     ];
 }
 
