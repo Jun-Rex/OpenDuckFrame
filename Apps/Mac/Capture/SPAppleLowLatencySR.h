@@ -9,6 +9,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SPAppleLowLatencySR : NSObject
 + (BOOL)isSupported;
 + (NSArray<NSNumber *> *)supportedFactorsForWidth:(int)width height:(int)height;
+/// Width of one session's picture. It equals width when one session takes the whole picture,
+/// is smaller when two overlapping halves are needed, and is 0 when neither fits.
++ (int)sessionWidthForWidth:(int)width height:(int)height scale:(float)scale NS_SWIFT_NAME(sessionWidth(width:height:scale:));
 /// An optional maximum input box, aligned for supported fractional factors.
 + (NSSize)inputSizeForWidth:(int)width height:(int)height preset:(int)preset NS_SWIFT_NAME(inputSize(width:height:preset:));
 /// Largest supported factor with an even output, or NSZeroSize when unavailable.
@@ -17,6 +20,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSSize)efficientOutputForWidth:(int)width height:(int)height NS_SWIFT_NAME(efficientOutput(width:height:));
 /// File playback can reduce a decoded frame during the existing pixel transfer.
 @property (nonatomic) BOOL allowsInputResize;
+/// Measured while preparing a picture that takes two halves, otherwise 0.
+@property (nonatomic, readonly) double secondsPerFrame;
 /// Called off the UI and live scheduling queues. A failed prepare leaves no session.
 - (BOOL)prepareWidth:(int)width height:(int)height scale:(float)scale error:(NSError *_Nullable *_Nullable)error;
 /// At most one job is in flight. The source is retained until the callback and

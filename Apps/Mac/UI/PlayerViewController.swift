@@ -3684,6 +3684,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     var workbenchFileLanczosActive: Bool { core?.fileLanczosActive ?? false }
     var workbenchFileScalerID: String { core?.fileScalerID ?? "" }
     var workbenchSourceDetailPreserved: Bool { core?.fileSourceDetailPreserved ?? false }
+    var workbenchScaleTooSlow: Bool { core?.fileScaleTooSlow ?? false }
     var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
     var workbenchFileScalerDiagnostics: [String: Any] { core?.fileScalerDiagnostics ?? [:] }

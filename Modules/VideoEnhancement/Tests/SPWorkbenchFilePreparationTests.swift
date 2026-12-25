@@ -8,6 +8,8 @@
     }
 }
 
+private let SPScaleNoteOutput = "output", SPScaleNoteFailed = "failed"
+
 private struct Profile: Equatable {
     var interpolationEnabled = true, scaleEnabled = true, outputFullscreen = false
     var interpolationEngineID = "apple.lowlatency", scaleEngineID = "apple.low-sr"
@@ -27,7 +29,7 @@ private struct Profile: Equatable {
     var provider: Reply?, scaler: Reply?
     var providerSync: Bool?, scalerSync: Bool?
     var providerCancels = 0, scalerCancels = 0, commits = 0, outputs = 0
-    var commitOK = true
+    var commitOK = true, committedScaler: Bool?
     var variant: String?, pictures: Double?
 
     func workbenchPrepareFileLowLatency(completion: @escaping Reply) {
@@ -46,6 +48,7 @@ private struct Profile: Equatable {
     func workbenchCommitFilePlan(interpolation: Bool, rife: Bool, cadence: Int,
                                  numerator: Int64, denominator: Int64, scaler: Bool) -> Bool {
         commits += 1
+        committedScaler = scaler
         return commitOK
     }
     func workbenchApplyFileOutput(displayID: UInt32, fullscreen: Bool, completion: Reply) {
@@ -61,7 +64,7 @@ private struct Profile: Equatable {
     }
     var statusLabel = Label(), profile = Profile()
     var fileApplied: Profile? = Profile(scaleEnabled: false)
-    var fileRate: Int?, rematchHz = 0
+    var fileRate: Int?, rematchHz = 0, fileScaleFailure = ""
     var filePrepareToken: UInt64 = 0, fileOutputToken: UInt64 = 0
     var filePreparing = false, applyingFileSettings = false, fileApplyError = ""
     var startedFromPlayer = false
@@ -98,15 +101,20 @@ private struct Profile: Equatable {
                 precondition(player.variant == workbench.profile.fileScaleVariant && player.pictures == 2)
                 let first = providerFirst ? player.provider! : player.scaler!
                 let last = providerFirst ? player.scaler! : player.provider!
+                // Frame generation starts without an upscaler that failed.
+                let withoutScaler = failedStep == (providerFirst ? 2 : 1)
+                let fails = failedStep != 0 && !withoutScaler
                 first(failedStep != 1, "first")
                 first(true, "") // A duplicate reply cannot stand in for the other stage.
-                precondition(player.commits == 0 && workbench.filePreparing == (failedStep != 1))
+                precondition(player.commits == 0 && workbench.filePreparing == !(fails && failedStep == 1))
                 last(failedStep != 2, "last")
                 last(true, "")
                 precondition(!workbench.filePreparing)
-                precondition(SPActivityPrivacy.shared?.count == (failedStep == 0 ? 0 : 1))
-                if failedStep == 0 {
+                precondition(SPActivityPrivacy.shared?.count == (fails ? 1 : 0))
+                if !fails {
                     precondition(player.commits == 1 && player.outputs == 1 && workbench.fileApplied == workbench.profile)
+                    precondition(player.committedScaler == !withoutScaler)
+                    precondition(workbench.fileScaleFailure == (withoutScaler ? SPScaleNoteFailed : ""), "say why it is missing")
                 } else {
                     precondition(player.commits == 0 && player.outputs == 0 && workbench.fileApplied == previous)
                     precondition(player.providerCancels == 1 && player.scalerCancels == 1)
@@ -123,13 +131,24 @@ private struct Profile: Equatable {
             precondition(!workbench.filePreparing && player.scaler == nil && player.commits == 0)
             player.providerSync = nil
             player.scalerSync = false
+            workbench.profile.outputWidth = 2560
             workbench.apply(player)
             player.provider!(true, "")
-            precondition(!workbench.filePreparing && player.commits == 0 && workbench.detail == "scaler")
+            precondition(player.commits == 1 && player.committedScaler == false && workbench.fileScaleFailure == SPScaleNoteOutput)
+            // Alone, a failed upscaler leaves nothing to start.
+            workbench.profile.interpolationEnabled = false
+            workbench.apply(player)
+            precondition(!workbench.filePreparing && player.commits == 1 && workbench.detail == "scaler")
+            workbench.profile.interpolationEnabled = true
             player.providerSync = true
             player.scalerSync = true
             workbench.apply(player)
-            precondition(player.commits == 1 && player.outputs == 1)
+            precondition(player.commits == 2 && player.outputs == 2 && player.committedScaler == true && workbench.fileScaleFailure.isEmpty)
+            // Seeking interrupts both, so nothing starts.
+            player.scalerSync = nil
+            workbench.apply(player)
+            player.scaler!(false, "准备已取消，原设置保持不变。")
+            precondition(!workbench.filePreparing && player.commits == 2)
         }
 
         for change in ["file", "player", "profile", "commit rejected"] {

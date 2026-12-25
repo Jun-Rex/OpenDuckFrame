@@ -5,6 +5,8 @@
 /// Automatic SR cannot enlarge this source. The output is the original
 /// retained frame, with its native dimensions and attachments. No SR runs.
 @property (nonatomic, readonly) BOOL usesNativePassthrough;
+/// This Mac could enlarge the source, but not within the time given below.
+@property (nonatomic, readonly) BOOL tooSlow;
 - (nullable instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight
                                 outputWidth:(int)outputWidth outputHeight:(int)outputHeight
                                       error:(NSError * _Nullable * _Nullable)error;
@@ -13,4 +15,10 @@
 - (nullable instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight
                                 outputWidth:(int)outputWidth outputHeight:(int)outputHeight
                                     variant:(NSString * _Nonnull)variant error:(NSError * _Nullable * _Nullable)error;
+/// Automatic output enlarges a source of up to 1920×1080 without reducing it first when a
+/// picture takes at most this long. With 0 it always goes through the 720p input.
+- (nullable instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight
+                                outputWidth:(int)outputWidth outputHeight:(int)outputHeight
+                                    variant:(NSString * _Nonnull)variant secondsPerFrame:(double)limit
+                                      error:(NSError * _Nullable * _Nullable)error;
 @end

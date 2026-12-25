@@ -730,22 +730,37 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
 @property (nonatomic) BOOL scaleReplaced;
 @property (nonatomic) SPLiveScaleEngine chosenScaleEngine;
 @property (nonatomic) int chosenSRInput;
+// Why the picture keeps its size although upscaling was asked for. Nil when it is large enough already.
+@property (nonatomic, copy) NSString *scaleNote;
+// Upscaling failed during playback. Frame generation goes on without it until the next request.
+@property (nonatomic) BOOL scaleGaveUp;
 @end
+
+NSString *const SPScaleNoteSlow = @"这台 Mac 跟不上这个尺寸的超分";
+NSString *const SPScaleNoteOutput = @"超分做不出所选的输出尺寸，可改成自动";
+NSString *const SPScaleNoteFailed = @"超分没能启动，可再试一次";
+static NSString *const SPScaleNoteSize = @"这个画面尺寸不能超分";
+static NSString *const SPScaleNoteUnsupported = @"这台 Mac 用不了所选的超分";
+static NSString *const SPScaleNoteStopped = @"超分中途停了，可再试一次";
 
 // Movies run at up to 30. Other content can run at 60, so expect that until it is measured.
 static double SPLiveSourceRate(SPLivePlanRequest *request, double sourceFPS) {
     return sourceFPS > 0 ? std::clamp(sourceFPS, 30.0, 60.0) : request.automaticVideoCadence ? 30 : 60;
 }
 
+// Pictures the upscaler has to finish in a second. It must leave half of the time free.
+static double SPLiveScaledRate(SPLivePlanRequest *request, double sourceFPS) {
+    if (!request.interpolationEnabled) return 60;
+    const double hz = request.displayRefreshHz > 1 ? request.displayRefreshHz : 60;
+    return MIN(hz, request.rateKind == SPLiveRateFixedFPS && request.fpsDenominator > 0
+        ? (double)request.fpsNumerator / request.fpsDenominator
+        : SPLiveSourceRate(request, sourceFPS) * MAX(2, request.multiplier));
+}
+
 // A model that can't follow playback only delays it. Try the wanted input, then 720p.
 // If neither leaves half of the time free, the request goes on with Apple's upscaler.
 static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int height, double sourceFPS) {
-    const double hz = request.displayRefreshHz > 1 ? request.displayRefreshHz : 60;
-    const double source = SPLiveSourceRate(request, sourceFPS);
-    double rate = 60;
-    if (request.interpolationEnabled)
-        rate = MIN(hz, request.rateKind == SPLiveRateFixedFPS && request.fpsDenominator > 0
-            ? (double)request.fpsNumerator / request.fpsDenominator : source * MAX(2, request.multiplier));
+    const double rate = SPLiveScaledRate(request, sourceFPS);
     const int wanted = request.srInputPreset;
     request.scaleReplaced = YES;
     request.chosenScaleEngine = request.scaleEngine;
@@ -763,9 +778,10 @@ static SPArtCNNSR *SPPrepareArtCNN(SPLivePlanRequest *request, int width, int he
             continue;
         }
         SPArtCNNSR *model = [[SPArtCNNSR alloc] initWithResourceBundle:NSBundle.mainBundle];
-        if ([model prepareWidth:(int)input.width height:(int)input.height
-                       features:request.scaleEngine == SPLiveScaleArtCNN32 ? 32 : 16 error:nil] &&
-            model.secondsPerFrame * rate <= 0.5) return model;
+        const BOOL prepared = [model prepareWidth:(int)input.width height:(int)input.height
+                                         features:request.scaleEngine == SPLiveScaleArtCNN32 ? 32 : 16 error:nil];
+        if (prepared && model.secondsPerFrame * rate <= 0.5) return model;
+        request.scaleNote = prepared ? SPScaleNoteSlow : SPScaleNoteFailed;
         [model invalidate];
     }
     request.scaleEngine = SPLiveScaleAppleLowLatencySR;
@@ -788,8 +804,9 @@ static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, i
         const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
         const int scale = (int)lround(SPLiveAutomaticAppleOutput(input, request).width / input.width);
         SPAppleVideoSR *model = [[SPAppleVideoSR alloc] init];
-        if ([model prepareWidth:(int)input.width height:(int)input.height scale:scale error:nil] &&
-            model.secondsPerFrame * SPLiveSourceRate(request, sourceFPS) <= 0.9) return model;
+        const BOOL prepared = [model prepareWidth:(int)input.width height:(int)input.height scale:scale error:nil];
+        if (prepared && model.secondsPerFrame * SPLiveSourceRate(request, sourceFPS) <= 0.9) return model;
+        request.scaleNote = prepared ? SPScaleNoteSlow : SPScaleNoteFailed;
         [model invalidate];
     }
     request.scaleReplaced = YES;
@@ -800,8 +817,54 @@ static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, i
     return nil;
 }
 
+// The real-time upscaler takes a limited picture, and a larger one in two halves at more than twice
+// the cost. Try the wanted input, then the smaller ones. With none left the picture keeps its size.
+static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int width, int height, double sourceFPS, NSError **error) {
+    const double rate = SPLiveScaledRate(request, sourceFPS);
+    const int wanted = request.srInputPreset;
+    NSString *note = request.scaleNote;
+    NSError *failure = nil;
+    NSSize tried = NSZeroSize;
+    for (int preset : {wanted, 1080, 720}) {
+        if (wanted && preset > wanted) continue; // 0 keeps the captured size, so everything is smaller.
+        request.srInputPreset = preset;
+        const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
+        if (NSEqualSizes(input, tried)) continue;
+        tried = input;
+        const NSSize output = SPLiveAutomaticAppleOutput(input, request);
+        if (output.width < 2 || output.height < 2) {
+            note = note ?: (SPAppleLowLatencySR.isSupported ? SPScaleNoteSize : SPScaleNoteUnsupported);
+            continue;
+        }
+        // Never reduce a picture just to enlarge it to its own size or less. Smaller inputs end up smaller still.
+        if (output.width <= width && output.height <= height) break;
+        SPAppleLowLatencySR *engine = [[SPAppleLowLatencySR alloc] init];
+        if (![engine prepareWidth:(int)input.width height:(int)input.height scale:(float)(output.width / input.width) error:&failure]) {
+            note = SPScaleNoteFailed;
+            continue;
+        }
+        if (engine.secondsPerFrame * rate <= 0.5) {
+            if (preset != wanted && !request.scaleReplaced) {
+                request.scaleReplaced = YES;
+                request.chosenScaleEngine = request.scaleEngine;
+                request.chosenSRInput = wanted;
+            }
+            return engine;
+        }
+        [engine invalidate];
+        note = SPScaleNoteSlow;
+    }
+    request.srInputPreset = wanted;
+    // Without frame generation there is nothing left to start.
+    if (failure && !request.interpolationEnabled) { *error = failure; return nil; }
+    request.sourceDetailPreserved = YES;
+    request.scaleNote = note;
+    return nil;
+}
+
 @interface SPLiveResolvedPlan ()
 @property (nonatomic, readwrite) BOOL sourceDetailPreserved;
+@property (nonatomic, readwrite, copy) NSString *scaleNote;
 @end
 
 @interface SPLowLatencyEngine (SPLiveScaleInput)
@@ -887,6 +950,7 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     copy.matchesDisplayRate = self.matchesDisplayRate;
     copy.displayMatchRatio = self.displayMatchRatio;
     copy.captureSourceKind = self.captureSourceKind;
+    copy.scaleGaveUp = self.scaleGaveUp;
     return copy;
 }
 @end
@@ -898,6 +962,7 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     _modelID = @"vt.frc.normal";
     _scaleEngineID = @"";
     _unavailableReason = @"";
+    _scaleNote = @"";
     _colorPath = @"sdr.bt709.8bit";
     return self;
 }
@@ -5129,6 +5194,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"srInputHeight": @(_resolved.sourceDetailPreserved ? 0 : (int)SPLiveSRInputSizeForRequest(_width, _height, _request).height),
         @"efficientSuperResolution": @(_request.efficientSuperResolution),
         @"sourceDetailPreserved": @(_resolved.committed && _resolved.sourceDetailPreserved),
+        @"scaleNote": _resolved.scaleNote ?: @"",
         @"resolvedOutputWidth": @(_resolved.committed ? _resolved.outputWidth : 0),
         @"resolvedOutputHeight": @(_resolved.committed ? _resolved.outputHeight : 0),
         @"liveInputReuseCount": @(_lowLatency.liveInputReuseCount),
@@ -5968,11 +6034,19 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             if (![distil prepareWidth:width height:height error:&error]) distil = nil;
         }
         BOOL needsAsyncInterpolation = [self requestUsesAsyncEngine:copy];
+        NSError *scaleError = nil;
+        if (!error && copy.scaleEnabled && copy.scaleGaveUp) {
+            copy.sourceDetailPreserved = YES;
+            copy.scaleNote = SPScaleNoteStopped;
+        }
         if (!error && [self requestUsesAsyncScale:copy]) {
             const int captureWidth = width, captureHeight = height;
+            const BOOL sized = copy.outputWidth > 0 || copy.outputHeight > 0;
             if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) artCNNSR = SPPrepareArtCNN(copy, width, height, sourceFPS);
-            else if (copy.scaleEngine == SPLiveScaleAppleVideoSR && copy.outputWidth == 0 && copy.outputHeight == 0)
-                videoSR = SPPrepareVideoSR(copy, width, height, sourceFPS);
+            else if (copy.scaleEngine == SPLiveScaleAppleVideoSR && !sized) videoSR = SPPrepareVideoSR(copy, width, height, sourceFPS);
+            // Also when it takes over from one of those two.
+            if (copy.scaleEngine == SPLiveScaleAppleLowLatencySR && !sized && !copy.efficientSuperResolution && !copy.sourceDetailPreserved)
+                appleSR = SPPrepareAppleSR(copy, width, height, sourceFPS, &scaleError);
             NSSize effective = SPLiveSRInputSizeForRequest(width, height, copy);
             int width = (int)effective.width, height = (int)effective.height;
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
@@ -5983,27 +6057,30 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             int targetHeight = autoAnime ? height * 2 : (autoApple ? (int)appleOutput.height : copy.outputHeight);
             float scale = width > 0 ? (float)targetWidth / (float)width : 0;
             float scaleH = height > 0 ? (float)targetHeight / (float)height : 0;
-            if (copy.sourceDetailPreserved) {
+            if (copy.sourceDetailPreserved || scaleError) {
                 // No upscaler follows playback here.
             } else if (targetWidth < 2 || targetHeight < 2 || fabsf(scale - scaleH) > 0.0001f) {
-                error = SPLiveError(37, @"苹果超分不支持当前输入尺寸或输出倍率，请缩小超分输入尺寸并选择自动输出。 ");
-            } else if (automatic && copy.scaleEngine == SPLiveScaleAppleLowLatencySR && !copy.efficientSuperResolution &&
-                       targetWidth <= captureWidth && targetHeight <= captureHeight) {
-                // Keep the request for future resizes, but never downsample a
-                // source just to upscale it to an equal or smaller image.
-                copy.sourceDetailPreserved = YES;
+                scaleError = SPLiveError(37, @"苹果超分不支持当前输入尺寸或输出倍率，请缩小超分输入尺寸并选择自动输出。 ");
             } else {
                 if (SPLiveIsNative2xScaleEngine(copy.scaleEngine)) {
-                    if (fabsf(scale - 2.0f) > 0.0001f) error = SPLiveError(39, @"该动画超分当前使用 2× 来源尺寸。");
-                    else if (copy.scaleEngine == SPLiveScaleAnime4K) { animeSR = [[SPAnime4K alloc] init]; if (![animeSR prepareWidth:width height:height error:&error]) animeSR = nil; }
-                    else if (!artCNNSR) { cuganSR = [[SPRealCUGAN alloc] init]; if (![cuganSR prepareWidth:width height:height variant:copy.scaleQualityID ?: @"none" error:&error]) cuganSR = nil; }
+                    if (fabsf(scale - 2.0f) > 0.0001f) scaleError = SPLiveError(39, @"该动画超分当前使用 2× 来源尺寸。");
+                    else if (copy.scaleEngine == SPLiveScaleAnime4K) { animeSR = [[SPAnime4K alloc] init]; if (![animeSR prepareWidth:width height:height error:&scaleError]) animeSR = nil; }
+                    else if (!artCNNSR) { cuganSR = [[SPRealCUGAN alloc] init]; if (![cuganSR prepareWidth:width height:height variant:copy.scaleQualityID ?: @"none" error:&scaleError]) cuganSR = nil; }
                 } else if (copy.scaleEngine == SPLiveScaleAppleVideoSR) {
                     int integerScale = (int)roundf(scale);
-                    if (fabsf(scale-integerScale) > 0.0001f) error = SPLiveError(38, @"视频超分需要支持的整数倍率。");
-                    else if (!videoSR) { videoSR = [[SPAppleVideoSR alloc] init]; if (![videoSR prepareWidth:width height:height scale:integerScale error:&error]) videoSR = nil; }
+                    if (fabsf(scale-integerScale) > 0.0001f) scaleError = SPLiveError(38, @"视频超分需要支持的整数倍率。");
+                    else if (!videoSR) { videoSR = [[SPAppleVideoSR alloc] init]; if (![videoSR prepareWidth:width height:height scale:integerScale error:&scaleError]) videoSR = nil; }
                 } else {
-                    appleSR = [[SPAppleLowLatencySR alloc] init];
-                    if (![appleSR prepareWidth:width height:height scale:scale error:&error]) appleSR = nil;
+                    if (!appleSR) {
+                        appleSR = [[SPAppleLowLatencySR alloc] init];
+                        if (![appleSR prepareWidth:width height:height scale:scale error:&scaleError]) appleSR = nil;
+                        else if (appleSR.secondsPerFrame * SPLiveScaledRate(copy, sourceFPS) > 0.5) {
+                            [appleSR invalidate];
+                            appleSR = nil;
+                            copy.sourceDetailPreserved = YES;
+                            copy.scaleNote = SPScaleNoteSlow;
+                        }
+                    }
                     // Share only a verified, already reduced inference grid.
                     // A second reduction during format conversion is reserved
                     // for the user's explicit reduced-detail preset.
@@ -6017,6 +6094,11 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                     }
                 }
             }
+            // Frame generation does not depend on upscaling. Start it alone and say why.
+            if (scaleError && copy.interpolationEnabled) {
+                copy.sourceDetailPreserved = YES;
+                copy.scaleNote = sized ? SPScaleNoteOutput : (targetWidth < 2 ? SPScaleNoteSize : SPScaleNoteFailed);
+            } else if (scaleError) error = scaleError;
         }
         if (!error && lowLatency && SPLiveVideoPaced(copy) && SPLiveUnscaledOutput(copy) && copy.lowLatencyProcessingPreset == 0) {
             lowLatency = [lowLatency fitVideoQueueForWidth:width height:height byteBudget:SPQueueByteBudget
@@ -6521,6 +6603,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     }
     _resolved.scaleQualityID = _request.scaleEngine == SPLiveScaleRealCUGAN ? (_request.scaleQualityID ?: @"none") : @"";
     _resolved.sourceDetailPreserved = _request.scaleEnabled && _request.sourceDetailPreserved;
+    _resolved.scaleNote = _resolved.sourceDetailPreserved ? _request.scaleNote ?: @"" : @"";
     BOOL automatic = _request.scaleEnabled && _request.outputWidth == 0 && _request.outputHeight == 0;
     BOOL autoAnime = automatic && SPLiveIsNative2xScaleEngine(_request.scaleEngine);
     NSSize effective = SPLiveSRInputSizeForRequest(_width, _height, _request);
@@ -6586,6 +6669,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         self->_request.interpolationEnabled = NO;
         self->_request.scaleEnabled = NO;
         self->_resolved.sourceDetailPreserved = NO;
+        self->_resolved.scaleNote = @"";
         [self->_preview setGeneration:0];
         [self->_outputPreview setGeneration:0];
         [self->_engine invalidate];
@@ -9088,6 +9172,11 @@ presentationHost:(int64_t)presentationHost
     }
     _srPendingBytes = 0;
     [self publishStatus:reason failed:YES];
+    if (_stopped || !_request.interpolationEnabled) return;
+    // Every later picture would wait for the upscaler. Prepare again without it.
+    SPLivePlanRequest *next = [_request copy];
+    next.scaleGaveUp = YES;
+    [self startAsyncEngine:next];
 }
 
 - (spAirSourceConversion::Context)airSourceConversionContext {
