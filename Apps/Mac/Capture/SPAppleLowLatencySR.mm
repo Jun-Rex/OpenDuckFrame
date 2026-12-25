@@ -134,6 +134,7 @@ static void SPSRSleepUntil(uint64_t when) {
     double _scale;
     uint64_t _epoch;
     BOOL _inflight;
+    double _generationSeconds; // An added frame, timed beside the upscaler. 0 without one.
 }
 
 - (instancetype)init {
@@ -280,7 +281,12 @@ static int SPSRHalfWidth(int width) {
             ++_epoch;
         }
         _secondsPerFrame = _generationSeconds = 0;
-        if (halves && ![self measure:error]) { [self invalidate]; return NO; }
+        if (halves) {
+            if (_onTiming) _onTiming(YES);
+            const BOOL measured = [self measure:error];
+            if (_onTiming) _onTiming(NO);
+            if (!measured) { [self invalidate]; return NO; }
+        }
         return YES;
     }
     if (error) *error = SPSRError(8, @"低延迟超分需要 macOS 26 或更高版本。 ");

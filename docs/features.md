@@ -381,12 +381,15 @@ This takes more than twice as long as 720p. The app times it before enhancement 
 with frame generation if both are on, and uses it only if that leaves enough time. Otherwise it
 goes on with the 720p input, or with the original size if that can't enlarge the picture. On an
 M5 Max a picture took about 7 ms, or 8 ms beside frame generation: enough for 24 or 30 FPS video
-at 60 FPS, but not for 60 FPS video at 2×. When the rate shows only after the start, upscaling
-stops a few seconds later and the status line says why.
+at 60 FPS, but not for 60 FPS video at 2×. An M3 MacBook Air needed 13 ms, so a live window there
+only gets added frames. When the rate shows only after the start, or the Mac gets too busy later
+and many added frames miss their time, upscaling stops after a few seconds and the status line
+says why.
 Content that is sharper than 1080p, such as text on a web page, loses detail this way.
 
 Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough.
-Slower Macs keep the previous behavior.
+The player works ahead, so the M3 MacBook Air played 24 and 30 FPS files at twice the rate with both
+on. Slower Macs keep the previous behavior.
 
 For regular **Automatic (supported factor)** output, Apple's upscalers
 compare a valid target size with the dimensions of the original

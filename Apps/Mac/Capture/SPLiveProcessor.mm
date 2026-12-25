@@ -732,8 +732,8 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
 @property (nonatomic) int chosenSRInput;
 // Why the picture keeps its size although upscaling was asked for. Nil when it is large enough already.
 @property (nonatomic, copy) NSString *scaleNote;
-// Upscaling failed during playback. Frame generation goes on without it until the next request.
-@property (nonatomic) BOOL scaleGaveUp;
+// Why upscaling ended during playback. Frame generation goes on without it until the next request.
+@property (nonatomic, copy) NSString *scaleGaveUp;
 @end
 
 NSString *const SPScaleNoteSlow = @"这台 Mac 跟不上这个尺寸的超分";
@@ -821,7 +821,8 @@ static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, i
 
 // The real-time upscaler takes a limited picture, and a larger one in two halves at more than twice
 // the cost. Try the wanted input, then the smaller ones. With none left the picture keeps its size.
-static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int width, int height, double sourceFPS, NSError **error) {
+static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int width, int height, double sourceFPS,
+                                             void (^timing)(BOOL active), NSError **error) {
     const double rate = SPLiveScaledRate(request, sourceFPS);
     const int wanted = request.srInputPreset;
     NSString *note = request.scaleNote;
@@ -842,6 +843,7 @@ static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int wid
         if (output.width <= width && output.height <= height) break;
         SPAppleLowLatencySR *engine = [[SPAppleLowLatencySR alloc] init];
         engine.besideFrameGeneration = request.interpolationEnabled;
+        engine.onTiming = timing;
         if (![engine prepareWidth:(int)input.width height:(int)input.height scale:(float)(output.width / input.width) error:&failure]) {
             note = SPScaleNoteFailed;
             continue;
@@ -4087,7 +4089,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     int64_t _delayHost;
     int64_t _intervalHost;
     sp::LivePacing _livePacing;
-    sp::VideoDetailMonitor _videoDetail;
+    sp::VideoDetailMonitor _videoDetail, _scaleLoad;
     SPLowLatencyEngine *_nextDetail;
     __weak SPLowLatencyEngine *_reducedForLoad;
     BOOL _detailPreparing, _nextDetailReduced;
@@ -4175,6 +4177,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     BOOL _stopped;
     BOOL _building;
     BOOL _preparing;
+    BOOL _timingUpscaler;
     BOOL _asyncPrepareFailed;
     BOOL _sourceSizeConstraintFailed;
     BOOL _sessionReady;
@@ -5935,7 +5938,15 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 // An upscaler chosen for a movie can be too slow for such a video. A fifth above the limit at the
 // start keeps one odd measurement from starting this over.
 - (void)recheckScaleRate {
-    if ((_appleSR ? _appleSR.secondsPerFrame : _artCNNSR.secondsPerFrame) <= 0 || _videoDetectedFPS || _srFailed || _preparing || _asyncPrepareFailed || !_sessionReady || !SPLiveDisplayMatching(_request)) return;
+    if ((_appleSR ? _appleSR.secondsPerFrame : _artCNNSR.secondsPerFrame) <= 0 || _srFailed || _preparing || _asyncPrepareFailed || !_sessionReady) return;
+    if (_appleSR && _request.interpolationEnabled) {
+        // Something else may keep this Mac busy later. Added frames matter more than size, but upscaling does
+        // not come back by itself, so wait until an eighth of them was lost in each of eight seconds.
+        _scaleLoad.observe(SPHostToNs(SPHostNow()) / 1e6, _videoDetectedFPS ?: 24, _scheduledSynthetic,
+                           _pendingExpiredDrops + _lateReadyDrops + _queueDrops, false, 0, 0, 0);
+        if (_scaleLoad.overloaded >= 8) { [self giveUpScale:SPScaleNoteSlow]; return; }
+    }
+    if (_videoDetectedFPS || !SPLiveDisplayMatching(_request)) return;
     const double fps = [self sourceFPSForRequest:_request];
     if (fps <= 0) return;
     const double rate = SPLiveScaledRate(_request, fps) / 1.2;
@@ -6067,16 +6078,22 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         NSError *scaleError = nil;
         if (!error && copy.scaleEnabled && copy.scaleGaveUp) {
             copy.sourceDetailPreserved = YES;
-            copy.scaleNote = SPScaleNoteStopped;
+            copy.scaleNote = copy.scaleGaveUp;
         }
         if (!error && [self requestUsesAsyncScale:copy]) {
             const int captureWidth = width, captureHeight = height;
             const BOOL sized = copy.outputWidth > 0 || copy.outputHeight > 0;
+            // The upscaler keeps it, so it must not keep the processor.
+            __weak SPLiveProcessor *weak = self;
+            dispatch_queue_t queue = self->_q;
+            void (^timing)(BOOL) = ^(BOOL active) {
+                dispatch_async(queue, ^{ if (SPLiveProcessor *strong = weak) strong->_timingUpscaler = active; });
+            };
             if (SPLiveIsArtCNNScaleEngine(copy.scaleEngine)) artCNNSR = SPPrepareArtCNN(copy, width, height, sourceFPS);
             else if (copy.scaleEngine == SPLiveScaleAppleVideoSR && !sized) videoSR = SPPrepareVideoSR(copy, width, height, sourceFPS);
             // Also when it takes over from one of those two.
             if (copy.scaleEngine == SPLiveScaleAppleLowLatencySR && !sized && !copy.efficientSuperResolution && !copy.sourceDetailPreserved)
-                appleSR = SPPrepareAppleSR(copy, width, height, sourceFPS, &scaleError);
+                appleSR = SPPrepareAppleSR(copy, width, height, sourceFPS, timing, &scaleError);
             NSSize effective = SPLiveSRInputSizeForRequest(width, height, copy);
             int width = (int)effective.width, height = (int)effective.height;
             BOOL automatic = copy.outputWidth == 0 && copy.outputHeight == 0;
@@ -6104,6 +6121,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                     if (!appleSR) {
                         appleSR = [[SPAppleLowLatencySR alloc] init];
                         appleSR.besideFrameGeneration = copy.interpolationEnabled;
+                        appleSR.onTiming = timing;
                         if (![appleSR prepareWidth:width height:height scale:scale error:&scaleError]) appleSR = nil;
                         else if (![appleSR keepsUpWith:SPLiveScaledRate(copy, sourceFPS) ahead:NO]) {
                             [appleSR invalidate];
@@ -9215,9 +9233,12 @@ presentationHost:(int64_t)presentationHost
 // Every later picture would wait for the upscaler. Prepare again without it, unless another
 // plan is already on its way. This runs again if that one fails.
 - (void)continueWithoutScale {
-    if (!_srFailed || _stopped || _preparing) return;
+    if (_srFailed && !_stopped && !_preparing) [self giveUpScale:SPScaleNoteStopped];
+}
+
+- (void)giveUpScale:(NSString *)note {
     SPLivePlanRequest *next = [_request copy];
-    next.scaleGaveUp = YES;
+    next.scaleGaveUp = note;
     [self startAsyncEngine:next];
 }
 
@@ -9593,6 +9614,8 @@ presentationHost:(int64_t)presentationHost
         }
         [self recordRifePairClockPlan:targets];
     }
+    // The next plan measures its upscaler with frame generation of its own. Originals continue for that half second.
+    if (_timingUpscaler && !events.empty()) { [self turnAway:events.size()]; return; }
     BOOL haveEngine = wantLow ? (_lowLatency != nil) : (wantRife ? (_rife != nil) : (wantDistil ? (_distil != nil) : (_engine != nil)));
     BOOL slowPair=wantLow && _lowPrescaleSlowMode;
     if (wantRife && haveEngine && !events.empty()) {

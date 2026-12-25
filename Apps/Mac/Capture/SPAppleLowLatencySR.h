@@ -23,10 +23,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Set before preparing when frame generation will run at the same time. A picture is then timed
 /// with both at work.
 @property (nonatomic) BOOL besideFrameGeneration;
+/// Called before and after that. Other frame generation has to pause, or two of them run at once.
+@property (nonatomic, copy, nullable) void (^onTiming)(BOOL active);
 /// Measured while preparing a picture that takes two halves, otherwise 0.
 @property (nonatomic, readonly) double secondsPerFrame;
-/// What an added frame took meanwhile, or 0 without `besideFrameGeneration`.
-@property (nonatomic, readonly) double generationSeconds;
 /// Whether it can deliver this many pictures a second, live or, for a player, ahead of time.
 /// A single session is not timed and always can.
 - (BOOL)keepsUpWith:(double)picturesPerSecond ahead:(BOOL)ahead;
