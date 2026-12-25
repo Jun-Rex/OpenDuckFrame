@@ -1521,7 +1521,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 float phase=0;if(!spPhaseFitsFloat(event.phase,phase)){[phases removeAllObjects];break;}
                 [phases addObject:@(phase)];
             }
-            if(phases.count==0){a.pair.state=SPBudgetPairState::Skipped;_cv.notify_all();continue;}
+            if(phases.count==0 || self.pausesFileFrames){a.pair.state=SPBudgetPairState::Skipped;_cv.notify_all();continue;}
             const bool needsPreceding=[provider respondsToSelector:@selector(requiresPrecedingSource)] && [provider requiresPrecedingSource];
             if (needsPreceding && (!a.preceding || a.preceding->ptsUs >= a.ptsUs ||
                 ![provider respondsToSelector:@selector(submitPreceding:previous:current:precedingPTSUs:previousPTSUs:currentPTSUs:phases:token:completion:)])) {

@@ -23,10 +23,10 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
 }
 
 - (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight variant:(NSString *)variant error:(NSError **)error {
-    return [self initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:outputWidth outputHeight:outputHeight variant:variant picturesPerSecond:0 besideFrameGeneration:NO running:NO error:error];
+    return [self initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:outputWidth outputHeight:outputHeight variant:variant picturesPerSecond:0 besideFrameGeneration:NO onTiming:nil error:error];
 }
 
-- (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight variant:(NSString *)variant picturesPerSecond:(double)rate besideFrameGeneration:(BOOL)generating running:(BOOL)running error:(NSError **)error {
+- (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight variant:(NSString *)variant picturesPerSecond:(double)rate besideFrameGeneration:(BOOL)generating onTiming:(void (^)(BOOL))onTiming error:(NSError **)error {
     if (!(self = [super init])) return nil;
     _busy.store(false);
     BOOL automatic = outputWidth == 0 && outputHeight == 0;
@@ -42,7 +42,7 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
             const NSSize larger = [SPAppleLowLatencySR automaticOutputForWidth:(int)full.width height:(int)full.height];
             _tooSlow = larger.width > sourceWidth && !std::isfinite(rate);
             SPAppleLowLatencySR *engine = larger.width > sourceWidth && !_tooSlow ? [[SPAppleLowLatencySR alloc] init] : nil;
-            engine.besideFrameGeneration = generating; engine.frameGenerationRuns = running;
+            engine.besideFrameGeneration = generating; engine.onTiming = onTiming;
             if (engine && [engine prepareWidth:(int)full.width height:(int)full.height scale:(float)(larger.width / full.width) error:nil]) {
                 _tooSlow = ![engine keepsUpWith:rate ahead:YES];
                 if (_tooSlow) [engine invalidate];
@@ -70,7 +70,7 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
     if (std::fabs(x-y) > 0.0001) { if (error) *error=SPFileSRError(2,@"Apple 超分需要保持来源宽高比。 "); return nil; }
     const BOOL prepared = _engine != nil;
     if (!prepared) _engine = [[SPAppleLowLatencySR alloc] init];
-    _engine.besideFrameGeneration = generating; _engine.frameGenerationRuns = running;
+    _engine.besideFrameGeneration = generating; _engine.onTiming = onTiming;
     _engine.allowsInputResize = (int)input.width != sourceWidth || (int)input.height != sourceHeight;
     if (!prepared && ![_engine prepareWidth:(int)input.width height:(int)input.height scale:(float)x error:error]) return nil;
     // Only a size set by hand still gets here with halves that are too slow.

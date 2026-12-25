@@ -4092,19 +4092,24 @@ static BOOL spThumbsEnabled(void) {
     // Two added frames in one pair take three times as long as one in the middle. For 24 FPS shown at 60 an
     // M5 Max is then busy with them for most of the time, and a 1080p picture in halves would leave none.
     const double rate = pictures > 2.05 ? INFINITY : sourceFPS * pictures;
-    const BOOL running = pictures > 1 && self.frameInterpolationActive && self.isPlaying;
+#ifdef SP_ENHANCE
+    __weak SPFrameBudgetGenerator *generator = _generator;
+    void (^timing)(BOOL) = ^(BOOL active) { generator.pausesFileFrames = active; };
+#else
+    void (^timing)(BOOL) = nil;
+#endif
     id<MTLDevice> device = _renderer.device;
     CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameBuffer);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         SPFileLanczosScaler *candidate = nil;
         if ([engine isEqualToString:@"apple.low-sr"]) {
-            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant picturesPerSecond:rate besideFrameGeneration:pictures>1 running:running error:&error];
+            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant picturesPerSecond:rate besideFrameGeneration:pictures>1 onTiming:timing error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
             SPFileAppleVideoSRScaler *video=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
             // When it can't follow the movie, the real-time upscaler takes over.
             if (video && width==0 && height==0 && video.secondsPerFrame*sourceFPS*pictures>0.9)
-                candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate besideFrameGeneration:pictures>1 running:running error:&error];
+                candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate besideFrameGeneration:pictures>1 onTiming:timing error:&error];
             else candidate=video;
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
             candidate=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
@@ -4114,7 +4119,7 @@ static BOOL spThumbsEnabled(void) {
                 // Doubled frames must leave half of the time free. Otherwise Apple's upscaler takes over.
                 SPFileAnimationScaler *animation=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:nil];
                 if (animation && animation.secondsPerFrame*sourceFPS*2<=0.5) candidate=animation;
-                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate besideFrameGeneration:pictures>1 running:running error:&error];
+                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate besideFrameGeneration:pictures>1 onTiming:timing error:&error];
             } else if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
             else candidate=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:&error];
         } else {

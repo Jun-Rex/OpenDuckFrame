@@ -35,6 +35,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Queue a file cadence for the next decode-thread mode reset. A failed request
 /// leaves the pending cadence unchanged. mode=1 fixed FPS, 2/3/4 multiplier.
 - (BOOL)configureFileCadenceMode:(NSInteger)mode numerator:(int64_t)numerator denominator:(int64_t)denominator;
+/// Shows only the movie's own pictures for a moment, while something else is being timed.
+@property (atomic) BOOL pausesFileFrames;
 /// Requested output slots per source for sizing the player's motion queue.
 @property (nonatomic, readonly) double fileCadenceMultiplier;
 /// Pending provider changes take effect only on the next mode reset. nil selects Apple FRC.

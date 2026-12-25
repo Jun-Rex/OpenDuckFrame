@@ -134,8 +134,7 @@ static void SPSRSleepUntil(uint64_t when) {
     double _scale;
     uint64_t _epoch;
     BOOL _inflight;
-    double _generationSeconds; // An added frame, timed beside the upscaler.
-    BOOL _timedBeside;
+    double _generationSeconds; // An added frame, timed beside the upscaler. 0 without one.
 }
 
 - (instancetype)init {
@@ -320,10 +319,9 @@ static int SPSRHalfWidth(int width) {
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}, &sample);
     if (!sample) { if (error) *error = SPSRError(11, @"无法分配超分输出缓冲。 "); return NO; }
     // It belongs to the app, and this file also to the media framework.
-    Class generatorClass = _besideFrameGeneration && !_frameGenerationRuns ? NSClassFromString(@"SPLowLatencyEngine") : Nil;
+    Class generatorClass = _besideFrameGeneration ? NSClassFromString(@"SPLowLatencyEngine") : Nil;
     SPLowLatencyEngine *generator = [generatorClass isSupported] ? [[generatorClass alloc] init] : nil;
     if (![generator prepareLiveWidth:_width height:_height frames:1 error:nil]) generator = nil;
-    _timedBeside = generator || (_besideFrameGeneration && _frameGenerationRuns);
     std::vector<double> times;
     auto generation = std::make_shared<std::vector<double>>();
     // The first picture also loads the model.
@@ -339,11 +337,11 @@ static int SPSRHalfWidth(int width) {
         }
     });
     uint64_t next = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    for (int i = 1; ok && i <= (_timedBeside ? 30 : 4); ++i) {
+    for (int i = 1; ok && i <= (generator ? 30 : 4); ++i) {
         const double seconds = [self timePicture:sample index:i error:error];
         ok = seconds > 0;
         times.push_back(seconds);
-        if (_timedBeside) SPSRSleepUntil(next += NSEC_PER_SEC / 60);
+        if (generator) SPSRSleepUntil(next += NSEC_PER_SEC / 60);
     }
     stop->store(true);
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
@@ -354,8 +352,8 @@ static int SPSRHalfWidth(int width) {
     std::sort(generation->begin(), generation->end());
     NSString *work = [NSString stringWithFormat:@"%dx%d %g", _width, _height, _scale];
     _generationSeconds = generation->empty() ? 0 : SPSRProvenSeconds([work stringByAppendingString:@" generation"], (*generation)[generation->size() / 2]);
-    _secondsPerFrame = _timedBeside ? SPSRProvenSeconds([work stringByAppendingString:@" beside generation"], times[times.size() / 2])
-        : SPSRProvenSeconds(work, times.front());
+    _secondsPerFrame = generation->empty() ? SPSRProvenSeconds(work, times.front())
+        : SPSRProvenSeconds([work stringByAppendingString:@" beside generation"], times[times.size() / 2]);
     return YES;
 }
 
@@ -365,7 +363,7 @@ static int SPSRHalfWidth(int width) {
 - (BOOL)keepsUpWith:(double)picturesPerSecond ahead:(BOOL)ahead {
     if (_secondsPerFrame <= 0) return YES;
     const double share = _secondsPerFrame * picturesPerSecond;
-    if (!_timedBeside) return share <= 0.5;
+    if (_generationSeconds <= 0) return share <= 0.5;
     return ahead ? share <= 0.9 : share + _generationSeconds * picturesPerSecond / 2 <= 0.95;
 }
 

@@ -93,7 +93,7 @@ static BOOL checkFull(void) {
     if ([SPAppleLowLatencySR automaticOutputForWidth:1920 height:1080].width < 1) return YES;
     auto make=^(int width,int height,int outWidth,int outHeight,NSString *variant,double rate) {
         return [[SPFileAppleSRScaler alloc] initWithSourceWidth:width sourceHeight:height outputWidth:outWidth outputHeight:outHeight
-                                                       variant:variant picturesPerSecond:rate besideFrameGeneration:NO running:NO error:NULL];
+                                                       variant:variant picturesPerSecond:rate besideFrameGeneration:NO onTiming:nil error:NULL];
     };
     CVPixelBufferRef source=detailFrame(1920,1080);
     SPFileAppleSRScaler *fast=make(1920,1080,0,0,@"none",1), *slow=make(1920,1080,0,0,@"none",1e6);
