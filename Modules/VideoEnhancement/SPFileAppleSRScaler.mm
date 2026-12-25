@@ -23,6 +23,10 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
 }
 
 - (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight variant:(NSString *)variant error:(NSError **)error {
+    return [self initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:outputWidth outputHeight:outputHeight variant:variant picturesPerSecond:0 besideFrameGeneration:NO onTiming:nil error:error];
+}
+
+- (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight variant:(NSString *)variant picturesPerSecond:(double)rate besideFrameGeneration:(BOOL)generating onTiming:(void (^)(BOOL))onTiming error:(NSError **)error {
     if (!(self = [super init])) return nil;
     _busy.store(false);
     BOOL automatic = outputWidth == 0 && outputHeight == 0;
@@ -32,6 +36,19 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
         NSSize output = efficient
             ? [SPAppleLowLatencySR efficientOutputForWidth:(int)input.width height:(int)input.height]
             : [SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
+        // 720p would reduce this source first. The halves keep all of it when this Mac is fast enough.
+        const NSSize full = [SPAppleLowLatencySR inputSizeForWidth:sourceWidth height:sourceHeight preset:0];
+        if (!efficient && rate > 0 && sourceWidth <= 1920 && sourceHeight <= 1080 && !NSEqualSizes(full, input)) {
+            const NSSize larger = [SPAppleLowLatencySR automaticOutputForWidth:(int)full.width height:(int)full.height];
+            _tooSlow = larger.width > sourceWidth && !std::isfinite(rate);
+            SPAppleLowLatencySR *engine = larger.width > sourceWidth && !_tooSlow ? [[SPAppleLowLatencySR alloc] init] : nil;
+            engine.besideFrameGeneration = generating; engine.onTiming = onTiming;
+            if (engine && [engine prepareWidth:(int)full.width height:(int)full.height scale:(float)(larger.width / full.width) error:nil]) {
+                _tooSlow = ![engine keepsUpWith:rate ahead:YES];
+                if (_tooSlow) [engine invalidate];
+                else { _engine = engine; input = full; output = larger; }
+            }
+        }
         outputWidth = (int)output.width; outputHeight = (int)output.height;
     }
     // Taking over from the animation model, before macOS 26 the picture keeps its size instead of failing.
@@ -51,9 +68,15 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
     }
     double x = (double)outputWidth/input.width, y = (double)outputHeight/input.height;
     if (std::fabs(x-y) > 0.0001) { if (error) *error=SPFileSRError(2,@"Apple 超分需要保持来源宽高比。 "); return nil; }
-    _engine = [[SPAppleLowLatencySR alloc] init];
+    const BOOL prepared = _engine != nil;
+    if (!prepared) _engine = [[SPAppleLowLatencySR alloc] init];
+    _engine.besideFrameGeneration = generating; _engine.onTiming = onTiming;
     _engine.allowsInputResize = (int)input.width != sourceWidth || (int)input.height != sourceHeight;
-    if (![_engine prepareWidth:(int)input.width height:(int)input.height scale:(float)x error:error]) return nil;
+    if (!prepared && ![_engine prepareWidth:(int)input.width height:(int)input.height scale:(float)x error:error]) return nil;
+    // Only a size set by hand still gets here with halves that are too slow.
+    if (rate > 0 && ![_engine keepsUpWith:rate ahead:YES]) {
+        [_engine invalidate]; if (error) *error = SPFileSRError(1, @"苹果实时超分不支持当前视频尺寸或倍率。"); return nil;
+    }
     if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &_outputTransfer) != noErr || !_outputTransfer) {
         [_engine invalidate]; if (error) *error=SPFileSRError(3,@"无法准备文件超分输出格式转换。 "); return nil;
     }

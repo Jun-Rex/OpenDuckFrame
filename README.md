@@ -120,7 +120,9 @@ supported.
 
 With **Frames + Upscale** at its initial settings, the app skips upscaling
 if neither target dimension exceeds the source. Output stays at the original
-size and frame generation can continue. **Efficient Duo** still uses its
+size and frame generation can continue. For a 1080p video that fills a larger
+window, set **SR input size** to **1080p** to [enlarge it anyway](docs/features.md#1080p-input).
+If upscaling can't run, frame generation goes on and the status line says why. **Efficient Duo** still uses its
 smaller input, so the result can lose detail or be smaller than the source.
 Manual output sizes keep their own rules.
 

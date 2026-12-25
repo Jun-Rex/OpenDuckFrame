@@ -17,6 +17,16 @@ static void (^interrupt)(void);
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler {}
 @end
 
+// Upscaling can stop working during a movie. The picture must still be shown.
+@interface SPFailingScaler : NSObject
+@end
+@implementation SPFailingScaler
+- (BOOL)submit:(CVPixelBufferRef)source ptsUs:(int64_t)ptsUs completion:(void (^)(CVPixelBufferRef, NSError *))completion {
+    completion(NULL, [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey:@"scaler stopped"}]);
+    return YES;
+}
+@end
+
 @interface SPFenceCommand : NSObject
 @property (nonatomic, strong) id<MTLCommandBuffer> actual;
 @property (nonatomic, copy) MTLCommandBufferHandler completion;
@@ -81,6 +91,13 @@ int main() { @autoreleasepool {
     assert(!presentations && !commits && !renderer.committedFrameCount);
     submit(^{});
     assert(presentations == 1 && commits == 1 && renderer.committedFrameCount == 1);
+    [renderer setFileViewMode:0];
+    [renderer setFileLanczosScaler:(id)[SPFailingScaler new]];
+    submit(^{}); submit(^{});
+    assert(presentations == 3 && renderer.committedFrameCount == 3 && [renderer.fileScaleStatus isEqual:@"scaler stopped"]);
+    [renderer setFileLanczosScaler:nil];
+    submit(^{});
+    assert(presentations == 4 && !renderer.fileScaleStatus.length);
     CVPixelBufferRelease(source);
     puts("Renderer commit fence regression passed");
 }}

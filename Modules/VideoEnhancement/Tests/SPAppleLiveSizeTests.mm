@@ -2,6 +2,8 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <mach/mach_time.h>
 #import <dlfcn.h>
+#include <atomic>
+#include <memory>
 #import "SPLowLatencyEngine.h"
 #import "SPLiveProcessor.h"
 
@@ -264,6 +266,223 @@ static NSDictionary *runDisplayMoves(void) {
     return @{@"ok":@(began&&slower&&resized&&chosen),@"began":@(began),@"slower":@(slower),@"resized":@(resized),@"chosen":@(chosen)};
 }
 
+@interface SPLowLatencyEngine (UpscaleTesting)
+- (nullable NSError *)verifyPreparedSession:(double *)elapsed phaseCount:(int)count;
+@end
+
+@interface SPLiveProcessor (UpscaleTesting)
+- (void)failAsyncScaleOnQueue:(NSString *)reason;
+@end
+
+// Changes everywhere like a movie; its rate is not recognized from a small moving object.
+static CVPixelBufferRef moviePicture(int width, int height, int index) {
+    CVPixelBufferRef picture=source(width,height,index*6);
+    CVPixelBufferLockBaseAddress(picture,0);
+    uint8_t *base=(uint8_t *)CVPixelBufferGetBaseAddress(picture);
+    const size_t stride=CVPixelBufferGetBytesPerRow(picture);
+    for (int y=0; y<height; ++y) if (y<=height/3 || y>=height*2/3)
+        for (int x=0; x<width; ++x) ((uint32_t *)(base+y*stride))[x]=0xff000000u|(32+(x/32+y/32+index)%2*12)*0x010101u;
+    CVPixelBufferUnlockBaseAddress(picture,0);
+    return picture;
+}
+
+// Frame generation must run whatever becomes of upscaling, and the plan says why a picture keeps its size.
+// Films get what an M5 Max uses on a 120 Hz display, and upscaling must not make the added frames late.
+static NSDictionary *runUpscale(NSString *name, int width, int height, int preset, int outWidth, int outHeight,
+                                int fps, BOOL interpolate, BOOL breaks, BOOL (^expected)(SPLiveResolvedPlan *plan)) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=interpolate; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
+    r.displayRefreshHz=120; r.automaticVideoCadence=r.interpolateDuringStartup=r.matchesDisplayRate=fps<=30; r.displayMatchRatio=2.5;
+    r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=preset;
+    r.outputWidth=outWidth; r.outputHeight=outHeight;
+    [p updateRequest:r];
+    // Drawing these takes longer than a frame, so do it first to keep the rate.
+    NSMutableArray *pictures=[NSMutableArray array];
+    for(int i=0;i<24;++i) [pictures addObject:CFBridgingRelease(moviePicture(width,height,i))];
+    __block int pts=0;
+    auto play=^(int frames, BOOL (^until)(void)) {
+        uint64_t next=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for(int i=0;i<frames && !until();++i) {
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%pictures.count] ptsNum:pts ptsDen:fps host:mach_absolute_time() generation:1];
+            ++pts; next+=1000000000/fps;
+            const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (next>now) usleep((useconds_t)((next-now)/1000)); else next=now;
+        }
+    };
+    play(fps*8, ^BOOL{ return p.resolvedPlan.committed || p.resolvedPlan.unavailableReason.length; });
+    BOOL recovered=YES;
+    if (breaks && p.resolvedPlan.scaleActive) {
+        dispatch_sync((dispatch_queue_t)[(id)p valueForKey:@"q"], ^{ [p failAsyncScaleOnQueue:@"test"]; });
+        play(fps*8, ^BOOL{ return p.resolvedPlan.committed && p.resolvedPlan.scaleNote.length>0; });
+        recovered=p.resolvedPlan.committed && p.resolvedPlan.scaleNote.length && !p.resolvedPlan.scaleActive;
+    }
+    // Once the movie is recognized, 24 becomes 60 and the added frames are the most.
+    if (p.resolvedPlan.scaleActive && interpolate && fps<=30) play(fps*10, ^BOOL{ return [p.stats[@"detectedVideoFPS"] intValue]==fps; });
+    play(fps, ^BOOL{ return NO; });
+    NSDictionary *was=p.stats;
+    play(fps*3, ^BOOL{ return NO; });
+    NSDictionary *s=p.stats;
+    auto during=^int(NSString *key) { return [s[key] intValue]-[was[key] intValue]; };
+    const int made=during(@"syntheticOK"), lost=during(@"pendingExpiredDrops")+during(@"lateReadyDrops")+during(@"queueDrops");
+    SPLiveResolvedPlan *plan=p.resolvedPlan;
+    BOOL generates=!interpolate || (plan.interpolationActive && made>0), inTime=!plan.scaleActive || lost*4<=made;
+    NSDictionary *result=@{@"case":name, @"ok":@(recovered && generates && inTime && expected(plan)), @"generates":@(generates),
+        @"made":@(made), @"lost":@(lost), @"neededMs":s[@"r9RequiredBudgetMs"] ?: @0, @"allowedMs":s[@"r9AllowedBudgetMs"] ?: @0,
+        @"scaleActive":@(plan.scaleActive), @"output":[NSString stringWithFormat:@"%dx%d",plan.outputWidth,plan.outputHeight],
+        @"srInput":[NSString stringWithFormat:@"%@x%@",s[@"srInputWidth"],s[@"srInputHeight"]],
+        @"note":plan.scaleNote ?: @"", @"error":plan.unavailableReason ?: @"", @"scaleMs":s[@"scaleP95ms"] ?: @0,
+        @"generated":s[@"syntheticOK"] ?: @0, @"submitted":s[@"submitted"] ?: @0, @"arrivalFPS":s[@"pumpArrivalRate"] ?: @0, @"videoFPS":s[@"detectedVideoFPS"] ?: @0};
+    [p stop]; return result;
+}
+
+// The settings an M5 Max gets on a 120 Hz display. Turning upscaling on, or changing it, measures the halves
+// while the plan before still works, and must not end upscaling that this Mac can do. A failure must not undo
+// a change on its way either.
+static NSDictionary *runUpscaleChanges(BOOL enlarges) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
+    r.displayRefreshHz=120; r.automaticVideoCadence=r.interpolateDuringStartup=r.matchesDisplayRate=YES; r.displayMatchRatio=2.5;
+    r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=1080;
+    NSMutableArray *pictures=[NSMutableArray array];
+    for(int i=0;i<24;++i) [pictures addObject:CFBridgingRelease(moviePicture(2560,1440,i))];
+    __block int pts=0;
+    auto play=^BOOL(double seconds, BOOL (^until)(void)) {
+        for(int i=0;i<seconds*24;++i,++pts) {
+            if (until()) return YES;
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%pictures.count] ptsNum:pts ptsDen:24 host:mach_absolute_time() generation:1];
+            usleep(41000);
+        }
+        return NO;
+    };
+    NSMutableArray *kept=[NSMutableArray array];
+    r.scaleEnabled=NO; [p updateRequest:r];
+    BOOL ok=play(10, ^BOOL{ return [p.stats[@"detectedVideoFPS"] intValue]==24; });
+    for(int i=0;i<6;++i) {
+        r.scaleEnabled=YES;
+        const uint64_t before=p.resolvedPlan.configVersion;
+        [p updateRequest:r];
+        BOOL settled=play(8, ^BOOL{ return p.resolvedPlan.committed && p.resolvedPlan.configVersion>before; });
+        play(1, ^BOOL{ return NO; });
+        const BOOL scaled=settled && p.resolvedPlan.scaleActive;
+        // A slower Mac may refuse, but always.
+        ok=ok && settled && (scaled || !enlarges) && (!kept.count || scaled==[kept[0] boolValue]); [kept addObject:@(scaled)];
+    }
+    // The new plan was already on its way when the old upscaler failed.
+    r.multiplier=4; r.modelID=@"vt.llfi.temporal.2"; r.matchesDisplayRate=NO; r.srInputPreset=720;
+    [p updateRequest:r];
+    dispatch_sync((dispatch_queue_t)[(id)p valueForKey:@"q"], ^{ [p failAsyncScaleOnQueue:@"test"]; });
+    BOOL replaced=play(8, ^BOOL{ return p.resolvedPlan.committed && [p.stats[@"modelID"] isEqual:@"vt.llfi.temporal.2"]; }) && !p.resolvedPlan.scaleNote.length;
+    NSDictionary *result=@{@"case":@"settings change while upscaling", @"ok":@(ok && replaced), @"scaled":kept, @"replaced":@(replaced), @"note":p.resolvedPlan.scaleNote ?: @""};
+    [p stop]; return result;
+}
+
+// The Mac was fast enough at the start, and then something else keeps it busy. Added frames matter more.
+static NSDictionary *runBusyMac(void) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
+    r.displayRefreshHz=120; r.automaticVideoCadence=r.matchesDisplayRate=YES; r.displayMatchRatio=2.5;
+    r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=1080;
+    NSMutableArray *pictures=[NSMutableArray array];
+    for(int i=0;i<24;++i) [pictures addObject:CFBridgingRelease(moviePicture(2560,1440,i))];
+    __block int pts=0;
+    auto play=^BOOL(double seconds, BOOL (^until)(void)) {
+        for(int i=0;i<seconds*24;++i,++pts) {
+            if (until()) return YES;
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%pictures.count] ptsNum:pts ptsDen:24 host:mach_absolute_time() generation:1];
+            usleep(41000);
+        }
+        return NO;
+    };
+    [p updateRequest:r];
+    play(10, ^BOOL{ return p.resolvedPlan.committed && [p.stats[@"detectedVideoFPS"] intValue]==24; });
+    const BOOL began=p.resolvedPlan.scaleActive;
+    auto busy=std::make_shared<std::atomic<bool>>(true);
+    dispatch_group_t others=dispatch_group_create();
+    for(int i=0;i<3 && began;++i) dispatch_group_async(others, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        SPLowLatencyEngine *other=[NSClassFromString(@"SPLowLatencyEngine") new];
+        if ([other prepareLiveWidth:2560 height:1440 frames:1 error:nil]) while(*busy && ![other verifyPreparedSession:NULL phaseCount:1]) {}
+        [other invalidate];
+    });
+    auto count=^int(NSArray *keys) { int n=0; NSDictionary *s=p.stats; for(NSString *key in keys) n+=[s[key] intValue]; return n; };
+    NSArray *drops=@[@"pendingExpiredDrops",@"lateReadyDrops",@"queueDrops"];
+    NSMutableArray *lost=[NSMutableArray array]; // in each second
+    for(int i=0;i<(began ? 25 : 1) && (!p.resolvedPlan.committed || p.resolvedPlan.scaleActive);++i) {
+        const int was=count(drops);
+        play(1, ^BOOL{ return p.resolvedPlan.committed && !p.resolvedPlan.scaleActive; });
+        [lost addObject:@(count(drops)-was)];
+    }
+    *busy=false; dispatch_group_wait(others,DISPATCH_TIME_FOREVER);
+    SPLiveResolvedPlan *plan=p.resolvedPlan;
+    const BOOL gaveUp=plan.sourceDetailPreserved && !plan.scaleActive && plan.scaleNote.length;
+    const int before=[p.stats[@"syntheticOK"] intValue];
+    play(2, ^BOOL{ return NO; });
+    const int made=[p.stats[@"syntheticOK"] intValue]-before;
+    NSDictionary *result=@{@"case":@"Mac gets busy", @"ok":@(gaveUp && made>40), @"began":@(began), @"lost":lost, @"made":@(made), @"note":plan.scaleNote ?: @""};
+    [p stop]; return result;
+}
+
+// A video at 60 is never recognized as a movie, so the halves run at first. They must give way
+// once its rate is clear, and only once.
+static NSDictionary *runUnrecognizedRate(void) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
+    r.displayRefreshHz=120; r.automaticVideoCadence=r.matchesDisplayRate=YES; r.displayMatchRatio=2.5;
+    r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=1080;
+    NSMutableArray *pictures=[NSMutableArray array];
+    for(int i=0;i<8;++i) [pictures addObject:CFBridgingRelease(source(2560,1440,i*6))];
+    [p updateRequest:r];
+    BOOL began=NO; NSMutableSet *plans=[NSMutableSet set]; double cost=0;
+    for(int i=0;i<60*11;++i) {
+        [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[i%8] ptsNum:i ptsDen:60 host:mach_absolute_time() generation:1];
+        usleep(16000);
+        if (!p.resolvedPlan.committed) continue;
+        [plans addObject:@(p.resolvedPlan.configVersion)];
+        if (p.resolvedPlan.scaleActive) { began=YES; cost=[p.stats[@"scaleP95ms"] doubleValue]; }
+    }
+    SPLiveResolvedPlan *plan=p.resolvedPlan;
+    // A Mac with twice the speed needed could go on.
+    BOOL ok=plan.interpolationActive && plans.count<=2 && (plan.scaleActive ? cost<5 : plan.scaleNote.length>0);
+    NSDictionary *result=@{@"case":@"60 FPS video while matching the display", @"ok":@(ok), @"began":@(began), @"plans":@(plans.count),
+        @"scaleActive":@(plan.scaleActive), @"note":plan.scaleNote ?: @"", @"scaleMs":@(cost), @"arrivalFPS":p.stats[@"pumpArrivalRate"] ?: @0};
+    [p stop]; return result;
+}
+
+static NSArray *runUpscales(void) {
+    BOOL (^enlarged)(SPLiveResolvedPlan *)=^BOOL(SPLiveResolvedPlan *plan) {
+        // A slower Mac keeps the size, but never without a reason.
+        return plan.scaleActive ? plan.outputWidth==2880 && plan.outputHeight==1620 && !plan.scaleNote.length
+                                : plan.sourceDetailPreserved && plan.scaleNote.length;
+    };
+    BOOL (^kept)(SPLiveResolvedPlan *)=^BOOL(SPLiveResolvedPlan *plan) { return plan.sourceDetailPreserved && !plan.scaleActive; };
+    NSDictionary *window=runUpscale(@"1080p input in a 1440p window",2560,1440,1080,0,0,24,YES,NO,enlarged);
+    return @[
+        window,
+        runUpscale(@"captured size is too large, so 1080p follows",2560,1440,0,0,0,24,YES,NO,enlarged),
+        runUpscale(@"720p input cannot enlarge it",2560,1440,720,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && !plan.scaleNote.length; }),
+        runUpscale(@"720p window",1280,720,1080,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) { return plan.scaleActive && plan.outputWidth==1920; }),
+        runUpscale(@"impossible output size",2560,1440,1080,2560,1440,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
+        runUpscale(@"impossible output size alone",2560,1440,1080,2560,1440,24,NO,NO,^BOOL(SPLiveResolvedPlan *plan) { return !plan.committed && plan.unavailableReason.length; }),
+        runUpscale(@"60 FPS doubled",2560,1440,1080,0,0,60,YES,NO,enlarged),
+        runUpscale(@"upscaler fails during playback",2560,1440,1080,0,0,24,YES,YES,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
+        runUpscale(@"upscaler alone fails during playback",1280,720,720,0,0,24,NO,YES,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
+        runUpscaleChanges([window[@"scaleActive"] boolValue]),
+        runUnrecognizedRate(),
+        runBusyMac(),
+    ];
+}
+
 static NSDictionary *runLivePlan(void) {
     SPLiveProcessor *processor=[NSClassFromString(@"SPLiveProcessor") new];
     [processor adoptSourceGeneration:7];
@@ -297,9 +516,18 @@ static NSDictionary *runLivePlan(void) {
 }
 
 int main(int argc,const char **argv) { @autoreleasepool {
-    if(argc!=2 || !dlopen(argv[1],RTLD_NOW|RTLD_LOCAL)) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
+    if(argc<2 || !dlopen(argv[1],RTLD_NOW|RTLD_LOCAL)) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
     if(![NSClassFromString(@"SPLowLatencyEngine") isSupported]) { puts("SKIP: Apple low latency is unavailable on this Mac"); return 0; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {
+        if (argc>2 && !strcmp(argv[2],"upscale")) {
+            BOOL ok=YES;
+            for (NSDictionary *item in runUpscales()) {
+                ok=ok && [item[@"ok"] boolValue];
+                NSData *json=[NSJSONSerialization dataWithJSONObject:item options:NSJSONWritingSortedKeys error:nil];
+                fwrite(json.bytes,1,json.length,stdout); putchar('\n');
+            }
+            exit(ok?0:1);
+        }
         NSMutableArray *cases=[NSMutableArray array];
         for(NSArray *size in @[@[@1280,@720,@1],@[@2560,@1410,@1],@[@5120,@2820,@2],@[@1410,@2560,@1]])
             [cases addObject:runSize([size[0] intValue],[size[1] intValue],[size[2] integerValue])];

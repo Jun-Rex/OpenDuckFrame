@@ -63,8 +63,8 @@ struct EnhancementFailure: Equatable {
             return source == .file
                 ? ("The selected upscaler doesn't support this video's size. Choose another, or turn off upscaling.",
                    "所选的超分不支持这个视频的尺寸，请换一种，或关掉超分。")
-                : ("Upscaling doesn't support this picture size. Turn off upscaling, or choose a smaller input size.",
-                   "这个画面尺寸不能超分。请关掉超分，或把超分输入尺寸改小。")
+                : ("Upscaling doesn't support this picture size. Set Output size to Automatic, or turn off upscaling.",
+                   "这个画面尺寸不能超分。请把「输出尺寸」改成自动，或关掉超分。")
         case (.size, false):
             switch source {
             case .file:

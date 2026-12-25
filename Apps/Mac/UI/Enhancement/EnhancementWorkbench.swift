@@ -55,9 +55,18 @@ private enum WorkbenchStyle {
         guard let pair = pairs[text] else { return text }
         return chinese ? pair.zh : pair.en
     }
-    static func originalSizeStatus(interpolating: Bool) -> String {
-        interpolating ? t("Frame generation · Original size", "正在补帧 · 保留原尺寸")
-                      : t("Original size · Upscaling skipped", "保留原尺寸 · 已跳过超分")
+    /// The note says why upscaling was left out. Without one the picture is large enough already.
+    static func originalSizeStatus(interpolating: Bool, detecting: Bool = false, note: String = "") -> String {
+        let size = t("Original size", "保留原尺寸")
+        let reason = note.isEmpty ? size : runtime(note)
+        if detecting { return t("Detecting frame rate", "正在识别帧率") + " · " + reason }
+        if interpolating { return t("Frame generation", "正在补帧") + " · " + reason }
+        return size + " · " + (note.isEmpty ? t("Upscaling skipped", "已跳过超分") : reason)
+    }
+    /// A playing movie. `scaling` is empty unless the upscaler runs.
+    static func movieStatus(scaling: String, interpolating: Bool, originalSize: Bool, note: String) -> String {
+        if originalSize || (scaling.isEmpty && !note.isEmpty) { return originalSizeStatus(interpolating: interpolating, note: note) }
+        return scaling.isEmpty ? t("Frame generation on", "正在补帧") : scaling
     }
     static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率，或用「框选区域」只增强一部分。",
                                     en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier, or Select Area to enhance only a part.")
@@ -94,6 +103,13 @@ private enum WorkbenchStyle {
             ("HDR 捕获未增强", "HDR capture is not enhanced."),
             ("低延迟不能表达固定帧率里的任意相位。请改用 Apple 帧率转换，或改成 X2 / X4。", "For a fixed frame rate, use Apple frame-rate conversion, or choose X2 / X4."),
             ("低延迟只提供 1/2，或 1/4、1/2、3/4。X3 的 1/3 和 2/3 不会被改写，可改用 Apple 帧率转换。", "Low-latency interpolation supports X2 or X4; use Apple frame-rate conversion for X3."),
+            ("这台 Mac 跟不上这个尺寸的超分", "This Mac can't upscale this size fast enough"),
+            ("这个画面尺寸不能超分", "This picture size can't be upscaled"),
+            ("超分做不出所选的输出尺寸，可改成自动", "The upscaler can't produce the chosen output size. Try Automatic"),
+            ("这台 Mac 用不了所选的超分", "This Mac can't use the selected upscaler"),
+            ("这种画面格式不能超分", "This picture format can't be upscaled"),
+            ("超分没能启动，可再试一次", "Upscaling didn't start. Try again"),
+            ("超分中途停了，可再试一次", "Upscaling stopped. Try again"),
             ("该动画超分当前使用 2× 来源尺寸。", "This animation scaler currently uses 2× the source size."),
             ("苹果超分不支持当前输入尺寸或输出倍率，请缩小超分输入尺寸并选择自动输出。", "Apple super resolution does not support this input or output. Reduce the SR input size and choose automatic output."),
             ("正在准备苹果视频超分模型，可能需要下载", "Preparing the Apple video super resolution model; a download may be needed"),
@@ -1724,6 +1740,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private var liveApplyFailure = ""
     /// The rate the playing file was given.
     private var fileRate: RateRequest?
+    /// Set when the applied plan went on without its upscaler.
+    private var fileScaleFailure = ""
+    /// What the size menus were last checked for.
+    private var scaleChoicesKey = ""
     /// The refresh rate a rematch was last tried for, until it succeeds. Once is enough for each.
     private var rematchHz = 0
     private var fileApplied: EnhancementProfile?
@@ -4235,9 +4255,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 let native = current && (lastStats["nativeBudgetActive"] as? Bool == true
                     || lastStats["rateEffectiveMultiplier"] as? Int == 1)
                 if plan.sourceDetailPreserved {
-                    statusLabel.stringValue = detecting
-                        ? EnhancementText.t("Detecting frame rate · Original size", "正在识别帧率 · 保留原尺寸")
-                        : EnhancementText.originalSizeStatus(interpolating: plan.interpolationActive && !native)
+                    statusLabel.stringValue = EnhancementText.originalSizeStatus(
+                        interpolating: plan.interpolationActive && !native, detecting: detecting, note: plan.scaleNote)
                 } else if current && detecting {
                     statusLabel.stringValue = EnhancementText.t("Detecting frame rate…", "正在识别帧率…")
                 } else if current && plan.interpolationActive && !native {
@@ -4412,6 +4431,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         fpsPopup.selectItem(withTitle: "60")
         scalePopup.addItems(withTitles: ScalerSelection.ids.map(ScalerSelection.title))
         scaleQualityPopup.addItems(withTitles: [EnhancementText.t("Off", "不降噪"), EnhancementText.t("Low", "轻度"), EnhancementText.t("Medium", "中等"), EnhancementText.t("Strong", "强")])
+        srInputPopup.autoenablesItems = false
+        sizePopup.autoenablesItems = false
         srInputPopup.addItems(withTitles: [EnhancementText.t("Source size", "保持采集尺寸"), "480p (≤854×480)", "720p (≤1280×720)", "1080p (≤1920×1080)"])
         sourceWindowPopup.addItems(withTitles: [EnhancementText.t("Keep current size", "保持当前尺寸"), "480p (854×480)", "720p (1280×720)", "1080p (1920×1080)"])
         sizePopup.addItems(withTitles: [
@@ -4553,16 +4574,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                             self.statusLabel.stringValue = EnhancementText.t("Playback finished", "播放结束")
                         } else if !player.workbenchIsPlaying {
                             self.statusLabel.stringValue = EnhancementText.t("Playback paused", "已暂停播放")
-                        } else if preserved {
-                            self.statusLabel.stringValue = EnhancementText.originalSizeStatus(interpolating: player.workbenchMotionPlusActive)
-                        } else if player.workbenchMotionPlusActive {
-                            self.statusLabel.stringValue = player.workbenchFileLanczosActive
-                                ? ScalerSelection.status(EnhancementText.t("Frame generation + upscaling", "补帧和超分已开启"),
-                                                         running: player.workbenchFileScalerID, chosen: (self.fileApplied ?? self.profile).scaleEngineID)
-                                : EnhancementText.t("Frame generation on", "正在补帧")
                         } else {
-                            self.statusLabel.stringValue = ScalerSelection.status(EnhancementText.t("Upscaling", "正在超分"),
-                                running: player.workbenchFileScalerID, chosen: (self.fileApplied ?? self.profile).scaleEngineID)
+                            let interpolating = player.workbenchMotionPlusActive
+                            self.statusLabel.stringValue = EnhancementText.movieStatus(
+                                scaling: player.workbenchFileLanczosActive ? ScalerSelection.status(
+                                    interpolating ? EnhancementText.t("Frame generation + upscaling", "补帧和超分已开启") : EnhancementText.t("Upscaling", "正在超分"),
+                                    running: player.workbenchFileScalerID, chosen: (self.fileApplied ?? self.profile).scaleEngineID) : "",
+                                interpolating: interpolating, originalSize: preserved, note: self.fileScaleNote)
                         }
                         self.statusLabel.textColor = .labelColor
                     } else if player.workbenchMotionPlusRequested && !warning.isEmpty {
@@ -4693,7 +4711,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 }
                 if !session.visible {
                     session.visible = true
+                    let note = self.processor.resolvedPlan.scaleNote
                     self.showQuickNotice(EnhancementText.t("Window active", "已接入当前窗口")
+                        + (note.isEmpty ? "" : " · " + EnhancementText.runtime(note))
                         + (self.quickWindowKey.map { EnhancementText.t(" · \($0) to stop", " · \($0) 停止") } ?? ""))
                 }
             }
@@ -6175,6 +6195,49 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if phaseLabel.isHidden != phase.isEmpty { phaseLabel.isHidden = phase.isEmpty }
     }
 
+    /// What the upscaler would get: the size captured now, or the movie's own.
+    private func scaleSourceSize() -> (width: Int, height: Int)? {
+        if profile.sourceKind == "file" {
+            guard let size = selectedFilePlayer()?.workbenchSourceSize, size.0 > 0, size.1 > 0 else { return nil }
+            return size
+        }
+        guard capture.running, activeSourceKind == profile.sourceKind, !resizesSource(profile),
+              let geometry = capture.latestFrameGeometrySnapshot()?.geometry,
+              let w = geometry["bufferWidth"] as? Int, let h = geometry["bufferHeight"] as? Int, w > 0, h > 0 else { return nil }
+        return (w, h)
+    }
+
+    /// Sizes the real-time upscaler can't take or make here can't be chosen. A saved choice stays
+    /// selected: input falls back to a smaller one, and frame generation runs without a bad output.
+    private func refreshScaleChoices() {
+        let source = scaleSourceSize()
+        let realtime = profile.scaleEngineID == "apple.low-sr" && SPAppleLowLatencySR.isSupported()
+        let key = "\(EnhancementText.chinese) \(realtime) \(source?.width ?? 0)×\(source?.height ?? 0) \(profile.sourceKind) \(profile.srInputPreset)"
+        guard key != scaleChoicesKey else { return }
+        scaleChoicesKey = key
+        let shape = source ?? (1920, 1080)
+        func input(_ preset: Int) -> NSSize {
+            SPAppleLowLatencySR.inputSize(width: Int32(shape.width), height: Int32(shape.height), preset: Int32(preset))
+        }
+        func choose(_ item: NSMenuItem?, _ possible: Bool) {
+            item?.isEnabled = possible
+            item?.toolTip = possible ? nil : EnhancementText.t("The real-time upscaler can't do this size here.", "实时超分在这里做不了这个尺寸。")
+        }
+        for (index, preset) in [0, 480, 720, 1080].enumerated() {
+            let size = input(preset)
+            // Before a source is chosen, its own size is unknown.
+            choose(srInputPopup.item(at: index), !realtime || (preset == 0 && source == nil)
+                || SPAppleLowLatencySR.automaticOutput(width: Int32(size.width), height: Int32(size.height)).width > 0)
+        }
+        // A movie goes in whole when the output size is set by hand. Setting it also ends Efficient's smaller input.
+        let from = profile.sourceKind == "file" ? NSSize(width: shape.width, height: shape.height) : input(profile.srInputPreset)
+        for (index, size) in [(1, NSSize(width: 1280, height: 720)), (2, NSSize(width: 1920, height: 1080)), (3, NSSize(width: 2560, height: 1440))] {
+            let factor = size.width / max(from.width, 1)
+            choose(sizePopup.item(at: index), !realtime || (from.height * factor == size.height
+                && SPAppleLowLatencySR.sessionWidth(width: Int32(from.width), height: Int32(from.height), scale: Float(factor)) > 0))
+        }
+    }
+
     private func realtimeScaleHint() -> String {
         let efficient = profile.usesEfficientScaling
         let fallback = efficient
@@ -6182,34 +6245,40 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             : EnhancementText.t("Automatic keeps the original size when upscaling would add no pixels.", "自动模式仅在能放大时超分，否则保留原尺寸。")
         guard profile.scaleEnabled else { return fallback }
         let file = profile.sourceKind == "file"
-        let source: (Int, Int)
-        if file {
-            guard let player = selectedFilePlayer() else { return fallback }
-            source = player.workbenchSourceSize
-        } else {
-            guard capture.running, activeSourceKind == profile.sourceKind, !resizesSource(profile),
-                  let geometry = capture.latestFrameGeometrySnapshot()?.geometry,
-                  let w = geometry["bufferWidth"] as? Int, let h = geometry["bufferHeight"] as? Int else { return fallback }
-            source = (w, h)
-        }
-        guard source.0 > 0, source.1 > 0 else { return fallback }
+        guard let source = scaleSourceSize() else { return fallback }
         let auto = profile.outputWidth == 0 && profile.outputHeight == 0
-        let input = file && !auto ? NSSize(width: source.0, height: source.1)
-            : SPAppleLowLatencySR.inputSize(width: Int32(source.0), height: Int32(source.1), preset: Int32(profile.effectiveSRInput))
-        let width = Int32(input.width), height = Int32(input.height)
-        guard width > 0, height > 0 else { return fallback }
-        let output: NSSize
-        if !auto { output = NSSize(width: profile.outputWidth, height: profile.outputHeight) }
-        else if efficient { output = SPAppleLowLatencySR.efficientOutput(width: width, height: height) }
-        else { output = SPAppleLowLatencySR.automaticOutput(width: width, height: height) }
+        func automatic(_ preset: Int) -> (input: NSSize, output: NSSize) {
+            let input = SPAppleLowLatencySR.inputSize(width: Int32(source.0), height: Int32(source.1), preset: Int32(preset))
+            let width = Int32(input.width), height = Int32(input.height)
+            return (input, efficient ? SPAppleLowLatencySR.efficientOutput(width: width, height: height)
+                                     : SPAppleLowLatencySR.automaticOutput(width: width, height: height))
+        }
+        // The same order as when enhancement starts. A movie is not reduced while this Mac keeps up.
+        let wanted = profile.effectiveSRInput
+        let whole = file && source.0 <= 1920 && source.1 <= 1080
+        let presets = efficient ? [wanted] : [whole || wanted == 0 ? 0 : wanted, 1080, 720].filter { whole || wanted == 0 || $0 <= wanted }
+        let (input, output) = auto ? presets.lazy.map(automatic).first { $0.output.width > 0 } ?? automatic(wanted)
+            : (file ? NSSize(width: source.0, height: source.1) : automatic(wanted).input,
+               NSSize(width: profile.outputWidth, height: profile.outputHeight))
+        guard input.width > 0, input.height > 0 else { return fallback }
         guard output.width > 0 && output.height > 0 else {
-            return EnhancementText.t("No supported scale for this input. Try a smaller input.", "当前输入没有可用倍率，请降低输入尺寸。")
+            return EnhancementText.t("This picture size can't be upscaled.", "这个画面尺寸不能超分。")
         }
         if auto && !efficient && Int(output.width) <= source.0 && Int(output.height) <= source.1 {
             let size = "\(source.0)×\(source.1)"
-            return EnhancementText.chinese ? "保留 \(size)，自动跳过超分。" : "Keeping \(size). Upscaling will be skipped."
+            let larger = !file && wanted < 1080 && Int(automatic(1080).output.width) > source.0
+            return EnhancementText.chinese
+                ? "保留 \(size)，自动跳过超分。" + (larger ? "看 1080p 视频时，可把超分输入尺寸改成 1080p。" : "")
+                : "Keeping \(size). Upscaling will be skipped." + (larger ? " For a 1080p video, set SR input size to 1080p." : "")
         }
+        let width = Int32(input.width), height = Int32(input.height)
         let from = "\(width)×\(height)", to = "\(Int(output.width))×\(Int(output.height))"
+        // Two halves for each picture may be too much. Then a smaller input or the original size follows.
+        if auto && !efficient && SPAppleLowLatencySR.sessionWidth(width: width, height: height, scale: Float(output.width / input.width)) < width {
+            return EnhancementText.chinese
+                ? "按 \(from) 放大到 \(to)。这台 Mac 跟不上播放时，会改用更小的输入，或保留原尺寸。"
+                : "Upscales \(from) to \(to). If this Mac can't keep up, it uses a smaller input or keeps the original size."
+        }
         if Int(width) < source.0 || Int(height) < source.1 {
             return EnhancementText.chinese
                 ? "先缩至 \(from)，再放大到 \(to)，细节会减少。"
@@ -6228,6 +6297,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         captureCapPopup.selectItem(at: profile.usesAutomaticVideoCadence ? 2 : (["auto": 0, "30": 1, "60": 2][profile.captureLimit] ?? 0))
         sizePopup.item(at: 6)?.isHidden = profile.scaleEngineID != "apple.low-sr"
         sizePopup.isEnabled = profile.scaleEngineID != ScalerSelection.animation
+        refreshScaleChoices()
         srInputRow?.isHidden = profile.sourceKind == "file" || profile.usesEfficientScaling
         if profile.scaleEngineID == "apple.video-sr" {
             // A size set by hand is kept, so only automatic sizes can switch.
@@ -6778,6 +6848,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         statusLabel.stringValue = EnhancementText.t("Preparing file enhancement…", "正在准备文件增强…")
         statusLabel.textColor = .labelColor
 
+        var scaleFailure = ""
         func finish(_ ready: Bool, _ message: String) {
             guard self.filePreparing, self.filePrepareToken == token else { return }
             self.filePreparing = false; self.filePreparingPlayer = nil; self.refreshActions()
@@ -6805,7 +6876,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 self.statusLabel.stringValue = self.fileApplyError; self.statusLabel.textColor = .systemRed; return
             }
             self.applyingFileSettings = true
-            let committed = player.workbenchCommitFilePlan(interpolation: request.interpolationEnabled, rife: useRife || useLowLatency || useDistil, cadence: mode, numerator: numerator, denominator: denominator, scaler: request.scaleEnabled)
+            let committed = player.workbenchCommitFilePlan(interpolation: request.interpolationEnabled, rife: useRife || useLowLatency || useDistil, cadence: mode, numerator: numerator, denominator: denominator,
+                                                             scaler: request.scaleEnabled && scaleFailure.isEmpty)
             self.applyingFileSettings = false
             guard committed else {
 #if !SP_APP_STORE
@@ -6822,6 +6894,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             active.outputDisplayID = self.fileApplied?.outputDisplayID ?? 0
             active.outputFullscreen = self.fileApplied?.outputFullscreen ?? false
             self.fileRate = planned
+            self.fileScaleFailure = scaleFailure
             self.fileApplied = active; self.persist(); self.refreshActions(); self.refreshPlanLabel()
             self.rematchHz = 0
             if stays {
@@ -6853,7 +6926,19 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             guard request.scaleEnabled else { completion(true, ""); return }
             player.workbenchPrepareFileScaler(engine: request.scaleEngineID, variant: request.fileScaleVariant,
                                               width: request.outputWidth, height: request.outputHeight,
-                                              pictures: pictures, completion: completion)
+                                              pictures: pictures) { ready, message in
+                // Frame generation does not depend on upscaling. Start it alone and say why.
+                let interrupted = EnhancementFailure(message).interrupted || message.isEmpty
+                guard !ready, request.interpolationEnabled, !interrupted else { completion(ready, message); return }
+                scaleFailure = switch EnhancementFailure(message).cause {
+                case .unsupported: SPScaleNoteUnsupported
+                case .format: SPScaleNoteFormat
+                case _ where request.outputWidth > 0 || request.outputHeight > 0: SPScaleNoteOutput
+                case .size, .settings: SPScaleNoteSize
+                case .resources, .engine: SPScaleNoteFailed
+                }
+                completion(true, "")
+            }
         }
         func afterInterpolation(_ ready: Bool, _ message: String) {
             guard self.filePreparing, self.filePrepareToken == token else { return }
@@ -6884,6 +6969,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         profile.matchesDisplay ? displayTarget(source: player.workbenchSourceFPS, for: profile, hz: hz) ?? profile.rate : profile.rate
     }
 
+    /// Why this movie plays without the upscaling it was asked for.
+    private var fileScaleNote: String {
+        guard fileApplied?.scaleEnabled == true else { return "" }
+        return selectedFilePlayer()?.workbenchScaleTooSlow == true ? SPScaleNoteSlow : fileScaleFailure
+    }
+
     private func fileStatus() -> String {
         if !fileApplyError.isEmpty { return fileApplyError }
         if profile.scaleEnabled && !ScalerSelection.contains(profile.scaleEngineID) { return EnhancementText.t("This scaler is not connected to file playback yet.", "这个缩放引擎尚未接入文件播放。") }
@@ -6907,6 +6998,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         } else if player?.workbenchSourceDetailPreserved == true {
             details.append(EnhancementText.t("Original size", "保留原尺寸") + " \(size.0)×\(size.1)")
         }
+        if !fileScaleNote.isEmpty { details.append(EnhancementText.runtime(fileScaleNote)) }
         if let fps = player?.workbenchPresentedFPS, fps > 0 { details.append(String(format: "%.1f FPS", fps)) }
         return details.joined(separator: " · ")
     }
@@ -7059,13 +7151,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 let selected = fileApplied ?? profile
                 let name = Self.engineDisplayName(selected.interpolationEngineID, model: selected.modelID)
                     + (selected.interpolationEngineID == "rife.metal" ? " · \(selected.interpolationQuality)" : "")
-                live = EnhancementText.t("Active", "生效") + " " + name
+                live = [EnhancementText.t("Active", "生效") + " " + name, EnhancementText.runtime(fileScaleNote)].filter { !$0.isEmpty }.joined(separator: " · ")
             } else if player?.workbenchMotionPlusRequested == true {
                 live = EnhancementText.t("Preparing or waiting for compatible frames", "正在准备或等待兼容画面")
             } else if player?.workbenchFileLanczosActive == true {
                 live = EnhancementText.t("Upscaling", "正在超分")
             } else if player?.workbenchSourceDetailPreserved == true {
-                live = EnhancementText.originalSizeStatus(interpolating: false)
+                live = EnhancementText.originalSizeStatus(interpolating: false, note: fileScaleNote)
             } else {
                 live = EnhancementText.t("Not running", "未运行")
             }
@@ -7076,7 +7168,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 ? " · " + EnhancementText.t("Still active", "继续生效") + " \(parts)" : ""
             live = EnhancementText.t("Failed", "失败") + " " + reason + retained
         } else if capture.running && processor.resolvedPlan.committed && processor.resolvedPlan.sourceDetailPreserved {
-            live = EnhancementText.originalSizeStatus(interpolating: processor.resolvedPlan.interpolationActive)
+            live = EnhancementText.originalSizeStatus(interpolating: processor.resolvedPlan.interpolationActive,
+                                                      note: processor.resolvedPlan.scaleNote)
         } else if capture.running && processor.resolvedPlan.committed && (processor.resolvedPlan.interpolationActive || processor.resolvedPlan.scaleActive) {
             let output = processor.resolvedPlan.scaleActive && processor.resolvedPlan.outputWidth > 0 && processor.resolvedPlan.outputHeight > 0
                 ? " · " + EnhancementText.t("Active output", "实际输出") + " \(processor.resolvedPlan.outputWidth)×\(processor.resolvedPlan.outputHeight)" : ""
