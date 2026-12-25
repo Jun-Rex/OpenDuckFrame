@@ -93,7 +93,7 @@ static BOOL checkFull(void) {
     if ([SPAppleLowLatencySR automaticOutputForWidth:1920 height:1080].width < 1) return YES;
     auto make=^(int width,int height,int outWidth,int outHeight,NSString *variant,double rate) {
         return [[SPFileAppleSRScaler alloc] initWithSourceWidth:width sourceHeight:height outputWidth:outWidth outputHeight:outHeight
-                                                       variant:variant picturesPerSecond:rate besideFrameGeneration:NO error:NULL];
+                                                       variant:variant picturesPerSecond:rate besideFrameGeneration:NO running:NO error:NULL];
     };
     CVPixelBufferRef source=detailFrame(1920,1080);
     SPFileAppleSRScaler *fast=make(1920,1080,0,0,@"none",1), *slow=make(1920,1080,0,0,@"none",1e6);
@@ -103,6 +103,7 @@ static BOOL checkFull(void) {
     NSDictionary *checks=@{
         @"fast":@(!fast.usesNativePassthrough && !fast.tooSlow && runAutomatic(fast,source,2880,1620)),
         @"slow":@(slow.usesNativePassthrough && slow.tooSlow && slow.outputWidth==1920),
+        @"never":@(make(1920,1080,0,0,@"none",INFINITY).tooSlow && make(1280,720,0,0,@"none",INFINITY).outputWidth==1920),
         @"between":@(between.outputWidth==3200 && !between.tooSlow),
         @"reduced":@(reduced.outputWidth==1920 && !reduced.usesNativePassthrough),
         @"larger":@(make(2560,1440,0,0,@"none",1).usesNativePassthrough),

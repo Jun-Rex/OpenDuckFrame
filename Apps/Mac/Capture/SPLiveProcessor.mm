@@ -6000,6 +6000,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         return;
     }
     _preparing = YES;
+    _scaleLoad = {};
     _prepareToken += 1;
     uint64_t token = _prepareToken;
     int width = _width;

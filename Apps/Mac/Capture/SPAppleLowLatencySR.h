@@ -21,8 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// File playback can reduce a decoded frame during the existing pixel transfer.
 @property (nonatomic) BOOL allowsInputResize;
 /// Set before preparing when frame generation will run at the same time. A picture is then timed
-/// with both at work.
+/// with both at work, and with one started for that unless it already runs.
 @property (nonatomic) BOOL besideFrameGeneration;
+@property (nonatomic) BOOL frameGenerationRuns;
 /// Called before and after that. Other frame generation has to pause, or two of them run at once.
 @property (nonatomic, copy, nullable) void (^onTiming)(BOOL active);
 /// Measured while preparing a picture that takes two halves, otherwise 0.

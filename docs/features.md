@@ -387,9 +387,10 @@ and many added frames miss their time, upscaling stops after a few seconds and t
 says why.
 Content that is sharper than 1080p, such as text on a web page, loses detail this way.
 
-Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough.
-The player works ahead, so the M3 MacBook Air played 24 and 30 FPS files at twice the rate with both
-on. Slower Macs keep the previous behavior.
+Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough and
+frame generation is off or at 2×. The player works ahead, so the M3 MacBook Air played 24 and 30 FPS
+files at twice the rate with both on. Above 2×, such as 24 FPS matched to 60, frame generation alone
+takes most of the time, so the movie keeps its size. Slower Macs keep the previous behavior.
 
 For regular **Automatic (supported factor)** output, Apple's upscalers
 compare a valid target size with the dimensions of the original

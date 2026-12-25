@@ -16,10 +16,11 @@
                                 outputWidth:(int)outputWidth outputHeight:(int)outputHeight
                                     variant:(NSString * _Nonnull)variant error:(NSError * _Nullable * _Nullable)error;
 /// Automatic output enlarges a source of up to 1920×1080 without reducing it first when it keeps
-/// up with this many pictures a second, beside frame generation if that runs too. With 0 it always
-/// goes through the 720p input.
+/// up with this many pictures a second, beside frame generation if that is planned or runs already.
+/// With 0 it always goes through the 720p input, and with INFINITY it is too slow without a try.
 - (nullable instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight
                                 outputWidth:(int)outputWidth outputHeight:(int)outputHeight
                                     variant:(NSString * _Nonnull)variant picturesPerSecond:(double)rate
-                      besideFrameGeneration:(BOOL)generating error:(NSError * _Nullable * _Nullable)error;
+                      besideFrameGeneration:(BOOL)generating running:(BOOL)running
+                                      error:(NSError * _Nullable * _Nullable)error;
 @end
