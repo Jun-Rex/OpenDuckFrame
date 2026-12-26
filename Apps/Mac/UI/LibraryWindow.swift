@@ -10,11 +10,12 @@ import AppKit
         current?.window.makeKeyAndOrderFront(nil)
     }
 
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 490),
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 530),
                                   styleMask: [.titled, .resizable, .closable, .miniaturizable],
                                   backing: .buffered, defer: false)
     private let inbox = NSTextField(labelWithString: "")
     private let root = NSTextField(labelWithString: "")
+    private let openInbox = NSButton(title: "", target: nil, action: nil)
     private let selectInbox = NSButton(title: L("library.choose"), target: nil, action: nil)
     private let selectRoot = NSButton(title: L("library.choose"), target: nil, action: nil)
     private let mode = NSPopUpButton()
@@ -24,7 +25,14 @@ import AppKit
     private let busy = NSProgressIndicator()
     private let table = NSTableView()
     private let empty = NSTextField(wrappingLabelWithString: "")
-    private var rows: [LibraryRow] = []
+    private let scanStatus = NSTextField(labelWithString: "")
+    private let scan = NSButton(title: L("library.scanNow"), target: nil, action: nil)
+    private let retry = NSButton(title: L("library.retryNow"), target: nil, action: nil)
+    private let reveal = NSButton(title: L("library.reveal"), target: nil, action: nil)
+    private var snapshot: LibrarySnapshot?
+    private var rows: [LibraryRow] { snapshot?.rows ?? [] }
+    private var scanning = false
+    private var opening = false
     private var timer: Timer?
     private var reading = false
     private var saved: LibraryConfiguration?
@@ -76,6 +84,15 @@ import AppKit
             button.action = #selector(choose(_:))
             button.setAccessibilityLabel(L(key) + " " + button.title)
         }
+        let openLabel = L("library.openInbox")
+        openInbox.image = NSImage(systemSymbolName: "folder", accessibilityDescription: openLabel)
+        openInbox.imagePosition = .imageOnly
+        openInbox.setAccessibilityLabel(openLabel)
+        openInbox.toolTip = openLabel
+        openInbox.target = self
+        openInbox.action = #selector(openSavedInbox)
+        let inboxPath = NSStackView(views: [inbox, openInbox])
+        inboxPath.distribution = .fill
         mode.addItems(withTitles: [L("library.auto"), L("library.frames"), L("library.original")])
         mode.setAccessibilityLabel(L("library.mode"))
         mode.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -84,7 +101,7 @@ import AppKit
             control.action = #selector(changed)
         }
         let labels = [L("library.inbox"), L("library.root"), L("library.mode")].map(NSTextField.init(labelWithString:))
-        let grid = NSGridView(views: [[labels[0], inbox, selectInbox],
+        let grid = NSGridView(views: [[labels[0], inboxPath, selectInbox],
                                       [labels[1], root, selectRoot],
                                       [labels[2], mode, NSGridCell.emptyContentView]])
         grid.row(at: 2).mergeCells(in: NSRange(location: 1, length: 2))
@@ -110,6 +127,23 @@ import AppKit
 
         let title = NSTextField(labelWithString: L("library.queue"))
         title.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        scanStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        scanStatus.textColor = .secondaryLabelColor
+        scanStatus.lineBreakMode = .byTruncatingTail
+        scanStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for (button, key, shortcut, action) in [
+            (scan, "r", "⌘R", #selector(scanNow)),
+            (retry, "R", "⇧⌘R", #selector(retrySelected)),
+            (reveal, "F", "⇧⌘F", #selector(revealSelected))
+        ] {
+            button.target = self
+            button.action = action
+            button.keyEquivalent = key
+            button.keyEquivalentModifierMask = button === scan ? [.command] : [.command, .shift]
+            button.toolTip = button.title + " (" + shortcut + ")"
+        }
+        let header = NSStackView(views: [title, NSView(), scanStatus, scan])
+        let rowActions = NSStackView(views: [NSView(), retry, reveal])
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -126,7 +160,7 @@ import AppKit
         empty.textColor = .secondaryLabelColor
         empty.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [grid, hint, actions, title, scroll])
+        let stack = NSStackView(views: [grid, hint, actions, header, scroll, rowActions])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -134,7 +168,7 @@ import AppKit
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
         content.addSubview(empty)
-        for view in [grid, hint, actions, scroll] {
+        for view in [grid, hint, actions, header, scroll, rowActions] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         NSLayoutConstraint.activate([
@@ -174,19 +208,21 @@ import AppKit
 
     @objc private func changed() {
         mode.toolTip = selection.mode == "original" ? nil : "≤ 30.5 fps → 2×"
-        save.isEnabled = saved != selection && !inbox.stringValue.isEmpty && !root.stringValue.isEmpty
-        window.isDocumentEdited = save.isEnabled
+        window.isDocumentEdited = saved != selection && !inbox.stringValue.isEmpty && !root.stringValue.isEmpty
+        updateActions()
     }
 
     @objc private func apply() {
         let config = selection
         let controls: [NSControl] = [save, enabled, mode, selectInbox, selectRoot]
         for control in controls { control.isEnabled = false }
+        updateActions()
         busy.startAnimation(nil)
         Task {
             do {
                 try await Task.detached { try LibraryService.save(config) }.value
                 saved = config
+                display(nil)
             } catch {
                 report(error)
             }
@@ -207,35 +243,141 @@ import AppKit
     private func refresh() {
         guard !reading else { return }
         reading = true
+        let config = saved
         Task {
-            defer { reading = false }
-            do {
-                let latest = try await Task.detached { try LibraryService.rows() }.value
-                empty.stringValue = L("library.empty")
-                empty.isHidden = !latest.isEmpty
-                if rows.elementsEqual(latest, by: { $0.name == $1.name && $0.phase == $1.phase && $0.detail == $1.detail }) {
-                    return
-                }
-                rows = latest
-            } catch {
-                rows = []
-                empty.stringValue = error.localizedDescription
-                empty.isHidden = false
+            defer {
+                reading = false
+                if config != saved { refresh() }
             }
-            table.reloadData()
+            do {
+                let latest = try await Task.detached { try LibraryService.snapshot() }.value
+                if config == saved { display(latest) }
+            } catch {
+                display(nil)
+                empty.stringValue = error.localizedDescription
+            }
+        }
+    }
+
+    private func display(_ latest: LibrarySnapshot?) {
+        let selectedID = selected?.id
+        let previous = rows
+        snapshot = latest
+        empty.stringValue = L("library.empty")
+        empty.isHidden = !rows.isEmpty
+        defer { updateActions() }
+        guard previous != rows else { return }
+        table.reloadData()
+        if let selectedID, let index = rows.firstIndex(where: { $0.id == selectedID }) {
+            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        } else {
+            table.deselectAll(nil)
+        }
+    }
+
+    private var selected: LibraryRow? {
+        rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil
+    }
+
+    private func time(_ date: Date) -> String {
+        DateFormatter.localizedString(from: date, dateStyle: Calendar.current.isDateInToday(date) ? .none : .short,
+                                      timeStyle: .medium)
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updateActions() }
+
+    private func updateActions() {
+        if scanning { scanStatus.stringValue = L("library.scanning") }
+        else if let snapshot {
+            if !snapshot.enabled { scanStatus.stringValue = L("library.disabled") }
+            else if snapshot.offline { scanStatus.stringValue = L("library.disconnected") }
+            else if let checked = snapshot.checked { scanStatus.stringValue = L("library.checked", time(checked)) }
+            else { scanStatus.stringValue = L("library.awaiting") }
+        } else { scanStatus.stringValue = "" }
+        let ready = enabled.isEnabled && !scanning
+        save.isEnabled = ready && window.isDocumentEdited
+        let current = ready && saved == selection
+        openInbox.isEnabled = current && !opening && !inbox.stringValue.isEmpty
+        scan.isEnabled = current && snapshot?.enabled == true
+        retry.isEnabled = scan.isEnabled && selected?.id != nil && (selected?.phase == "retry" || selected?.phase == "review")
+        reveal.isEnabled = current && selected?.phase == "done" && selected?.destination?.hasPrefix("/") == true
+    }
+
+    @objc private func openSavedInbox() {
+        guard openInbox.isEnabled, let config = saved else { return }
+        opening = true
+        updateActions()
+        Task {
+            defer {
+                opening = false
+                updateActions()
+            }
+            do {
+                // Check the network path only on request, off the UI thread.
+                let directory = try await Task.detached {
+                    let attributes = try FileManager.default.attributesOfItem(atPath: config.inbox)
+                    guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw LibraryIssue.path }
+                    return URL(fileURLWithPath: config.inbox, isDirectory: true)
+                }.value
+                guard Self.current === self, saved == config, selection == config else { return }
+                _ = try await NSWorkspace.shared.open(directory, configuration: .init())
+            } catch {
+                if Self.current === self, selection == config { report(error) }
+            }
+        }
+    }
+
+    @objc private func revealSelected() {
+        guard reveal.isEnabled, let path = selected?.destination else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: false)])
+    }
+
+    @objc private func retrySelected() {
+        guard retry.isEnabled, let id = selected?.id else { return }
+        requestScan(retrying: id)
+    }
+
+    @objc private func scanNow() {
+        guard scan.isEnabled else { return }
+        requestScan(retrying: nil)
+    }
+
+    private func requestScan(retrying id: String?) {
+        scanning = true
+        updateActions()
+        Task {
+            do {
+                try await Task.detached { try LibraryService.scanNow(retrying: id) }.value
+            } catch {
+                if Self.current === self { report(error) }
+            }
+            scanning = false
+            updateActions()
+            refresh()
         }
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    private func progress(_ row: LibraryRow) -> String {
+        var text = L("library.running")
+        guard let fraction = row.fraction, (0...1).contains(fraction) else { return text }
+        text += " " + fraction.formatted(.percent.precision(.fractionLength(0)).rounded(rule: .down))
+        if let seconds = row.remaining, seconds >= 0 {
+            let duration = String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+            text += " · " + L("library.remaining", duration)
+        }
+        return text
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
         let row = rows[index]
         let phase: String
         switch row.phase {
         case "waiting": phase = L("library.waiting")
-        case "running": phase = L("library.running")
+        case "running": phase = progress(row)
         case "done": phase = L("library.done")
-        case "retry": phase = L("library.retry")
+        case "retry": phase = row.retryAt.map { L("library.retryAt", time($0)) } ?? L("library.retry")
         default: phase = L("library.review")
         }
         let name = NSTextField(labelWithString: row.name)

@@ -22,6 +22,8 @@ poll = workbench.split('    private func checkApps() {', 1)[1].split('        le
 poll = poll.replace('ProcessInfo.processInfo.systemUptime', 'clock').replace('NSWorkspace.shared.frontmostApplication', 'frontApp')
 poll = poll.replace('AppWindow.windows(pid: target.pid)', 'windows').replace('AppWindow.foreground(', 'foreground(')
 tests = tests.replace('// ACTUAL_POLL', poll)
+change = workbench.split('            try AppRules.save(new)\n', 1)[1].split('            appRules = new', 1)[0]
+tests = tests.replace('// ACTUAL_RULES_UPDATED', change)
 pathlib.Path(sys.argv[2]).write_text(prefix + '\n' + player + '\n' + tests)
 PY
 xcrun swiftc -parse-as-library \

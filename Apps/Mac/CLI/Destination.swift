@@ -3,6 +3,29 @@ import CryptoKit
 
 enum TransferError: Error {
     case unavailable, space, writing, download, html, resultChanged
+
+    /// Temporary share errors can surface directly from POSIX, or wrapped by Foundation.
+    /// A failed read is not evidence that a saved file was changed.
+    static func receipt(_ error: Error) -> TransferError {
+        if let transfer = error as? TransferError { return transfer }
+        let issue = error as NSError
+        if let underlying = issue.userInfo[NSUnderlyingErrorKey] as? NSError { return receipt(underlying) }
+        if issue.domain == NSPOSIXErrorDomain {
+            switch Int32(issue.code) {
+            case ENOENT: return .resultChanged
+            case ENOSPC, EDQUOT: return .space
+            case ENOTCONN, ENETDOWN, ENETRESET, ENETUNREACH, EHOSTDOWN, EHOSTUNREACH,
+                 ECONNABORTED, ECONNRESET, ECONNREFUSED, ETIMEDOUT, EPIPE, EIO, ENXIO, ENODEV,
+                 ESTALE, EAGAIN, EINTR: return .unavailable
+            default: return .writing
+            }
+        }
+        switch error {
+        case CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile: return .resultChanged
+        case CocoaError.fileWriteOutOfSpace: return .space
+        default: return .writing
+        }
+    }
 }
 
 func volumeRoot(_ path: String) -> String? {
@@ -23,6 +46,7 @@ private func mountPoint(_ fs: statfs) -> String {
 struct DestinationRetry {
     let minutes: Int
     private var deadline: Double?
+    var waited: Bool { deadline != nil }
 
     init(minutes: Int) { self.minutes = minutes }
 
@@ -159,13 +183,14 @@ struct StagedMovie: Codable {
     struct Mark: Codable {
         let size: Int64, modified: Double
 
-        init?(_ url: URL) {
-            guard let values = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = values[.size] as? Int64, let date = values[.modificationDate] as? Date else { return nil }
+        init(_ url: URL) throws {
+            let values = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard let size = values[.size] as? Int64, let date = values[.modificationDate] as? Date
+            else { throw CocoaError(.fileReadUnknown) }
             (self.size, modified) = (size, date.timeIntervalSince1970)
         }
 
-        func fits(_ url: URL) -> Bool { Mark(url).map { $0.size == size && abs($0.modified - modified) <= 2 } ?? false }
+        func fits(_ current: Mark) -> Bool { current.size == size && abs(current.modified - modified) <= 2 }
     }
 
     let movie: URL
@@ -178,7 +203,7 @@ struct StagedMovie: Codable {
     init(movie: URL, subtitles: [URL], droppedDynamicMetadata: Bool? = nil) async throws {
         (self.movie, self.subtitles, self.droppedDynamicMetadata) = (movie, subtitles, droppedDynamicMetadata)
         for file in [movie] + subtitles {
-            marks[file] = Mark(file)
+            marks[file] = try Mark(file)
             hashes[file] = try await Origin.fingerprint(file)
         }
     }
@@ -197,11 +222,11 @@ struct StagedMovie: Codable {
         }
     }
 
-    func fits(_ file: URL) -> Bool { marks[file]?.fits(file) == true }
+    func fits(_ file: URL) -> Bool { (try? marks[file]?.fits(Mark(file))) == true }
 
     mutating func deliver(_ source: URL, as result: URL) {
         delivered[source] = result
-        marks[result] = Mark(result)
+        marks[result] = try? Mark(result)
     }
 
     static func identity(_ url: URL) throws -> String {
@@ -226,7 +251,15 @@ struct StagedMovie: Codable {
               })
         else { return nil }
         let saved = stage
-        stage.delivered = stage.delivered.filter { saved.fits($0.value) }
+        stage.delivered = stage.delivered.filter { _, result in
+            // A share can be temporarily unreadable. Preserve the delivery path for
+            // verify() to check by hash unless we can establish it is gone or replaced.
+            do {
+                let current = try Mark(result)
+                return saved.marks[result]?.fits(current) ?? true
+            } catch CocoaError.fileReadNoSuchFile { return false }
+            catch { return true }
+        }
         if stage.delivered[stage.movie] == nil { stage.delivered.removeAll() }
         return stage
     }
@@ -262,7 +295,7 @@ enum Origin {
     /// Read off the main actor, in cancellable chunks. Never accept a partial read as a movie's identity.
     static func fingerprint(_ file: URL) async throws -> String {
         let (count, hash) = try digest(file)
-        guard String(count) == size(file) else { throw CocoaError(.fileReadUnknown) }
+        guard try String(count) == size(file) else { throw CocoaError(.fileReadUnknown) }
         return hex(hash)
     }
 
@@ -279,22 +312,28 @@ enum Origin {
 
     static func finish(_ file: URL, subtitles: [URL], recipe: String, staged: StagedMovie? = nil) async throws {
         let stem = file.deletingPathExtension().lastPathComponent
+        if let staged, staged.subtitles.count != subtitles.count { throw TransferError.resultChanged }
         var hashes = [String: String]()
         for (index, subtitle) in subtitles.enumerated() {
             let suffix = String(subtitle.lastPathComponent.dropFirst(stem.count))
-            if let staged { hashes[suffix] = staged.hashes[staged.subtitles[index]] }
+            if let staged, let hash = staged.hashes[staged.subtitles[index]] { hashes[suffix] = hash }
             else { hashes[suffix] = try await fingerprint(subtitle) }
         }
         let movie: String
         if let staged, let hash = staged.hashes[staged.movie] { movie = hash }
         else { movie = try await fingerprint(file) }
+        // Another writer can claim a subtitle after the movie has taken its name.
+        // Keep both files, but don't certify a group a player could load incorrectly.
+        guard hashes.count == subtitles.count, try hasOnlyKnownSubtitles(file, subtitles.map(\.lastPathComponent))
+        else { throw TransferError.resultChanged }
         let receipt = Receipt(recipe: recipe, movie: movie, subtitles: hashes)
-        write(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self), to: file)
+        try write(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self), to: file)
     }
 
     static func hasOnlyKnownSubtitles(_ file: URL, _ known: [String]) throws -> Bool {
         let stem = file.deletingPathExtension().lastPathComponent.lowercased()
         let names = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+        guard known.allSatisfy(names.contains) else { return false }
         for name in names where !known.contains(name) {
             let lower = name.lowercased()
             guard lower.hasSuffix(".ass") || lower.hasSuffix(".mks") else { continue }
@@ -307,10 +346,10 @@ enum Origin {
     enum Match { case intact, changed, other }
 
     static func check(_ file: URL, recipe: String) async throws -> Match {
-        guard let record = read(file),
-              let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(record.utf8)),
-              receipt.recipe == recipe else { return .other }
         do {
+            guard let record = try read(file),
+                  let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(record.utf8)),
+                  receipt.recipe == recipe else { return .other }
             guard try await fingerprint(file) == receipt.movie else { return .changed }
             let base = file.deletingPathExtension()
             guard try hasOnlyKnownSubtitles(file, receipt.subtitles.keys.map { base.lastPathComponent + $0 }) else { return .changed }
@@ -321,7 +360,11 @@ enum Origin {
                 guard try await fingerprint(subtitle) == hash else { return .changed }
             }
         } catch is CancellationError { throw CancellationError() }
-        catch { return .changed }
+        catch {
+            let failure = TransferError.receipt(error)
+            if failure == .resultChanged { return .changed }
+            throw failure
+        }
         return .intact
     }
 
@@ -336,25 +379,57 @@ enum Origin {
         file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).odf-origin")
     }
 
-    static func read(_ file: URL) -> String? {
+    /// fileExists also returns false if the share disconnects during its lookup.
+    static func existing(_ file: URL) throws -> stat? {
+        var details = stat()
+        if stat(file.path, &details) == 0 { return details }
+        if errno == ENOENT { return nil }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    static func read(_ file: URL) throws -> String? {
         let count = getxattr(file.path, key, nil, 0, 0, 0)
         if count > 0 {
             var bytes = [UInt8](repeating: 0, count: count)
-            guard getxattr(file.path, key, &bytes, count, 0, 0) == count else { return nil }
+            let length = getxattr(file.path, key, &bytes, count, 0, 0)
+            guard length >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard length == count else { throw TransferError.resultChanged }
             return String(decoding: bytes, as: UTF8.self)
         }
+        let reason = count < 0 ? errno : 0
+        // Some servers allow normal files but deny extended attributes altogether.
+        let denied = reason == EACCES || reason == EPERM
+        if count < 0, !denied, ![ENOATTR, ENOTSUP, ENOSYS, EINVAL].contains(reason) {
+            throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
+        }
         // The record outlives a movie that was moved or replaced by hand, so it also names the size.
-        guard let saved = try? String(contentsOf: record(file), encoding: .utf8).split(separator: "\n"), saved.count == 2,
-              saved[0].hasPrefix("{") || saved[1] == size(file) else { return nil }
+        let saved: [Substring]
+        do { saved = try String(contentsOf: record(file), encoding: .utf8).split(separator: "\n") }
+        catch CocoaError.fileReadNoSuchFile {
+            if denied { throw TransferError.writing }
+            return nil
+        }
+        catch CocoaError.fileReadInapplicableStringEncoding { return nil }
+        guard saved.count == 2, try saved[0].hasPrefix("{") || saved[1] == size(file) else { return nil }
         return String(saved[0])
     }
 
-    static func write(_ origin: String, to file: URL) {
-        let status = Data(origin.utf8).withUnsafeBytes { setxattr(file.path, key, $0.baseAddress, $0.count, 0, 0) }
-        if status != 0 { try? "\(origin)\n\(size(file))".write(to: record(file), atomically: true, encoding: .utf8) }
+    static func write(_ origin: String, to file: URL) throws {
+        do {
+            let status = Data(origin.utf8).withUnsafeBytes { setxattr(file.path, key, $0.baseAddress, $0.count, 0, 0) }
+            if status != 0 {
+                let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                if TransferError.receipt(cause) == .unavailable { throw TransferError.unavailable }
+                try "\(origin)\n\(size(file))".write(to: record(file), atomically: true, encoding: .utf8)
+            }
+            // A stale, read-only extended attribute can mask a newly written fallback file.
+            guard try read(file) == origin else { throw TransferError.writing }
+        } catch { throw TransferError.receipt(error) }
     }
 
-    private static func size(_ file: URL) -> String {
-        "\((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int64 ?? -1)"
+    private static func size(_ file: URL) throws -> String {
+        guard let count = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64
+        else { throw CocoaError(.fileReadUnknown) }
+        return String(count)
     }
 }

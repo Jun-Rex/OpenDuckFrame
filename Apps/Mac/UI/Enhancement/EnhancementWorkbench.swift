@@ -1699,6 +1699,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private let recentStack = NSStackView()
     private var liveLogTimer: Timer?
     private var visibilityTimer: Timer?
+#if !SP_APP_STORE
+    private let libraryPlayback = LibraryPlayback.Session()
+#endif
     static var liveLogPath: String?
     private var r7Health = R7PresentationHealth()
     private var r7Visibility = ""
@@ -1749,6 +1752,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private let rememberApp = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private var appRules = AppRules.load()
     private var appWatch = AppWatch()
+    private var competingWindow: CGWindowID?
     /// The manual settings to return to. Set only while an app started enhancement by itself.
     private var autoPrevious: EnhancementProfile?
     private var autoStarting: TimeInterval?
@@ -4553,6 +4557,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 self?.outputPreview.refreshVisibilitySnapshot()
                 self?.updateTargetPanels()
                 self?.updateFPSOverlay()
+#if !SP_APP_STORE
+                if let self {
+                    self.libraryPlayback.update(self.profile.sourceKind != "file" && self.capture.running &&
+                                                !self.capture.paused && self.isEnhancing)
+                }
+#endif
                 guard let self, self.profile.sourceKind == "file" else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 let updateStats = now - self.lastFileStatsUpdate >= 1
@@ -4910,10 +4920,16 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 #endif
         NotificationCenter.default.addObserver(self, selector: #selector(displayParametersChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(foregroundApplicationChanged(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(applicationEnded(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pendingTextChanged(_:)), name: NSControl.textDidChangeNotification, object: nil)
         DistributedNotificationCenter.default.addObserver(self, selector: #selector(appearanceChanged), name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
         reloadDisplays()
         reloadRecents()
+    }
+
+    @objc private func applicationEnded(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        appWatch.processEnded(app.processIdentifier)
     }
 
     @objc private func foregroundApplicationChanged(_ note: Notification) {
@@ -6094,6 +6110,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func stopImmediately(stopPipeline: Bool = true, suppressAuto: Bool = false) {
+#if !SP_APP_STORE
+        libraryPlayback.update(false)
+#endif
         let shortcut = quickWindow
         if shortcut?.restore != nil { lastQuickGeneration = capture.currentGeneration }
         quickWindow = nil
@@ -6101,6 +6120,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let previous = autoPrevious
         appWatch.cancel(stopping: suppressAuto ? selectedAppWindow : nil)
         autoPrevious = nil
+        competingWindow = nil
         autoStarting = nil
         recordPlanEvent("stop")
         inputRouter?.stop(reason:"stopped")
@@ -8006,6 +8026,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     private func targetWindowState(_ target: CaptureTarget) -> TargetWindowState {
         targetDecision = [:]
+        competingWindow = nil
         let records: [[String: Any]]?
         switch target {
         case let .window(id, _):
@@ -8039,6 +8060,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                  "layer": item.layer, "alpha": item.alpha as Any? ?? NSNull(), "name": item.name as Any? ?? NSNull()]
             }
             targetDecisionReason = decision.reason
+            if decision.reason == "other_window_frontmost" { competingWindow = decision.competing?.id }
             if let target = decision.target { record(target, prefix: "targetCG") }
             if let competing = decision.competing { record(competing, prefix: "competingCG") }
             guard let chosen = decision.target else {
@@ -8519,7 +8541,8 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         let active = autoPrevious == nil ? nil : activeSourceBundle
         do {
             try AppRules.save(new)
-            if new.apps.map(\.bundle) != appRules.apps.map(\.bundle) || appRules.paused != new.paused { appWatch = AppWatch() }
+            if appRules.paused != new.paused { appWatch = AppWatch() }
+            else if new.apps.map(\.bundle) != appRules.apps.map(\.bundle) { appWatch.retainRules(new) }
             appRules = new
             if new.paused, !delayedWindowSelection, autoPrevious != nil ||
                 (selectedAppWindow?.namesMovies == true && selectedAppIsMemorable && new.rule(for: activeSourceBundle) != nil) {
@@ -8670,7 +8693,10 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
                 if autoPrevious != nil { stopImmediately() }
                 return
             }
-            guard let current = appWatch.track(target, in: windows) else { finishAutomaticSource(); return }
+            guard let current = appWatch.track(target, in: windows, competing: competingWindow) else {
+                finishAutomaticSource()
+                return
+            }
             // A manually chosen movie can be on another Space while the user
             // configures it. Only retire it when IINA itself is in front.
             let movieInFront = target.namesMovies && AppWindow.isMovie(activeSourceTitle) &&
@@ -8690,7 +8716,7 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
                 applyAfterCountdown(snapshot: profile)
             } else if !capture.running || (!liveApplyFailure.isEmpty && !isEnhancing) {
                 stopImmediately(suppressAuto: true)
-            } else if appWatch.ended(playing: isActive(target), now: now) {
+            } else if appWatch.ended(playing: isActive(target), now: now, target: target) {
                 stopImmediately()
             }
             return
@@ -8714,6 +8740,9 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
             }
             let previous = self.profile
             self.autoPrevious = previous
+            if let app = NSRunningApplication(processIdentifier: target.pid), AppActivity.isBrowser(app) {
+                self.appWatch.bindBrowser(target)
+            }
             self.profile = rule.quality
             self.profile.appearance = previous.appearance
             self.profile.recents = previous.recents
@@ -8729,8 +8758,9 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         }
     }
 
-    private func isActive(_ target: AppWindow) -> Bool {
-        AppActivity.playsVideo(target.pid) || NSRunningApplication(processIdentifier: target.pid).map(AppActivity.isGame) == true
+    private func isActive(_ target: AppWindow) -> Bool? {
+        guard let app = NSRunningApplication(processIdentifier: target.pid) else { return nil }
+        return AppActivity.active(app)
     }
 }
 

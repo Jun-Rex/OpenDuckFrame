@@ -39,11 +39,13 @@ private struct DelayedSelection {
         func latestFrameGeometrySnapshot() -> Int? { 1 }
     }
     var capture = Capture()
+    var competingWindow: CGWindowID?
     var frontApp: (bundleIdentifier: String?, processIdentifier: pid_t)?
     var windows: [TargetOverlayPolicy.WindowMetadata]?
     var clock = 10.0, autoNextCheck = 0.0
     var autoPrevious: Int? = 1, autoStarting: Double?
-    var playing = true, isEnhancing = true, delayedWindowSelection = false
+    var playing: Bool? = true
+    var isEnhancing = true, delayedWindowSelection = false
     var selectedAppWindow: AppWindow?
     var appWatch = AppWatch(), appRules = AppRules()
     var activeSourceTitle = "video.mkv", liveApplyFailure = ""
@@ -53,16 +55,18 @@ private struct DelayedSelection {
 
     init(_ target: AppWindow) {
         selectedAppWindow = target
+        if target.bundle == "com.apple.Safari" { appWatch.bindBrowser(target) }
         frontApp = (target.bundle, target.pid)
         windows = [AppAutoTests.window(activeSourceTitle, id: target.id, pid: target.pid)]
         appRules.set(AppRule(bundle: target.bundle, name: "test", profile: EnhancementProfile()))
     }
     func foreground(_ bundle: String) -> AppWindow.Match {
         guard let app = frontApp, app.bundleIdentifier == bundle else { return .none }
+        guard let playing else { return .none }
         guard playing else { return .idle }
         return AppWindow.match(windows ?? [], pid: app.processIdentifier, bundle: bundle)
     }
-    func isActive(_ target: AppWindow) -> Bool { playing }
+    func isActive(_ target: AppWindow) -> Bool? { playing }
     func applyAfterCountdown(snapshot: Int) {}
     func showSourceTitle(_ title: String) { activeSourceTitle = title }
     func clearAutomaticSource() { selectedAppWindow = nil }
@@ -75,6 +79,10 @@ private struct DelayedSelection {
     }
     func poll(_ times: Int) {
         for _ in 0..<times { clock += 0.7; tick() }
+    }
+    func changeRules(_ new: AppRules) {
+        // ACTUAL_RULES_UPDATED
+        appRules = new
     }
     private func tick() {
         // ACTUAL_POLL
@@ -179,6 +187,184 @@ private struct DelayedSelection {
         background.frontApp = ("com.apple.finder", 22)
         background.poll(1)
         precondition(!background.capture.running, "An onscreen but background window is still being captured")
+        let newPage = window("Any page", id: 2)
+        let competing = AppPoll(page)
+        let browserOnly = competing.appRules
+        competing.appRules.set(AppRule(bundle: AppWindow.iina, name: "IINA", profile: EnhancementProfile()))
+        competing.changeRules(browserOnly)
+        competing.windows = [newPage, first]
+        competing.competingWindow = newPage.id
+        competing.poll(1)
+        precondition(competing.capture.running, "A single observation is not a stable window change")
+        competing.poll(1)
+        precondition(!competing.capture.running && competing.selectedAppWindow == nil,
+                     "An automatic session kept capturing a background browser window")
+        competing.windows = [newPage, hidden]
+        competing.poll(4)
+        precondition(competing.requested == nil && competing.appWatch.needsChoice(20),
+                     "The background video's display assertion moved to a different browser window")
+        competing.playing = false
+        competing.poll(3)
+        competing.playing = nil
+        competing.poll(5)
+        competing.playing = false
+        competing.poll(3)
+        competing.playing = true
+        competing.poll(3)
+        precondition(competing.requested == nil, "Unknown activity counted towards a sustained pause")
+        competing.playing = false
+        competing.poll(6)
+        competing.playing = true
+        competing.poll(2)
+        precondition(competing.requested == AppWindow(id: 2, pid: 20, bundle: browser))
+
+        let back = AppPoll(page)
+        back.windows = [hidden, newPage]
+        back.poll(4)
+        precondition(!back.capture.running && back.requested == nil)
+        back.windows = [first]
+        back.poll(2)
+        precondition(back.requested == page)
+
+        let starting = AppPoll(page)
+        starting.autoStarting = starting.clock
+        starting.windows = [newPage, first]
+        starting.competingWindow = newPage.id
+        starting.poll(1)
+        starting.windows = [hidden, newPage]
+        starting.poll(3)
+        precondition(starting.requested == nil, "The browser handed playback to another window during startup")
+
+        for switchApp in [false, true] {
+            let departed = AppPoll(page)
+            if switchApp { departed.frontApp = ("com.apple.finder", 22) } else { departed.windows = [hidden] }
+            departed.poll(3)
+            departed.frontApp = (page.bundle, page.pid)
+            departed.windows = [hidden, newPage]
+            departed.poll(3)
+            precondition(departed.requested == nil, "A later window inherited an ongoing background video")
+        }
+
+        let newPlayback = AppPoll(page)
+        newPlayback.playing = false
+        newPlayback.poll(6)
+        newPlayback.playing = true
+        newPlayback.windows = [hidden, newPage]
+        newPlayback.poll(2)
+        precondition(newPlayback.requested?.id == 2, "A confirmed pause failed to release the old browser window")
+
+        var relaunch = AppWatch()
+        relaunch.bindBrowser(page)
+        let fresh = AppWindow(id: 2, pid: 44, bundle: browser)
+        precondition(relaunch.observe(.single(fresh), frontPID: 44, bundle: browser, now: 10) == nil)
+        precondition(relaunch.observe(.single(fresh), frontPID: 44, bundle: browser, now: 11) == fresh)
+
+        let separate = AppPoll(page)
+        separate.windows = [hidden, newPage]
+        separate.poll(1)
+        let secondBrowser = AppWindow(id: 3, pid: 21, bundle: "example.other.browser")
+        var twoStops = AppWatch()
+        twoStops.cancel(stopping: page)
+        twoStops.cancel(stopping: secondBrowser)
+        for source in [page, secondBrowser] {
+            for time in [30.0, 30.7] {
+                let picked = twoStops.observe(.single(source), frontPID: source.pid, bundle: source.bundle, now: time)
+                precondition(picked == nil, "Stopping a second app restarted the first one")
+            }
+        }
+        let secondPage = AppWindow(id: 2, pid: page.pid, bundle: page.bundle)
+        twoStops.cancel(stopping: secondPage)
+        precondition(twoStops.stopped == [page, secondPage, secondBrowser])
+        for time in [35.0, 37.9] {
+            _ = twoStops.observe(.idle, frontPID: page.pid, bundle: page.bundle, now: time)
+        }
+        precondition(twoStops.stopped == [page, secondPage, secondBrowser])
+        _ = twoStops.observe(.idle, frontPID: page.pid, bundle: page.bundle, now: 38)
+        precondition(twoStops.stopped == [secondBrowser], "A confirmed pause also released another app")
+        _ = twoStops.observe(.single(page), frontPID: page.pid, bundle: page.bundle, now: 39)
+        precondition(twoStops.observe(.single(page), frontPID: page.pid, bundle: page.bundle, now: 40) == page)
+        let currentTicket = twoStops.ticket
+        twoStops.processEnded(secondBrowser.pid)
+        precondition(twoStops.stopped.isEmpty && currentTicket != nil && twoStops.ticket == currentTicket)
+        twoStops.processEnded(page.pid)
+        precondition(twoStops.ticket == nil)
+
+        var exited = AppWatch()
+        exited.bindBrowser(page)
+        exited.cancel(stopping: page)
+        exited.cancel(stopping: secondBrowser)
+        exited.processEnded(page.pid)
+        precondition(exited.stopped == [secondBrowser])
+        _ = exited.observe(.single(secondPage), frontPID: page.pid, bundle: page.bundle, now: 50)
+        precondition(exited.observe(.single(secondPage), frontPID: page.pid, bundle: page.bundle, now: 51) == secondPage)
+        exited.cancel(stopping: page)
+        exited.retainRules(browserOnly)
+        precondition(exited.stopped == [page])
+        exited.processEnded(page.pid)
+        for pid: pid_t in 100...199 {
+            exited.cancel(stopping: AppWindow(id: 3, pid: pid, bundle: browser))
+            exited.processEnded(pid)
+        }
+        precondition(exited.stopped.isEmpty, "Manual stop records survived process exits")
+
+        var interruptedChoice = AppWatch()
+        interruptedChoice.cancel(stopping: page)
+        for (index, observed) in [secondPage, page, secondPage].enumerated() {
+            precondition(interruptedChoice.observe(.single(observed), frontPID: page.pid,
+                                                   bundle: page.bundle, now: Double(index)) == nil)
+        }
+        precondition(interruptedChoice.observe(.single(secondPage), frontPID: page.pid,
+                                               bundle: page.bundle, now: 3) == secondPage)
+        separate.appWatch.cancel(stopping: secondBrowser)
+        for time in [10.0, 11, 12, 12.8] {
+            _ = separate.appWatch.observe(.idle, frontPID: page.pid, bundle: page.bundle, now: time)
+        }
+        _ = separate.appWatch.observe(.idle, frontPID: secondBrowser.pid, bundle: secondBrowser.bundle, now: 13.5)
+        precondition(separate.appWatch.stopped == [secondBrowser], "Idle time leaked between different browsers")
+
+        let temporary = AppPoll(page)
+        temporary.competingWindow = newPage.id
+        temporary.windows = [newPage, first]
+        temporary.poll(1)
+        temporary.competingWindow = nil
+        temporary.poll(2)
+        temporary.competingWindow = newPage.id
+        temporary.poll(1)
+        precondition(temporary.capture.running, "Nonconsecutive changes stopped the original")
+        for ignored in [window("", id: 2, width: 1440, height: 88), window("Menu", id: 2, level: 3),
+                        window("Overlay", id: 2, alpha: 0), window("Other app", id: 2, pid: 21),
+                        window("Offscreen", id: 2, visible: false)] {
+            temporary.windows = [ignored, first]
+            temporary.poll(3)
+            precondition(temporary.capture.running)
+        }
+
+        for test in [AppPoll(page), AppPoll(AppWindow(id: 1, pid: 20, bundle: "example.game"))] {
+            if test.selectedAppWindow == page { test.autoPrevious = nil }
+            test.windows = [newPage, first]
+            test.competingWindow = newPage.id
+            test.poll(4)
+            precondition(test.capture.running, "Competition affected a manual session or an unrelated app")
+        }
+        precondition(AppActivity.handlesWebLinks([["CFBundleURLSchemes": ["HTTP"]], ["CFBundleURLSchemes": ["https"]]]))
+        precondition(!AppActivity.handlesWebLinks([["CFBundleURLSchemes": ["example-player"]]]))
+        precondition(AppActivity.playback(in: nil, pid: 20) == nil)
+        precondition(AppActivity.playback(in: ["bad": "snapshot"] as CFDictionary, pid: 20) == nil)
+        precondition(AppActivity.playback(in: [:] as CFDictionary, pid: 20) == false)
+        let unknown = AppPoll(page)
+        unknown.playing = false
+        unknown.poll(4)
+        unknown.playing = nil
+        unknown.poll(6)
+        unknown.playing = false
+        unknown.poll(3)
+        precondition(unknown.capture.running, "An unknown power assertion ended a running session")
+        unknown.stopImmediately(suppressAuto: true)
+        unknown.playing = nil
+        unknown.poll(7)
+        unknown.playing = true
+        unknown.poll(3)
+        precondition(unknown.appWatch.stopped == [page] && unknown.requested == nil)
         let paused = AppPoll(target)
         paused.playing = false
         paused.poll(3)
@@ -195,6 +381,9 @@ private struct DelayedSelection {
         precondition(paused.requested == target)
         let stopped = AppPoll(page)
         stopped.stopImmediately(suppressAuto: true)
+        stopped.appRules.set(AppRule(bundle: AppWindow.iina, name: "IINA", profile: EnhancementProfile()))
+        stopped.changeRules(browserOnly)
+        precondition(stopped.appWatch.stopped == [page])
         stopped.playing = false
         stopped.poll(1)
         stopped.playing = true
@@ -227,10 +416,10 @@ private struct DelayedSelection {
         precondition(see(.single(page)) == nil && see(.single(page)) == page)
         watch.cancel(stopping: page)
         precondition(see(.single(page)) == nil && see(.single(page)) == nil) // stopped by hand while it plays
-        precondition(see(.none) == nil && see(.none, now: 20) == nil && watch.stopped == page)
+        precondition(see(.none) == nil && see(.none, now: 20) == nil && watch.stopped == [page])
         precondition(see(.idle, now: 21) == nil && see(.idle, now: 23.9) == nil)
         precondition(see(.single(page), now: 24) == nil && see(.single(page), now: 25) == nil)
-        precondition(see(.idle, now: 26) == nil && see(.idle, now: 29) == nil && watch.stopped == nil)
+        precondition(see(.idle, now: 26) == nil && see(.idle, now: 29) == nil && watch.stopped.isEmpty)
         precondition(see(.single(page)) == nil && see(.single(page)) == page)
         watch.cancel()
         precondition(see(.ambiguous) == nil && watch.needsChoice(20))
@@ -317,6 +506,6 @@ private struct DelayedSelection {
         precondition(previous == source)
         let manual = try JSONDecoder().decode(EnhancementProfile.self, from: Data(contentsOf: EnhancementProfileStore.fileURL()))
         precondition(manual == source)
-        print("App selection, focus loss, pause, manual stop, handoff, persistence and migration passed.")
+        print("App selection, browser ownership, focus loss, pause, manual stops, process exit, handoff, persistence and migration passed.")
     }
 }

@@ -33,7 +33,7 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
                        int64_t scheduledDisplayNs,
                        const std::array<int64_t, refreshHistoryCapacity> &recentIntervals,
                        std::size_t intervalCount,
-                       bool enabled) {
+                       bool enabled, bool gamePair = false) {
     Decision result;
     result.originalSelected = sp::chooseDisplayFrame(pending, scheduledDisplayNs);
     result.selected = result.originalSelected;
@@ -61,6 +61,19 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
     for (std::size_t index = 0; index < result.prefixCount; ++index) {
         if (static_cast<__int128>(pending[index].logicalTargetNs) > oldestAllowedTarget) {
             result.selected = index;
+            // While a game drains extra delay, three pictures can be due
+            // together. If the original expires at the next refresh and a
+            // newer midpoint is already waiting to replace it, keep the
+            // original now. Do not assume a future midpoint will be ready.
+            if (gamePair && index + 2 < result.prefixCount) {
+                const auto &left = pending[index], &source = pending[index + 1], &right = pending[index + 2];
+                const __int128 nextCutoff = oldestAllowedTarget + result.refreshPeriodNs;
+                if (left.synthetic && !source.synthetic && right.synthetic &&
+                    !left.redraw && !source.redraw && !right.redraw &&
+                    source.logicalTargetNs > oldestAllowedTarget && source.logicalTargetNs <= nextCutoff &&
+                    right.logicalTargetNs > nextCutoff)
+                    result.selected = index + 1;
+            }
             result.branch = Branch::boundedLag;
             return result;
         }

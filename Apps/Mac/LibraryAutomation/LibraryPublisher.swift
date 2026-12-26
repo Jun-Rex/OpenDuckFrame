@@ -146,24 +146,189 @@ enum LibraryPublisher {
         }
     }
 
-    static func publish(_ files: [LibraryAsset], root: URL, folders: [String], id: String,
-                        beforeCommit: () throws -> Void) throws -> URL {
-        guard root.isFileURL, let name = folders.last, folders.allSatisfy(valid),
+    private static func validate(_ files: [LibraryAsset], root: URL, folders: [String], id: String) throws {
+        guard root.isFileURL, !folders.isEmpty, folders.allSatisfy(valid),
               !id.isEmpty, id.count <= 128, id.allSatisfy(\.isHexDigit),
-              !files.isEmpty, files.allSatisfy({ $0.source.isFileURL && valid($0.name) }),
+              files.allSatisfy({ $0.source.isFileURL && valid($0.name) }),
               Set(files.map { $0.name.lowercased() }).count == files.count else {
             throw LibraryPublishError.unsafePath
         }
+    }
+
+    private static func walk(_ base: Int32, _ path: ArraySlice<String>, create: Bool) throws -> Int32 {
+        var parent = fcntl(base, F_DUPFD_CLOEXEC, 0)
+        guard parent >= 0 else { throw failure() }
+        do {
+            for component in path {
+                let next = try directory(parent, component, create: create)
+                close(parent)
+                parent = next
+            }
+            return parent
+        } catch {
+            close(parent)
+            throw error
+        }
+    }
+
+    // An open directory descriptor survives a move. Reopen the configured path
+    // just before publication or reuse, including the root selected by the user.
+    private static func recheck(_ target: Int32, root: URL, path: ArraySlice<String>,
+                                existing: [String: Mark] = [:], pending: [LibraryAsset] = []) throws {
+        try Task.checkCancellation()
+        let base = try library(root)
+        defer { close(base) }
+        do {
+            let current = try walk(base, path, create: false)
+            defer { close(current) }
+            var pinned = stat(), now = stat()
+            guard fstat(target, &pinned) == 0, fstat(current, &now) == 0 else { throw failure() }
+            guard pinned.st_dev == now.st_dev, pinned.st_ino == now.st_ino else { throw LibraryPublishError.conflict }
+            for (name, mark) in existing {
+                guard try Mark(current, name) == mark else { throw LibraryPublishError.conflict }
+            }
+            for file in pending {
+                var info = stat()
+                if fstatat(current, file.name, &info, AT_SYMLINK_NOFOLLOW) == 0 { throw LibraryPublishError.conflict }
+                guard errno == ENOENT else { throw failure() }
+            }
+        } catch POSIXError.ENOENT { throw LibraryPublishError.conflict }
+    }
+
+    private static func prepare(_ files: [LibraryAsset], in folder: Int32, downloads: Int32, staged: String,
+                                beforeCommit: () throws -> Void) throws -> [SHA256.Digest] {
+        let expected = try files.map { try stage($0, in: folder) }
+        let marks = try files.map { try Mark(folder, $0.name) }
+        for (file, digest) in zip(files, expected) {
+            guard try read(folder, file.name) == digest else { throw LibraryPublishError.verification }
+        }
+        try beforeCommit()
+        try Task.checkCancellation()
+        var original = stat(), current = stat()
+        guard fstat(folder, &original) == 0,
+              fstatat(downloads, staged, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure() }
+        guard original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
+            throw LibraryPublishError.unsafePath
+        }
+        // SMB can report its final write timestamp only after close and readback.
+        // Prove changed entries again, and require a stable mark around that read.
+        for i in files.indices {
+            let file = files[i]
+            let current = try Mark(folder, file.name)
+            guard current != marks[i] else { continue }
+            guard current.device == marks[i].device, current.inode == marks[i].inode,
+                  try read(folder, file.name) == expected[i],
+                  try Mark(folder, file.name) == current else { throw LibraryPublishError.verification }
+        }
+        return expected
+    }
+
+    private static func hex(_ digest: SHA256.Digest) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func fingerprint(_ url: URL) throws -> String {
+        guard url.isFileURL else { throw LibraryPublishError.unsafePath }
+        return try hex(read(AT_FDCWD, url.path))
+    }
+
+    // Match the exporter's fallback on volumes without an exclusive rename.
+    // Never replace or remove a file unless it is still our own empty reservation.
+    static func reserveCompanion(_ from: Int32, _ to: Int32, _ name: String) throws {
+        let fd = openat(to, name, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o644)
+        guard fd >= 0 else {
+            if errno == EEXIST { throw LibraryPublishError.conflict }
+            throw failure()
+        }
+        var reserved = stat()
+        guard fstat(fd, &reserved) == 0 else {
+            let error = failure()
+            close(fd)
+            throw error
+        }
+        func owned() throws -> Bool {
+            var info = stat()
+            guard fstatat(to, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure() }
+            return info.st_mode & S_IFMT == S_IFREG && info.st_size == 0 &&
+                info.st_dev == reserved.st_dev && info.st_ino == reserved.st_ino
+        }
+        let closed = close(fd) == 0
+        guard try owned() else { throw LibraryPublishError.conflict }
+        if !closed || renameat(from, name, to, name) != 0 {
+            let error = closed ? failure() : POSIXError(.EIO)
+            if (try? owned()) == true { unlinkat(to, name, 0) }
+            throw error
+        }
+    }
+
+    /// Attach companions to a previously published video. A retry can find
+    /// any number of these companions already present after a disconnect.
+    static func supplement(_ files: [LibraryAsset], root: URL, folders: [String], id: String,
+                           videoName: String, videoSHA256: String, beforeCommit: () throws -> Void) throws {
+        try validate(files, root: root, folders: folders, id: id)
+        guard valid(videoName), !files.contains(where: { $0.name.lowercased() == videoName.lowercased() }) else {
+            throw LibraryPublishError.unsafePath
+        }
+        let base = try library(root)
+        defer { close(base) }
+        let target: Int32
+        do { target = try walk(base, folders[...], create: false) }
+        catch POSIXError.ENOENT { throw LibraryPublishError.conflict }
+        defer { close(target) }
+
+        var existing = [String: Mark]()
+        do {
+            existing[videoName] = try Mark(target, videoName)
+            guard try hex(read(target, videoName)) == videoSHA256 else { throw LibraryPublishError.conflict }
+        } catch POSIXError.ENOENT { throw LibraryPublishError.conflict }
+        var pending = [LibraryAsset]()
+        for file in files {
+            do { existing[file.name] = try Mark(target, file.name) }
+            catch POSIXError.ENOENT {
+                pending.append(file)
+                continue
+            }
+            guard try read(target, file.name) == read(AT_FDCWD, file.source.path) else {
+                throw LibraryPublishError.conflict
+            }
+        }
+
+        guard !pending.isEmpty else {
+            try beforeCommit()
+            return try recheck(target, root: root, path: folders[...], existing: existing)
+        }
+
+        let downloads = try directory(base, ".downloads", create: true)
+        defer { close(downloads) }
+        let staged = ".odf-supplement-" + id
+        let folder = try directory(downloads, staged, create: true)
+        do {
+            defer { close(folder) }
+            _ = try prepare(pending, in: folder, downloads: downloads, staged: staged, beforeCommit: beforeCommit)
+            try recheck(target, root: root, path: folders[...], existing: existing, pending: pending)
+            for file in pending {
+                guard try Mark(target, videoName) == existing[videoName] else { throw LibraryPublishError.conflict }
+                if renameatx_np(folder, file.name, target, file.name, UInt32(RENAME_EXCL)) != 0 {
+                    switch errno {
+                    case ENOTSUP, EINVAL: try reserveCompanion(folder, target, file.name)
+                    case EEXIST: throw LibraryPublishError.conflict
+                    default: throw failure()
+                    }
+                }
+            }
+        }
+        unlinkat(downloads, staged, AT_REMOVEDIR)
+    }
+
+    static func publish(_ files: [LibraryAsset], root: URL, folders: [String], id: String,
+                        videoDigest: ((String) -> Void)? = nil, beforeCommit: () throws -> Void) throws -> URL {
+        try validate(files, root: root, folders: folders, id: id)
+        guard let name = folders.last, !files.isEmpty else { throw LibraryPublishError.unsafePath }
         let destination = folders.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
         let base = try library(root)
         defer { close(base) }
-        var parent = base
-        defer { if parent != base { close(parent) } }
-        for component in folders.dropLast() {
-            let next = try directory(parent, component, create: true)
-            if parent != base { close(parent) }
-            parent = next
-        }
+        let parent = try walk(base, folders.dropLast(), create: true)
+        defer { close(parent) }
 
         // Reconcile the case where a share disconnected after committing the rename.
         var status = stat()
@@ -171,13 +336,19 @@ enum LibraryPublisher {
             guard status.st_mode & S_IFMT == S_IFDIR else { throw LibraryPublishError.conflict }
             let existing = try directory(parent, name, create: false)
             defer { close(existing) }
+            var first: SHA256.Digest?
+            var marks = [String: Mark]()
             for file in files {
                 let expected = try read(AT_FDCWD, file.source.path)
+                if first == nil { first = expected }
                 do {
+                    marks[file.name] = try Mark(existing, file.name)
                     guard try read(existing, file.name) == expected else { throw LibraryPublishError.conflict }
                 } catch POSIXError.ENOENT { throw LibraryPublishError.conflict }
             }
             try beforeCommit()
+            try recheck(existing, root: root, path: folders[...], existing: marks)
+            if let first { videoDigest?(hex(first)) }
             return destination
         }
         guard errno == ENOENT else { throw failure() }
@@ -185,37 +356,17 @@ enum LibraryPublisher {
         let downloads = try directory(base, ".downloads", create: true)
         defer { close(downloads) }
         let staged = ".odf-stage-" + id
+        let digests: [SHA256.Digest]
         let folder = try directory(downloads, staged, create: true)
         do {
             defer { close(folder) }
-            let expected = try files.map { try stage($0, in: folder) }
-            let marks = try files.map { try Mark(folder, $0.name) }
-            for (file, digest) in zip(files, expected) {
-                guard try read(folder, file.name) == digest else { throw LibraryPublishError.verification }
-            }
-            try beforeCommit()
-            try Task.checkCancellation()
-            var original = stat(), current = stat()
-            guard fstat(folder, &original) == 0,
-                  fstatat(downloads, staged, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure() }
-            guard original.st_dev == current.st_dev, original.st_ino == current.st_ino else {
-                throw LibraryPublishError.unsafePath
-            }
-            // SMB can report its final write timestamp only after close and readback.
-            // Prove changed entries again, and require a stable mark around that read.
-            for i in files.indices {
-                let file = files[i]
-                let current = try Mark(folder, file.name)
-                guard current != marks[i] else { continue }
-                guard current.device == marks[i].device, current.inode == marks[i].inode,
-                      try read(folder, file.name) == expected[i],
-                      try Mark(folder, file.name) == current else { throw LibraryPublishError.verification }
-            }
+            digests = try prepare(files, in: folder, downloads: downloads, staged: staged, beforeCommit: beforeCommit)
             let url = root.appendingPathComponent(".downloads").appendingPathComponent(staged)
             let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
             guard Set(names) == Set(files.map(\.name)) else { throw LibraryPublishError.conflict }
         }
 
+        try recheck(parent, root: root, path: folders.dropLast())
         if renameatx_np(downloads, staged, parent, name, UInt32(RENAME_EXCL)) != 0 {
             switch errno {
             case ENOTSUP, EINVAL: try reserveAndRename(downloads, staged, parent, name)
@@ -223,6 +374,7 @@ enum LibraryPublisher {
             default: throw failure()
             }
         }
+        videoDigest?(hex(digests[0]))
         return destination
     }
 }

@@ -86,6 +86,23 @@ int main(int argc,char **argv) { @autoreleasepool {
     SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
     p.outputPreview=view; [p installPresentationHooks]; [p adoptSourceGeneration:1];
     NSMutableArray *presentations=[NSMutableArray array];NSLock *recordLock=[NSLock new];
+    // Keep a bounded sample of failures for the same input window as the
+    // game counts. An earlier capture may complete during the measured run.
+    NSMutableArray *gameFailures=game ? [NSMutableArray array] : nil;
+    __block uint64_t firstMeasuredHost=0;
+    __block NSUInteger failureCount=0;
+    if(game) {
+        void (^productionFailure)(NSDictionary *)=[view.presentationFailure copy];
+        view.presentationFailure=^(NSDictionary *event) {
+            if(productionFailure)productionFailure(event);
+            [recordLock lock];
+            if(firstMeasuredHost && [event[@"captureHost"] unsignedLongLongValue]>=firstMeasuredHost) {
+                ++failureCount;
+                if(gameFailures.count<128)[gameFailures addObject:event];
+            }
+            [recordLock unlock];
+        };
+    }
     void (^productionPresented)(NSDictionary *)=[view.presented copy];
     view.presented=^(NSDictionary *event) {
         if(productionPresented)productionPresented(event);
@@ -146,6 +163,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(game) {
             [p noteRawCapturePTSNum:pts ptsDen:60000 host:host width:sourceW height:sourceH generation:1];
             if(startStats) {
+                if(!captures.count){[recordLock lock];firstMeasuredHost=host;[recordLock unlock];}
                 [measuredHosts addObject:@(host)];
                 [captures addObject:@{@"pts60000":@(pts),@"captureHost":@(host)}];
             }
@@ -185,7 +203,10 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(elapsed<warmup+observationSeconds+(game ? .25 : 0))return;
         const BOOL inputComplete=!feed.valid;
         [feed invalidate];[t invalidate];
-        [recordLock lock];NSArray *recorded=[presentations copy];[recordLock unlock];
+        [recordLock lock];
+        NSArray *recorded=[presentations copy], *failuresRecorded=[gameFailures copy];
+        const NSUInteger failureTotal=failureCount;
+        [recordLock unlock];
         NSArray *ordered=[recorded sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b) {
             return [a[@"presentedTime"] compare:b[@"presentedTime"]];
         }];
@@ -283,6 +304,8 @@ int main(int argc,char **argv) { @autoreleasepool {
                 "Misses compare delivered captures and requested phases with actual presentations. Reason counters overlap and include pipeline boundary effects.";
             final[@"favorsLatency"]=@(request.favorsLatency);
             final[@"captures"]=captures;
+            final[@"presentationFailureEvents"]=failuresRecorded;
+            final[@"presentationFailureEventCount"]=@(failureTotal);
             final[@"inputComplete"]=@(inputComplete);
             final[@"sourceCaptureToDisplay"]=distribution(sourceAges);
             final[@"syntheticCaptureToDisplay"]=distribution(syntheticAges);

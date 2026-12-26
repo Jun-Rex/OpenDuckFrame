@@ -149,11 +149,16 @@ For a network folder, mount the share first. The command checks space on the
 destination and in the local work folder. It renders locally, copies to a hidden
 file in the destination folder, syncs it, then reads it back to compare the byte
 count and SHA-256 before renaming it. On a volume without writable extended
-attributes, keep the hidden `.NAME.odf-origin` record beside the movie so the
-next run can recognize it.
+attributes, keep the hidden `.NAME.odf-origin` receipt beside the movie so the
+next run can recognize it. In this source build, `odf` also reads the receipt
+back after saving it. A permission failure can report `writing` even if the movie
+is visible. Check access before retrying.
 
 A missing volume under `/Volumes` is never created as a local folder. If a share
 is unavailable or a copy breaks, the command tries again every 10 seconds.
+In this build the same wait applies when checking an existing result or saving
+its receipt. After reconnecting, the command rechecks delivered files before
+finishing a pending receipt. A verified mismatch reports `result_changed`.
 The next export removes what a broken copy left on a share, also after a crash or a power cut.
 On timeout it reports `destination_unavailable`. If rendering finished, `kept`
 gives the path of the local movie. Run the same command again with the same
@@ -173,7 +178,7 @@ through 0.22.5 lack this menu and the `odf library status` command.
    The Mac checks about once a minute while you are logged in. To stop watching,
    clear the checkbox and save again.
 
-Move each **finished** video and its matching subtitles into the watch folder together.
+Move each **finished** video and any matching subtitles or audio into the watch folder.
 A paused download can look complete after a minute without changes. For example,
 `Harbor (2025).mkv` and `Harbor (2025).en.srt` go together under `Movies/Harbor (2025)/`.
 For a series, use `Harbor S01E02.mkv` or `Harbor 1x02.mkv` to file the episode
@@ -181,18 +186,37 @@ under `TV/Harbor/Season 01/Harbor S01E02/`. Originals stay in the watch folder.
 The worker accepts MP4, MOV, M4V, MKV and WebM. Other recognized video formats
 appear in the queue for review.
 
+To add a track later, place a matching file such as `Harbor (2025).fr.mka`
+beside the unchanged original. The Mac needs its record of the import and
+checks the SHA-256 of both the source and the library video. It adds missing
+files without rendering again. To resolve a conflicting track name, give
+the new file a distinct suffix such as `.fr.commentary.mka`. Removing a
+source track leaves the library copy intact.
+
 **Auto** can upscale to 4K and double frame rates up to 30.5 fps when supported.
 The Mac starts exports at low load after recent keyboard or mouse activity.
-A video that needs no enhancement, such as 4K at 60 fps, goes into the library
-as an original copy. Auto also copies the original when the Mac lacks export space
-or enhancement would lose tracks or dynamic HDR metadata.
+If the Mac lacks space for a new 4K export, Auto tries frame doubling at the
+original size when eligible, then copies the original if that also needs too
+much space or is unavailable. Other export errors stay in the queue.
+Auto also copies the original when no enhancement is needed (such as 4K at
+60 fps) or enhancement would lose tracks or dynamic HDR metadata.
 **Copy original** skips enhancement for every video.
 
-Run `odf library status` to read this queue separately from `odf jobs`. The JSON
-array gives each row's `name`, `phase` and `detail`. For `retry`, reconnect an
-unavailable share and allow the next scan to run. For `review`, check the source
-name and matching subtitles. If a different video already occupies the destination,
-rename the source and its subtitles together to give the copy a distinct title.
+During video playback or live enhancement in this app, the NAS worker yields
+the encoder and retries after playback ends. It can still copy originals or add
+matching tracks. A manual export runs independently.
+
+The window refreshes every three seconds and shows the last scan or an offline
+warning. Reconnect the share and click **Scan Now** to check for files. Select
+a job and use **Retry** after resolving a problem, or **Show in Finder** to
+locate a completed video. If the worker is busy, try again after the job ends.
+
+`odf library status` prints this queue separately from `odf jobs` as a JSON
+array. Rows have `name`, `phase` and `detail`. Job rows include `id` and may
+include `destination` for completed imports or `retryAt` for scheduled retries
+(Unix time in seconds). During rendering, `fraction` runs from 0 to 1 and
+`remaining` gives the estimated seconds left when available. Use `phase` for scripts. Possible values
+are `waiting`, `running`, `retry`, `review` and `done`.
 
 ## Background jobs
 
@@ -268,12 +292,18 @@ With `--json`, every line has `event` and `input`:
 | `waiting` | `output` folder being retried |
 | `started` | `output`, `size`, `fps`, `dynamic_range`, `drops_dynamic_metadata` |
 | `progress` | `fraction` from 0 to 1, `seconds_remaining` or `null`; about every 10 seconds |
-| `done` | `output`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks`, `dynamic_range`, `drops_dynamic_metadata` |
+| `done` | `output`, `source_sha256`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks`, `dynamic_range`, `drops_dynamic_metadata` |
 | `skipped` | `reason`: `exists` (with `output`) or `nothing_to_do` |
-| `failed` | `error`, `message`, `kept` if a local result is available, and `output` if the movie itself was saved but its download was not |
-| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `can_double_fps`, `available_fps`, `tracks`, `dynamic_range`, `drops_dynamic_metadata`, `supports_denoise`, `supports_decompress` |
+| `failed` | `error`, `message`, `kept` if a local result is available, and `output` if the movie was saved before a later step failed |
+| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `estimated_output_bytes`, `can_double_fps`, `available_fps`, `tracks`, `dynamic_range`, `drops_dynamic_metadata`, `supports_denoise`, `supports_decompress` |
 
-`error` is one of `not_found`, `name_taken`, `unreadable`, `protected`, `hdr`, `interlaced`,
+Two fields in this source build may be absent in older downloads. The
+`estimated_output_bytes` object estimates a single finished HEVC movie for
+supported combinations of `4k/2x`, `4k/original` and `original/2x`. Allow extra
+room for checkpoints and swap. `source_sha256` in `done` identifies the input
+file, including the downloaded original for a URL.
+
+`error` is one of `not_found`, `name_taken`, `result_changed`, `unreadable`, `protected`, `hdr`, `interlaced`,
 `dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_cleanup`, `hdr_metadata`,
 `unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
 `source_changed`, `incomplete_source`, `processing`, `mac_restarted`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.

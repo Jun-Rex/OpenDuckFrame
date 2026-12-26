@@ -2,6 +2,36 @@
 import CryptoKit
 import Foundation
 
+/// Each playing window holds a shared lock until it stops or exits. Only the
+/// opt-in library worker looks for the lock. No playback details are stored.
+enum LibraryPlayback {
+    private static let path = LibraryService.directory.appendingPathComponent(".playback").path
+
+    static func hold() -> FileHandle? {
+        let fd = open(path, O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_SH) == 0 else { close(fd); return nil }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    static func busy() -> Bool {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK
+    }
+
+    @MainActor final class Session {
+        // Keep filesystem work off the player's state callback. Releasing the
+        // task also releases its result, including on a rapid start/stop.
+        private var lease: Task<FileHandle?, Never>?
+        func update(_ active: Bool) {
+            if !active { lease = nil }
+            else if lease == nil { lease = Task.detached(priority: .utility) { LibraryPlayback.hold() } }
+        }
+    }
+}
+
 struct LibraryConfiguration: Codable, Equatable, Sendable {
     let inbox: String
     let root: String
@@ -18,7 +48,7 @@ struct LibraryConfiguration: Codable, Equatable, Sendable {
         guard ["auto", "frames", "original"].contains(mode), inbox.hasPrefix("/"), root.hasPrefix("/"),
               input.path != "/", target.path != "/", !b.hasPrefix(a),
               !a.hasPrefix(b + "movies/"), !a.hasPrefix(b + "tv/"),
-              a != b + ".downloads/", !a.hasPrefix(b + ".downloads/.odf-stage-") else {
+              a != b + ".downloads/", !a.hasPrefix(b + ".downloads/.odf-") else {
             throw LibraryIssue.path
         }
         var sources: [String] = []
@@ -46,23 +76,63 @@ struct LibraryConfiguration: Codable, Equatable, Sendable {
 }
 
 enum LibraryIssue: LocalizedError {
-    case path, offline, agent
+    case path, offline, agent, busy
     var errorDescription: String? {
         switch self {
         case .path: NSLocalizedString("library.pathError", comment: "")
         case .offline: NSLocalizedString("library.offline", comment: "")
         case .agent: NSLocalizedString("library.agentError", comment: "")
+        case .busy: NSLocalizedString("library.agentBusy", comment: "")
         }
     }
 }
 
-struct LibraryRow: Codable, Sendable {
+struct LibrarySnapshot: Sendable {
+    let rows: [LibraryRow]
+    let checked: Date?
+    let enabled: Bool
+    let offline: Bool
+}
+
+struct LibraryRow: Codable, Equatable, Sendable {
     let name: String
     let phase: String
     let detail: String
+    var id: String?
+    var destination: String?
+    var retryAt: Date?
+    var fraction: Double?
+    var remaining: Int?
 }
 
-struct LibraryRecord: Codable {
+/// Progress is temporary. Keep it separate from durable records, so an
+/// encoder update never rewrites the whole queue.
+struct LibraryProgress: Codable {
+    let workID: String
+    let started: Date
+    let fraction: Double?
+    let remaining: Int?
+
+    static let url = LibraryService.directory.appendingPathComponent("render.progress")
+
+    func save() {
+        try? JSONEncoder().encode(self).write(to: Self.url, options: .atomic)
+    }
+}
+
+/// Both endpoints must still be the same files before a later subtitle can
+/// join an existing movie. Never infer ownership from a matching name alone.
+struct LibraryReceipt: Codable, Equatable {
+    let sourceStamp: String
+    let sourceHash: String
+    let folders: [String]
+    let movie: String
+    let movieHash: String
+    let generated: [String]
+    var acceptedStamp: String?
+}
+
+struct LibraryRecord: Codable, Equatable {
     let name: String
     let stamp: String
     var phase = "waiting"
@@ -71,6 +141,12 @@ struct LibraryRecord: Codable {
     var failures = 0
     var next: Date?
     var workID: String?
+    var receipt: LibraryReceipt?
+
+    var readyAt: Date? {
+        guard phase == "waiting" || phase == "retry" else { return nil }
+        return max(updated.addingTimeInterval(60), next ?? .distantPast)
+    }
 
     var row: LibraryRow {
         let text: String
@@ -80,7 +156,9 @@ struct LibraryRecord: Codable {
         case "preserve_space": text = NSLocalizedString("library.spaceOriginal", comment: "")
         case "verification": text = NSLocalizedString("library.verify", comment: "")
         case "interrupted": text = NSLocalizedString("library.interrupted", comment: "")
-        case "unreadable": text = LibraryIssue.offline.localizedDescription
+        case "unreadable": text = NSLocalizedString("library.permission", comment: "")
+        case "supplemented": text = NSLocalizedString("library.supplemented", comment: "")
+        case "playback": text = NSLocalizedString("library.playback", comment: "")
         case "conflict": text = NSLocalizedString("library.conflict", comment: "")
         case "identify": text = NSLocalizedString("library.identify", comment: "")
         case "disk_space": text = NSLocalizedString("library.space", comment: "")
@@ -95,6 +173,7 @@ struct LibraryState: Codable {
     var records: [String: LibraryRecord] = [:]
     var checked: Date?
     var offline = false
+    var inaccessible: [String: String]?
 }
 
 enum LibraryService {
@@ -126,22 +205,90 @@ enum LibraryService {
     static func queue(_ config: LibraryConfiguration) -> URL {
         directory.appendingPathComponent(config.scope + ".json")
     }
+    static func heartbeat(_ config: LibraryConfiguration) -> URL {
+        directory.appendingPathComponent(config.scope + ".checked")
+    }
     static func state(_ config: LibraryConfiguration) throws -> LibraryState {
-        try read(LibraryState.self, at: queue(config)) ?? LibraryState()
+        var state = try read(LibraryState.self, at: queue(config)) ?? LibraryState()
+        if let date = try? read(Date.self, at: heartbeat(config)), date > state.checked ?? .distantPast {
+            state.checked = date
+        }
+        return state
     }
 
-    static func rows() throws -> [LibraryRow] {
-        guard let config = try configuration() else { return [] }
+    static func rows() throws -> [LibraryRow] { try snapshot().rows }
+
+    static func snapshot() throws -> LibrarySnapshot {
+        guard let config = try configuration() else {
+            return LibrarySnapshot(rows: [], checked: nil, enabled: false, offline: false)
+        }
         let state = try state(config)
-        var rows = state.records.values.sorted {
-            if ($0.phase == "done") != ($1.phase == "done") { return $1.phase == "done" }
-            return $0.updated > $1.updated
-        }.prefix(200).map(\.row)
+        let progress = try? read(LibraryProgress.self, at: LibraryProgress.url)
+        let rank = ["running": 0, "review": 1, "retry": 2, "waiting": 3, "done": 4]
+        let sorted = state.records.sorted {
+            let lhs = rank[$0.value.phase] ?? 1, rhs = rank[$1.value.phase] ?? 1
+            if lhs != rhs { return lhs < rhs }
+            if $0.value.updated != $1.value.updated { return $0.value.updated > $1.value.updated }
+            return $0.key < $1.key
+        }
+        var rows: [LibraryRow] = []
+        for (id, record) in sorted {
+            if record.phase == "done" && rows.count >= 200 { break }
+            if state.inaccessible?[id] != nil { continue }
+            var row = record.row
+            row.id = id
+            row.retryAt = record.next
+            if record.phase == "running", let progress, progress.workID == record.workID,
+               progress.started == record.updated {
+                row.fraction = progress.fraction
+                row.remaining = progress.remaining
+            }
+            if let receipt = record.receipt, record.phase == "done" {
+                row.destination = ([config.root] + receipt.folders + [receipt.movie]).joined(separator: "/")
+            }
+            rows.append(row)
+        }
+        for name in state.inaccessible?.values.sorted(by: >) ?? [] {
+            rows.insert(LibraryRow(name: name, phase: "review", detail: NSLocalizedString("library.permission", comment: "")), at: 0)
+        }
         if state.offline && config.enabled {
             rows.insert(LibraryRow(name: config.inbox, phase: "retry",
                                    detail: LibraryIssue.offline.localizedDescription), at: 0)
         }
-        return rows
+        return LibrarySnapshot(rows: rows, checked: state.checked, enabled: config.enabled, offline: state.offline)
+    }
+
+    /// Change only the chosen job, under the same lock as the worker. Never
+    /// terminate an active export to run a manual scan.
+    static func scanNow(retrying id: String? = nil) throws {
+        try requestScan(retrying: id) {
+            guard try control(["kickstart", "gui/\(getuid())/\(label)"]) else { throw LibraryIssue.agent }
+        }
+    }
+
+    static func requestScan(retrying id: String?, launch: () throws -> Void) throws {
+        let store = JobStore(root: directory)
+        try store.transaction {
+            guard let config = try configuration(), config.enabled else { throw LibraryIssue.agent }
+            guard let lock = try store.workerLock() else { throw LibraryIssue.busy }
+            do {
+                defer { try? lock.close() }
+                if let id {
+                    var jobs = try state(config)
+                    guard var job = jobs.records[id], ["review", "retry"].contains(job.phase) else {
+                        throw LibraryIssue.busy
+                    }
+                    job.next = nil
+                    job.failures = 0
+                    job.phase = "retry"
+                    // A new file stamp still starts a full settling period on the next scan.
+                    job.updated = min(job.updated, Date.now.addingTimeInterval(-60))
+                    jobs.records[id] = job
+                    try JSONEncoder().encode(jobs).write(to: queue(config), options: .atomic)
+                }
+            }
+            try launch()
+        }
     }
 
     private static func control(_ args: [String]) throws -> Bool {

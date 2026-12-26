@@ -96,6 +96,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
     private var core: SPPlayerCore?
     private let playbackSleep = SPPlaybackSleepController()
+#if !SP_APP_STORE
+    private let libraryPlayback = LibraryPlayback.Session()
+#endif
 
     private lazy var dragEffect = WindowDragEffect()
 
@@ -1944,6 +1947,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 videoFileName: videoFileName,
                 candidates: subtitleFileNames,
                 uiLanguage: uiLanguage,
+                mediaFiles: snapshot.mediaFiles,
                 shouldCancel: { cancellation.isCancelled })
             guard !cancellation.isCancelled else { return }
             let names = Array(rankedNames.prefix(12))
@@ -2251,6 +2255,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     func handleWindowClose(destroyingWindow: Bool = false) {
         playbackSleep.stop()
+#if !SP_APP_STORE
+        libraryPlayback.update(false)
+#endif
         playbackCursor?.setHasVideo(false)
         if destroyingWindow { windowDestructionPending = true }
         dismissOpenPanelPresentation() // Close a standalone panel but retain its cached instance.
@@ -2415,6 +2422,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             installPendingChromeSoon()
         }
         playbackSleep.update(isPlaying: state == .playing, hasVideo: hasVideoSession)
+#if !SP_APP_STORE
+        libraryPlayback.update(state == .playing && hasVideoSession)
+#endif
         playbackCursor?.setHasVideo(hasVideoSession)
         WindowDragEffect.applyTestHookIfNeeded(core: core, state: state, view: playerView)
 

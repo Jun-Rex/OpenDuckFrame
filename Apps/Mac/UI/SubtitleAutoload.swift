@@ -56,6 +56,7 @@ enum SPSubtitleAutoload {
     static func rankedMatches(videoFileName: String,
                               candidates: [String],
                               uiLanguage: String,
+                              mediaFiles: [URL] = [],
                               shouldCancel: (() -> Bool)? = nil) -> [String] {
         let videoBase = normalize(
             (videoFileName as NSString).deletingPathExtension)
@@ -64,6 +65,14 @@ enum SPSubtitleAutoload {
         let lang = primaryLanguage(uiLanguage)
         let boundary: Set<Character> = [".", "-", "_", " ", "(", "["]
         let tagSeparators = CharacterSet(charactersIn: ". _()[]&+")
+        // A language match for "Film - 2" must never win while playing "Film".
+        // Use the same directory snapshot as the subtitles, without new file access.
+        var longerStems = Set<String>()
+        for (index, url) in mediaFiles.enumerated() {
+            if (index & 63) == 0, shouldCancel?() == true { return [] }
+            let stem = normalize((url.lastPathComponent as NSString).deletingPathExtension)
+            if stem != videoBase && stem.hasPrefix(videoBase) { longerStems.insert(stem) }
+        }
         var scored: [(name: String, score: Int)] = []
         for (index, name) in candidates.enumerated() where !name.hasPrefix(".") {
             // Directory ranking is normally tiny, but subtitle repositories can
@@ -98,6 +107,10 @@ enum SPSubtitleAutoload {
             if let generated = CaptionOutputName.parse(name) {
                 let owner = normalize(generated.mediaFileName)
                 if owner.count >= videoBase.count, owner != videoName { continue }
+            } else if !longerStems.isEmpty {
+                if longerStems.contains(base) || base.indices.contains(where: {
+                    boundary.contains(base[$0]) && longerStems.contains(String(base[..<$0]))
+                }) { continue }
             }
             var langMatched = false
             var otherLang = false

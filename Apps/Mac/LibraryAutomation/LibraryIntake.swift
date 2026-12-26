@@ -3,10 +3,12 @@ import Foundation
 struct LibraryInput {
     let video: URL
     let sidecars: [URL]
+    let videoStamp: String
     let stamp: String
     let folders: [String]
     let title: String
     let issue: String?
+    fileprivate let downloadMarkers: [URL]
 }
 
 enum LibraryIntake {
@@ -25,17 +27,46 @@ enum LibraryIntake {
         "bc!", "tmp", "temp", "td", "ytdl"
     ]
 
+    // Match only track metadata after a stem. A later arrival named Film.Part.2.en.srt
+    // must wait for Film.Part.2 even when Film was already imported.
+    private static let trackTags: Set<String> = [
+        "zh", "zho", "chi", "chs", "cht", "sc", "tc", "cn", "gb", "big5", "中文", "国语", "粤语",
+        "简", "簡", "繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中", "双语", "中英", "中英双语",
+        "en", "eng", "english", "英文", "ja", "jpn", "jp", "日语", "日文", "ko", "kor", "韩语",
+        "fr", "fra", "fre", "de", "deu", "ger", "es", "spa", "pt", "por", "it", "ita", "ru", "rus",
+        "nl", "nld", "dut", "pl", "pol", "tr", "tur", "th", "tha", "vi", "vie", "id", "ind",
+        "ar", "ara", "hi", "hin", "sv", "swe", "da", "dan", "fi", "fin", "und",
+        "forced", "default", "sdh", "cc", "ai", "commentary", "audio", "dub", "dubbed", "track",
+        "aac", "ac3", "eac3", "dts", "flac", "truehd", "atmos", "stereo", "mono"
+    ]
+
+    private static func isTrackSuffix(_ suffix: Substring) -> Bool {
+        if suffix.isEmpty { return true }
+        let tags = suffix.lowercased().split(whereSeparator: { " .-_()[]+&".contains($0) })
+        for (index, tag) in tags.enumerated() {
+            if trackTags.contains(String(tag)) { continue }
+            // Bare numbers can be sequel titles. Put a language or audio tag first.
+            if index > 0 && (["hans", "hant", "tw", "hk", "us", "ca", "au", "br"].contains(tag)
+                || (tag.count <= 2 && Int(tag) != nil)) { continue }
+            if tag.range(of: #"^(audio|track)\d{1,2}$"#, options: .regularExpression) != nil { continue }
+            return false
+        }
+        return !tags.isEmpty
+    }
+
     static func scan(_ inbox: URL) throws -> [LibraryInput] {
-        var pending = [inbox]
+        var pending: [(URL, [URL])] = [(inbox, [])]
         var result: [LibraryInput] = []
         func unreadable(_ url: URL) {
-            result.append(LibraryInput(video: url, sidecars: [], stamp: "unreadable", folders: [],
-                                       title: url.lastPathComponent, issue: "unreadable"))
+            result.append(LibraryInput(video: url, sidecars: [], videoStamp: "unreadable", stamp: "unreadable", folders: [],
+                                       title: url.lastPathComponent, issue: "unreadable", downloadMarkers: []))
         }
-        while let directory = pending.popLast() {
+        while let (directory, markers) = pending.popLast() {
             let parents = Array(directory.pathComponents.dropFirst(inbox.pathComponents.count))
-            try visit(directory, inbox: directory == inbox, descend: { pending.append($0) },
-                      unreadable: unreadable) { video, sidecars, ambiguous in
+            try visit(directory, inbox: directory == inbox, descend: { child in
+                // aria2 uses a single control file beside a multi-file torrent's top directory.
+                pending.append((child, markers + [child.appendingPathExtension("aria2")]))
+            }, unreadable: unreadable) { video, sidecars, ambiguous in
                 let files = [video] + sidecars
                 guard let stamp = try mark(files) else { return }
                 let stem = video.deletingPathExtension().lastPathComponent
@@ -54,9 +85,9 @@ enum LibraryIntake {
                 }
                 // A second video with the same stem can appear or disappear
                 // without changing the shared subtitle itself.
-                let identity = issue.map { stamp + "|" + $0 } ?? stamp
-                result.append(LibraryInput(video: video, sidecars: sidecars, stamp: identity,
-                                           folders: folders, title: title, issue: issue))
+                let identity = issue.map { stamp.group + "|" + $0 } ?? stamp.group
+                result.append(LibraryInput(video: video, sidecars: sidecars, videoStamp: stamp.video, stamp: identity,
+                                           folders: folders, title: title, issue: issue, downloadMarkers: markers))
             }
         }
         return result.sorted { $0.video.path < $1.video.path }
@@ -65,12 +96,14 @@ enum LibraryIntake {
     /// Recheck this directory only. A new companion can make an otherwise
     /// unchanged job stale, even if no bytes in the original video changed.
     static func current(_ input: LibraryInput) throws -> Bool {
-        guard input.issue == nil else { return false }
+        guard input.issue == nil,
+              !input.downloadMarkers.contains(where: { FileManager.default.fileExists(atPath: $0.path) })
+        else { return false }
         var valid = false
         try visit(input.video.deletingLastPathComponent(), inbox: false, descend: { _ in },
                   unreadable: { _ in }) { video, sidecars, ambiguous in
             guard video.path == input.video.path, !ambiguous else { return }
-            valid = try mark([video] + sidecars) == input.stamp
+            valid = try mark([video] + sidecars)?.group == input.stamp
         }
         return valid
     }
@@ -102,6 +135,8 @@ enum LibraryIntake {
         var videos: [URL] = [], companions: [URL] = []
         var unfinished = Set<String>()
         var inaccessible = Set<URL>()
+        let activeFolders = Set(children.lazy.filter { $0.pathExtension.lowercased() == "aria2" }
+            .map { $0.deletingPathExtension().lastPathComponent.lowercased() })
         for child in children {
             let values: URLResourceValues?
             do { values = try child.resourceValues(forKeys: keys) }
@@ -111,7 +146,8 @@ enum LibraryIntake {
             let ext = child.pathExtension.lowercased()
             let name = child.lastPathComponent.lowercased()
             if values?.isDirectory == true {
-                if !temporary.contains(ext), !["@recycle", "#recycle", "@eadir", "__macosx"].contains(name) {
+                if !temporary.contains(ext), !activeFolders.contains(name),
+                   !["@recycle", "#recycle", "@eadir", "__macosx"].contains(name) {
                     descend(child)
                 }
             } else if values?.isRegularFile != false {
@@ -137,9 +173,12 @@ enum LibraryIntake {
         let owners = Dictionary(grouping: videos) { $0.deletingPathExtension().lastPathComponent.lowercased() }
         // Prefer Film.Part.2 over Film for Film.Part.2.en.srt.
         func ownersOf(_ name: String) -> [URL] {
+            let base = (name as NSString).deletingPathExtension
             for i in name.indices.reversed() where ".-_ ([".contains(name[i]) {
                 guard let candidates = owners[name[..<i].lowercased()] else { continue }
                 let exact = candidates.filter { name.lowercased().hasPrefix($0.lastPathComponent.lowercased() + ".") }
+                let ownerLength = exact.first?.lastPathComponent.count ?? name[..<i].count
+                guard isTrackSuffix(base.dropFirst(ownerLength)) else { return [] }
                 return exact.isEmpty ? candidates : exact
             }
             return []
@@ -173,7 +212,7 @@ enum LibraryIntake {
 
     // A fresh stat on every poll, including before publication. Content verification
     // is separate: unchanged timestamps alone cannot prove that two files match.
-    private static func mark(_ files: [URL]) throws -> String? {
+    private static func mark(_ files: [URL]) throws -> (video: String, group: String)? {
         var parts: [String] = []
         for file in files {
             let attributes: [FileAttributeKey: Any]
@@ -189,7 +228,10 @@ enum LibraryIntake {
             let name = file.lastPathComponent
             parts.append("\(name.utf8.count):\(name):\(inode):\(size):\(date.timeIntervalSinceReferenceDate)")
         }
-        return parts.joined(separator: "|")
+        // Use the same stat for both identities, retaining the existing group
+        // format even when a filename itself contains the separator.
+        guard let video = parts.first else { return nil }
+        return (video, parts.joined(separator: "|"))
     }
 
     private static let tvFolders = ["tv", "shows", "tv shows", "series", "电视剧", "剧集"]
@@ -205,6 +247,13 @@ enum LibraryIntake {
         )
         ([零〇一二三四五六七八九十百两\d]{1,4})(?!\d)(?:[集话話])?
         """#)
+    private static let continuation = try! NSRegularExpression(pattern: #"""
+        (?ix) ^[\s._]*
+        (?:
+            ([-–])?[\s._]*(?:s(\d{1,2})[\s._-]*)?ep?(\d+)
+          | [-–][\s._]*(\d{1,3})(?=$|[\s._()\[\]-])
+        )
+        """#)
     private static let season = try! NSRegularExpression(
         pattern: #"(?i)^(?:s(?:eason)?[ ._-]*(\d{1,2})|第([零〇一二三四五六七八九十两\d]{1,3})季)$"#)
 
@@ -214,6 +263,27 @@ enum LibraryIntake {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.numberStyle = .spellOut
         return formatter.number(from: text)?.intValue
+    }
+
+    // E01E02E03 lists each episode; E01-E03 gives an inclusive range. Never
+    // invent missing episodes from a list, or collapse a cross-season bundle.
+    private static func episodeRange(_ rest: String, season: Int, first: Int) -> String? {
+        var last = first
+        var remaining = NSRange(rest.startIndex..., in: rest)
+        var rangeSeen = false
+        while let match = continuation.firstMatch(in: rest, range: remaining) {
+            let bare = match.range(at: 4).location != NSNotFound
+            let explicit = bare || match.range(at: 1).location != NSNotFound
+            if match.range(at: 2).location != NSNotFound,
+               Int((rest as NSString).substring(with: match.range(at: 2))) != season { return nil }
+            guard !rangeSeen, let next = Int((rest as NSString).substring(with: match.range(at: bare ? 4 : 3))),
+                  next > last, next <= 9999, explicit ? last == first : next == last + 1 else { return nil }
+            rangeSeen = explicit
+            last = next
+            remaining = NSRange(location: NSMaxRange(match.range), length: remaining.length - match.range.length)
+        }
+        guard episode.firstMatch(in: rest, range: remaining) == nil else { return nil }
+        return last == first ? "" : String(format: "-E%02d", last)
     }
 
     private static func classify(_ stem: String, _ parents: [String]) -> ([String], String) {
@@ -226,17 +296,15 @@ enum LibraryIntake {
             path.removeLast()
         }
         let label = path.last.flatMap { tvFolders.contains($0.lowercased()) ? nil : $0 }
-        var show = "", episodeNumber: Int?
+        var show = "", rest = "", episodeNumber: Int?
         if let found = episode.firstMatch(in: stem, range: NSRange(stem.startIndex..., in: stem)) {
             show = clean((stem as NSString).substring(to: found.range.location))
             for i in 1...3 where found.range(at: i).location != NSNotFound {
                 seasonNumber = number((stem as NSString).substring(with: found.range(at: i)))
             }
             episodeNumber = number((stem as NSString).substring(with: found.range(at: 4)))
-            let rest = (stem as NSString).substring(from: NSMaxRange(found.range))
-            guard episodeNumber != nil,
-                  rest.range(of: #"(?i)^[ ._-]*e(?:p)?\d"#, options: .regularExpression) == nil
-            else { return ([], stem) }
+            rest = (stem as NSString).substring(from: NSMaxRange(found.range))
+            guard episodeNumber != nil else { return ([], stem) }
         } else if explicitTV || seasonNumber != nil {
             let prefix = stem.replacingOccurrences(of: #"(?i)^e"#, with: "", options: .regularExpression)
             episodeNumber = Int(prefix)
@@ -246,7 +314,8 @@ enum LibraryIntake {
             if show.isEmpty, let label { show = clean(label) }
             guard !show.isEmpty, (1...9999).contains(index) else { return ([], stem) }
             let n = seasonNumber ?? 1
-            let title = show + String(format: " S%02dE%02d", n, index)
+            guard let range = episodeRange(rest, season: n, first: index) else { return ([], stem) }
+            let title = show + String(format: " S%02dE%02d", n, index) + range
             return (["TV", show, String(format: "Season %02d", n), title], title)
         }
         let title = clean(stem)

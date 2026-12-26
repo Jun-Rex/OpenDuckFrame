@@ -531,7 +531,7 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower, int lat
             require(target > lastTarget, "game target repeated or reversed");
             lastTarget = target;
             bool source = event.action == SPScheduleAction::PresentSource;
-            frames.push_back({{pts, target, frames.size()+1, true}, now + (source ? 1 : age), source});
+            frames.push_back({{pts, target, frames.size()+1, true, false, !source}, now + (source ? 1 : age), source});
         }
         previous = now;
         previousAge = age;
@@ -558,7 +558,7 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower, int lat
             else miss(p);
             ++next;
         }
-        auto pick = spAirDisplayPolicyB::decide(pending, ns, history.intervals, history.count, true).selected;
+        auto pick = spAirDisplayPolicyB::decide(pending, ns, history.intervals, history.count, true, game).selected;
         if (pick == pending.size()) continue;
         for (size_t k = 0; k < pick; ++k) miss(frames[pending[k].frameID-1]);
         const auto &chosen = pending[pick];
@@ -595,6 +595,53 @@ static void testGame() {
             later, slow.delay, slow.peak, slow.sourceMisses, slow.phaseMisses, slow.crowded);
         require(!slow.crowded && slow.phaseMisses <= 1 && !slow.sourceMisses, "slow game crowds its added pictures");
     }
+}
+
+static void testGameRecovery() {
+    using namespace sp;
+    // A 60 -> 120 Hz game settling after a late capture. The buffer shrinks
+    // by 1.39 ms per pair, placing three due pictures in two refresh periods.
+    constexpr int64_t now = 1000000000, tick = 8333500, step = 7638889;
+    constexpr int64_t first = now - 16510000;
+    spAirDisplayPolicyB::RefreshHistory history;
+    history.observe(now - tick);
+    history.observe(now);
+    const std::vector<DisplayQueueFrame> batch{
+        {{1,120}, first,          1, true, false, true},
+        {{2,120}, first + step,   2, true, false, false},
+        {{3,120}, first + 2*step, 3, true, false, true},
+    };
+    auto choose = [&](const auto &queue, int64_t slot, bool game) {
+        return spAirDisplayPolicyB::decide(queue, slot, history.intervals, history.count, true, game).selected;
+    };
+    auto play = [&](bool game) {
+        auto queue = batch;
+        std::vector<uint64_t> shown;
+        for (int64_t slot : {now, now + tick}) {
+            const auto i = choose(queue, slot, game);
+            require(i < queue.size(), "recovery wasted a display slot");
+            shown.push_back(queue[i].frameID);
+            queue.erase(queue.begin(), queue.begin() + i + 1);
+        }
+        return shown;
+    };
+    require(play(false) == std::vector<uint64_t>{1,3}, "ordinary display selection changed");
+    require(play(true) == std::vector<uint64_t>{2,3}, "game lost an original between two due midpoints");
+    auto changed = batch;
+    changed.back().logicalTargetNs = now + 1;
+    require(choose(changed, now, true) == 0, "a future picture displaced a game midpoint");
+    changed.pop_back();
+    require(choose(changed, now, true) == 0, "a missing successor displaced a game midpoint");
+    changed = batch;
+    changed[1].logicalTargetNs = now - tick + 1;
+    require(choose(changed, now, true) == 0, "a viable game source displaced a midpoint");
+    changed[1].logicalTargetNs = now - tick;
+    require(choose(changed, now, true) == 1, "an original on the expiry boundary was lost");
+    changed[1].redraw = true;
+    require(choose(changed, now, true) == 0, "a redraw displaced a game midpoint");
+    changed = batch;
+    changed[1].logicalTargetNs = now - 2*tick;
+    require(choose(changed, now, true) == 0, "an expired original displaced a game midpoint");
 }
 
 static void testGameNative() {
@@ -745,6 +792,7 @@ int main() {
     testLargeDisplay();
     testGameOnBaseMac();
     testGameNative();
+    testGameRecovery();
     testGame();
     testMatchedLoad();
     testVideoBuffer();

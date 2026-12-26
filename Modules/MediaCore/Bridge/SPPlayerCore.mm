@@ -4404,6 +4404,29 @@ static BOOL spThumbsEnabled(void) {
     [_subtitleRenderer invalidatePendingLoads];
 }
 
+static NSString *spExternalSubtitleText(NSData *data) {
+    // An ASCII cue in BOM-less UTF-16 is also valid UTF-8 with embedded NULs.
+    // Require subtitle syntax in the decoded text, as CaptionSubtitleFiles does.
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    // Foundation already distinguishes UTF-16 and UTF-32 with a byte order mark.
+    const bool bom = data.length >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) ||
+                                          (bytes[0] == 0xfe && bytes[1] == 0xff));
+    if (!bom && data.length >= 2 && data.length % 2 == 0 && memchr(bytes, 0, data.length)) {
+        const NSStringEncoding encodings[] = {NSUTF16LittleEndianStringEncoding, NSUTF16BigEndianStringEncoding};
+        for (NSStringEncoding encoding : encodings) {
+            NSString *text = [[NSString alloc] initWithData:data encoding:encoding];
+            if (([text containsString:@"-->"] || [text containsString:@"Dialogue:"]) && ![text containsString:@"\0"])
+                return text;
+        }
+    }
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (text) return text;
+    NSString *converted = nil;
+    NSStringEncoding enc = [NSString stringEncodingForData:data encodingOptions:nil
+                                          convertedString:&converted usedLossyConversion:nil];
+    return enc != 0 ? converted : nil;
+}
+
 - (BOOL)loadSubtitleFile:(NSString *)path {
     return [self loadSubtitleFile:path silent:NO completion:nil];
 }
@@ -4486,16 +4509,7 @@ static BOOL spThumbsEnabled(void) {
             reject(NSLocalizedString(@"subtitle.load.reason.tooManyLines", nil));
             return;
         }
-        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (!text) {
-
-            NSString *converted = nil;
-            NSStringEncoding enc = [NSString stringEncodingForData:data
-                                                   encodingOptions:nil
-                                                   convertedString:&converted
-                                               usedLossyConversion:nil];
-            if (enc != 0) text = converted;
-        }
+        NSString *text = spExternalSubtitleText(data);
         if (!text) {
             SPLOG(@"[Core] 外挂字幕编码无法识别（非 UTF-8），拒绝加载: %@",
                   pathCopy.lastPathComponent);

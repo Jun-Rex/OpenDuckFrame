@@ -93,6 +93,8 @@ the controls. Start and stop stay at the bottom.
 - **NAS library.** In a direct build with **File → NAS Library…**, choose a dedicated
   folder for finished downloads and the mounted NAS folder that contains `Movies` and `TV`.
   [Background imports](docs/command-line.md#nas-library) include existing videos and leave originals in place.
+  To add subtitles or audio later, put matching files beside the unchanged original.
+  The Mac verifies both videos and only adds missing files.
 
 In the workbench, open **Settings → Control bar** to keep the bar visible, auto-hide it or hide it completely. By default, hover over the small arrow in the top right to reveal the controls. Press **⌃⌥⌘S** (US layout) to stop window or display enhancement. Change the shortcut in the same settings panel. If the shortcut is unavailable, the window keeps an exit tab. Interactive fullscreen retains its exit notice.
 

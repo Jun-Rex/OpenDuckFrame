@@ -1501,7 +1501,7 @@ enum SPPreparedTexturePhase { SPPreparedQueued, SPPreparedMapping, SPPreparedRea
 
 static sp::DisplayQueueFrame SPDisplayFrameTiming(SPDisplayFrameRequest *frame) {
     return {{frame.ptsNum, frame.ptsDen}, frame.logicalTargetHost > 0 ? SPHostToNs(frame.logicalTargetHost) : 0,
-            frame.frameID, (bool)frame.counts, (bool)frame.redraw};
+            frame.frameID, (bool)frame.counts, (bool)frame.redraw, (bool)frame.synthetic};
 }
 
 // Only the current prospective slot owns a drawable. Deferred timer blocks
@@ -1793,7 +1793,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     consumes:(std::vector<SPAirSlotConsumeEvent> *)consumes consumeTotal:(uint64_t *)consumeTotal snapshot:(SPAirSlotSnapshot *)snapshot;
 - (BOOL)copyAirSlotCallbacks:(std::vector<SPAirSlotCallbackEvent> *)events total:(uint64_t *)total
     mainCallerSynchronouslyOnProcessorQueue:(BOOL)safe unsupported:(uint64_t *)unsupported;
-- (void)setLowLatencyPresentationEnabled:(BOOL)enabled;
+- (void)setLowLatencyPresentationEnabled:(BOOL)enabled gamePair:(BOOL)gamePair;
 - (BOOL)boundedPresentationEnabled;
 @end
 
@@ -1867,6 +1867,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     spAirMeasurement::TracePtr _measurementTrace;
     std::atomic<bool> _airPerformanceEnabled;
     std::atomic<bool> _lowLatencyPresentationEnabled;
+    std::atomic<bool> _gamePairPresentation;
     std::atomic<int64_t> _selectionGuardNs;
     int64_t _diagnosticSelectionGuardNs;
     std::unique_ptr<SPAirFrameRing> _airCadenceFrames;
@@ -1898,6 +1899,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         _measurementTrace = std::make_shared<spAirMeasurement::Trace>(spAirMeasurement::viewCapacity);
     _airPerformanceEnabled.store(false);
     _lowLatencyPresentationEnabled.store(false);
+    _gamePairPresentation.store(false);
     const BOOL legacyAirRecipe = SPAirBetaEnabled() ||
         (strcmp(getenv("ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC") ?: "", "1") == 0 &&
          strcmp(getenv("ODF_AIR_RIFE_PRESCALE_DIAGNOSTIC") ?: "", "1") == 0 &&
@@ -2040,7 +2042,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 - (BOOL)boundedPresentationEnabled {
     return [self airPerformanceEnabled] || _lowLatencyPresentationEnabled.load();
 }
-- (void)setLowLatencyPresentationEnabled:(BOOL)enabled {
+- (void)setLowLatencyPresentationEnabled:(BOOL)enabled gamePair:(BOOL)gamePair {
+    _gamePairPresentation.store(gamePair);
     if (_lowLatencyPresentationEnabled.exchange(enabled) != enabled) {
         std::lock_guard<std::mutex> lock(_presentationMutex);
         [self resetAirDisplayPolicyLocked];
@@ -2826,7 +2829,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         @"reason": reason, @"generation": @(frame.generation), @"configVersion": @(frame.config),
         @"measurementEpoch": @(frame.epoch), @"clockEpoch": @(frame.clockEpoch), @"frameID": @(frame.frameID),
         @"ptsNum": @(frame.ptsNum), @"ptsDen": @(frame.ptsDen), @"synthetic": @(frame.synthetic),
-        @"logicalTargetHost": @(frame.logicalTargetHost), @"presentationEnqueueHost": @(frame.enqueueHost) } mutableCopy];
+        @"captureHost": @(frame.captureHost), @"logicalTargetHost": @(frame.logicalTargetHost),
+        @"presentationEnqueueHost": @(frame.enqueueHost) } mutableCopy];
     if (details) [info addEntriesFromDictionary:details];
     self.presentationFailure(info);
 }
@@ -3177,7 +3181,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
             const uint64_t measurementChoiceBegin = _measurementTrace ? SPHostNow() : 0;
             const bool ruleBEnabled = slot->ruleBEnabled && [self boundedPresentationEnabled];
             const auto ruleB = spAirDisplayPolicyB::decide(timings, slot->timing.displayNs,
-                slot->ruleBHistory.intervals, slot->ruleBHistory.count, ruleBEnabled);
+                slot->ruleBHistory.intervals, slot->ruleBHistory.count, ruleBEnabled, _gamePairPresentation.load());
             const auto selected = ruleB.selected;
             if (ruleBEnabled) {
                 _airRuleBLastDecision = ruleB; _airRuleBLastHistoryCount = slot->ruleBHistory.count;
@@ -3237,6 +3241,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         for (SPDisplayFrameRequest *discarded in stale) [self reportPendingPresentation:discarded reason:@"display-stale-pts"];
         for (SPDisplayFrameRequest *discarded in superseded) [self reportPendingPresentation:discarded reason:@"display-slot-superseded"
             details:@{ @"missedSlot": @(discarded.missedSlot),
+                @"displaySelectionHost": @(selectionHost), @"displaySlotToken": @(slot->timing.token),
+                @"replacementFrameID": @(frame.frameID), @"replacementSynthetic": @(frame.synthetic),
                 @"displayLinkCallbackHost": @(callbackHost), @"displayLinkTargetTimestamp": @(slot.deadline),
                 @"displayLinkTargetPresentationTimestamp": @(slot.displayTime),
                 @"scheduledMinusLogicalTargetNs": discarded.logicalTargetHost > 0 ? @((int64_t)(slot.displayTime * 1e9) - SPHostToNs(discarded.logicalTargetHost)) : (id)[NSNull null] }];
@@ -3372,7 +3378,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
             NSDictionary *info = @{
             @"reason": why, @"generation": @(seen), @"configVersion": @(seenConfig), @"measurementEpoch": @(seenEpoch),
             @"frameID": @(frameID), @"ptsNum": @(ptsNum), @"ptsDen": @(ptsDen), @"synthetic": @(synthetic), @"clockEpoch": @(seenClock),
-            @"logicalTargetHost": @(presentationHost), @"presentationEnqueueHost": @(frame.enqueueHost),
+            @"captureHost": @(frame.captureHost), @"logicalTargetHost": @(presentationHost), @"presentationEnqueueHost": @(frame.enqueueHost),
             @"presentationQueueStartHost": @(callbackHost), @"displayLinkCallbackHost": @(callbackHost),
             @"displaySelectionHost": @(selectionHost), @"displaySlotToken": @(slotToken),
             @"displayLinkTargetTimestamp": @(presentDeadline), @"displayLinkTargetPresentationTimestamp": @(scheduledDisplayTime),
@@ -8720,8 +8726,10 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 presentationHost:(int64_t)presentationHost
           redraw:(BOOL)redraw {
     const BOOL lowLatencyPresentation = _lowLatency && _resolved.interpolationActive && !_nativeBudgetActive && _request.viewMode != SPLiveViewOriginal;
-    [self.preview setLowLatencyPresentationEnabled:lowLatencyPresentation];
-    [self.outputPreview setLowLatencyPresentationEnabled:lowLatencyPresentation];
+    const BOOL gamePair = lowLatencyPresentation && _request.favorsLatency &&
+        _request.rateKind == SPLiveRateMultiplier && [self videoBurst] == 2;
+    [self.preview setLowLatencyPresentationEnabled:lowLatencyPresentation gamePair:gamePair];
+    [self.outputPreview setLowLatencyPresentationEnabled:lowLatencyPresentation gamePair:gamePair];
     [self.preview setDiagnosticsConfig:_configVersion epoch:_measurementEpoch];
     [self.outputPreview setDiagnosticsConfig:_configVersion epoch:_measurementEpoch];
     [self.preview setPresentationClockEpoch:_clockEpoch];

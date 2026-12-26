@@ -9,6 +9,8 @@ for unit in Intake Publisher Render; do
     "${compile[@]}" "$src/Library$unit.swift" "Scripts/Library${unit}Tests.swift" -o "$work/$unit"
     "$work/$unit"
 done
+"${compile[@]}" Apps/Mac/CLI/{Destination,Download}.swift Scripts/LibraryHTTPTests.swift -o "$work/http"
+"$work/http"
 "${compile[@]}" Apps/Mac/CLI/JobStore.swift "$src"/*.swift Scripts/LibraryWorkerTests.swift -o "$work/odf"
 mkdir "$work/home"
 home="$(cd "$work/home" && pwd -P)"

@@ -342,8 +342,22 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let available = frameRates.filter { _, choice in
             choice == .rateOriginal || (SPOfflineRender.supportsFrameDoubling && info.supportsRate(choice, slowdown: 1))
         }.map(\.0)
+        // One finished HEVC movie, before any extra room for checkpoints or swap.
+        var estimates: [String: Int64] = [:]
+        if options.json {
+            for (name, upscale) in [("4k", SPOfflineUpscale.upscale2160), ("original", .upscaleNone)] {
+                guard name == "original" || sizes[name] != nil else { continue }
+                for (rate, choice) in frameRates where available.contains(rate) && (rate == "2x" || (rate == "original" && name == "4k")) {
+                    let request = SPOfflineRequest()
+                    request.upscale = upscale
+                    request.rate = choice
+                    estimates[name + "/" + rate] = info.estimatedBytes(for: request)
+                }
+            }
+        }
         let tracks = info.tracks.filter { $0.type != "video" }.map(trackFields)
         report("info", movie, ["tracks": tracks, "size": [width, height], "fps": decimal(rate, places: 3), "duration": decimal(info.duration, places: 3),
+                               "estimated_output_bytes": estimates,
                                "dynamic_range": info.dynamicRange, "drops_dynamic_metadata": info.dropsDynamicMetadata,
                                "supports_denoise": info.supportsCleanup(.noise), "supports_decompress": info.supportsCleanup(.compression),
                                "has_audio": info.hasAudio, "available_fps": available, "upscaled_sizes": sizes, "can_double_fps": SPOfflineRender.supportsFrameDoubling],
@@ -420,13 +434,12 @@ func describe(_ error: Error) -> (code: String, message: String) {
             let settings = "\(recipe) \(request.rate.rawValue) \(request.upscale.rawValue)"
             let local = StagedMovie.path(in: options.work, source: source, settings: settings, target: target)
             path = local
-            stage = StagedMovie.load(local)
+            stage = try await atDestination(folder, movie) { _ in StagedMovie.load(local) }
             if let staged = stage {
+                kept = staged.movie
+                self.saved = staged.delivered[staged.movie]
                 try await atDestination(folder, movie) { _ in
-                    do { try await staged.verify() }
-                    catch is CancellationError { throw CancellationError() }
-                    catch let error as TransferError { throw error }
-                    catch { throw TransferError.unavailable }
+                    try await staged.verify()
                 }
             }
         }
@@ -437,20 +450,18 @@ func describe(_ error: Error) -> (code: String, message: String) {
             }
         }
         request.replaceableFile = 0
-        var isFolder: ObjCBool = false
         let published = stage.flatMap { $0.delivered[$0.movie] }
-        self.saved = published
-        kept = stage?.movie
-        if published == nil && FileManager.default.fileExists(atPath: target.path, isDirectory: &isFolder) {
-            if isFolder.boolValue { throw refuse(11) }
+        if published == nil, let existing = try await atDestination(folder, movie, { _ in try Origin.existing(target) }) {
+            if existing.st_mode & S_IFMT == S_IFDIR { throw refuse(11) }
             if options.overwrite, options.replacing == nil || options.replacing == OfflineExportName.mark(target) {
                 // This is for earlier results, never for a movie named in this command,
                 // and only for the file seen here. One that appears later is kept.
                 if options.originals.contains(where: { Self.same($0, target) }) { throw refuse(nameTaken) }
-                request.replaceableFile = Self.attributes(target)[.systemFileNumber] as? NSNumber ?? 0
+                request.replaceableFile = NSNumber(value: existing.st_ino)
             } else {
                 // The name alone can't tell whose result this is, and a wrong "exists" could cost someone the original.
-                switch try await Origin.check(target, recipe: origin) {
+                let match = try await atDestination(folder, movie) { _ in try await Origin.check(target, recipe: origin) }
+                switch match {
                 case .other: throw refuse(nameTaken)
                 case .changed: throw TransferError.resultChanged
                 case .intact: break
@@ -517,13 +528,20 @@ func describe(_ error: Error) -> (code: String, message: String) {
                 try transfer.save(path)
                 return result
             }
+            stage = transfer
         } else {
             (saved, companions) = try await render(request, movie)
             onEvent?("saved", ["output": saved.path])
         }
         self.saved = saved
         used.insert(saved.path.lowercased())
-        try await Origin.finish(saved, subtitles: companions, recipe: origin, staged: stage)
+        try await atDestination(folder, movie, afterWait: {
+            // A remote file may have been replaced while the receipt was waiting.
+            try await stage?.verify()
+        }) { volume in
+            guard volume.network == destination.network else { throw TransferError.unavailable }
+            try await Origin.finish(saved, subtitles: companions, recipe: origin, staged: stage)
+        }
         try await keepDownload(movie, in: folder)
         if let path {
             stage?.remove(path)
@@ -532,7 +550,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let dropped = info.tracks.filter { $0.type != "video" && (!$0.isKept(in: options.codec) || request.slowdown > 1) }
             .map { trackFields($0).merging(["export": "drop"]) { $1 } }
         let lost = droppedDynamicMetadata ?? info.dropsDynamicMetadata
-        report("done", movie, shape.merging(["output": saved.path, "drops_dynamic_metadata": lost, "subtitles": companions.map(\.path), "dropped_tracks": dropped, "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
+        report("done", movie, shape.merging(["output": saved.path, "source_sha256": digest, "drops_dynamic_metadata": lost,
+                                              "subtitles": companions.map(\.path), "dropped_tracks": dropped,
+                                              "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
                text: (["Saved \(saved.path)" + (lost && warning.isEmpty ? " (dynamic metadata was lost)" : "")]
                       + companions.map { "Saved \($0.path)" }).joined(separator: "\n"))
     }
@@ -551,14 +571,22 @@ func describe(_ error: Error) -> (code: String, message: String) {
     }
 
     private func atDestination<T>(_ folder: URL, _ movie: URL,
+                                  afterWait: () async throws -> Void = {},
                                   _ operation: (Destination) async throws -> T) async throws -> T {
         var retry = DestinationRetry(minutes: options.wait)
         while true {
             try Task.checkCancellation()
             // What an earlier copy left behind would take the room for this one.
             PartialCopy.sweep(options.work)
-            do { return try await operation(Destination(folder)) }
-            catch TransferError.unavailable {
+            do {
+                let destination = try Destination(folder)
+                if retry.waited { try await afterWait() }
+                return try await operation(destination)
+            }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                let failure = TransferError.receipt(error)
+                guard failure == .unavailable else { throw failure }
                 guard let delay = retry.delay(now: ProcessInfo.processInfo.systemUptime) else { throw TransferError.unavailable }
                 report("waiting", movie, ["output": folder.path], text: "Waiting for \(folder.path)")
                 try await Task.sleep(for: .seconds(delay))
@@ -594,11 +622,13 @@ func describe(_ error: Error) -> (code: String, message: String) {
 
     private func savedDownload(_ movie: URL, in folder: URL) async throws -> URL? {
         let target = folder.appendingPathComponent(movie.lastPathComponent)
-        let size = Self.attributes(movie)[.size] as? Int64
-        guard size != nil, size == Self.attributes(target)[.size] as? Int64, let origin = Origin.read(target) else { return nil }
+        guard let size = Self.attributes(movie)[.size] as? Int64 else { return nil }
         let hash = try await sourceFingerprint(movie)
-        guard origin == "download \(hash)", try await Origin.fingerprint(target) == hash else { return nil }
-        return target
+        return try await atDestination(folder, movie) { _ in
+            guard try Origin.existing(target)?.st_size == size, try Origin.read(target) == "download \(hash)",
+                  try await Origin.fingerprint(target) == hash else { return nil }
+            return target
+        }
     }
 
     private func keepDownload(_ movie: URL, in folder: URL) async throws {
@@ -617,7 +647,13 @@ func describe(_ error: Error) -> (code: String, message: String) {
         downloaded = try await deliver(movie, to: folder, placement: placement, network: volume.network)
         if let downloaded {
             used.insert(downloaded.path.lowercased())
-            Origin.write("download \(try await sourceFingerprint(movie))", to: downloaded)
+            let hash = try await sourceFingerprint(movie)
+            try await atDestination(folder, movie, afterWait: {
+                guard try await Origin.fingerprint(downloaded) == hash else { throw TransferError.resultChanged }
+            }) { current in
+                guard current.network == volume.network else { throw TransferError.unavailable }
+                try Origin.write("download \(hash)", to: downloaded)
+            }
         }
     }
 
@@ -654,7 +690,9 @@ if arguments == ["--library-tick"] || arguments == ["library", "status"] {
         if arguments.first == "--library-tick" {
             try LibraryWorker.run()
         } else {
-            print(String(decoding: try JSONEncoder().encode(LibraryService.rows()), as: UTF8.self))
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            print(String(decoding: try encoder.encode(LibraryService.rows()), as: UTF8.self))
         }
         exit(0)
     } catch { note("odf: \(error.localizedDescription)"); exit(1) }

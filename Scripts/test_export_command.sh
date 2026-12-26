@@ -38,6 +38,15 @@ bash "$(dirname "$0")/test_export_queue.sh" "$ODF" "$MOVIE"
 echo "not a movie" > "$WORK/bad.mp4"
 expect 1 "failed:not_found failed:unreadable started done" \
   export "$WORK/missing.mp4" "$WORK/bad.mp4" "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder"
+python3 - "$WORK/out" "$MOVIE" <<'PY'
+import hashlib, json, sys
+done = next(row for row in map(json.loads, open(sys.argv[1])) if row["event"] == "done")
+digest = hashlib.sha256()
+with open(sys.argv[2], "rb") as movie:
+    for chunk in iter(lambda: movie.read(1024 * 1024), b""):
+        digest.update(chunk)
+assert done["source_sha256"] == digest.hexdigest()
+PY
 expect 0 "skipped:exists" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder"
 
 # A name that belongs to another movie is an error, never a skip. Other settings count as another result.

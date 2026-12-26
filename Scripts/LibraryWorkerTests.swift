@@ -6,6 +6,20 @@ import Foundation
 struct LibraryWorkerTests {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "info" {
+            let video = URL(fileURLWithPath: CommandLine.arguments[2])
+            if video.lastPathComponent == "Slow.mp4" {
+                // A new download completes while the only renderer is busy.
+                let next = video.deletingLastPathComponent().appendingPathComponent("During.mp4")
+                try Data(contentsOf: video).write(to: next, options: .withoutOverwriting)
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+            if video.lastPathComponent.hasPrefix("Batch") {
+                if video.lastPathComponent == "Batch0.mp4" {
+                    let next = video.deletingLastPathComponent().appendingPathComponent("Between.mp4")
+                    try Data(contentsOf: video).write(to: next, options: .withoutOverwriting)
+                }
+                Thread.sleep(forTimeInterval: 0.15)
+            }
             print(#"{"event":"info","fps":60,"size":[3840,2160],"duration":1,"upscaled_sizes":{},"available_fps":[],"drops_dynamic_metadata":false,"dynamic_range":"sdr","tracks":[]}"#)
             return
         }
@@ -18,6 +32,14 @@ struct LibraryWorkerTests {
         let inbox = root.appendingPathComponent(".downloads/video")
         try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
         try fm.createDirectory(at: LibraryService.directory, withIntermediateDirectories: true)
+        precondition(!LibraryPlayback.busy())
+        let firstWindow = LibraryPlayback.hold()!
+        let secondWindow = LibraryPlayback.hold()!
+        precondition(LibraryPlayback.busy())
+        try firstWindow.close()
+        precondition(LibraryPlayback.busy())
+        try secondWindow.close()
+        precondition(!LibraryPlayback.busy())
         let config = LibraryConfiguration(inbox: inbox.path, root: root.path, mode: "auto", enabled: true)
         let settings = LibraryService.Settings(config: config, volumes: try config.check())
         try JSONEncoder().encode(settings).write(to: LibraryService.preferences)
@@ -66,6 +88,82 @@ struct LibraryWorkerTests {
         precondition(last.count == 3 && Set(last.values) == ["done"])
         let copy = try tick(305)
         precondition(copy == last)
+        let videoID = try fm.attributesOfItem(atPath: target.path)[.systemFileNumber] as! UInt64
+        let queue = LibraryService.queue(config)
+        let queueID = try fm.attributesOfItem(atPath: queue.path)[.systemFileNumber] as! UInt64
+        _ = try tick(306)
+        let nextQueueID = try fm.attributesOfItem(atPath: queue.path)[.systemFileNumber] as! UInt64
+        let checked = try LibraryService.snapshot().checked!
+        precondition(queueID == nextQueueID && abs(checked.timeIntervalSince(start) - 306) < 0.01)
+
+        let late = movie.deletingPathExtension().appendingPathExtension("fr.srt")
+        let companion = target.deletingPathExtension().appendingPathExtension("fr.srt")
+        try Data("arrived later".utf8).write(to: late)
+        _ = try tick(310)
+        _ = try tick(369.99)
+        precondition(!fm.fileExists(atPath: companion.path))
+        let supplemented = try tick(370)
+        let sameVideo = try fm.attributesOfItem(atPath: target.path)[.systemFileNumber] as! UInt64
+        let added = try Data(contentsOf: companion)
+        precondition(supplemented[movie.lastPathComponent] == "done" && sameVideo == videoID)
+        precondition(added == Data("arrived later".utf8))
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: movie.path)
+        let hidden = try tick(371)
+        precondition(hidden[movie.lastPathComponent] == "review")
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: movie.path)
+        let restored = try tick(372)
+        precondition(restored[movie.lastPathComponent] == "done")
+
+        // Replacing the library movie must block additions even if the folder still matches.
+        try Data("another cut".utf8).write(to: target)
+        try Data("late audio".utf8).write(to: movie.deletingPathExtension().appendingPathExtension("fr.mka"))
+        _ = try tick(390)
+        let rejected = try tick(451)
+        let audio = target.deletingPathExtension().appendingPathExtension("fr.mka")
+        precondition(rejected[movie.lastPathComponent] == "review" && !fm.fileExists(atPath: audio.path))
+        try saved.write(to: target)
+        let id = try LibraryService.rows().first { $0.name == movie.lastPathComponent }!.id!
+        let lock = try JobStore(root: LibraryService.directory).workerLock()!
+        do {
+            try LibraryService.requestScan(retrying: id) { fatalError("Interrupted a running export") }
+            fatalError("Expected busy")
+        } catch LibraryIssue.busy { }
+        try lock.close()
+        var launches = 0
+        try LibraryService.requestScan(retrying: id) { launches += 1 }
+        let recovered = try tick(452)
+        let received = try Data(contentsOf: audio)
+        precondition(launches == 1 && recovered[movie.lastPathComponent] == "done" && received == Data("late audio".utf8))
+        let path = try LibraryService.rows().first { $0.id == id }?.destination
+        precondition(path == target.path)
+
+        try bytes.write(to: inbox.appendingPathComponent("Slow.mp4"))
+        _ = try tick(460)
+        try LibraryWorker.run(now: start.addingTimeInterval(521), poll: .milliseconds(30))
+        let whileRunning = try LibraryService.rows()
+        precondition(whileRunning.contains { $0.name == "During.mp4" && $0.phase == "waiting" })
+        let complete = try tick(583)
+        precondition(complete["During.mp4"] == "done" && complete["Slow.mp4"] == "done")
+        for number in 0..<5 {
+            try bytes.write(to: inbox.appendingPathComponent("Batch\(number).mp4"))
+        }
+        _ = try tick(600)
+        try LibraryWorker.run(now: start.addingTimeInterval(661), poll: .milliseconds(500))
+        let between = try LibraryService.rows()
+        precondition(between.contains { $0.name == "Between.mp4" && $0.phase == "waiting" },
+                     "The scan deadline must span multiple short jobs")
+        var current = try LibraryService.state(config)
+        var preview = current.records[id]!
+        preview.workID = "sample"
+        preview.phase = "running"
+        current.records[id] = preview
+        try JSONEncoder().encode(current).write(to: queue, options: .atomic)
+        LibraryProgress(workID: "sample", started: preview.updated, fraction: 0.25, remaining: 90).save()
+        let live = try LibraryService.snapshot().rows.first { $0.id == id }
+        precondition(live?.fraction == 0.25 && live?.remaining == 90)
+        LibraryProgress(workID: "sample", started: start, fraction: 0.75, remaining: 4).save()
+        let stale = try LibraryService.snapshot().rows.first { $0.id == id }
+        precondition(stale?.fraction == nil && stale?.remaining == nil)
         print("Library worker checks passed.")
     }
 }

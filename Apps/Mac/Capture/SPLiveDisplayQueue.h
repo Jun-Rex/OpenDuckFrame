@@ -41,6 +41,7 @@ struct DisplayQueueFrame {
     uint64_t frameID = 0;
     bool counts = true;
     bool redraw = false;
+    bool synthetic = false;
 };
 
 constexpr std::size_t displayQueueCapacity = 4;

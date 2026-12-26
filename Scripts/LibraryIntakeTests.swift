@@ -64,22 +64,85 @@ struct LibraryIntakeTests {
         precondition(item.folders == ["Movies", "Film Part 2 (2024)"], "\(item)")
         let stable = try LibraryIntake.current(item)
         precondition(stable)
+        // Keep the persisted group stamp byte-for-byte compatible with pre-existing queues.
+        let previous = try ([item.video] + item.sidecars).map { url -> String in
+            let attrs = try manager.attributesOfItem(atPath: url.path)
+            let inode = attrs[.systemFileNumber] as! UInt64
+            let size = attrs[.size] as! UInt64
+            let date = attrs[.modificationDate] as! Date
+            let name = url.lastPathComponent
+            return "\(name.utf8.count):\(name):\(inode):\(size):\(date.timeIntervalSinceReferenceDate)"
+        }
+        precondition(item.videoStamp == previous.first && item.stamp == previous.joined(separator: "|"))
         try put(files[0], "changed")
         let stale = try LibraryIntake.current(item)
         precondition(!stale)
         let next = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
+        precondition(next.videoStamp == item.videoStamp && next.stamp != item.stamp)
         try put(movie + ".fr.vtt")
         let late = try LibraryIntake.current(next)
         precondition(!late)
         let updated = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
+        precondition(updated.videoStamp == item.videoStamp && updated.stamp != next.stamp)
+        try put(movie + ".fr.mka")
+        let dubbed = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
+        precondition(dubbed.videoStamp == item.videoStamp && dubbed.stamp != updated.stamp)
         let original = try manager.attributesOfItem(atPath: updated.video.path)[.modificationDate] as! Date
         try put(movie + ".MOV", "foobar")
         try manager.setAttributes([.modificationDate: original], ofItemAtPath: updated.video.path)
-        let replaced = try LibraryIntake.current(updated)
+        let replaced = try LibraryIntake.current(dubbed)
         precondition(!replaced)
+        let different = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
+        precondition(different.videoStamp != item.videoStamp)
         try put(movie + ".MOV.aria2")
         let held = try LibraryIntake.scan(inbox)
         precondition(!held.contains { $0.title == item.title })
+
+        try put("Late/Film.mp4")
+        try put("Late/A.mkv")
+        try put("Late/A.srt")
+        try put("Late/剧.mp4")
+        try put("Late/剧 (简体).ass")
+        let tags = ["Film.mp4.ai.zh.srt", "Film.fr.commentary.mka", "Film.en.2.mka",
+                    "Film.zh-Hans.forced.srt", "Film.en-US.sdh.srt", "Film.english.track2.ac3", "Film.gb.srt"]
+        for name in tags { try put("Late/" + name) }
+        let originalFilm = try LibraryIntake.scan(inbox).first { $0.video.lastPathComponent == "Film.mp4" }!
+        precondition(originalFilm.sidecars.map(\.lastPathComponent) == tags.sorted())
+        let future = ["Film.Part.2.en.srt", "Film.2.zh.srt", "Film (2025).fr.mka", "Film.2026.ass",
+                      "Film - 2.zh.srt", "Film.Next.Title.en.mka", "Film.mkv.ai.zh.srt", "A.Different.Title.srt"]
+        for name in future { try put("Late/" + name) }
+        let beforeSequel = try LibraryIntake.current(originalFilm)
+        precondition(beforeSequel)
+        try put("Late/Film.Part.2.mp4")
+        try put("Late/Film (2025).mkv")
+        try put("Late/Film.mkv")
+        let afterSequel = try LibraryIntake.scan(inbox).filter { $0.video.deletingLastPathComponent().lastPathComponent == "Late" }
+        func matches(_ name: String) -> [String] {
+            afterSequel.first { $0.video.lastPathComponent == name }!.sidecars.map(\.lastPathComponent)
+        }
+        precondition(matches("Film.Part.2.mp4") == ["Film.Part.2.en.srt"])
+        precondition(matches("Film (2025).mkv") == ["Film (2025).fr.mka"])
+        precondition(matches("Film.mp4") == tags.sorted())
+        precondition(matches("Film.mkv").contains("Film.mkv.ai.zh.srt"))
+        precondition(!matches("Film.mkv").contains("Film.mp4.ai.zh.srt"))
+        precondition(matches("A.mkv") == ["A.srt"] && matches("剧.mp4") == ["剧 (简体).ass"])
+
+        try put("Pack/Top.mp4")
+        try put("Pack/Nested/Nested.mp4")
+        let pack = try LibraryIntake.scan(inbox).filter { $0.video.path.contains("/Pack/") }
+        precondition(pack.count == 2)
+        try put("Pack.aria2", "")
+        let downloading = try LibraryIntake.scan(inbox)
+        precondition(!downloading.contains { $0.video.path.contains("/Pack/") })
+        precondition(downloading.contains { $0.video.lastPathComponent == "A.mkv" })
+        for video in pack {
+            let current = try LibraryIntake.current(video)
+            precondition(!current)
+        }
+        try manager.moveItem(at: inbox.appendingPathComponent("Pack.aria2"), to: root.appendingPathComponent("Finished"))
+        let complete = try LibraryIntake.scan(inbox).filter { $0.video.path.contains("/Pack/") }
+        precondition(complete.count == 2)
+        try manager.moveItem(at: inbox.appendingPathComponent("Late"), to: root.appendingPathComponent("Matched"))
 
         let cases = [
             "TV/The Show/Season 02/S02E03.mkv": ["TV", "The Show", "Season 02", "The Show S02E03"],
@@ -89,6 +152,16 @@ struct LibraryIntakeTests {
             "节目第1季第108集.m4v": ["TV", "节目", "Season 01", "节目 S01E108"],
             "Daily.Season.4.Episode.7.mp4": ["TV", "Daily", "Season 04", "Daily S04E07"],
             "Daily.EP05.mp4": ["TV", "Daily", "Season 01", "Daily S01E05"],
+            "Daily.S01E03-E04.mp4": ["TV", "Daily", "Season 01", "Daily S01E03-E04"],
+            "Double.S01E01E02.mkv": ["TV", "Double", "Season 01", "Double S01E01-E02"],
+            "Double.S01E01.mkv": ["TV", "Double", "Season 01", "Double S01E01"],
+            "Double.S01E01-03.mkv": ["TV", "Double", "Season 01", "Double S01E01-E03"],
+            "Triple.s01e01e02e03.1080p.mp4": ["TV", "Triple", "Season 01", "Triple S01E01-E03"],
+            "Special.S00E02.mkv": ["TV", "Special", "Season 00", "Special S00E02"],
+            "TV/Special/Season 00/03.mkv": ["TV", "Special", "Season 00", "Special S00E03"],
+            "Range.S01E01-S01E04.mkv": ["TV", "Range", "Season 01", "Range S01E01-E04"],
+            "Single.S01E02-720p.mp4": ["TV", "Single", "Season 01", "Single S01E02"],
+            "1920x1080.mp4": ["Movies", "1920x1080"],
             "Sports.F1.mp4": ["Movies", "Sports F1"],
             "Concert.WeBm": ["Movies", "Concert"],
             "日常.S01E08.2160p.mkv": ["TV", "日常", "Season 01", "日常 S01E08"],
@@ -97,8 +170,13 @@ struct LibraryIntakeTests {
             "Wide.1920x1080.mkv": ["Movies", "Wide 1920x1080"]
         ]
         for name in cases.keys { try put(name) }
-        try put("TV/Show/Unknown.mp4")
-        try put("Daily.S01E03-E04.mp4")
+        let ambiguous = ["TV/Show/Unknown.mp4", "Gap.S01E01E03.mkv", "Cross.S01E01-S02E01.mkv",
+                         "Back.S01E03-E02.mp4", "Repeat.S01E01E01.mp4"]
+        for name in ambiguous { try put(name) }
+        try put("Double.S01E01E02.fr.srt")
+        try put("Double.S01E01-E04.en.srt")
+        try put("Double.S01E01.zh.srt")
+        try put("Double.S01E01-03.de.mka")
         try put("Old.AVI")
         try put("Stream.ts")
         try put("Raw.obu")
@@ -112,7 +190,15 @@ struct LibraryIntakeTests {
             precondition(result.folders == expected && result.title == expected.last && result.issue == nil,
                          "\(name) -> \(result.folders)")
         }
-        precondition(final.filter { $0.issue == "ambiguous_episode" }.count == 2)
+        for name in ambiguous {
+            let result = final.first { $0.video.path.hasSuffix("/" + name) }!
+            precondition(result.issue == "ambiguous_episode", name)
+        }
+        for (episode, suffix) in [("01", ".zh.srt"), ("01E02", ".fr.srt"), ("01-03", ".de.mka")] {
+            let stem = "Double.S01E" + episode
+            let result = final.first { $0.video.lastPathComponent == stem + ".mkv" }!
+            precondition(result.sidecars.map(\.lastPathComponent) == [stem + suffix])
+        }
         precondition(final.filter { $0.issue == "ambiguous_sidecar" }.count == 2)
         let unsupported = final.filter { $0.issue == "unsupported_format" }
         precondition(unsupported.map(\.video.lastPathComponent) == ["Old.AVI", "Raw.obu", "Stream.ts"])
