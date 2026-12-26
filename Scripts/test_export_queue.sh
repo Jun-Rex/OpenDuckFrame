@@ -56,6 +56,43 @@ for job in [pending, active]:
     assert run("jobs", job, "--wait", status=130)[0]["error"] == "stopped"
 assert not absent.exists()
 assert len(run("clear")) == 2 and not run("jobs")
+
+def wait_for_phase(jid, phase):
+    for _ in range(60):
+        row = run("jobs", jid)[0]
+        if row["phase"] == phase:
+            return row
+        time.sleep(.05)
+    raise AssertionError((phase, row))
+
+# Hold an active job and a queued one. The remaining movie must finish even
+# when the two earlier records are still present and no share was mounted.
+active = run("add", movie, "--fps", "original", "--out-dir", absent / "pause")[0]["id"]
+wait_for_phase(active, "waiting")
+pending, later = [row["id"] for row in run("add", missing, movie, *opts)]
+row = run("pause", pending)[0]
+assert (row["state"], row["phase"], row["reason"], row["pause_requested"]) == ("queued", "paused", "user", True)
+assert run("pause", pending)[0]["pause_requested"]
+assert run("pause", active)[0]["pause_requested"]
+row = wait_for_phase(active, "paused")
+assert row["state"] == "queued" and row["reason"] == "user" and not row["error"]
+assert run("jobs", later, "--wait")[0]["state"] == "completed"
+assert not run("clear")  # The later movie is in the same batch as a held job.
+subprocess.run([odf, "--version"], check=True, capture_output=True)
+assert run("jobs", pending)[0]["phase"] == "paused"
+assert run("jobs", active)[0]["phase"] == "paused"
+run("pause", later, status=2)
+run("resume", active, later, status=2)
+assert run("jobs", active)[0]["phase"] == "paused"
+assert not run("resume", active)[0]["pause_requested"]
+wait_for_phase(active, "waiting")
+run("pause", active)
+wait_for_phase(active, "paused")
+assert run("cancel", active)[0]["error"] == "stopped"
+assert not run("resume", pending)[0]["pause_requested"]
+assert run("jobs", pending, "--wait", status=1)[0]["error"] == "not_found"
+assert not absent.exists()
+assert len(run("clear")) == 3 and not run("jobs")
 # Keep the worker locked so the URL never reaches the network.
 with (jobs / ".worker").open("r+") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -70,9 +107,60 @@ with (jobs / ".worker").open("r+") as lock:
     link = run("add", "https://example.org/movie.mp4?test=private", "--keep-download")[0]
     assert link["input"] == "https://example.org/movie.mp4"
     assert "test=private" not in (jobs / (link["id"] + ".json")).read_text()
+    local = run("add", movie, *opts)[0]["id"]
+    run("pause", local, link["id"], status=2)
+    assert not run("jobs", local)[0]["pause_requested"]
+    run("resume", link["id"], status=2)
+    # An earlier worker finishing a download cannot honor manual holds.
+    link_path = jobs / (link["id"] + ".json")
+    old = link_path.read_bytes()
+    link_path.write_text(json.dumps(json.loads(old) | {"state": "running", "build": -1}))
+    run("pause", local, status=2)
+    link_path.write_bytes(old)
+    run("pause", local)
+    assert run("cancel", local)[0]["error"] == "stopped"
     assert run("cancel", link["id"])[0]["error"] == "stopped"
-    assert len(run("clear")) == 1
+    assert len(run("clear")) == 2
     assert not list(jobs.glob("*.source"))
+
+# A different queued movie must not claim a paused target. Even before
+# publication, opening that output with a different recipe invalidates parts.
+target = absent / "reserved.mp4"
+with (jobs / ".worker").open("r+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    first, sibling = run("add", missing, movie, "--fps", "original", "--out-dir", absent, "--wait-for-destination", "0")
+    held_path = jobs / (first["id"] + ".json")
+    held_path.write_text(json.dumps(json.loads(held_path.read_text()) | {"output": str(target)}))
+    run("pause", first["id"])
+    sibling_path = jobs / (sibling["id"] + ".json")
+    data = json.loads(sibling_path.read_text())
+    data["arguments"] = ["--fps", "original", "--out", str(target), "--wait-for-destination", "0"]
+    sibling_path.write_text(json.dumps(data))
+other = run("add", movie, "--fps", "original", "--out", target, "--wait-for-destination", "0")[0]
+for other_id in [sibling["id"], other["id"]]:
+    assert run("jobs", other_id, "--wait", status=1)[0]["error"] == "name_taken"
+for extra in ([], ["--overwrite"]):
+    conflict = run("export", movie, "--fps", "original", "--out", target,
+                   "--wait-for-destination", "0", *extra, status=1)[0]
+    assert conflict["error"] == "name_taken" and "paused" in conflict["message"], conflict
+run("cancel", first["id"])
+later = run("add", movie, "--fps", "original", "--out", target, "--wait-for-destination", "0")[0]
+assert run("jobs", later["id"], "--wait", status=1)[0]["error"] == "destination_unavailable"
+assert len(run("clear")) == 4
+
+# A changed input must not silently take over an existing checkpoint.
+with (jobs / ".worker").open("r+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    jid = run("add", movie, *opts)[0]["id"]
+    path = jobs / (jid + ".json")
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"checkpointFingerprint": "0"*64}))
+    run("pause", jid)
+run("resume", jid)
+assert run("jobs", jid, "--wait", status=1)[0]["error"] == "source_changed"
+run("retry", jid)
+assert run("jobs", jid, "--wait")[0]["state"] == "completed"
+assert len(run("clear")) == 1
+
 def record(job):
     return json.loads((jobs / (job + ".json")).read_text())
 
@@ -93,6 +181,17 @@ def gone(pid):
             return
         time.sleep(.05)
     raise AssertionError("Worker still runs")
+
+# A worker exit while acknowledging a pause must not restart that job.
+jid = run("add", movie, "--fps", "original", "--out-dir", absent / "interrupted")[0]["id"]
+pid = worker(jid)
+os.kill(pid, signal.SIGKILL)
+gone(pid)
+path = jobs / (jid + ".json")
+path.write_text(json.dumps(record(jid) | {"pauseRequested": True, "fraction": 0.4}))
+row = wait_for_phase(jid, "paused")
+assert row["fraction"] == .4 and row["state"] == "queued" and record(jid)["restarts"] == 0
+assert run("cancel", jid)[0]["error"] == "stopped" and len(run("clear")) == 1
 
 # Kill only the worker serving this temporary queue, then use --version to trigger recovery.
 # A record from before this start of the Mac was cut off by the restart, unless the job only waited.

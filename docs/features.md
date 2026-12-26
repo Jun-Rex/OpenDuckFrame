@@ -280,20 +280,24 @@ to keep up with playback. Choose or drop several videos to give them the same se
   already uses that name, the movie and its new subtitles get a shared number,
   such as `Trip 2.mp4` and `Trip 2.en.ass`. Existing subtitles stay in place.
 
-**Try 10 Seconds** exports a short part from the point on the slider and plays it over the
-original, with a line to drag between them. It also estimates the time and file size for
-the whole video.
+In builds with **Export load**, the default is **High · 100%**. Choose **Medium · 60%**
+or **Low · 30%** to leave more time for other apps. The setting carries over when
+you choose another video in the same window. **Try 10 Seconds** always runs at full
+load. Drag the divider to compare the sample with the original. The estimate shows
+the whole video's size and time at full load.
 
 Exports run one after another in the background, together with those added by the
-[`odf` command](command-line.md#background-jobs). They go on after you quit the app. After
-a restart or a power cut, opening the app continues from the last finished part, usually
-less than a minute back. If the source has changed or the saved progress lacks a
-source fingerprint, rendering starts over. The app works more slowly after an
+[`odf` command](command-line.md#background-jobs). They go on after you quit the app.
+When **Pause** is available for a local file, it keeps finished segments and lets
+the next job run. Click **Resume** to rejoin the queue. **Stop** cancels the job.
+After a restart or a power cut, opening the app continues eligible work from the last
+finished part, usually less than a minute back. Manually paused jobs stay paused.
+If a saved fingerprint detects a changed source, check the file before choosing
+**Try Again**. Segments without a matching fingerprint cannot be reused. The app works more slowly after an
 interruption and gives up if the Mac goes down again. An export needs about 2 GB of memory, up
 to 4 GB for a 4K movie, and pauses while the Mac has run out of it. Until it is done, it takes
 over twice the new file's size on disk. macOS needs free space on the startup disk when memory
-runs short, so a long export that would leave less than 4 GB there doesn't start. **Stop**
-discards the unfinished copy.
+runs short, so a long export that would leave less than 4 GB there doesn't start.
 
 **HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
 including the source's static mastering and light-level metadata when available.

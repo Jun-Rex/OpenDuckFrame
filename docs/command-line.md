@@ -123,9 +123,10 @@ Control-C and SIGTERM leave the checkpoints in place and exit with 130.
 Changing the source contents, file number, size, modification time, output size,
 codec, frame rate, slowdown or time range starts a new render. Older segments
 without a source fingerprint cannot be reused. A fresh download has a
-new file identity. Successful publication and explicit job cancellation
-remove the working files. The next export in the folder removes inactive
-checkpoints that have gone untouched for seven days.
+new file identity. Successful publication removes the working files.
+Cancelling an active render discards its unfinished copy. Cancelling an already
+paused job can leave saved segments on disk. The next export in the folder
+removes inactive checkpoints that have gone untouched for seven days.
 
 The encoder closes a segment after about 50 seconds of work or 60 seconds
 of output, whichever comes first. AVAssetWriter can make interrupted
@@ -206,8 +207,10 @@ During video playback or live enhancement in this app, the NAS worker yields
 the encoder and retries after playback ends. It can still copy originals or add
 matching tracks. A manual export runs independently.
 
+The folder button beside **Watch folder** opens the saved location in Finder.
 The window refreshes every three seconds and shows the last scan or an offline
-warning. Reconnect the share and click **Scan Now** to check for files. Select
+warning. During rendering, the queue shows progress and estimated time left
+when available. Reconnect the share and click **Scan Now** to check for files. Select
 a job and use **Retry** after resolving a problem, or **Show in Finder** to
 locate a completed video. If the worker is busy, try again after the job ends.
 
@@ -225,6 +228,9 @@ immediately. A detached worker handles one job at a time. To follow it, use:
 
 ```bash
 odf jobs --json
+odf pause ID
+odf jobs ID --json
+odf resume ID
 odf jobs ID --wait --json
 odf cancel ID
 odf retry ID
@@ -237,14 +243,31 @@ or more IDs. Cancellation is recorded as a failure with `stopped`. Retry
 requeues failed jobs. Clear removes finished records and leaves movies alone. Movies
 added by one command are cleared together, after the last of them.
 
+Check `odf --help` for `pause` and `resume` in your build. Both take one or more
+local file job IDs. Pause a queued or running job before it publishes a file.
+URL jobs cannot be paused. While an older worker is processing a URL, wait for
+it to finish before pausing local jobs. Other queued jobs can run during a pause.
+
+Use `odf jobs ID --json` without `--wait` to check a pause. An active job may
+still be closing a segment when `pause_requested` becomes true. A job already
+committing its output may finish. Resume only after `state` is `queued`,
+`phase` is `paused` and `reason` is `user`. Automatic pauses lift on their own.
+
+On resume, the worker checks any saved source fingerprint. If you see
+`source_changed`, verify the input before using `odf retry ID`. A paused render
+reserves its output path to protect saved segments. Another job or direct
+export targeting that path gets `name_taken`, even with `--overwrite`.
+Choose another name, let the paused job finish or cancel it.
+
 Job commands also take `--json`. Each line has `event` (`added` or `job`), `id`,
 `input`, `state` (`queued`, `running`, `completed` or `failed`), `fraction`,
-`seconds_remaining`, `output`, `error`, `phase`, `reason`, `download`, `kept`,
+`seconds_remaining`, `output`, `error`, `phase`, `reason`, `pause_requested`, `download`, `kept`,
 `dynamic_range` and `drops_dynamic_metadata`.
 Unavailable values are null. Download and render progress each run from 0 to 1.
 The worker stores records and `worker.log` in
 `~/Library/Application Support/OpenDuckFrame/Jobs`. If it exits unexpectedly,
-the next `odf` command restarts unfinished work from its saved segments.
+the next export or job command restarts eligible work from its saved segments.
+Manual pauses persist until you resume or cancel the job.
 A running job can restart twice. After that, use `odf retry ID`.
 If the Mac itself went down during a job, the job goes on at a lower load: medium instead
 of high, otherwise half of what you set. The second time it ends with `mac_restarted`. After

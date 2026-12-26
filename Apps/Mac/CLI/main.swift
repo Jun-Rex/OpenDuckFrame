@@ -7,6 +7,8 @@ Usage:
   odf export MOVIE|URL... [options]  Export MP4, MOV, M4V, MKV or WebM files or direct HTTP(S) links
   odf add MOVIE|URL... [options]     Queue exports and print their IDs
   odf jobs [ID [--wait]] [--json]    List jobs or wait for one to finish
+  odf pause ID... [--json]           Pause queued or rendering local files, keeping saved segments
+  odf resume ID... [--json]          Return manually paused jobs to the queue
   odf cancel ID... [--json]          Stop queued or running jobs
   odf retry ID... [--json]           Queue failed jobs again
   odf clear [--json]                 Remove finished records only
@@ -79,6 +81,8 @@ struct Options {
     var work = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/OpenDuckFrame/Exports", isDirectory: true)
     var originals: [URL] = []
     var reserved: Set<String> = []
+    var jobID: String?
+    var checkpointFingerprint: String?
     var fileExtension: String { codec == .proRes422HQ ? "mov" : "mp4" }
 }
 
@@ -182,6 +186,7 @@ func parse(_ command: String, _ arguments: [String]) -> Options {
 
 /// Not an export error: the command never got as far as exporting.
 let nameTaken = 100
+let pausedTarget = 101
 
 /// Stable names for scripts, with a sentence for people.
 func describe(_ error: Error) -> (code: String, message: String) {
@@ -218,6 +223,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
     case 18: return ("hdr_cleanup", "Noise and compression cleanup are unavailable for HDR.")
     case 19: return ("hdr_metadata", "The HDR color description or static metadata could not be preserved.")
     case nameTaken: return ("name_taken", "Another movie has this file name, so nothing was saved. Use --out or a different --out-dir.")
+    case pausedTarget: return ("name_taken", "A paused job is using this output. Resume or cancel that job first, or choose a different output.")
     default: return ("processing", "The export did not finish. Try again.")
     }
 }
@@ -242,11 +248,22 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private var droppedDynamicMetadata: Bool?
     /// A picture finished just before a pause must not hide it.
     private var paused = false
-    private var fingerprint: String?
+    private(set) var fingerprint: String?
+    private var preparingTransfer = false
     /// Every path this run has used, so no movie takes or replaces the result of another.
     private var used: Set<String> = []
 
     init(_ options: Options) { self.options = options; used = options.reserved }
+
+    /// A render that has already committed to publication ignores suspend.
+    /// Let that task finish writing its receipt, even if a pause just came in.
+    func stopQueuedJob(pause: Bool) {
+        guard !stopping, status == nil else { return }
+        guard pause else { stop(); return }
+        guard saved == nil, !preparingTransfer else { return }
+        if let job { job.suspend() }
+        else { stop(suspend: true) }
+    }
 
     func stop(suspend: Bool = false) {
         if let status { DispatchQueue.main.asyncAfter(deadline: .now() + 5) { exit(status) } }
@@ -371,6 +388,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private func export(_ info: SPOfflineMediaInfo, _ movie: URL) async throws {
         let identity = try StagedMovie.identity(movie)
         func refuse(_ code: Int) -> NSError { NSError(domain: SPOfflineErrorDomain, code: code) }
+        if let expected = options.checkpointFingerprint, try await sourceFingerprint(movie) != expected {
+            throw refuse(13)
+        }
         let request = SPOfflineRequest()
         request.sourceURL = movie
         request.codec = options.codec
@@ -413,6 +433,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let target = options.out ?? (options.folder ?? defaultFolder(movie))
             .appendingPathComponent(name)
             .appendingPathExtension(options.fileExtension)
+        guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         // Two movies of one command must not end up in one file.
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
         let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)"
@@ -487,6 +508,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
             placement = nil
             request.additionalBytes = originalSize
         }
+        // Another job may have paused while we waited for the drive or read the source.
+        guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         let shape: [String: Any] = ["output": target.path, "dynamic_range": info.dynamicRange,
                                     "drops_dynamic_metadata": info.dropsDynamicMetadata, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
         let warning = info.dropsDynamicMetadata ? " (\(info.dynamicRange), dynamic metadata will be lost)" : ""
@@ -500,6 +523,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
                 droppedDynamicMetadata = stage.droppedDynamicMetadata
             } else {
                 let (local, subtitles) = try await render(request, movie)
+                // Preserve the handoff between local publication and the transfer receipt.
+                preparingTransfer = true
+                defer { preparingTransfer = false }
                 transfer = try await StagedMovie(movie: local, subtitles: subtitles, droppedDynamicMetadata: droppedDynamicMetadata)
                 stage = transfer
                 kept = local
@@ -642,6 +668,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let request = SPOfflineRequest()
         request.sourceURL = movie
         request.destinationURL = folder.appendingPathComponent(movie.lastPathComponent)
+        guard try !JobStore.standard.reservesCheckpoint(at: request.destinationURL, except: options.jobID) else {
+            throw NSError(domain: SPOfflineErrorDomain, code: pausedTarget)
+        }
         request.replaceableFile = 0
         let placement = try SPOfflinePlacement(request: request)
         downloaded = try await deliver(movie, to: folder, placement: placement, network: volume.network)
@@ -662,7 +691,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
         self.job = job
         paused = false
         defer { self.job = nil }
-        if stopping { job.cancel() }  // the request came between reading and starting
+        if stopping { // The request came between reading and starting.
+            if suspended { job.suspend() } else { job.cancel() }
+        }
         var last = Date.now
         return try await withCheckedThrowingContinuation { done in
             job.start(progress: { progress in
@@ -707,7 +738,7 @@ if arguments == ["--worker"] {
     dispatchMain()
 }
 do {
-    if let name = arguments.first, ["add", "jobs", "cancel", "retry", "clear"].contains(name) {
+    if let name = arguments.first, ["add", "jobs", "pause", "resume", "cancel", "retry", "clear"].contains(name) {
         exit(try manage(name, Array(arguments.dropFirst()), store: store))
     }
     if FileManager.default.fileExists(atPath: store.root.path) {

@@ -17,15 +17,21 @@ import Foundation
     private var ticks = 0
 
     var active: [Job] { jobs.filter { $0.exitCode == nil } }
+    var runnable: [Job] { active.filter { !$0.isPaused } }
 
     /// Finds unfinished work once, and starts it again if nothing is working on it.
     func resume() {
         refresh()
-        if !active.isEmpty { run(["jobs"]) }
+        if !runnable.isEmpty { run(["jobs"]) }
     }
 
-    func add(_ movies: [URL], _ options: [String], done: @escaping @MainActor @Sendable (Bool) -> Void) {
-        run(["add", "--load", "high"] + options + ["--"] + movies.map(\.path), done: done)
+    func add(_ movies: [URL], _ options: [String], load: String = "high", done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        run(["add", "--load", load] + options + ["--"] + movies.map(\.path), done: done)
+    }
+
+    func togglePause(_ job: Job, done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        guard job.canPause || job.isPaused else { done(false); return }
+        run([job.isPaused ? "resume" : "pause", job.id], done: done)
     }
 
     func cancel(_ job: Job) { run(["cancel", job.id]) }
@@ -52,7 +58,7 @@ import Foundation
         refresh()
         ticks += 1
         // Starts the worker again if it was killed.
-        if ticks % 30 == 0, !active.isEmpty { run(["jobs"]) }
+        if ticks % 30 == 0, !runnable.isEmpty { run(["jobs"]) }
     }
 
     private func run(_ arguments: [String], done: (@MainActor @Sendable (Bool) -> Void)? = nil) {

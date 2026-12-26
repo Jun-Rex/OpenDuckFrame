@@ -60,7 +60,12 @@ import UniformTypeIdentifiers
 
     static func status(_ job: Job) -> String {
         switch job.state {
-        case .queued: return EnhancementText.t("Waiting", "排队中")
+        case .queued:
+            if job.isPaused {
+                let label = EnhancementText.t("Paused", "已暂停")
+                return job.fraction > 0 ? "\(label) · \(Int(job.fraction * 100))%" : label
+            }
+            return EnhancementText.t("Waiting", "排队中")
         case .completed:
             if job.output == nil { return EnhancementText.t("Nothing to change, so no file was made", "没有要改的，没有生成文件") }
             return job.dropsDynamicMetadata == true
@@ -70,6 +75,7 @@ import UniformTypeIdentifiers
         case .running: break
         }
         if job.cancelRequested { return EnhancementText.t("Stopping…", "正在停止…") }
+        if job.pauseRequested == true { return EnhancementText.t("Pausing…", "正在暂停…") }
         switch job.phase {
         case "waiting": return EnhancementText.t("Waiting for the folder to reconnect", "等文件夹重新连上")
         case "paused": return paused(job.reason)
@@ -117,8 +123,11 @@ import UniformTypeIdentifiers
     /// Exports that ended while the window was closed.
     private var unseen: Job?
     private var rows: [String: ExportJobRow] = [:]
+    private var changingPause: Set<String> = []
+    private var pauseFailure: (id: String, wasPaused: Bool)?
     private let queue = ExportQueue.shared
 
+    private let stack = NSStackView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
     private let sizePopup = NSPopUpButton()
@@ -127,7 +136,8 @@ import UniformTypeIdentifiers
     private let contentPopup = NSPopUpButton()
     private let codecPopup = NSPopUpButton()
     private let cleanPopup = NSPopUpButton()
-    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, contentPopup, cleanPopup, codecPopup] }
+    private let loadPopup = NSPopUpButton()
+    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, contentPopup, cleanPopup, codecPopup, loadPopup] }
     private let options = NSGridView()
     private let trialButton = NSButton(title: "", target: nil, action: nil)
     private let trialStart = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
@@ -152,11 +162,19 @@ import UniformTypeIdentifiers
 
     /// Shown in the status menu while the window may be closed.
     var statusTitle: String? {
-        let active = queue.active
-        if let job = active.first(where: { $0.state == .running }) ?? active.first {
+        let runnable = queue.runnable
+        if let job = runnable.first(where: { $0.state == .running }) {
+            if job.pauseRequested == true { return EnhancementText.t("Pausing export…", "正在暂停导出…") }
+            if job.phase == "paused" { return EnhancementText.t("Export paused", "导出已暂停") }
             let percent = Int(job.fraction * 100)
-            return active.count == 1 ? EnhancementText.t("Exporting · \(percent)%", "正在导出 · \(percent)%")
-                : EnhancementText.t("Exporting · \(percent)% · \(active.count - 1) waiting", "正在导出 · \(percent)% · 还有 \(active.count - 1) 个")
+            return runnable.count == 1 ? EnhancementText.t("Exporting · \(percent)%", "正在导出 · \(percent)%")
+                : EnhancementText.t("Exporting · \(percent)% · \(runnable.count - 1) waiting", "正在导出 · \(percent)% · 还有 \(runnable.count - 1) 个")
+        }
+        if !runnable.isEmpty {
+            return EnhancementText.t("Waiting to export · \(runnable.count)", "排队导出 · \(runnable.count) 个")
+        }
+        if !queue.active.isEmpty {
+            return EnhancementText.t("Exports paused · \(queue.active.count)", "导出已暂停 · \(queue.active.count) 个")
         }
         guard let unseen else { return nil }
         return unseen.state == .completed ? EnhancementText.t("Export finished", "导出完成") : EnhancementText.t("Export didn't finish", "导出没有完成")
@@ -219,6 +237,7 @@ import UniformTypeIdentifiers
     }
 
     func windowDidBecomeKey(_ notification: Notification) { unseen = nil }
+    func windowDidChangeScreen(_ notification: Notification) { fitWindow() }
     func windowWillClose(_ notification: Notification) {
         endTrial()
         queue.watching = false
@@ -237,9 +256,9 @@ import UniformTypeIdentifiers
     /// Exports run in their own process, so quitting only needs to say so.
     func confirmQuit() -> NSApplication.TerminateReply {
         queue.refresh()
-        guard !queue.active.isEmpty else { endTrial(quitting: true); return .terminateNow }
+        guard !queue.runnable.isEmpty else { endTrial(quitting: true); return .terminateNow }
         let alert = NSAlert()
-        alert.messageText = EnhancementText.t("Exports will go on in the background", "导出会在后台继续")
+        alert.messageText = EnhancementText.t("Active exports will continue in the background", "未暂停的导出会在后台继续")
         alert.informativeText = EnhancementText.t("Open OpenDuckFrame again to follow or stop them.", "重新打开小黄鸭就能看进度，或让它停下。")
         alert.addButton(withTitle: EnhancementText.t("Quit", "退出"))
         alert.addButton(withTitle: EnhancementText.t("Cancel", "取消"))
@@ -268,7 +287,6 @@ import UniformTypeIdentifiers
         }
         options.column(at: 0).xPlacement = .trailing
         options.rowAlignment = .firstBaseline
-        options.rowSpacing = 10
         options.columnSpacing = 12
         options.setContentHuggingPriority(.required, for: .horizontal)
 
@@ -311,14 +329,18 @@ import UniformTypeIdentifiers
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         listHeight = scroll.heightAnchor.constraint(equalToConstant: 0)
+        // When the trial and queue share a small screen, scroll the list first.
+        // Both preferred sizes yield to the window's fixed frame (priority 500).
+        listHeight?.priority = .init(480)
+        let previewHeight = preview.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 9 / 16)
+        previewHeight.priority = .init(490)
 
-        let stack = NSStackView(views: [nameLabel, detailLabel, options, trialRow, bar, preview, message, buttons, separator, queueHeader, scroll])
+        for view in [nameLabel, detailLabel, options, trialRow, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
+            stack.addArrangedSubview(view)
+        }
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 14
         stack.setCustomSpacing(4, after: nameLabel)
-        stack.setCustomSpacing(18, after: detailLabel)
-        stack.setCustomSpacing(18, after: options)
         stack.setCustomSpacing(18, after: buttons)
         stack.setCustomSpacing(6, after: queueHeader)
         stack.detachesHiddenViews = true
@@ -333,7 +355,8 @@ import UniformTypeIdentifiers
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.inset),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
             content.widthAnchor.constraint(equalToConstant: Self.width),
-            preview.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 9 / 16),
+            previewHeight,
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: ExportJobRow.height),
             clip.widthAnchor.constraint(equalTo: scroll.widthAnchor),
             list.topAnchor.constraint(equalTo: clip.topAnchor),
             list.bottomAnchor.constraint(equalTo: clip.bottomAnchor),
@@ -413,6 +436,12 @@ import UniformTypeIdentifiers
             .filter { choice in movies.allSatisfy { $0.info.supportsCleanup(SPOfflineCleanup(rawValue: choice.1) ?? .none) } }, fallback: 0)
         fill(codecPopup, [(EnhancementText.t("HEVC, smaller file", "HEVC，文件较小"), 0),
                           (EnhancementText.t("ProRes, for editing, very large", "ProRes，适合剪辑，文件很大"), 1)], fallback: 0)
+        fill(loadPopup, [(EnhancementText.t("Low · 30%", "低 · 30%"), 30),
+                         (EnhancementText.t("Medium · 60%", "中 · 60%"), 60),
+                         (EnhancementText.t("High · 100%", "高 · 100%"), 100)],
+             fallback: loadPopup.selectedItem?.tag ?? 100)
+        loadPopup.toolTip = EnhancementText.t("Lower levels give other apps more time. The 10-second trial runs at full load.",
+                                              "降低负载可以给其他应用留出更多时间。试导出仍使用最高负载。")
         fillRates(chosen: keeping ? chosen[1] : (info.nominalFrameRate <= 30.5 ? 2 : 0))
     }
 
@@ -449,6 +478,7 @@ import UniformTypeIdentifiers
     private var interpolates: Bool { rate != .rateOriginal || slowdown > 1 }
     private var animation: Bool { contentPopup.selectedItem?.tag == 1 && interpolates }
     private var codec: SPOfflineCodec { SPOfflineCodec(rawValue: codecPopup.selectedItem?.tag ?? 0) ?? .HEVC10 }
+    private var load: String { [30: "low", 60: "medium"][loadPopup.selectedItem?.tag ?? 100] ?? "high" }
     private var hasWork: Bool { !movies.isEmpty && (upscale != .upscaleNone || interpolates || cleanup != .none) }
 
     // MARK: Window
@@ -468,7 +498,8 @@ import UniformTypeIdentifiers
         detailLabel.isHidden = movies.isEmpty
         let titles = [EnhancementText.t("Size", "画面大小"), EnhancementText.t("Frame rate", "帧率"),
                       EnhancementText.t("Speed", "速度"), EnhancementText.t("Content", "内容"),
-                      EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式")]
+                      EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式"),
+                      EnhancementText.t("Export load", "导出负载")]
         for (index, control) in popups.enumerated() {
             (options.cell(atColumnIndex: 0, rowIndex: index).contentView as? NSTextField)?.stringValue = titles[index]
             control.setAccessibilityLabel(titles[index])
@@ -533,7 +564,10 @@ import UniformTypeIdentifiers
                 list.insertArrangedSubview(row, at: min(index, list.arrangedSubviews.count))
                 row.widthAnchor.constraint(equalTo: list.widthAnchor).isActive = true
             }
-            row.show(job) { [weak self] in self?.act(on: job) }
+            let failed = pauseFailure?.id == job.id && pauseFailure?.wasPaused == job.isPaused
+            row.show(job, changing: changingPause.contains(job.id), failed: failed,
+                     togglePause: { [weak self] in self?.togglePause(job) },
+                     action: { [weak self] in self?.act(on: job) })
         }
         let empty = jobs.isEmpty
         separator.isHidden = empty
@@ -541,9 +575,21 @@ import UniformTypeIdentifiers
         scroll.isHidden = empty
         queueTitle.stringValue = EnhancementText.t("Exports", "导出任务")
         clearButton.title = EnhancementText.t("Clear Finished", "清除已结束的")
-        clearButton.isEnabled = jobs.contains { $0.exitCode != nil }
+        clearButton.isEnabled = !Job.clearable(in: queue.jobs).isEmpty
         let height = min(4, CGFloat(jobs.count)) * ExportJobRow.height
         if listHeight?.constant != height { listHeight?.constant = height; fitWindow() }
+    }
+
+    private func togglePause(_ job: Job) {
+        guard changingPause.insert(job.id).inserted else { return }
+        pauseFailure = nil
+        refreshQueue()
+        queue.togglePause(job) { [weak self] ok in
+            guard let self else { return }
+            changingPause.remove(job.id)
+            if !ok { pauseFailure = (job.id, job.isPaused) }
+            refreshQueue()
+        }
     }
 
     private func act(on job: Job) {
@@ -565,13 +611,26 @@ import UniformTypeIdentifiers
     /// Each state shows different rows; keep the title bar where it is and let the bottom move.
     private func fitWindow() {
         guard let window, let content = window.contentView else { return }
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+        let compact = !preview.isHidden && (visible?.height ?? .infinity) < 800
+        options.rowSpacing = compact ? 5 : 10
+        stack.spacing = compact ? 8 : 14
+        stack.setCustomSpacing(compact ? 12 : 18, after: detailLabel)
+        stack.setCustomSpacing(compact ? 12 : 18, after: options)
         message.preferredMaxLayoutWidth = Self.width - 2 * Self.inset
-        let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: content.fittingSize)).size
-        guard size != window.frame.size else { return }
-        window.setFrame(NSRect(x: window.frame.minX, y: window.frame.maxY - size.height, width: size.width, height: size.height), display: true)
+        var size = window.frameRect(forContentRect: NSRect(origin: .zero, size: content.fittingSize)).size
+        var top = window.frame.maxY
+        if let visible {
+            size.height = min(size.height, visible.height)
+            top = max(visible.minY + size.height, min(top, visible.maxY))
+        }
+        let frame = NSRect(x: window.frame.minX, y: top - size.height, width: size.width, height: size.height)
+        if frame != window.frame { window.setFrame(frame, display: true) }
     }
 
     @objc private func choiceChanged(_ sender: NSPopUpButton) {
+        // A change to export scheduling has no effect on the trial or its result.
+        if sender === loadPopup { return }
         if sender === speedPopup { fillRates(chosen: ratePopup.selectedItem?.tag) }
         problem = nil
         endTrial()
@@ -688,7 +747,8 @@ import UniformTypeIdentifiers
         let size = ByteCountFormatter.string(fromByteCount: job.estimatedBytesForWholeMovie(), countStyle: .file), seconds = info.duration / speed
         return {
             let time = OfflineExportText.time(seconds)
-            return EnhancementText.t("The whole video takes about \(time) and \(size).", "整片大约要 \(time)，文件约 \(size)。")
+            return EnhancementText.t("At full load, the whole video takes about \(time) and \(size).",
+                                     "按最高负载估算，整片大约要 \(time)，文件约 \(size)。")
         }
     }
 
@@ -697,6 +757,7 @@ import UniformTypeIdentifiers
     @objc private func exportPressed() {
         guard let window, hasWork, let first = movies.first else { return }
         let chosen = movies.map(\.url)
+        let selectedLoad = load
         var arguments = ["--size", upscale == .upscaleNone ? "original" : "\(upscale.rawValue)p",
                          "--fps", [0: "original", 2: "2x"][rate.rawValue] ?? "\(rate.rawValue)",
                          "--format", codec == .HEVC10 ? "hevc" : "prores"]
@@ -704,7 +765,7 @@ import UniformTypeIdentifiers
         if let clean = [SPOfflineCleanup.noise: "noise", .compression: "compression"][cleanup] { arguments += ["--clean", clean] }
         if animation { arguments += ["--content", "animation"] }
         func add(_ extra: [String]) {
-            queue.add(chosen, arguments + extra) { [weak self] added in
+            queue.add(chosen, arguments + extra, load: selectedLoad) { [weak self] added in
                 guard let self else { return }
                 if added {
                     endTrial()
@@ -745,13 +806,15 @@ import UniformTypeIdentifiers
     }
 }
 
-/// One export: its name, how far it is, and the one thing to do with it.
+/// Pausing keeps the export in the queue. Stop remains available while paused.
 @MainActor private final class ExportJobRow: NSView {
     static let height: CGFloat = 50
     private let name = NSTextField(labelWithString: ""), status = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
+    private let pauseButton = NSButton(title: "", target: nil, action: nil)
     private let button = NSButton(title: "", target: nil, action: nil)
     private var beforeBar: NSLayoutConstraint?
+    private var togglePause: (() -> Void)?
     private var action: (() -> Void)?
 
     init() {
@@ -764,13 +827,19 @@ import UniformTypeIdentifiers
         bar.isIndeterminate = false
         bar.maxValue = 1
         bar.controlSize = .small
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        button.target = self
+        for control in [pauseButton, button] {
+            control.bezelStyle = .rounded
+            control.controlSize = .small
+            control.target = self
+            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        pauseButton.action = #selector(pausePressed)
+        pauseButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 64).isActive = true
         button.action = #selector(pressed)
-        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let actions = NSStackView(views: [pauseButton, button])
+        actions.spacing = 6
         for label in [name, status] { label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
-        for view in [name, status, bar, button] as [NSView] {
+        for view in [name, status, bar, actions] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -779,31 +848,39 @@ import UniformTypeIdentifiers
             heightAnchor.constraint(equalToConstant: Self.height),
             name.leadingAnchor.constraint(equalTo: leadingAnchor),
             name.topAnchor.constraint(equalTo: topAnchor, constant: 7),
-            name.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -12),
+            name.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -12),
             status.leadingAnchor.constraint(equalTo: leadingAnchor),
             status.topAnchor.constraint(equalTo: name.bottomAnchor, constant: 3),
-            status.trailingAnchor.constraint(lessThanOrEqualTo: button.leadingAnchor, constant: -12),
-            bar.trailingAnchor.constraint(equalTo: button.leadingAnchor, constant: -12),
+            status.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -12),
+            bar.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -12),
             bar.centerYAnchor.constraint(equalTo: status.centerYAnchor),
             bar.widthAnchor.constraint(equalToConstant: 120),
-            button.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+            actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            actions.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ job: Job, action: @escaping () -> Void) {
+    func show(_ job: Job, changing: Bool, failed: Bool, togglePause: @escaping () -> Void, action: @escaping () -> Void) {
         self.action = action
+        self.togglePause = togglePause
         // The finished file has the name to look for.
         let title = URL(fileURLWithPath: job.output ?? job.input).lastPathComponent
         if name.stringValue != title { name.stringValue = title }
-        let text = OfflineExportText.status(job)
+        let pauseFailed = failed && (job.canPause || job.isPaused)
+        let text = if pauseFailed {
+            job.isPaused ? EnhancementText.t("Couldn't resume. Try again.", "未能继续，请重试。")
+                         : EnhancementText.t("Couldn't pause. Try again.", "未能暂停，请重试。")
+        } else { OfflineExportText.status(job) }
         if status.stringValue != text { status.stringValue = text; status.toolTip = text }
-        status.textColor = job.state == .failed && job.error != "stopped" ? .systemRed : .secondaryLabelColor
-        bar.isHidden = job.state != .running
+        status.textColor = pauseFailed || (job.state == .failed && job.error != "stopped") ? .systemRed : .secondaryLabelColor
+        bar.isHidden = job.state != .running && !(job.isPaused && job.fraction > 0)
         beforeBar?.isActive = !bar.isHidden
         bar.doubleValue = job.fraction
+        pauseButton.isHidden = !(job.canPause || job.isPaused || job.pauseRequested == true)
+        pauseButton.isEnabled = !changing && (job.canPause || job.isPaused)
+        pauseButton.title = job.isPaused ? EnhancementText.t("Resume", "继续") : EnhancementText.t("Pause", "暂停")
         button.title = switch job.state {
         case .queued, .running: EnhancementText.t("Stop", "停止")
         case .completed: EnhancementText.t("Show in Finder", "在访达中显示")
@@ -813,6 +890,7 @@ import UniformTypeIdentifiers
         button.isHidden = job.state == .completed && job.output == nil
     }
 
+    @objc private func pausePressed() { togglePause?() }
     @objc private func pressed() { action?() }
 }
 

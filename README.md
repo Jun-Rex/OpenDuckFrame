@@ -87,12 +87,15 @@ the controls. Start and stop stay at the bottom.
   original and estimates the whole video. Exports go on after you quit the app, and the
   menu bar duck shows the progress. If an ASS or MKS subtitle file already uses
   the output name, the new movie and its subtitles get the same number.
-  An AI assistant or a script can do the same with [one command](docs/command-line.md),
+  In builds with **Export load**, choose a lower setting to leave more time for other
+  apps. Use **Pause** and **Resume** on eligible [local file jobs](docs/command-line.md#background-jobs).
+  An AI assistant or a script can [export with one command](docs/command-line.md),
   from a movie file or a download link to a finished copy on a network drive, with a limit
   on how busy it keeps this Mac.
 - **NAS library.** In a direct build with **File → NAS Library…**, choose a dedicated
   folder for finished downloads and the mounted NAS folder that contains `Movies` and `TV`.
   [Background imports](docs/command-line.md#nas-library) include existing videos and leave originals in place.
+  The folder button opens the saved watch folder. The queue shows rendering progress when available.
   To add subtitles or audio later, put matching files beside the unchanged original.
   The Mac verifies both videos and only adds missing files.
 
