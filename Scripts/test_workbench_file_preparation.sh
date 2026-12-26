@@ -12,7 +12,8 @@ test = (root / 'Modules/VideoEnhancement/Tests/SPWorkbenchFilePreparationTests.s
 start = source.index('        let sourcePath = player.openMediaPath', source.index('    private func applyFileRequest('))
 end = source.index('\n    }\n\n    /// The saved rate, or the one that fits this movie', start)
 assert test.count('// ACTUAL_FILE_REQUEST') == 1
-pathlib.Path(sys.argv[2]).write_text(test.replace('// ACTUAL_FILE_REQUEST', source[start:end]))
+policy = source[source.index('private enum WorkbenchDimensionPolicy {'):source.index('enum P0DiagnosticPolicy {')]
+pathlib.Path(sys.argv[2]).write_text('import Foundation\nprivate typealias EnhancementProfile = Profile\n' + policy + test.replace('// ACTUAL_FILE_REQUEST', source[start:end]))
 PY
 xcrun swiftc -swift-version 6 -parse-as-library "$ROOT/Apps/Mac/UI/SPAppActivity.swift" "$ROOT/Apps/Mac/UI/Enhancement/EnhancementFailure.swift" "$TEST_DIR/source.swift" -o "$TEST_DIR/test"
 "$TEST_DIR/test"

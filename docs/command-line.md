@@ -31,7 +31,7 @@ saves it in a folder of your choice, which is created when missing:
 | `--format` | `hevc` (MP4), `prores` (MOV) | `hevc` |
 | `--out FILE` | Path for one movie, ending in `.mp4` or `.mov` to match the format | |
 | `--out-dir DIR` | Folder for any number of movies | Next to a local movie, in the work folder for a URL |
-| `--overwrite` | Replace an existing file | An earlier result of the same movie and settings is skipped |
+| `--overwrite` | Allow replacement of the movie. Existing subtitle files are kept | Skip only a verified result of the same movie and settings |
 | `--load` | `low` (30%), `medium` (60%), `high` (100%) or an integer from 10 to 100 | `high` for `export`, `medium` for `add` |
 | `--threads N` | Most stages that may work at the same time | No limit |
 | `--pause-on-battery` | Pause rendering on battery power and resume on external power | Off |
@@ -53,10 +53,19 @@ Several movies can follow `export`. They run one at a time, and a failed movie d
 not stop the next one. Running the same command again skips what it already saved.
 Files are named like the app's own exports, for example `trip 4K 48fps.mp4`. Before
 rendering or skipping, `odf` reads the entire source once to calculate its SHA-256
-fingerprint. This can take time on a network share. A saved result is skipped only
-when its source fingerprint and export settings match. A different movie of the same
-size, or an older result with no fingerprint, gives `name_taken`. The existing file
-stays in place. Choose another output name or use `--overwrite` to replace it.
+fingerprint. It also reads the saved movie and any separate subtitles to record or
+verify their fingerprints. This can take time on a network share.
+
+- `skipped` with reason `exists` means the source, settings and saved files match.
+- `name_taken` means the name belongs to a different export or an older result
+  without enough information to check all files.
+- `result_changed` means a saved movie or subtitle failed verification. For example,
+  the movie was truncated or a separate subtitle was removed.
+
+Both errors leave the files in place. Choose another name to keep your edits.
+Even with `--overwrite`, an existing ASS or MKS subtitle reserves the base name.
+The new movie and its subtitles take a free name together, such as `trip 2.mp4`
+and `trip 2.en.ass`. Read the actual paths from `done`.
 The command never replaces any of its inputs or another result from the same run.
 A result appears in the folder only when it is complete. Some network volumes show its
 name as an empty file for an instant before that. If another program saves a file
@@ -111,8 +120,9 @@ Both `export` and `add` keep completed video segments in a hidden
 for a network destination. Allow room for the result and one more copy.
 After an interruption run the same command with the same output path.
 Control-C and SIGTERM leave the checkpoints in place and exit with 130.
-Changing the file number, size, modification time, output size, codec, frame
-rate, slowdown or time range starts a new render. A fresh download has a
+Changing the source contents, file number, size, modification time, output size,
+codec, frame rate, slowdown or time range starts a new render. Older segments
+without a source fingerprint cannot be reused. A fresh download has a
 new file identity. Successful publication and explicit job cancellation
 remove the working files. The next export in the folder removes inactive
 checkpoints that have gone untouched for seven days.
@@ -147,7 +157,8 @@ is unavailable or a copy breaks, the command tries again every 10 seconds.
 The next export removes what a broken copy left on a share, also after a crash or a power cut.
 On timeout it reports `destination_unavailable`. If rendering finished, `kept`
 gives the path of the local movie. Run the same command again with the same
-source and work folder to resume delivery without rendering again. The movie
+source and work folder to resume delivery. The command checks the local and
+already delivered files before reusing a transfer. The movie
 is saved first. Subtitle files use its final name, including any collision suffix.
 
 ## Background jobs

@@ -34,11 +34,12 @@ right of it, at the same moment. Drag the line to move it. It works for windows,
 displays and local movies, and costs a little extra processing.
 
 **Remember** next to a chosen window starts enhancement by itself the next time that
-app plays a video or runs a game in front, with the settings you were using. It stops
-when playback pauses or another app comes forward. The menu bar lists the remembered
-apps, and can pause or forget them. Browsers and players count as playing while they
-keep the display awake for a video. Settings remembered for IINA in earlier versions
-carry over.
+app plays a video or runs a game in front, with the settings you were using. Switching
+to another app stops automatic enhancement. Browsers and players, including IINA,
+count as playing while they keep the display awake for a video. If that signal stops
+for about three seconds, enhancement stops too. A brief interruption while seeking
+won't restart enhancement after you stop it by hand. The menu bar lists the remembered
+apps and lets you pause or forget them. Settings remembered for IINA carry over.
 
 ## Frame generation
 
@@ -67,7 +68,9 @@ on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac fa
 behind, the target drops to the next even rate instead of losing single pictures. A movie
 file with no even rate left, such as 24 FPS on a 60 Hz display, runs at 2× instead, or at
 its own rate if that is still too much. The full target is tried again after ten seconds, then
-after longer waits. The workbench shows the current target and the reason.
+after longer waits. During slow playback, the app compares targets using the file's
+own timeline. For example, a 24 FPS movie at quarter speed has six original pictures
+per second of playback. The workbench shows the current target and the reason.
 
 For windows and displays, set **Content** to **Video**. When upscaling is off or
 skipped and reducing interpolation detail is no longer enough, a 24 FPS movie can
@@ -134,9 +137,13 @@ Apple low latency uses an adaptive buffer for enhanced windows and displays.
 With **Content** set to **Other**, it requests a starting allowance of 80 ms,
 subject to time and memory limits. **Game** has no such floor: the buffer follows
 the measured time from capture to a finished picture. On a Mac that can't keep up,
-the app reduces the detail of generated frames unless the picture is enlarged, then waits
-up to 120 ms. If most of them are still too late, it plays only the original frames
-without added delay and tries again after a minute. Each failed attempt doubles the break.
+the app can reduce the detail of generated frames unless the picture is enlarged.
+If there is no lighter detail setting left, a game running at 4× can drop to 2×.
+The workbench shows the temporary rate. After 30 consecutive seconds of smooth
+motion with spare processing time, the app tries 4× again. Your saved choice stays the same.
+If 2× also falls behind, the app can wait up to 120 ms. If most generated pictures
+are still too late, it plays only the original frames without added delay and tries again
+after a minute. Repeated failures can extend the break to 16 minutes.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves
@@ -150,11 +157,19 @@ approximate rates. For example, 23.976 and 29.97 FPS video fall into the
 24 and 30 FPS groups. The option requests a 60 FPS capture ceiling and
 preserves the saved capture limit for the other choices.
 
-With **Match display**, the app can use capture timestamps while the movie rate
-is unknown. After the initial detection period the target still shows a multiplier,
-and the source FPS stays unknown until the detector locks. With a manual multiplier,
-the global window shortcut can use capture timestamps for up to 4.2 seconds or until
-the first lock. Other manual starts show source pictures until detection locks. Once locked, the
+With **Match display**, steady motion near 48, 50 or 60 FPS also helps the app
+estimate a target. Moving overlays in the window can affect that estimate.
+The app keeps the capture timestamps and uses the original pictures if doubling
+would exceed the display or performance tier limit. For example, 60 FPS video
+needs no extra frames on a 60 Hz display. With upscaling off, the high tier can
+target 120 FPS on a 120 Hz display.
+
+If the rate is unknown, **Match display** can keep using capture timestamps and
+show a multiplier. This can happen at a different playback speed, for example
+when a 24 FPS video plays at 0.75× and shows 18 pictures per second.
+With a manual multiplier, the global window shortcut can use capture timestamps
+for up to 4.2 seconds or until the first lock. Other manual starts show source
+pictures until detection locks. Once locked, the
 processor selects the latest full capture for each video interval, or the only one
 while nothing but the video changes, and
 schedules intermediate frames at uniform phases. It keeps tracking when
@@ -174,7 +189,7 @@ cadence can reset detection.
 
 For windows and displays with Apple low latency, **Performance** sorts this Mac
 into one of three tiers from its GPU and memory. Automatic uses the detected
-tier; you can also pick one.
+tier. You can also pick one.
 
 | Tier | Typical Macs | What it does |
 |---|---|---|
@@ -182,8 +197,8 @@ tier; you can also pick one.
 | Medium | Base M5 and M6, most Pro chips, M1 Max | Up to 60 FPS at the largest size the system accepts |
 | High | M2 Max and later Max chips, 20-core M5 Pro, every Ultra; at least 24 GB of memory | Up to 120 FPS on a 120 Hz display with scaling off, otherwise 60 |
 
-These are the limits of **Match display**. Where no even rate fits, the tier uses 2×, or
-4× on the high tier. Choosing a rate yourself changes the control to **Custom** and keeps that
+For 24, 25 and 30 FPS video, **Match display** uses 2× or, on the high tier, 4×
+where no even rate fits. Choosing a rate yourself changes the control to **Custom** and keeps that
 choice. The rate follows the display showing the picture. For a 1080p file at 120 FPS,
 motion is estimated at three quarters of the size. An M3 MacBook Air needed about 50 ms to
 bring each 42 ms of a 1080p, 24 FPS file to 60 FPS, so it plays such files at 48. The low tier's
@@ -243,12 +258,14 @@ to keep up with playback. Choose or drop several videos to give them the same se
   most 1920×1080.
 - **Frame rate.** Keep it, double it, or choose 60 or 120 FPS. Apple frame rate conversion
   adds the pictures in between and restores some of the sharpness it loses. At a cut it
-  repeats a neighbouring picture instead.
+  repeats a neighbouring picture instead. For 60 or 120 FPS exports, the app fills
+  long gaps between source frames by repeating the last picture at the selected rate.
 - **Speed.** 2× or 4× slow motion with new pictures in between. It is saved without sound
   or subtitles.
 - **Content.** Choose **Animation** for cartoons and anime. A drawing that stays for two
   or three pictures no longer moves and stops in turn: the pictures in between are spread
-  over the whole time until the next drawing. A drawing that rests longer stays still.
+  over the whole time until the next drawing. The app checks for changes in both
+  brightness and color. A drawing that rests longer stays still.
 - **Clean up.** On macOS 26 or later, **Remove noise** compares each picture with its
   neighbours in the same scene before anything else. It suits night footage and heavy
   film grain; a clean movie doesn't need it. **Remove compression blocks** suits small
@@ -259,7 +276,9 @@ to keep up with playback. Choose or drop several videos to give them the same se
   about 20 GB an hour. ProRes 422 HQ writes a large MOV for editing.
   Every sound track is kept. If MP4 can't hold one, such as MP3, it becomes AAC.
   Text subtitles go into the movie. Styled ASS subtitles are also saved next to it, and
-  picture subtitles only there, under the same name.
+  picture subtitles only there, under the same name. If an ASS or MKS subtitle file
+  already uses that name, the movie and its new subtitles get a shared number,
+  such as `Trip 2.mp4` and `Trip 2.en.ass`. Existing subtitles stay in place.
 
 **Try 10 Seconds** exports a short part from the point on the slider and plays it over the
 original, with a line to drag between them. It also estimates the time and file size for
@@ -268,8 +287,9 @@ the whole video.
 Exports run one after another in the background, together with those added by the
 [`odf` command](command-line.md#background-jobs). They go on after you quit the app. After
 a restart or a power cut, opening the app continues from the last finished part, usually
-less than a minute back. It works more slowly then, in case the export was too much for
-the Mac, and gives up if the Mac goes down again. An export needs about 2 GB of memory, up
+less than a minute back. If the source has changed or the saved progress lacks a
+source fingerprint, rendering starts over. The app works more slowly after an
+interruption and gives up if the Mac goes down again. An export needs about 2 GB of memory, up
 to 4 GB for a 4K movie, and pauses while the Mac has run out of it. Until it is done, it takes
 over twice the new file's size on disk. macOS needs free space on the startup disk when memory
 runs short, so a long export that would leave less than 4 GB there doesn't start. **Stop**
@@ -348,6 +368,11 @@ budget. Live input defaults to a 720p maximum box; video SR may reduce it furthe
 to fit the supported factor and a 3200×1800 live output box. File input is similarly
 reduced when needed. Reducing an input can lose detail; actual quality and speed
 must be assessed on the source and device. SDR 8-bit is required.
+
+For a custom output size, enter even dimensions from 2×2 to 3840×2160. A particular
+upscaler can have stricter limits. If the workbench flags a saved size, correct the
+width and height or select **Automatic** before starting a window or display.
+For a file with frame generation enabled, playback can continue without the scaler.
 
 If the chosen upscaling can't run, frame generation starts without it and the status line
 says why: the size is out of range, this Mac can't keep up, or the engine didn't start.

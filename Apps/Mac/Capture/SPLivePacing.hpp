@@ -44,6 +44,21 @@ inline int videoReductionPreset(int64_t pixels) {
     return pixels > 1600 * 900 ? 900 : (pixels > 1280 * 720 ? 720 : 0);
 }
 
+// A failed smaller session must not immediately start preparing again. Cool
+// it down separately so a successful step down can still be followed by another.
+struct VideoDetailRetry {
+    double smallerMs = 0, largerMs = 0;
+
+    void failed(double nowMs, bool reducing) {
+        if (reducing) smallerMs = nowMs + 15000;
+        else largerMs = nowMs + 90000;
+    }
+
+    bool ready(double nowMs, bool reducing) const {
+        return nowMs >= (reducing ? smallerMs : largerMs);
+    }
+};
+
 struct VideoDetailMonitor {
     double startMs = -1;
     uint64_t startPlanned = 0, startMisses = 0;
@@ -88,10 +103,11 @@ struct VideoDetailMonitor {
     }
 };
 
-// What a game does once nothing lighter is left. First each picture may take a little longer. If that
+// At the lightest detail, a game can try just the midpoint before waiting longer. If that
 // doesn't help, only originals are shown for a while, without delay. A break is twice as long as the
 // last one, unless the game ran well for longer than that in between.
 struct GameRelief {
+    bool reduced = false;
     bool waitsLonger = false;
     double restMs = 0, restUntilMs = 0;
 

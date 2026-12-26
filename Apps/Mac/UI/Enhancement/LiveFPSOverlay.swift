@@ -16,9 +16,11 @@ enum LiveFPSOverlay {
     static func input(_ stats: [String: Any], automatic: Bool) -> Double? {
         guard stats["snapshotStale"] as? Bool != true, stats["pumpedInputSequence"] as? UInt64 != 0 else { return nil }
         if automatic {
-            guard stats["automaticVideoCadence"] as? Bool == true,
-                  let fps = stats["detectedVideoFPS"] as? Int, fps == 24 || fps == 25 || fps == 30 else { return nil }
-            return Double(fps)
+            guard stats["automaticVideoCadence"] as? Bool == true else { return nil }
+            if let fps = stats["detectedVideoFPS"] as? Int, fps == 24 || fps == 25 || fps == 30 {
+                return Double(fps)
+            }
+            return fastRate(stats)?.input
         }
         guard let fps = stats["overlayInputEstimateFPS"] as? Double, fps.isFinite, fps > 0 else { return nil }
         return fps
@@ -45,6 +47,9 @@ enum LiveFPSOverlay {
         let multiplier = requestedMultiplier(stats)
         let auto = !fixed && (automatic || stats["automaticVideoCadence"] as? Bool == true)
         var requested = stats["estimatedRequestedFPS"] as? Double ?? -1
+        if let fast = fastRate(stats) {
+            return (chinese ? "目标 ≈" : "Target ≈") + String(Int(fast.target)) + (compact ? "" : " FPS")
+        }
         if let matched = matchedTarget(stats) {
             return (chinese ? "目标" : "Target") + String(format: matched.rounded() == matched ? " %.0f" : " %.2f", matched) + (compact ? "" : " FPS")
         }
@@ -72,8 +77,18 @@ enum LiveFPSOverlay {
         return label + (approximate ? " ≈" : " ") + String(format: format, requested) + suffix + " FPS"
     }
 
-    /// Set while pictures are made for the display's own rhythm, such as 60 FPS from a 24 FPS movie.
+    // A fast source stays on the capture clock. Show its actual multiplier cap,
+    // never infer an extra movie rate from the window's callback frequency.
+    static func fastRate(_ stats: [String: Any]) -> (input: Double, target: Double)? {
+        guard stats["automaticVideoCadence"] as? Bool == true,
+              let fps = stats["fastVideoFPS"] as? Int, [48, 50, 60].contains(fps),
+              let multiplier = stats["fastVideoMultiplier"] as? Int, [1, 2, 4].contains(multiplier)
+        else { return nil }
+        return (Double(fps), Double(fps * multiplier))
+    }
+
     static func matchedTarget(_ stats: [String: Any]) -> Double? {
+        if let fast = fastRate(stats) { return fast.target }
         guard let fps = stats["matchedTargetFPS"] as? Double, fps.isFinite, fps > 0 else { return nil }
         return fps
     }

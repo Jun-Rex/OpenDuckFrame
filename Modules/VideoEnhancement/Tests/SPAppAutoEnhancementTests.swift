@@ -31,6 +31,58 @@ private struct DelayedSelection {
     }
 }
 
+// No real frontmost app, permission checks or capture. Stop at the shareable-content lookup.
+@MainActor private final class AppPoll {
+    enum SPRifeExperiments { static let airBeta = false }
+    struct Capture {
+        var running = true
+        func latestFrameGeometrySnapshot() -> Int? { 1 }
+    }
+    var capture = Capture()
+    var frontApp: (bundleIdentifier: String?, processIdentifier: pid_t)?
+    var windows: [TargetOverlayPolicy.WindowMetadata]?
+    var clock = 10.0, autoNextCheck = 0.0
+    var autoPrevious: Int? = 1, autoStarting: Double?
+    var playing = true, isEnhancing = true, delayedWindowSelection = false
+    var selectedAppWindow: AppWindow?
+    var appWatch = AppWatch(), appRules = AppRules()
+    var activeSourceTitle = "video.mkv", liveApplyFailure = ""
+    var profile = 1
+    var availableForApps: Bool { !capture.running }
+    var requested: AppWindow?
+
+    init(_ target: AppWindow) {
+        selectedAppWindow = target
+        frontApp = (target.bundle, target.pid)
+        windows = [AppAutoTests.window(activeSourceTitle, id: target.id, pid: target.pid)]
+        appRules.set(AppRule(bundle: target.bundle, name: "test", profile: EnhancementProfile()))
+    }
+    func foreground(_ bundle: String) -> AppWindow.Match {
+        guard let app = frontApp, app.bundleIdentifier == bundle else { return .none }
+        guard playing else { return .idle }
+        return AppWindow.match(windows ?? [], pid: app.processIdentifier, bundle: bundle)
+    }
+    func isActive(_ target: AppWindow) -> Bool { playing }
+    func applyAfterCountdown(snapshot: Int) {}
+    func showSourceTitle(_ title: String) { activeSourceTitle = title }
+    func clearAutomaticSource() { selectedAppWindow = nil }
+    func finishAutomaticSource() { stopImmediately(); clearAutomaticSource() }
+    func stopImmediately(suppressAuto: Bool = false) {
+        appWatch.cancel(stopping: suppressAuto ? selectedAppWindow : nil)
+        if autoPrevious != nil { clearAutomaticSource() }
+        capture.running = false
+        autoPrevious = nil
+    }
+    func poll(_ times: Int) {
+        for _ in 0..<times { clock += 0.7; tick() }
+    }
+    private func tick() {
+        // ACTUAL_POLL
+        _ = ticket
+        requested = target
+    }
+}
+
 @main struct AppAutoTests {
     typealias Window = TargetOverlayPolicy.WindowMetadata
 
@@ -78,7 +130,7 @@ private struct DelayedSelection {
         precondition(!target.isMovieWindow(in: [window("Same ID.mov", pid: 21)]))
 
         var watch = AppWatch()
-        func observe(_ value: AppWindow.Match) -> AppWindow? { watch.observe(value, frontPID: 20, bundle: AppWindow.iina) }
+        func observe(_ value: AppWindow.Match) -> AppWindow? { watch.observe(value, frontPID: 20, bundle: AppWindow.iina, now: 10) }
         precondition(observe(.single(target)) == nil)
         precondition(observe(.none) == nil)
         precondition(observe(.single(target)) == nil)
@@ -123,17 +175,62 @@ private struct DelayedSelection {
         let browser = "com.apple.Safari"
         func other(_ windows: [Window]) -> AppWindow.Match { AppWindow.match(windows, pid: 20, bundle: browser) }
         let page = AppWindow(id: 1, pid: 20, bundle: browser)
+        let background = AppPoll(page)
+        background.frontApp = ("com.apple.finder", 22)
+        background.poll(1)
+        precondition(!background.capture.running, "An onscreen but background window is still being captured")
+        let paused = AppPoll(target)
+        paused.playing = false
+        paused.poll(3)
+        precondition(paused.capture.running)
+        paused.playing = true
+        paused.poll(1)
+        paused.playing = false
+        paused.poll(6)
+        precondition(!paused.capture.running, "An IINA movie title survived a sustained pause")
+        paused.poll(6)
+        precondition(paused.requested == nil)
+        paused.playing = true
+        paused.poll(2)
+        precondition(paused.requested == target)
+        let stopped = AppPoll(page)
+        stopped.stopImmediately(suppressAuto: true)
+        stopped.playing = false
+        stopped.poll(1)
+        stopped.playing = true
+        stopped.poll(3)
+        precondition(stopped.requested == nil, "A brief signal gap cancelled a manual stop")
+        stopped.playing = false
+        stopped.poll(6)
+        stopped.playing = true
+        stopped.poll(2)
+        precondition(stopped.requested == page)
+        let manualIINA = AppPoll(target)
+        manualIINA.autoPrevious = nil
+        manualIINA.frontApp = (browser, 22)
+        manualIINA.appRules.set(AppRule(bundle: browser, name: "test", profile: EnhancementProfile()))
+        manualIINA.windows?.append(window("Browser", id: 2, pid: 22))
+        manualIINA.poll(6)
+        precondition(manualIINA.capture.running && manualIINA.requested == nil)
+        manualIINA.stopImmediately(suppressAuto: true)
+        manualIINA.poll(2)
+        precondition(manualIINA.requested?.pid == 22, "Stopped IINA must not block a remembered browser")
         precondition(other([window("Any page")]) == .single(page))
         precondition(other([window("", id: 9, width: 1440, height: 88), window(nil)]) == .single(page))
         precondition(other([window("Page"), window("Other Space", id: 2, visible: false)]) == .single(page))
         precondition(other([window("Page"), window("Second", id: 2)]) == .ambiguous)
         precondition(other([window("Tiny", width: 300, height: 200)]) == .none && other([]) == .none)
         watch = AppWatch()
-        func see(_ value: AppWindow.Match) -> AppWindow? { watch.observe(value, frontPID: 20, bundle: browser) }
+        func see(_ value: AppWindow.Match, now: TimeInterval = 10) -> AppWindow? {
+            watch.observe(value, frontPID: 20, bundle: browser, now: now)
+        }
         precondition(see(.single(page)) == nil && see(.single(page)) == page)
         watch.cancel(stopping: page)
         precondition(see(.single(page)) == nil && see(.single(page)) == nil) // stopped by hand while it plays
-        precondition(see(.none) == nil) // paused, so the next play is a new choice
+        precondition(see(.none) == nil && see(.none, now: 20) == nil && watch.stopped == page)
+        precondition(see(.idle, now: 21) == nil && see(.idle, now: 23.9) == nil)
+        precondition(see(.single(page), now: 24) == nil && see(.single(page), now: 25) == nil)
+        precondition(see(.idle, now: 26) == nil && see(.idle, now: 29) == nil && watch.stopped == nil)
         precondition(see(.single(page)) == nil && see(.single(page)) == page)
         watch.cancel()
         precondition(see(.ambiguous) == nil && watch.needsChoice(20))
@@ -220,6 +317,6 @@ private struct DelayedSelection {
         precondition(previous == source)
         let manual = try JSONDecoder().decode(EnhancementProfile.self, from: Data(contentsOf: EnhancementProfileStore.fileURL()))
         precondition(manual == source)
-        print("App selection, playback signal, ambiguity, persistence and migration passed.")
+        print("App selection, focus loss, pause, manual stop, handoff, persistence and migration passed.")
     }
 }

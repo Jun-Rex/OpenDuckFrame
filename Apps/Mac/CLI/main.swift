@@ -192,6 +192,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         case .unavailable: return ("destination_unavailable", "The destination is unavailable.")
         case .writing: return ("writing", "The movie can't be saved there.")
         case .space: return ("disk_space", "Not enough disk space.")
+        case .resultChanged: return ("result_changed", "The saved video or its subtitles have changed or are missing. Use another output name to export again.")
         }
     }
     if let error = error as? CocoaError, error.code == .fileNoSuchFile { return ("not_found", "There is no file at this path.") }
@@ -405,6 +406,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let folder = target.deletingLastPathComponent()
         let destination = try await atDestination(folder, movie) { $0 }
         let digest = try await sourceFingerprint(movie)
+        request.sourceFingerprint = digest
         let origin = Origin.result(recipe, source: digest)
         // Waiting for the destination and reading the whole source can both take a while.
         guard try StagedMovie.identity(movie) == identity else { throw refuse(13) }
@@ -412,12 +414,20 @@ func describe(_ error: Error) -> (code: String, message: String) {
         var path: URL?
         if destination.network {
             _ = try Destination(options.work, localOnly: true)
-            // Preserve the staging key so that pending transfers survive an update.
-            let source = input?.isFileURL == false ? "download \(digest)" : identity
+            // A synced file can retain its path, size, inode and modification time after an edit.
+            let source = input?.isFileURL == false ? "download \(digest)" : "\(identity) \(digest)"
             let settings = "\(recipe) \(request.rate.rawValue) \(request.upscale.rawValue)"
             let local = StagedMovie.path(in: options.work, source: source, settings: settings, target: target)
             path = local
             stage = StagedMovie.load(local)
+            if let staged = stage {
+                try await atDestination(folder, movie) { _ in
+                    do { try await staged.verify() }
+                    catch is CancellationError { throw CancellationError() }
+                    catch let error as TransferError { throw error }
+                    catch { throw TransferError.unavailable }
+                }
+            }
         }
         defer {
             if let path, stopping && !suspended {
@@ -439,7 +449,11 @@ func describe(_ error: Error) -> (code: String, message: String) {
                 request.replaceableFile = Self.attributes(target)[.systemFileNumber] as? NSNumber ?? 0
             } else {
                 // The name alone can't tell whose result this is, and a wrong "exists" could cost someone the original.
-                guard Origin.read(target) == origin else { throw refuse(nameTaken) }
+                switch try await Origin.check(target, recipe: origin) {
+                case .other: throw refuse(nameTaken)
+                case .changed: throw TransferError.resultChanged
+                case .intact: break
+                }
                 try await keepDownload(movie, in: folder)
                 report("skipped", movie, ["reason": "exists", "output": target.path], text: "Skipped: \(target.path) already exists.")
                 return
@@ -474,7 +488,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
                 droppedDynamicMetadata = stage.droppedDynamicMetadata
             } else {
                 let (local, subtitles) = try await render(request, movie)
-                transfer = StagedMovie(movie: local, subtitles: subtitles, droppedDynamicMetadata: droppedDynamicMetadata)
+                transfer = try await StagedMovie(movie: local, subtitles: subtitles, droppedDynamicMetadata: droppedDynamicMetadata)
                 stage = transfer
                 kept = local
                 try transfer.save(path)
@@ -493,7 +507,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
                     copy.replaceableFile = 0
                     publication = try SPOfflinePlacement(request: copy)
                 }
-                let result = try await deliver(source, to: folder, placement: publication, network: true)
+                let result = try await deliver(source, to: folder, placement: publication, network: true, fingerprint: transfer.hashes[source])
                 transfer.deliver(source, as: result)
                 if source == local {
                     self.saved = result
@@ -508,7 +522,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         self.saved = saved
         used.insert(saved.path.lowercased())
-        Origin.write(origin, to: saved)
+        try await Origin.finish(saved, subtitles: companions, recipe: origin, staged: stage)
         try await keepDownload(movie, in: folder)
         if let path {
             stage?.remove(path)
@@ -551,15 +565,16 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
     }
 
-    private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool) async throws -> URL {
+    private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool,
+                         fingerprint: String? = nil) async throws -> URL {
         defer { PartialCopy.sweep(options.work) }
         return try await atDestination(folder, source) { volume in
             guard volume.network == network else { throw TransferError.unavailable }
             let partial = try PartialCopy(in: folder, work: options.work)
             defer { partial.close() }
-            do { return try await volume.copy(source, through: partial.url) { placement.publishTemporaryFile($0) } }
+            do { return try await volume.copy(source, through: partial.url, fingerprint: fingerprint) { placement.publishTemporaryFile($0) } }
             catch is CancellationError { throw CancellationError() }
-            catch let error as TransferError where [.space, .writing].contains(error) { throw error }
+            catch let error as TransferError where [.space, .writing, .resultChanged].contains(error) { throw error }
             catch CocoaError.fileWriteOutOfSpace { throw TransferError.space }
             catch { throw network ? TransferError.unavailable : TransferError.writing }
         }
@@ -580,7 +595,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let target = folder.appendingPathComponent(movie.lastPathComponent)
         let size = Self.attributes(movie)[.size] as? Int64
         guard size != nil, size == Self.attributes(target)[.size] as? Int64, let origin = Origin.read(target) else { return nil }
-        return origin == "download \(try await sourceFingerprint(movie))" ? target : nil
+        let hash = try await sourceFingerprint(movie)
+        guard origin == "download \(hash)", try await Origin.fingerprint(target) == hash else { return nil }
+        return target
     }
 
     private func keepDownload(_ movie: URL, in folder: URL) async throws {

@@ -17,6 +17,11 @@ delay = workbench.split('    private func beginDelayedWindowSelection() {', 1)[1
 handoff = delay[delay.index('        stop()'):delay.index('        let seconds = EnhancementDelayPreference')]
 gate = workbench.split('    private func checkApps() {', 1)[1].split('        let now =', 1)[0]
 tests = tests.replace('// ACTUAL_DELAY_HANDOFF', handoff).replace('// ACTUAL_WATCH_GATE', gate)
+# Keep the polling decisions intact, but substitute the clock and system observations.
+poll = workbench.split('    private func checkApps() {', 1)[1].split('        let generation = capture.currentGeneration', 1)[0]
+poll = poll.replace('ProcessInfo.processInfo.systemUptime', 'clock').replace('NSWorkspace.shared.frontmostApplication', 'frontApp')
+poll = poll.replace('AppWindow.windows(pid: target.pid)', 'windows').replace('AppWindow.foreground(', 'foreground(')
+tests = tests.replace('// ACTUAL_POLL', poll)
 pathlib.Path(sys.argv[2]).write_text(prefix + '\n' + player + '\n' + tests)
 PY
 xcrun swiftc -parse-as-library \

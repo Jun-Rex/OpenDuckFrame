@@ -15,11 +15,13 @@ inline NSDictionary *sourceRecord(NSURL *source) {
 
 inline NSDictionary *recipe(NSURL *source, NSURL *destination, SPOfflineRate rate, NSInteger slow,
                             double start, double duration, SPOfflineUpscale upscale, SPOfflineCodec codec,
-                            SPOfflineCleanup cleanup = SPOfflineCleanupNone, bool animation = false) {
+                            SPOfflineCleanup cleanup = SPOfflineCleanupNone, bool animation = false,
+                            NSString *fingerprint = nil) {
     NSMutableDictionary *key = [sourceRecord(source) mutableCopy];
     [key addEntriesFromDictionary:@{@"target":destination.path, @"rate":@(rate),
              @"slow":@(slow), @"start":@(start), @"duration":@(duration), @"upscale":@(upscale), @"codec":@(codec), @"cleanup":@(cleanup)}];
     if (animation) key[@"animation"] = @YES; // Absent otherwise, so earlier checkpoints still match.
+    if (fingerprint.length) key[@"sourceSHA256"] = fingerprint;
     return key;
 }
 

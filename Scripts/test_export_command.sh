@@ -65,11 +65,18 @@ PY
 expect 1 "failed:name_taken" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
 # A pre-fingerprint export must remain protected even if every field in the old record matches.
 key=app.openduckframe.origin
-record="$(xattr -p "$key" "$saved")"
-xattr -w "$key" "${record#v2 * }" "$saved"
+recipe="$(xattr -p "$key" "$saved" | python3 -c 'import json,sys; print(json.load(sys.stdin)["recipe"].split(" ",2)[2])')"
+xattr -w "$key" "$recipe" "$saved"
 expect 1 "failed:name_taken" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
 expect 0 "started done" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder" --overwrite
 [[ "$(count "$WORK/new/folder")" -eq 1 ]] || fail "Expected one saved movie:"
+
+# An in-place edit can retain the origin attribute even if the result no longer opens.
+python3 -c 'import os,sys; os.truncate(sys.argv[1],128)' "$saved"
+expect 1 "failed:result_changed" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder"
+[[ "$(stat -f %z "$saved")" == 128 ]] || fail "The damaged result was overwritten:"
+expect 0 "started done" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder" --overwrite
+expect 0 "skipped:exists" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder"
 
 # --overwrite must not replace a movie named in the same command.
 named="$WORK/other/$(basename "$saved")"

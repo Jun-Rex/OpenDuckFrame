@@ -178,6 +178,9 @@ static void testHeldDrawings() {
             const bool ink = j >= 80 && j < 96 && i >= line && i < line + 3; // a mouth, not a character
             y[j*stride+i] = uint16_t((ink ? 120 : 760) + (noise ? ((i*7 + j*13) % (2*noise+1)) - noise : 0)) << 6;
         }
+        auto uv = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(p, 1);
+        const size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(p, 1) / 2;
+        for (int j = 0; j < h / 2; ++j) std::fill_n(uv + j * chromaStride, w, uint16_t(512 << 6));
         CVPixelBufferUnlockBaseAddress(p, 0);
         return p;
     };
@@ -220,7 +223,35 @@ static void testGrid() {
     assert(std::abs(first[1].phase - .4) < 1e-6 && std::abs(second[0].phase - .2) < 1e-6);
     auto cut = film.interval(kCMTimeZero, CMTimeMake(1,24), true);
     assert(cut[1].mode == Mode::repeat && !cut[1].next && cut[2].mode == Mode::repeat && cut[2].next);
-    assert(film.interval(kCMTimeZero, CMTimeMake(1,2), false).size() == 1);
+    // A recording paused for half a second must still have 120 pictures in two seconds.
+    int written = 0;
+    for (int i = 0; i < 48;) {
+        int next = i == 11 ? 24 : i + 1;
+        for (auto step : film.interval(CMTimeMake(i,24), CMTimeMake(next,24), false)) {
+            if (i == 11) assert(step.mode == Mode::none && !step.next && step.copies == 32);
+            for (int64_t j = 0; j < step.copies; ++j, ++written)
+                assert(CMTimeCompare(film.fixedTick(step.pts, j), CMTimeMake(written,60)) == 0);
+        }
+        i = next;
+    }
+    assert(written == 120);
+    for (auto rate : {SPOfflineRateOriginal, SPOfflineRateTwice}) {
+        auto gap = Grid{24, rate, 1, kCMTimeZero}.interval(kCMTimeZero, CMTimeMake(1,2), false);
+        assert(gap.size() == 1 && gap[0].copies == 1);
+    }
+    for (auto rate : {SPOfflineRate60, SPOfflineRate120}) {
+        Grid pause{24000./1001, rate, 4, CMTimeMake(71,100)};
+        CMTime end = CMTimeAdd(pause.start, CMTimeMake(1001,1000));
+        auto gap = pause.interval(pause.start, end, true, true);
+        assert(gap.size() == 1 && gap[0].copies == 4 * int(rate) && !gap[0].next && gap[0].mode == Mode::none);
+        CMTime resume = CMTimeAdd(pause.start, CMTimeMake(1001,1000));
+        auto rest = pause.interval(pause.start, end, true, false, resume);
+        assert(rest.size() == 1 && rest[0].copies == 3 * int(rate) && CMTimeCompare(rest[0].pts, resume) == 0);
+        assert(CMTimeCompare(pause.fixedTick(rest[0].pts, rest[0].copies), pause.output(end)) == 0);
+        assert(pause.interval(pause.start, end, true, false, pause.output(end)).empty());
+    }
+    auto longGap = film.interval(kCMTimeZero, CMTimeMake(86400,1), false);
+    assert(longGap.size() == 1 && longGap[0].copies == 86400 * 60);
     auto vfr = film.interval(CMTimeMake(10,1000), CMTimeMake(50,1000), false);
     assert(vfr.size() == 2 && std::abs(vfr[0].phase - 1.0/6) < 1e-6);
     for (int fps : {24, 30}) for (auto rate : {SPOfflineRate60, SPOfflineRate120}) {
@@ -246,6 +277,13 @@ static void testResume(NSURL *root) {
     auto key = [&] { return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10); };
     NSDictionary *initial = key();
     assert([initial isEqual:key()]);
+    auto signedKey = [&](NSString *digest) {
+        return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
+                      SPOfflineCleanupNone, false, digest);
+    };
+    assert(![initial isEqual:signedKey(@"red")]);
+    assert([signedKey(@"red") isEqual:signedKey(@"red")]);
+    assert(![signedKey(@"red") isEqual:signedKey(@"blue")]); // Same file metadata, different content.
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate120, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 2, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 1, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);

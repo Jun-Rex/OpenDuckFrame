@@ -65,6 +65,7 @@ NSError *OutputFiles::prepare(SPOfflineRequest *request) {
         }
         _source = request.sourceURL;
         _destination = request.destinationURL;
+        _files.protectSubtitles = request.keepsProgress;
     }
     return self;
 }
@@ -120,6 +121,7 @@ struct Decoded {
     Frame original;
     std::shared_ptr<Middle> middle;
     CMTime rewind;
+    int64_t copies = 1;
 };
 
 struct Prepared {
@@ -378,7 +380,8 @@ NSError *writingError(AVAssetWriter *writer) {
     _timeScale = _request.rate >= 60 ? 600000 : scale <= INT32_MAX/2 ? scale * 2 : scale;
     if (_request.keepsProgress) {
         NSDictionary *key = recipe(_request.sourceURL, dest, _request.rate, _request.slowdown, _request.startTime,
-                                   _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate);
+                                   _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate,
+                                   _request.sourceFingerprint);
         if (NSError *changed = [info checkSource]) return changed;
         if (info.matroskaURL) {
             NSMutableDictionary *settings = [key mutableCopy];
@@ -794,7 +797,7 @@ NSError *writingError(AVAssetWriter *writer) {
     Frame drawing, repeat;
     bool resting = false;
     auto sendPair = [&](Frame next, Frame raw, bool cut, bool tail) {
-        auto steps = repeats.empty() ? _grid.interval(previous.pts, next.pts, cut, tail)
+        auto steps = repeats.empty() ? _grid.interval(previous.pts, next.pts, cut, tail, _resume)
                                      : _grid.held(previous.pts, repeats, next.pts);
         repeats.clear();
         for (size_t i = 0; i < steps.size();) {
@@ -817,6 +820,7 @@ NSError *writingError(AVAssetWriter *writer) {
             } else {
                 picture.original = step.mode == Mode::repeat && step.next ? raw : original;
                 picture.original.pts = step.pts;
+                picture.copies = step.copies;
             }
             if (!pictures.send(std::move(picture))) return false;
         }
@@ -961,6 +965,11 @@ NSError *writingError(AVAssetWriter *writer) {
                 });
             } else _throttle->end();
             if (!pictures.send({result, task, source.rewind})) return nil;
+            // The writer waits for the first copy's resize before consuming the rest.
+            for (int64_t i = 1; i < source.copies; ++i) {
+                result.pts = _grid.fixedTick(frame.pts, i);
+                if (!pictures.send({result, nil, source.rewind})) return nil;
+            }
         }
     }
     return nil;

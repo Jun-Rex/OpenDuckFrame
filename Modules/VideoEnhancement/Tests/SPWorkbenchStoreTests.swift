@@ -305,6 +305,15 @@ private final class SourceSizeControls {
   scalePreview.profile.interpolationEnabled = true
   scalePreview.refreshPlanLabel()
   precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + ScalerSelection.title(scalePreview.profile.scaleEngineID)))
+  scalePreview.profile.outputWidth = 3842
+  scalePreview.profile.outputHeight = 2160
+  scalePreview.refreshPlanLabel()
+  precondition(scalePreview.statusLabel.stringValue == WorkbenchDimensionPolicy.advice,
+               "A pending plan must not hide the reason its Apply button is disabled")
+  scalePreview.profile.outputWidth = 0
+  scalePreview.profile.outputHeight = 0
+  scalePreview.refreshPlanLabel()
+  precondition(scalePreview.statusLabel.stringValue.contains("Pending"))
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = false
   scalePreview.applied = scalePreview.profile
@@ -534,6 +543,14 @@ private final class SourceSizeControls {
   precondition(live.statusLabel.stringValue == "Detecting frame rate…")
   live.lastStats["detectedVideoFPS"] = 24
   live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.lastStats["favorsLatency"] = true
+  live.lastStats["rateRequestedMultiplier"] = 4
+  live.lastStats["rateEffectiveMultiplier"] = 2
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.contains("retry 4×"))
+  live.lastStats["rateEffectiveMultiplier"] = 4
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Frame generation on")
   live.lastStats["nativeBudgetActive"] = true
@@ -858,6 +875,47 @@ private final class SourceSizeControls {
   precondition(WorkbenchDimensionPolicy.value("1920") == 1920 && WorkbenchDimensionPolicy.value(" 1081 ") == 1080)
   for invalid in ["", "—", "abc", "-2", "1", "99999999999999999999999999", "3.5"] { precondition(WorkbenchDimensionPolicy.value(invalid) == nil) }
   precondition(WorkbenchDimensionPolicy.text(0) == "—" && WorkbenchDimensionPolicy.text(1920) == "1920")
+  precondition(WorkbenchDimensionPolicy.value("3841") == 3841)
+  precondition(WorkbenchDimensionPolicy.value("2161", maximum: WorkbenchDimensionPolicy.maxHeight) == 2161)
+  for source in ["window", "display", "file"] {
+   let controls = WorkbenchActionControls()
+   controls.activeSourceKind = source
+   controls.capture.target = 1
+   if source == "file" { controls.filePlayer = WorkbenchActionControls.Player() }
+   controls.profile.sourceKind = source
+   controls.profile.scaleEnabled = true
+   controls.profile.interpolationEnabled = false
+   for (width,height) in [(3842,2160), (3840,2162), (0,1080), (1920,0), (1920,1079), (2147483648,1080), (1920, Int.max)] {
+    controls.profile.outputWidth = width
+    controls.profile.outputHeight = height
+    let data = try JSONEncoder().encode(controls.profile)
+    controls.profile = EnhancementProfileStore.decode(data, fallbackName: "size")!
+    precondition(controls.profile.outputWidth == width && controls.profile.outputHeight == height)
+    controls.refreshActions()
+    precondition(controls.startButton?.isEnabled == false && controls.startButton?.keyEquivalent == "",
+                 "Invalid saved sizes must not reach the scaler")
+    precondition(controls.startButton?.toolTip?.contains("3840") == true)
+    controls.triggerStart()
+    controls.triggerDelayedStart()
+    precondition(controls.selectedStarts == 0 && controls.delayedStarts == 0)
+    precondition(WorkbenchDimensionPolicy.output(controls.profile) == nil)
+    if source == "window" { precondition(controls.delayedStartButton?.isEnabled == false) }
+   }
+   controls.profile.scaleEnabled = false
+   controls.profile.interpolationEnabled = true
+   controls.refreshActions()
+   precondition(WorkbenchDimensionPolicy.output(controls.profile)?.width == 0)
+   precondition(controls.startButton?.isEnabled == true, "A disabled scaler must ignore its old dimensions")
+   controls.profile.scaleEnabled = true
+   for (width,height) in [(3840,2160), (0,0)] {
+    controls.profile.outputWidth = width
+    controls.profile.outputHeight = height
+    controls.refreshActions()
+    let output = WorkbenchDimensionPolicy.output(controls.profile)!
+    precondition(output.width == width && output.height == height)
+    precondition(controls.startButton?.isEnabled == true && !controls.statusLabel.stringValue.contains("3840"))
+   }
+  }
   let temp=FileManager.default.temporaryDirectory.appendingPathComponent("odf-config-contract-"+UUID().uuidString)
   try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
   defer { try? FileManager.default.removeItem(at:temp) }

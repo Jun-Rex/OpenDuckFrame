@@ -4,6 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+# --cpu checks just the P010 drawing detector, including crops and partial tiles.
+xcrun clang++ -std=c++20 -O2 -fobjc-arc -Wall -Wextra \
+  "$ROOT/Modules/VideoEnhancement/Tests/SPOfflineDrawingTests.mm" \
+  -framework Foundation -framework CoreVideo -framework CoreGraphics -o "$WORK/drawings"
+"$WORK/drawings"
+if [[ "${1:-}" == --cpu ]]; then exit 0; fi
 PROBE="$(bash "$ROOT/Scripts/build_offline_probe.sh" "$WORK/probe" | tail -1)"
 cd "$WORK"
 python3 - "$PROBE" <<'PY'
@@ -58,5 +64,16 @@ for hold, crf in [(2, 12), (3, 12), (2, 30)]:
 movie("pose.mp4", [60]*12 + [100]*12, 12)
 rest, _ = export("pose.mp4", "--fps2x", "--animation")
 assert all(abs(c - rest[0]) < 1 for c in rest[:23]) and all(abs(c - rest[-1]) < 1 for c in rest[24:]), rest
+# A one-frame orange flash on a gray background with exactly the same luma.
+# At 2x, source frame 1 still needs to be orange in output frame 2.
+flash = "eq(N,1)*between(X,136,183)*between(Y,66,113)"
+pattern = (f"nullsrc=s={W}x{H}:r=24:d=0.5,format=yuv420p,"
+           f"geq=lum=128:cb='if({flash},88,128)':cr='if({flash},188,128)'")
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", pattern, "-c:v", "libx264", "-qp", "0",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "flash.mp4"], check=True)
+export("flash.mp4", "--fps2x", "--animation")
+rgb = subprocess.check_output(["ffmpeg", "-v", "error", "-i", "out.mp4", "-vf", "crop=32:32,scale=1:1:flags=area",
+                               "-pix_fmt", "rgb24", "-fps_mode", "passthrough", "-f", "rawvideo", "-"])
+assert len(rgb) == 24*3 and rgb[6] - rgb[8] > 100 and abs(rgb[0] - rgb[2]) < 10, rgb[:15]
 print("Offline animation export passed.")
 PY

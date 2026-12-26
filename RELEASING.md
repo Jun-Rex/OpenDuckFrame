@@ -147,12 +147,12 @@ release history, and only prepares local artifacts.
 ```sh
 python3 Scripts/community_release.py \
   --app /path/to/OpenDuckFrame.app --app-activity \
-  --version 0.22.4 --build-number 91 \
+  --version 0.22.5 --build-number 92 \
   --binary-source-commit FULL_40_CHARACTER_COMMIT \
-  --notes Distribution/release-notes/0.22.4.html \
+  --notes Distribution/release-notes/0.22.5.html \
   --previous-feed /path/to/current-appcast.xml \
   --signing-keychain /path/to/community-signing.keychain-db \
-  --output .build/releases/0.22.4-91
+  --output .build/releases/0.22.5-92
 ```
 
 Stage the versioned ZIP and DMG with their SHA-256 files, applicable relinking

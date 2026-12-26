@@ -1355,11 +1355,32 @@ private func applyNativeQualityPreset(_ profile: inout EnhancementProfile) {
 }
 
 private enum WorkbenchDimensionPolicy {
-    static func value(_ text: String) -> Int? {
+    static let maxWidth = 3840, maxHeight = 2160
+
+    @MainActor static var advice: String {
+        EnhancementText.t("Choose Automatic or even dimensions up to 3840×2160.", "请选择自动尺寸，或输入不超过 3840×2160 的偶数宽高。")
+    }
+
+    // Keep an oversized entry visible for correction. Validate saved values too,
+    // before converting them to either the live API's Int32 or a file scaler's factor.
+    static func output(_ profile: EnhancementProfile) -> (width: Int32, height: Int32)? {
+        let width = profile.outputWidth, height = profile.outputHeight
+        if !profile.scaleEnabled || (width == 0 && height == 0) { return (0, 0) }
+        guard (2...maxWidth).contains(width), (2...maxHeight).contains(height),
+              width.isMultiple(of: 2), height.isMultiple(of: 2) else { return nil }
+        return (Int32(width), Int32(height))
+    }
+
+    static func canStart(_ profile: EnhancementProfile) -> Bool {
+        // File playback can keep interpolation running when the scaler is unavailable.
+        (profile.sourceKind == "file" && profile.interpolationEnabled) || output(profile) != nil
+    }
+
+    static func value(_ text: String, maximum: Int = maxWidth) -> Int? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
               let number = Int(trimmed), number >= 2 else { return nil }
-        return number & ~1
+        return number > maximum ? number : number & ~1
     }
     static func text(_ value: Int) -> String { value > 0 ? String(value) : "—" }
     static func editable(sizeIndex: Int, scaleEnabled: Bool) -> Bool { scaleEnabled && sizeIndex == 4 }
@@ -3873,8 +3894,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if let field = notification.object as? NSTextField, field === widthField || field === heightField {
             let previous = dimensionEditOriginal.removeValue(forKey: ObjectIdentifier(field))
             let fallback = field === widthField ? profile.outputWidth : profile.outputHeight
-            let value = WorkbenchDimensionPolicy.value(field.stringValue) ??
-                previous.flatMap(WorkbenchDimensionPolicy.value) ?? (fallback >= 2 ? fallback : (field === widthField ? 1920 : 1080))
+            let maximum = field === widthField ? WorkbenchDimensionPolicy.maxWidth : WorkbenchDimensionPolicy.maxHeight
+            let value = WorkbenchDimensionPolicy.value(field.stringValue, maximum: maximum) ??
+                previous.flatMap { WorkbenchDimensionPolicy.value($0, maximum: maximum) } ?? (fallback >= 2 ? fallback : (field === widthField ? 1920 : 1080))
             field.stringValue = String(value)
             controlChanged()
             return
@@ -4224,7 +4246,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 ? EnhancementText.t("Fixed FPS limit", "固定帧率上限") + "  \(Int(WorkbenchRate.fileFPSLimit)) FPS"
                 : EnhancementText.t("Choose up to 5× the source FPS.", "固定帧率不能超过片源帧率的 5 倍。")
         }
-        if start.isEnabled && !waiting && !pending {
+        let invalidOutput = !waiting && !pending && !WorkbenchDimensionPolicy.canStart(profile)
+        if invalidOutput {
+            start.isEnabled = false
+            delay.isEnabled = false
+            start.toolTip = WorkbenchDimensionPolicy.advice
+            delay.toolTip = start.toolTip
+        } else if start.isEnabled && !waiting && !pending {
             start.toolTip = EnhancementText.t("Start immediately with ⌘Return", "按 ⌘回车跳过倒计时")
         }
         let primary = !start.isHidden && start.isEnabled
@@ -4236,7 +4264,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         stop.contentTintColor = nil
         let warning = statusLabel.textColor == .systemOrange || statusLabel.textColor == .systemRed
         if !warning {
-            if idle && !canEnhance && !capture.running {
+            if !invalidOutput && statusLabel.stringValue == WorkbenchDimensionPolicy.advice {
+                statusLabel.stringValue = planLabel.stringValue
+            }
+            if invalidOutput {
+                statusLabel.stringValue = WorkbenchDimensionPolicy.advice
+            } else if idle && !canEnhance && !capture.running {
                 statusLabel.stringValue = EnhancementText.t("Turn on frame generation or upscaling.", "请开启补帧或超分。")
             } else if idle && !selected && !capture.running {
                 if file {
@@ -4274,6 +4307,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         interpolating: plan.interpolationActive && !native, detecting: detecting, note: plan.scaleNote)
                 } else if current && detecting {
                     statusLabel.stringValue = EnhancementText.t("Detecting frame rate…", "正在识别帧率…")
+                } else if current && plan.interpolationActive && !native,
+                          lastStats["favorsLatency"] as? Bool == true,
+                          lastStats["rateRequestedMultiplier"] as? Int == 4,
+                          lastStats["rateEffectiveMultiplier"] as? Int == 2 {
+                    statusLabel.stringValue = EnhancementText.t("Using 2× for now. Will retry 4×.", "暂用 2× 补帧，稳定后重试 4×。")
                 } else if current && plan.interpolationActive && !native {
                     statusLabel.stringValue = plan.scaleActive
                         ? ScalerSelection.status(EnhancementText.t("Generating frames and upscaling", "正在补帧和超分"),
@@ -4422,8 +4460,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             contentPopup.lastItem?.representedObject = content.rawValue
         }
         contentPopup.toolTip = EnhancementText.t(
-            "Video detects 24, 25 or 30 FPS and buffers for even motion. Game shows each picture as early as this Mac can. If video lags behind its audio, choose Other.",
-            "「视频」会识别 24、25 或 30 帧，用缓冲换平稳。「游戏」让每张画面尽早出现，操作更跟手。视频画面跟不上声音时，可以选「其他」。")
+            "Video detects the frame rate and buffers for even motion. Game shows each picture as early as this Mac can. If video lags behind its audio, choose Other.",
+            "「视频」会识别帧率，用缓冲换平稳。「游戏」让每张画面尽早出现，操作更跟手。视频画面跟不上声音时，可以选「其他」。")
         lowLatencySizePopup.setAccessibilityLabel(EnhancementText.t("Interpolation detail", "补帧细节"))
         lowLatencySizePopup.removeAllItems()
         lowLatencySizePopup.addItems(withTitles: [
@@ -4879,11 +4917,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     @objc private func foregroundApplicationChanged(_ note: Notification) {
-        if let session = quickWindow,
-           let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           app.processIdentifier != session.owner {
-            stopQuickWindow()
-            return
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            if let session = quickWindow, app.processIdentifier != session.owner {
+                stopQuickWindow()
+                return
+            }
+            if autoPrevious != nil, case let .window(_, owner) = capture.target, app.processIdentifier != owner {
+                stopImmediately()
+                return
+            }
         }
         updateTargetPanels()
         updateFPSOverlay()
@@ -5621,6 +5663,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             return
         }
         guard hasSelectedSource else { chooseCurrentKind(); return }
+        guard WorkbenchDimensionPolicy.canStart(profile) else { return }
         startSelectedSource()
     }
 
@@ -5634,7 +5677,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             statusLabel.textColor = .labelColor
             return
         }
-        guard profile.sourceKind == "window" else { return }
+        guard profile.sourceKind == "window", WorkbenchDimensionPolicy.output(profile) != nil else { return }
         beginDelayedWindowSelection()
     }
 
@@ -5771,6 +5814,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         autoStarting = nil
         refreshActions()
         readControls()
+        guard WorkbenchDimensionPolicy.canStart(profile) else { refreshActions(); return }
         let selectedFile = selectedFilePlayer()?.openMediaPath
         if profile.sourceKind == "file" {
             guard selectedFile != nil else { chooseFile(); return }
@@ -6006,6 +6050,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             applyFileRequest()
             return
         }
+        guard let request = planRequest(snapshot) else {
+            if quickWindow != nil { stopQuickWindow(WorkbenchDimensionPolicy.advice) }
+            else if autoPrevious != nil { stopImmediately(suppressAuto: true) }
+            else { statusLabel.stringValue = WorkbenchDimensionPolicy.advice }
+            return
+        }
         if capture.captureCapFPS != snapshot.effectiveCaptureLimit {
             capture.captureCapFPS = snapshot.effectiveCaptureLimit
             if capture.running { _ = capture.restart() }
@@ -6017,7 +6067,6 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         pendingApply = snapshot
         liveApplyFailure = ""
         pendingSourceGeneration = capture.currentGeneration
-        let request = planRequest(snapshot)
         let requestID = liveApply.begin()
         request.requestID = requestID
 #if ODF_AIR_BETA_DIAGNOSTIC
@@ -6320,7 +6369,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         sizePopup.isEnabled = profile.scaleEngineID != ScalerSelection.animation
         refreshScaleChoices()
         srInputRow?.isHidden = profile.sourceKind == "file" || profile.usesEfficientScaling
-        if profile.scaleEngineID == "apple.video-sr" {
+        if WorkbenchDimensionPolicy.output(profile) == nil {
+            srInputHint.stringValue = WorkbenchDimensionPolicy.advice
+        } else if profile.scaleEngineID == "apple.video-sr" {
             // A size set by hand is kept, so only automatic sizes can switch.
             let automatic = profile.outputWidth == 0 && profile.outputHeight == 0
             srInputHint.stringValue = (profile.sourceKind == "file" ? "" : EnhancementText.t("Turn off frame generation first. ", "请先关闭补帧。"))
@@ -6861,6 +6912,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             }
         }
         let sourcePath = player.openMediaPath
+        let invalidOutput = WorkbenchDimensionPolicy.output(request) == nil
+        if invalidOutput && !request.interpolationEnabled {
+            fileApplyError = WorkbenchDimensionPolicy.advice
+            statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
+        }
         let useRife = request.interpolationEnabled && request.interpolationEngineID == "rife.metal"
         let useLowLatency = request.interpolationEnabled && request.interpolationEngineID == "apple.lowlatency"
         let useDistil = request.interpolationEnabled && request.interpolationEngineID == "distildrba.coreml"
@@ -6871,7 +6927,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         statusLabel.stringValue = EnhancementText.t("Preparing file enhancement…", "正在准备文件增强…")
         statusLabel.textColor = .labelColor
 
-        var scaleFailure = ""
+        var scaleFailure = invalidOutput ? SPScaleNoteOutput : ""
         func finish(_ ready: Bool, _ message: String) {
             guard self.filePreparing, self.filePrepareToken == token else { return }
             self.filePreparing = false; self.filePreparingPlayer = nil; self.refreshActions()
@@ -6946,7 +7002,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         func prepareScaler(_ completion: @escaping (Bool, String) -> Void) {
             guard self.filePreparing, self.filePrepareToken == token else { return }
-            guard request.scaleEnabled else { completion(true, ""); return }
+            guard request.scaleEnabled && !invalidOutput else { completion(true, ""); return }
             player.workbenchPrepareFileScaler(engine: request.scaleEngineID, variant: request.fileScaleVariant,
                                               width: request.outputWidth, height: request.outputHeight,
                                               pictures: pictures) { ready, message in
@@ -7051,11 +7107,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             .first(where: { $0.workbenchHasVideo }) ?? displayed
     }
 
-    private func planRequest(_ snapshot: EnhancementProfile? = nil) -> SPLivePlanRequest {
-        var profile = snapshot ?? self.profile
+    private func planRequest(_ snapshot: EnhancementProfile) -> SPLivePlanRequest? {
+        var profile = snapshot
         applyAirBetaPreset(&profile)
         LiveEngineSelection.normalize(&profile)
         ScalerSelection.normalize(&profile)
+        guard let output = WorkbenchDimensionPolicy.output(profile) else { return nil }
         let request = SPLivePlanRequest()
         if profile.sourceKind == "file" {
             request.captureSourceKind = .file
@@ -7115,8 +7172,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             request.requiredSourceAfterHost = sourceWindowConfirmedAfter
         }
         // The output size belongs to upscaling, and its control is hidden while that is off.
-        request.outputWidth = Int32(profile.scaleEnabled ? profile.outputWidth : 0)
-        request.outputHeight = Int32(profile.scaleEnabled ? profile.outputHeight : 0)
+        request.outputWidth = output.width
+        request.outputHeight = output.height
         request.viewMode = liveViewMode
         request.captureCapFPS = Int32(profile.effectiveCaptureLimit)
         return request
@@ -7166,7 +7223,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 receipt: lastStatsReceipt, generation: capture.currentGeneration,
                 config: processor.resolvedPlan.configVersion, running: capture.running, paused: capture.paused)
         let input = current ? WorkbenchRate.liveInput(lastStats, automatic: profile.usesAutomaticVideoCadence) : nil
-        let target = WorkbenchRate.target(effectiveRate, input: input)
+        let liveTarget = current && profile.matchesDisplay && !hasPendingFormChanges
+            ? LiveFPSOverlay.matchedTarget(lastStats) : nil
+        let target = liveTarget ?? WorkbenchRate.target(effectiveRate, input: input)
         let limited = profile.interpolationEnabled && screenHz > 0 && (target ?? 0) > Double(screenHz) + 1
         let reason = EnhancementText.runtime(processor.resolvedPlan.unavailableReason ?? "")
         let liveEngine = processor.resolvedPlan.engineID ?? ""
@@ -7235,7 +7294,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let awaitingStart = profile.sourceKind != "file" && capture.running && !isEnhancing
             && pendingApply == nil && !countdown.active && liveApplyFailure.isEmpty && reason.isEmpty
             && statusLabel.textColor != .systemRed && statusLabel.textColor != .systemOrange
-            && (profile.interpolationEnabled || profile.scaleEnabled)
+            && (profile.interpolationEnabled || profile.scaleEnabled) && WorkbenchDimensionPolicy.canStart(profile)
         let pendingFeatures = [
             profile.interpolationEnabled ? "\(Self.engineDisplayName(profile.interpolationEngineID, model: profile.modelID)) \(rate)" : "",
             profile.scaleEnabled ? ScalerSelection.title(profile.scaleEngineID) : ""
@@ -7478,7 +7537,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     parts.append(EnhancementText.t("Detecting frame rate…", "正在识别帧率…"))
                 }
             } else {
-                parts.append(EnhancementText.t("Detects 24, 25 or 30 FPS", "可识别 24、25 或 30 FPS"))
+                parts.append(profile.matchesDisplay
+                    ? EnhancementText.t("Detects video frame rate", "自动识别视频帧率")
+                    : EnhancementText.t("Detects 24, 25 or 30 FPS", "可识别 24、25 或 30 FPS"))
             }
         }
         if detailsExpanded, fresh, processor.resolvedPlan.interpolationActive, processor.resolvedPlan.engineID == "apple.lowlatency",
@@ -7542,7 +7603,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         case 5, 6: profile.outputWidth = 0; profile.outputHeight = 0
         default:
             profile.outputWidth = WorkbenchDimensionPolicy.value(widthField.stringValue) ?? (profile.outputWidth >= 2 ? profile.outputWidth : 1920)
-            profile.outputHeight = WorkbenchDimensionPolicy.value(heightField.stringValue) ?? (profile.outputHeight >= 2 ? profile.outputHeight : 1080)
+            profile.outputHeight = WorkbenchDimensionPolicy.value(heightField.stringValue, maximum: WorkbenchDimensionPolicy.maxHeight) ?? (profile.outputHeight >= 2 ? profile.outputHeight : 1080)
         }
         if profile.sourceKind == "file" { profile.outputFullscreen = fullscreenCheck.state == .on }
         profile.windowOutputMode = "follow"
@@ -8566,9 +8627,9 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
 
     private var availableForApps: Bool {
         // A remembered empty tab after relaunch isn't an intentional source choice. A window chosen by
-        // hand holds its place while it is captured, not after it was stopped.
+        // hand holds its place through startCapture and playback, not after it was stopped.
         quickWindow == nil && (profile.sourceKind == "window" || (!manualSourceChoice && activeSourceKind.isEmpty)) &&
-        !capture.running && !capture.paused &&
+        capture.idleForShortcut &&
         !choosingWindow && !delayedWindowSelection && !startImmediatelyAfterPreparation && !countdown.active &&
         pendingApply == nil && !filePreparing && fileOutputPlayer == nil && selectedFilePlayer() == nil &&
         guideStep == nil && !guideStartScheduled && NSApp.modalWindow == nil && window?.attachedSheet == nil
@@ -8595,9 +8656,14 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= autoNextCheck else { return }
         autoNextCheck = now + (autoStarting == nil ? 0.6 : 0.2)
-        // A window chosen by hand stays under manual control. IINA is the exception: it
-        // reuses its window for the next movie.
-        if let target = selectedAppWindow, autoPrevious != nil || target.namesMovies {
+        let front = NSWorkspace.shared.frontmostApplication
+        // Track a manually selected IINA window only while capturing. After a manual
+        // stop it must not prevent a different remembered app from starting.
+        if let target = selectedAppWindow, autoPrevious != nil || (target.namesMovies && capture.running) {
+            if autoPrevious != nil, let front, front.processIdentifier != target.pid {
+                stopImmediately()
+                return
+            }
             // During a playlist change even a player can be titled "IINA".
             // Always check liveness before classifying the new title.
             guard let windows = AppWindow.windows(pid: target.pid) else {
@@ -8608,7 +8674,7 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
             // A manually chosen movie can be on another Space while the user
             // configures it. Only retire it when IINA itself is in front.
             let movieInFront = target.namesMovies && AppWindow.isMovie(activeSourceTitle) &&
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+                front?.processIdentifier == target.pid
             if !current.onscreen && (autoPrevious != nil || movieInFront) {
                 finishAutomaticSource()
                 return
@@ -8624,11 +8690,7 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
                 applyAfterCountdown(snapshot: profile)
             } else if !capture.running || (!liveApplyFailure.isEmpty && !isEnhancing) {
                 stopImmediately(suppressAuto: true)
-            } else if !target.namesMovies, appWatch.ended(playing: isActive(target), now: now) {
-                stopImmediately()
-            } else if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, front != target.bundle,
-                      appRules.rule(for: front) != nil, case .single = AppWindow.foreground(front) {
-                // The viewer went on to another remembered app that is playing too.
+            } else if appWatch.ended(playing: isActive(target), now: now) {
                 stopImmediately()
             }
             return
@@ -8637,9 +8699,8 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         if let target = selectedAppWindow, !capture.running, let windows = AppWindow.windows(pid: target.pid),
            !windows.contains(where: { $0.id == target.id }) { clearAutomaticSource() }
         guard autoPrevious == nil, appWatch.ticket == nil else { return }
-        let front = NSWorkspace.shared.frontmostApplication
         guard let bundle = front?.bundleIdentifier, appRules.rule(for: bundle) != nil, availableForApps else { appWatch.cancel(); return }
-        guard let target = appWatch.observe(AppWindow.foreground(bundle), frontPID: front?.processIdentifier, bundle: bundle),
+        guard let target = appWatch.observe(AppWindow.foreground(bundle), frontPID: front?.processIdentifier, bundle: bundle, now: now),
               let ticket = appWatch.ticket else { return }
         let generation = capture.currentGeneration
         capture.refreshShareable { [weak self] result in

@@ -156,50 +156,45 @@ NSError *SourceTracks::open(SPOfflineMediaInfo *info, AVAssetReader *reader, AVA
 // Publish companions before the movie, so a failed companion cannot replace an approved destination.
 NSURL *SourceTracks::publish(OutputFiles &files, SPOfflineRequest *request, NSArray<NSURL *> **urls) {
     auto src = request.sourceURL, dst = request.destinationURL;
-    if (sidecars.empty()) return files.publish(src, dst);
-    NSMutableArray<NSURL *> *saved = [NSMutableArray array];
-    auto stage = [&](NSURL *movie) {
-        for (auto &item : sidecars) {
-            OutputFiles companion;
-            companion.movie = item.file;
-            companion.source = files.source;
-            NSString *name = [NSString stringWithFormat:@"%@.%@.%@", movie.lastPathComponent.stringByDeletingPathExtension,
-                              item.language, item.file.pathExtension];
-            auto target = [movie.URLByDeletingLastPathComponent URLByAppendingPathComponent:name];
-            NSURL *url = companion.publish(src, target);
-            if (!url) return false;
-            [saved addObject:url];
-        }
-        return true;
-    };
-    auto undo = [&] {
-        for (NSUInteger i = 0; i < saved.count; ++i)
-            [NSFileManager.defaultManager moveItemAtURL:saved[i] toURL:sidecars[i].file error:nil];
-        [saved removeAllObjects];
-    };
-    NSURL *result = nil;
-    if (files.destinationHandle && files.stillApproved(src, dst)) {
-        if (stage(dst) && files.stillApproved(src, dst) &&
-            !rename(files.movie.fileSystemRepresentation, dst.fileSystemRepresentation)) result = dst;
-    } else {
-        result = files.publish(src, dst, [&](int fd, const char *from, int toFD, const char *path, unsigned flags) {
-            if (!stage([NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil])) {
-                errno = EIO;
-                return -1;
-            }
-            if (!renameatx_np(fd, from, toFD, path, flags)) return 0;
-            int code = errno;
-            if (unsupportedRename(code)) {
-                Placement status = reserveAndRename(from, path);
-                if (status == Placement::saved) return 0;
-                code = status == Placement::occupied ? EEXIST : EIO;
-            }
-            undo();
-            errno = code;
-            return -1;
-        });
+    files.protectSubtitles = true;
+    if (sidecars.empty()) {
+        *urls = @[];
+        return files.publish(src, dst);
     }
-    if (!result) undo();
+    NSMutableArray<NSString *> *suffixes = [NSMutableArray array];
+    NSMutableSet<NSString *> *used = [NSMutableSet set];
+    std::vector<std::optional<FileID>> originals;
+    for (auto &item : sidecars) {
+        NSString *name = [item.language stringByAppendingPathExtension:item.file.pathExtension];
+        NSString *suffix = name;
+        for (NSUInteger n = 2; [used containsObject:suffix.lowercaseString]; ++n) suffix = numberedName(name, n);
+        [used addObject:suffix.lowercaseString];
+        [suffixes addObject:suffix];
+        originals.push_back(identity(item.file));
+    }
+    NSMutableArray<NSURL *> *saved = [NSMutableArray array];
+    NSURL *result = files.publishGroup(src, dst, [&](NSURL *movie, bool replace) {
+        if (!replace && identity(movie)) return Placement::occupied;
+        NSString *stem = movie.lastPathComponent.stringByDeletingPathExtension;
+        Placement status = Placement::saved;
+        for (NSUInteger i = 0; i < sidecars.size(); ++i) {
+            NSString *name = [stem stringByAppendingFormat:@".%@", suffixes[i]];
+            auto target = [movie.URLByDeletingLastPathComponent URLByAppendingPathComponent:name];
+            status = placeExclusive(sidecars[i].file, target);
+            if (status != Placement::saved) break;
+            [saved addObject:target];
+        }
+        if (status == Placement::saved) status = files.placeMovie(src, movie, replace);
+        if (status == Placement::saved) return status;
+        // A competing export can take the name after the directory scan.
+        // Roll back this group's staged files before trying the next movie name.
+        for (NSUInteger i = 0; i < saved.count; ++i) {
+            if (identity(saved[i]) != originals[i] ||
+                placeExclusive(saved[i], sidecars[i].file) != Placement::saved) status = Placement::failed;
+        }
+        [saved removeAllObjects];
+        return status;
+    });
     *urls = saved;
     return result;
 }

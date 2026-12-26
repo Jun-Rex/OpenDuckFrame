@@ -117,11 +117,43 @@ static void checkBudget() {
     assert(budget.divisor == 1 && budget.reducedFPS(rate, 24) == 0);
 }
 
+static void checkSlowPlayback() {
+    // The engine has more time per pair at slow speed. Its output grid is
+    // still in media time, so the fallback steps stay the same.
+    for (double speed : {0.25, 0.5, 1.0}) {
+        for (int source : {24, 25, 30, 50}) {
+            for (int target : {60, 120}) {
+                SPRateRequest rate;
+                rate.kind = SPRateKind::FixedFPS;
+                rate.fps = {target, 1};
+                const double wallUs = 1e6 / (source * speed);
+                FileInferenceBudget wait;
+                SPFileDisplayBudget budget;
+                auto pressure = [&] {
+                    for (int i = 0; i < 2; ++i)
+                        budget.completed(wait, int64_t(wallUs * 1.2), wallUs, rate, source);
+                    assert(!budget.played(wait, 1e6));
+                    return budget.reducedFPS(rate, source);
+                };
+                if (speed < 1) {
+                    for (int i = 0; i < 2; ++i)
+                        budget.completed(wait, int64_t(1.2e6 / source), wallUs, rate, source);
+                    assert(budget.divisor == 1);
+                }
+                if (target == 120 && source <= 30) assert(pressure() == 60);
+                if (target > 2 * source && source != 30) assert(pressure() == 2 * source);
+                assert(pressure() == source);
+            }
+        }
+    }
+}
+
 int main() {
     assert(spFileRateAllowed({120, 1}, 24000./1001));
     assert(!spFileRateAllowed({121, 1}, 24));
     assert(!spFilePairAllowed({120, 1}, 50000));
     checkBudget();
+    checkSlowPlayback();
     for (int hz : {60, 120}) for (int n : {24, 25, 30, 24000, 30000})
         grid(n, n > 1000 ? 1001 : 1, hz);
     puts("File display grids, eighths, seek and cuts passed");

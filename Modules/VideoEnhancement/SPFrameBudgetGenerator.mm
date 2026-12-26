@@ -31,6 +31,10 @@ extern "C" {
 
 using namespace sp;
 
+static bool SPDefaultFileDoubleRate(const SPRateRequest &rate, bool hasProvider) {
+    return !hasProvider && rate.kind == SPRateKind::Multiplier && rate.multiplier == 2;
+}
+
 struct SPBudgetPreviousSource {
     CVPixelBufferRef buffer; int64_t ptsUs;
     SPBudgetPreviousSource(CVPixelBufferRef b,int64_t pts):buffer(CVPixelBufferRetain(b)),ptsUs(pts) {}
@@ -455,6 +459,10 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     if (request.kind == SPRateKind::FixedFPS && !spFileRateAllowed(request.fps, _media.videoFps)) return NO;
     _pendingFileRate = request;
     return YES;
+}
+- (BOOL)fileUsesDefaultDoubleRate {
+    std::lock_guard<std::mutex> lock(_mtx);
+    return SPDefaultFileDoubleRate(_pendingFileRate, _pendingFileProvider != nil);
 }
 - (double)fileCadenceMultiplier {
     std::lock_guard<std::mutex> lock(_mtx);
@@ -1138,7 +1146,11 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     SPInterpolationRoutingContext rc;
     rc.requested = mode != SPFrameInterpolationModeOff;
     bool fileProviderSelected;
-    { std::lock_guard<std::mutex> lock(_mtx); fileProviderSelected = _activeFileProvider != nil; }
+    {
+        std::lock_guard<std::mutex> lock(_mtx);
+        fileProviderSelected = _activeFileProvider != nil;
+        rc.enforceDisplayLimit = SPDefaultFileDoubleRate(_activeFileRate, fileProviderSelected);
+    }
     rc.apiAvailable = rc.requested && (fileProviderSelected || SPFRCEngine.isAvailable);
     rc.dynamicHDRUnsafe = _media.dynamicHDRUnsafe || (fileProviderSelected && (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) ||
         (_media.dynamicHDRRequiresMetadata && !spMotionDoviFrameEligible(buffer));
@@ -1147,11 +1159,6 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     rc.playbackRate = _live.playbackRate->load();
     rc.videoFPS = _media.videoFps;
     rc.displayMaximumFPS = _live.displayMaximumFPS->load();
-    {
-        std::lock_guard<std::mutex> lock(_mtx);
-        if (fileProviderSelected || _activeFileRate.kind == SPRateKind::FixedFPS || _activeFileRate.multiplier != 2)
-            rc.enforceDisplayLimit = false;
-    }
     rc.width = width; rc.height = height;
     rc.supportedPixelFormat = spMotionPixelFormatIsSupported(format) && CVPixelBufferGetPlaneCount(buffer) >= 2;
     rc.supportedChromaSiting = rc.supportedPixelFormat && spMotionFrameHasSupportedChromaSiting(buffer);
@@ -1285,8 +1292,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         const double panelMax = _live.displayMaximumFPS->load();
         const int64_t minOut = panelMax > 1.0 ? (int64_t)llround(1000000.0 / panelMax) : 16667;
         const double midWall = validTiming ? (double)delta / (2.0 * std::max(rc.playbackRate, 0.01)) : 0.0;
-        const bool extended = fileProviderSelected || _activeFileRate.kind == SPRateKind::FixedFPS || _activeFileRate.multiplier != 2;
-        const bool cadenceOK = validTiming && (extended || midWall + 1000.0 >= (double)minOut);
+        const bool cadenceOK = validTiming && (!rc.enforceDisplayLimit || midWall + 1000.0 >= (double)minOut);
         const bool compatible = prev.eligible && eligible && !prev.chainEnd && prev.generation == generation &&
             CVPixelBufferGetWidth(prev.buffer) == width && CVPixelBufferGetHeight(prev.buffer) == height &&
             CVPixelBufferGetPixelFormatType(prev.buffer) == format &&
@@ -1312,8 +1318,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         }
     }
 
-    const bool extendedCadence = fileProviderSelected || _activeFileRate.kind == SPRateKind::FixedFPS || _activeFileRate.multiplier != 2;
-    if (extendedCadence) {
+    if (!rc.enforceDisplayLimit) {
         if (!_fileCadenceStarted || _ring.empty()) {
             _fileDisplay.anchorUs = ptsUs;
             _fileCadenceStarted = _fileCadence.reset(_activeFileRate, (uint64_t)generation);

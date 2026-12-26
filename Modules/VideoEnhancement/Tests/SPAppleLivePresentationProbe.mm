@@ -53,7 +53,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     // Optional cases beyond the fixed profile, read from the environment.
     auto option=^int(const char *name,int fallback){const char *v=getenv(name);return v?atoi(v):fallback;};
     NSString *profile=@(argv[3]);
-    const int matchHz=[profile isEqual:@"match120"] ? 120 : ([profile isEqual:@"match60"] ? 60 : 0);
+    const BOOL fast=[profile isEqual:@"fast120"];
+    const int matchHz=fast || [profile isEqual:@"match120"] ? 120 : ([profile isEqual:@"match60"] ? 60 : 0);
     const BOOL game=[profile hasPrefix:@"game"], spike=[profile isEqual:@"gamespike"];
     const int gameFPS=[profile isEqual:@"game30"] ? 30 : ([profile isEqual:@"game40"] ? 40 : 60);
     const int sourceW=option("ODF_PROBE_WIDTH",game ? 1920 : 2560), sourceH=option("ODF_PROBE_HEIGHT",game ? 1080 : 1410);
@@ -63,7 +64,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     // 0 leaves only the video changing, as in full-screen playback.
     const BOOL animated=option("ODF_PROBE_ANIMATION",matchHz ? 0 : 1)!=0;
     const BOOL automatic=matchHz || [profile hasPrefix:@"auto"];
-    const int videoFPS=matchHz || [profile isEqualToString:@"auto24"]?24:([profile isEqualToString:@"auto30"]?30:25);
+    const int videoFPS=fast ? 60 : (matchHz || [profile isEqualToString:@"auto24"]?24:([profile isEqualToString:@"auto30"]?30:25));
     const BOOL videoFixture=automatic || [profile isEqualToString:@"source25"];
     const BOOL jitter=videoFixture || [profile isEqualToString:@"jitter"];
     const double warmup=matchHz ? 12 : (videoFixture?6:3);
@@ -168,7 +169,11 @@ int main(int argc,char **argv) { @autoreleasepool {
         v[@"actualSelectionLeadNs"]=@([view selectionGuardNs]);v[@"actualRuleB"]=display[@"ruleB"] ?: @{};
         for(NSString *k in @[@"overlayInputEstimateFPS",@"overlayPresentedFPS",@"estimatedRequestedFPS",@"matchedTargetFPS",@"syntheticOK",@"syntheticFail",@"presentedSource",@"presentedSynthetic",@"presentationFailuresEpoch",@"sourceGeneration",@"configVersion",@"frcEwmaMs",@"delayMs",@"captureToOutputReadyP95ms",@"outputWidth",@"outputHeight",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"renderDrops",@"nativeBudgetActive",@"snapshotStale",@"automaticVideoCadence",@"detectedVideoFPS",@"videoRetimedFrames",@"videoCoalescedInputs",@"videoPendingInput",@"processingWidth",@"processingHeight",@"lowLatencyProcessingPreset"])
             if(s[k])v[k]=s[k];
-        if(game) v[@"displayToSelectionMs"]=@([view presentationSelectionLeadNs]/1e6);
+        if(game || matchHz) v[@"displayToSelectionMs"]=@([view presentationSelectionLeadNs]/1e6);
+        if(fast) {
+            v[@"fastVideoFPS"]=s[@"fastVideoFPS"] ?: @0;
+            v[@"fastVideoMultiplier"]=s[@"fastVideoMultiplier"] ?: @0;
+        }
         if(game) for(NSString *k in @[@"favorsLatency",@"livePacing",@"captureToDisplayP95ms",@"liveDetailSwitches",
             @"sourceDueMergeDrops",@"pendingExpiredDrops",@"lateReadyDrops",@"inflightLimitDropsLifetime"])
             if(s[k])v[k]=s[k];
@@ -219,7 +224,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         BOOL visible=samples.count>0;
         for(NSDictionary *v in samples)visible=visible && [v[@"drawableVisible"] boolValue];
         NSDictionary *last=samples.lastObject ?: @{};
-        BOOL cadenceOK=!automatic || [last[@"detectedVideoFPS"] intValue]==videoFPS;
+        BOOL cadenceOK=!automatic || [last[fast ? @"fastVideoFPS" : @"detectedVideoFPS"] intValue]==videoFPS;
         NSUInteger observedPresents=0;
         for(NSDictionary *event in ordered) if([event[@"presentedTime"] doubleValue]>=began+warmup)++observedPresents;
         if(game) observedPresents=sourceAges.size()+syntheticAges.size();
@@ -227,10 +232,11 @@ int main(int argc,char **argv) { @autoreleasepool {
         const double observedFPS=observedSeconds>0?observedPresents/observedSeconds:0;
         const BOOL rateOK=observedFPS>=target*0.95;
         if(matchHz) {
-            for(NSDictionary *sample in samples)
-                cadenceOK=cadenceOK && [sample[@"detectedVideoFPS"] intValue]==24 &&
-                    [sample[@"matchedTargetFPS"] doubleValue]==target &&
-                    [sample[@"estimatedRequestedFPS"] doubleValue]==target;
+            for(NSDictionary *sample in samples) {
+                BOOL matched=fast ? [sample[@"fastVideoFPS"] intValue]==60 && [sample[@"fastVideoMultiplier"] intValue]==2
+                                  : [sample[@"detectedVideoFPS"] intValue]==24 && [sample[@"matchedTargetFPS"] doubleValue]==target;
+                cadenceOK=cadenceOK && matched && [sample[@"estimatedRequestedFPS"] doubleValue]==target;
+            }
             cadenceOK=cadenceOK && rateOK && !duplicates && !gaps.empty() && onTime>=0.95*gaps.size();
         }
         CAMetalLayer *outputLayer=(CAMetalLayer *)view.layer;

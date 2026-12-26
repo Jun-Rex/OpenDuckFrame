@@ -229,9 +229,29 @@ static void companions() {
     assert(identity(tracks.sidecars[0].file));
     files.movie = url(@"temp.mp4");
     assert([original writeToURL:files.movie atomically:NO]);
-    assert(tracks.publish(files, request, &urls) && urls.count == 1);
-    assert([urls[0].lastPathComponent isEqual:@"result.zh 2.ass"]);
+    auto duplicate = url(@"duplicate.ass");
+    assert([NSFileManager.defaultManager copyItemAtURL:tracks.sidecars[0].file toURL:duplicate error:nil]);
+    tracks.sidecars.push_back({duplicate, @"zh"});
+    assert([[tracks.publish(files, request, &urls) lastPathComponent] isEqual:@"result 2.mp4"]);
+    assert(urls.count == 2 && [urls[0].lastPathComponent isEqual:@"result 2.zh.ass"]);
+    assert([urls[1].lastPathComponent isEqual:@"result 2.zh 2.ass"]);
     assert([[NSData dataWithContentsOfURL:existing] isEqual:original]);
+
+    // Even approved replacement of a movie without new subtitles must avoid stale companions.
+    assert([original writeToURL:request.destinationURL atomically:NO]);
+    files.initial = identity(request.destinationURL);
+    files.destinationHandle = [NSFileHandle fileHandleForReadingFromURL:request.destinationURL error:nil];
+    assert(files.stillApproved(request.sourceURL, request.destinationURL));
+    assert([original writeToURL:url(@"result 3.ja 2.MKS") atomically:NO]);
+    assert([original writeToURL:url(@"result 4.fr.srt") atomically:NO]);
+    NSData *updated = [@"new movie" dataUsingEncoding:NSUTF8StringEncoding];
+    assert([updated writeToURL:files.movie atomically:NO]);
+    SourceTracks plain;
+    auto saved = plain.publish(files, request, &urls);
+    assert([saved.lastPathComponent isEqual:@"result 4.mp4"] && !urls.count);
+    assert([[NSData dataWithContentsOfURL:saved] isEqual:updated]);
+    assert([[NSData dataWithContentsOfURL:request.destinationURL] isEqual:original]);
+    assert([[NSData dataWithContentsOfURL:url(@"result 3.ja 2.MKS")] isEqual:original]);
 }
 
 static void regressions() {
@@ -321,10 +341,12 @@ static void regressions() {
     check(openSubtitles(window, inspect(@"window.mkv"), url(@"."), CMTimeRangeMake(CMTimeMake(40,1), CMTimeMake(1,1)), &cancel));
     auto sample = [window.inputs.front().samples copyNextSampleBuffer];
     assert(sample);
-    char word[4];
-    expect(CMSampleBufferGetTotalSampleSize(sample) == 6 &&
+    char word[8];
+    expect(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(40,1)) == 0 &&
+           CMTimeCompare(CMSampleBufferGetDuration(sample), CMTimeMake(1,1)) == 0 &&
+           CMSampleBufferGetTotalSampleSize(sample) == 10 &&
            !CMBlockBufferCopyDataBytes(CMSampleBufferGetDataBuffer(sample), 2, sizeof(word), word) &&
-           !memcmp(word, "Keep", sizeof(word)), @"subtitle scan bounds");
+           !memcmp(word, "Old\nKeep", sizeof(word)), @"long and overlapping subtitle scan bounds");
     CFRelease(sample);
 
     info = inspect(@"blocks.mkv");

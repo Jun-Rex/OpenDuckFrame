@@ -76,9 +76,24 @@ struct SPLiveDisplayBudget {
     }
 };
 
+// A fast-motion hint limits work on capture timestamps. It never retimes those
+// pictures or promotes a manually selected multiplier. Allow fractional refresh.
+inline int spFastVideoMultiplier(int fps, double hz, int multiplier) {
+    if ((fps != 48 && fps != 50 && fps != 60) || !std::isfinite(hz) || hz < 24) return 0;
+    // Match display gives the 4x movie preset only to the unscaled high
+    // tier. Its ceiling is 120 FPS. Other presets stop at 60, so even a
+    // 48 FPS source cannot take another complete set of pictures there.
+    return multiplier >= 4 && hz >= 1.98 * fps ? 2 : 1;
+}
+
 inline SPRateRequest spLiveDisplayRate(int fps, double hz, double ratio, int multiplier, SPRational below = {}) {
     SPRateRequest rate;
     rate.multiplier = multiplier;
+    // Source-only output bypasses the scheduler, which has no 1x mode.
+    if (int fast = spFastVideoMultiplier(fps, hz, multiplier)) {
+        rate.multiplier = std::max(2, fast);
+        return rate;
+    }
     if (fps != 24 && fps != 25 && fps != 30) return rate;
     auto target = spDisplayTarget(fps, hz, ratio, below);
     // With no lower divisor, keep one midpoint per pair instead of returning to

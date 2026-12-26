@@ -40,14 +40,15 @@ struct SPFileDisplayBudget {
     int64_t anchorUs = 0;
     double heldUs = 0, retryUs = 0;
 
-    void completed(FileInferenceBudget &wait, int64_t elapsedUs, double periodUs, const SPRateRequest &rate, double sourceFPS) {
-        wait.completed(elapsedUs, periodUs);
+    void completed(FileInferenceBudget &wait, int64_t elapsedUs, double wallPeriodUs, const SPRateRequest &rate, double sourceFPS) {
+        wait.completed(elapsedUs, wallPeriodUs);
         if (rate.kind != SPRateKind::FixedFPS || !wait.pressured() || divisor == original || (divisor != 1 && heldUs < 1e6)) return;
         const double hz = double(rate.fps.num) / rate.fps.den;
-        const auto lower = divisor == doubled ? SPRational{0, 1}
-            : spDisplayTarget(1e6 / periodUs, hz, hz * periodUs / (1e6 * (divisor + 1)));
+        // Playback speed changes the inference deadline, not the timeline of the file.
+        // Compare both rates in media seconds or a 24 FPS movie at 0.25x can drop to 12.
+        const bool canDivide = divisor > 0 && sourceFPS > 0 && hz / (divisor + 1) >= 1.98 * sourceFPS;
         if (divisor == 1) retryUs = heldUs >= 60e6 || !retryUs ? 10e6 : std::min(2 * retryUs, 960e6);
-        if (lower.num) divisor = int(std::lround(hz * lower.den / lower.num));
+        if (canDivide) ++divisor;
         // At 30 to 60 doubling is no less work.
         else divisor = divisor != doubled && hz > 2.02 * sourceFPS * divisor ? doubled : original;
         heldUs = 0;

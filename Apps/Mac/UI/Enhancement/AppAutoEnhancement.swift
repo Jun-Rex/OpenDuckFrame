@@ -146,7 +146,7 @@ struct AppWindow: Equatable {
     let bundle: String
 
     enum Match: Equatable {
-        case none, ambiguous, single(AppWindow)
+        case none, idle, ambiguous, single(AppWindow)
     }
 
     static func isMovie(_ title: String?) -> Bool {
@@ -154,8 +154,7 @@ struct AppWindow: Equatable {
         return extensions.contains((title as NSString).pathExtension.lowercased())
     }
 
-    /// IINA names its movie windows after the file, which also tells them from its other
-    /// windows. Every other app is judged by what it is doing.
+    /// IINA's title identifies its movie window, but does not tell us whether playback is paused.
     var namesMovies: Bool { bundle == Self.iina }
 
     /// A floating, minimized or off-Space movie still makes the choice
@@ -195,9 +194,9 @@ struct AppWindow: Equatable {
 
     /// Nothing to pick while a remembered app shows neither a movie nor a game.
     @MainActor static func foreground(_ bundle: String) -> Match {
-        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundle,
-              bundle == iina || AppActivity.playsVideo(app.processIdentifier) || AppActivity.isGame(app),
-              let windows = windows(pid: app.processIdentifier) else { return .none }
+        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == bundle else { return .none }
+        guard AppActivity.playsVideo(app.processIdentifier) || AppActivity.isGame(app) else { return .idle }
+        guard let windows = windows(pid: app.processIdentifier) else { return .none }
         guard NSRunningApplication.runningApplications(withBundleIdentifier: bundle).count == 1 else { return .ambiguous }
         return match(windows, pid: app.processIdentifier, bundle: bundle)
     }
@@ -231,16 +230,21 @@ struct AppWatch {
         return windows.first { $0.id == target.id && $0.owner == target.pid }
     }
 
-    mutating func observe(_ match: AppWindow.Match, frontPID: pid_t?, bundle: String) -> AppWindow? {
+    mutating func observe(_ match: AppWindow.Match, frontPID: pid_t?, bundle: String, now: TimeInterval) -> AppWindow? {
         guard ticket == nil else { return nil }
         // Only IINA reuses a window for the next movie. Elsewhere a second window that
         // closes again leaves a clear choice.
         if bundle != AppWindow.iina { choicePID = nil }
+        // A missing window or a short seek does not undo a manual stop. Wait for the
+        // same sustained pause as an active session before accepting another play.
+        if match == .idle, let stopped, !stopped.namesMovies, stopped.pid == frontPID, stopped.bundle == bundle {
+            if ended(playing: false, now: now) { self.stopped = nil }
+        } else {
+            quietSince = nil
+        }
         switch match {
-        case .none:
+        case .none, .idle:
             candidate = nil
-            // The viewer stopped this movie. The next one in the same window is a new choice.
-            if bundle != AppWindow.iina, stopped?.pid == frontPID { stopped = nil }
         case .ambiguous:
             candidate = nil
             choicePID = frontPID

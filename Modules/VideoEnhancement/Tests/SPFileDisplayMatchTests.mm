@@ -195,9 +195,19 @@ static void checkFile(int n, int d, int hz, bool eighths) {
     info.videoWidth = 320; info.videoHeight = 192; info.videoFps = double(n)/d;
     info.frameIntervalUs = llround(1e6 / info.videoFps);
     [g resetForNewMediaWithInfo:info];
+    assert(g.fileUsesDefaultDoubleRate);
+    assert([g configureFileCadenceMode:1 numerator:60 denominator:1]);
+    assert(!g.fileUsesDefaultDoubleRate);
+    assert(![g configureFileCadenceMode:1 numerator:250 denominator:1]);
+    assert(!g.fileUsesDefaultDoubleRate);
+    assert([g configureFileCadenceMode:3 numerator:0 denominator:1]);
+    assert(!g.fileUsesDefaultDoubleRate);
+    assert([g configureFileCadenceMode:2 numerator:0 denominator:1]);
+    assert(g.fileUsesDefaultDoubleRate);
     FileTestProvider *provider = [FileTestProvider new];
     provider.usesFileEighthPhases = eighths;
     [g setPendingFileProvider:provider];
+    assert(!g.fileUsesDefaultDoubleRate);
     assert([g configureFileCadenceMode:1 numerator:hz denominator:1]);
     auto sourceUs = [&](int i) { return (1000000LL * i * d + n/2) / n; };
     for (int64_t anchor : {0LL, 12345678LL}) {

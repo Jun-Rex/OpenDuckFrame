@@ -11,6 +11,10 @@
 - (void)setVerificationDelayForTesting:(double)seconds;
 @end
 
+@interface SPLiveProcessor (GameTesting)
+- (void)easeGameAt:(double)nowMs;
+@end
+
 static double elapsedMS(uint64_t start) {
     mach_timebase_info_data_t base; mach_timebase_info(&base);
     return (double)(mach_absolute_time()-start)*base.numer/base.denom/1e6;
@@ -430,8 +434,118 @@ static NSDictionary *runBusyMac(void) {
     [p stop]; return result;
 }
 
-// A video at 60 is never recognized as a movie, so the halves run at first. They must give way
-// once its rate is clear, and only once.
+// Simulate the decision that the lightest detail level is overloaded. The
+// scheduler, 4x session and submitted midpoint requests are all real.
+static NSDictionary *runGameRate() {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.2";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier;
+    r.multiplier=4; r.displayRefreshHz=120; r.favorsLatency=YES; r.lowLatencyProcessingPreset=720;
+    [p updateRequest:r];
+    NSMutableArray *pictures=[NSMutableArray array];
+    for (int i=0;i<8;++i) [pictures addObject:CFBridgingRelease(moviePicture(1280,720,i))];
+    __block int pts=0;
+    const uint64_t startTime=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    auto play=^(int count) {
+        for (int i=0;i<count;++i) {
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%8] ptsNum:pts ptsDen:36 host:mach_absolute_time() generation:1];
+            ++pts;
+            // Absolute deadlines prevent sleep rounding from drifting past the 150 ms clock reset.
+            uint64_t next=startTime+pts*1000000000ULL/36, now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (next>now) usleep((useconds_t)((next-now)/1000));
+        }
+    };
+    for(int i=0;i<12 && !p.resolvedPlan.committed;++i) play(12);
+    play(18);
+    NSDictionary *start=p.stats;
+    play(18);
+    NSDictionary *quad=p.stats;
+    dispatch_sync((dispatch_queue_t)[(id)p valueForKey:@"q"], ^{
+        [p easeGameAt:clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e6];
+    });
+    play(12);
+    NSDictionary *before=p.stats;
+    play(72);
+    NSDictionary *after=p.stats;
+    int (^delta)(NSString *)=^int(NSString *key){ return [after[key] intValue]-[before[key] intValue]; };
+    int inputs=delta(@"pumpedInputSequence"), scheduled=delta(@"scheduledSynthetic"), made=delta(@"syntheticOK");
+    int first=[quad[@"scheduledSynthetic"] intValue]-[start[@"scheduledSynthetic"] intValue];
+    BOOL ok=p.resolvedPlan.committed && first>0 && first==3*([quad[@"pumpedInputSequence"] intValue]-[start[@"pumpedInputSequence"] intValue]) &&
+        [after[@"rateRequestedMultiplier"] intValue]==4 && [after[@"rateEffectiveMultiplier"] intValue]==2 &&
+        [after[@"rateBudgetLimit"] isEqual:@"compute"] && ![after[@"rateBudgetPassthrough"] boolValue] &&
+        [after[@"configVersion"] isEqual:quad[@"configVersion"]] && [after[@"clockEpoch"] isEqual:quad[@"clockEpoch"]] &&
+        inputs>=68 && scheduled==inputs && made>0 && ![after[@"syntheticFail"] intValue];
+    [p stop];
+    return @{@"case":@"Game 4x overload to 2x", @"ok":@(ok), @"quadPhases":@(first),
+        @"quadInputs":@([quad[@"pumpedInputSequence"] intValue]-[start[@"pumpedInputSequence"] intValue]),
+        @"plan":@[quad[@"configVersion"] ?: @0,before[@"configVersion"] ?: @0,after[@"configVersion"] ?: @0],
+        @"clock":@[quad[@"clockEpoch"] ?: @0,before[@"clockEpoch"] ?: @0,after[@"clockEpoch"] ?: @0],
+        @"limit":after[@"rateBudgetLimit"] ?: @"", @"requested":after[@"rateRequestedMultiplier"] ?: @0,
+        @"originalsOnly":after[@"rateBudgetPassthrough"] ?: @0,
+        @"inputs":@(inputs), @"scheduled":@(scheduled), @"made":@(made), @"effective":after[@"rateEffectiveMultiplier"] ?: @0,
+        @"failures":after[@"syntheticFail"] ?: @0};
+}
+
+// Drive real capture timing through a display change. Check work scheduled as
+// well as work completed: discarding extra model output would still waste it.
+static NSDictionary *runFastVideo(BOOL scale) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=scale ? @"vt.llfi.temporal.1" : @"vt.llfi.temporal.2";
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=scale ? 2 : 4;
+    r.followsDisplayRate=!scale; r.displayRefreshHz=120; r.captureCapFPS=60;
+    r.automaticVideoCadence=r.matchesDisplayRate=YES; r.displayMatchRatio=scale ? 2.5 : 5;
+    if (scale) { r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=720; }
+    NSMutableArray *pictures=[NSMutableArray array];
+    for(int i=0;i<8;++i) [pictures addObject:CFBridgingRelease(moviePicture(1280,720,i))];
+    [p setRawCadenceRefreshHz:120 captureLimit:60 displayID:1];
+    [p updateRequest:r];
+    __block int pts=0;
+    auto play=^(int frames) {
+        uint64_t next=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for(int i=0;i<frames;++i) {
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%8] ptsNum:pts ptsDen:60 host:mach_absolute_time() generation:1];
+            ++pts; next+=1000000000/60;
+            const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (next>now) usleep((useconds_t)((next-now)/1000)); else next=now;
+        }
+    };
+    for(int i=0;i<12 && [p.stats[@"fastVideoFPS"] intValue]!=60;++i) play(30);
+    BOOL ok=YES;
+    NSMutableArray *observed=[NSMutableArray array];
+    for(int hz : {120,60}) {
+        if (hz==60) {
+            [p setRawCadenceRefreshHz:60 captureLimit:60 displayID:2];
+            [p updateDisplayRefreshHz:60];
+        }
+        play(30);
+        NSDictionary *before=p.stats;
+        play(60);
+        NSDictionary *after=p.stats;
+        int (^delta)(NSString *)=^int(NSString *key) { return [after[key] intValue]-[before[key] intValue]; };
+        const int inputs=delta(@"pumpedInputSequence"), scheduled=delta(@"scheduledSynthetic"), made=delta(@"syntheticOK");
+        const BOOL native=scale || hz==60;
+        const int multiplier=native ? 1 : 2;
+        ok=ok && p.resolvedPlan.committed && inputs>=55 && [after[@"fastVideoFPS"] intValue]==60 &&
+            (!scale || (p.resolvedPlan.scaleActive && p.resolvedPlan.outputWidth==1920 && [after[@"scaleP95ms"] doubleValue]>0)) &&
+            [after[@"fastVideoMultiplier"] intValue]==multiplier && [after[@"rateEffectiveMultiplier"] intValue]==multiplier &&
+            [after[@"nativeBudgetActive"] boolValue]==native && [after[@"estimatedRequestedFPS"] intValue]==60*multiplier &&
+            (native ? scheduled==0 && made==0 && [after[@"delayMs"] doubleValue]==0 : scheduled==inputs && made>0);
+        [observed addObject:@{@"hz":@(hz), @"inputs":@(inputs), @"scheduled":@(scheduled), @"made":@(made),
+            @"rate":after[@"fastVideoFPS"] ?: @0, @"effective":after[@"rateEffectiveMultiplier"] ?: @0,
+            @"native":after[@"nativeBudgetActive"] ?: @NO, @"delayMs":after[@"delayMs"] ?: @(-1),
+            @"scaleActive":@(p.resolvedPlan.scaleActive), @"width":@(p.resolvedPlan.outputWidth)}];
+    }
+    [p stop];
+    return @{@"case":scale ? @"60 FPS with upscaling at 120 Hz then 60 Hz" : @"60 FPS at 120 Hz then 60 Hz",
+             @"ok":@(ok), @"observed":observed};
+}
+
+// A small moving object is not reliable evidence of 60 FPS. Keep the existing
+// capture-timing and upscaling fallback in this case.
 static NSDictionary *runUnrecognizedRate(void) {
     SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
     [p adoptSourceGeneration:1];
@@ -453,7 +567,8 @@ static NSDictionary *runUnrecognizedRate(void) {
     }
     SPLiveResolvedPlan *plan=p.resolvedPlan;
     // A Mac with twice the speed needed could go on.
-    BOOL fallback=[p.stats[@"videoUsingCaptureTiming"] boolValue] && ![p.stats[@"detectedVideoFPS"] intValue];
+    BOOL fallback=[p.stats[@"videoUsingCaptureTiming"] boolValue] && ![p.stats[@"detectedVideoFPS"] intValue] &&
+        ![p.stats[@"fastVideoFPS"] intValue];
     BOOL ok=fallback && plan.interpolationActive && plans.count<=2 && (plan.scaleActive ? cost<5 : plan.scaleNote.length>0);
     NSDictionary *result=@{@"case":@"60 FPS video while matching the display", @"ok":@(ok), @"began":@(began), @"plans":@(plans.count),
         @"captureTiming":@(fallback), @"scaleActive":@(plan.scaleActive), @"note":plan.scaleNote ?: @"", @"scaleMs":@(cost), @"arrivalFPS":p.stats[@"pumpArrivalRate"] ?: @0};
@@ -479,6 +594,8 @@ static NSArray *runUpscales(void) {
         runUpscale(@"upscaler fails during playback",2560,1440,1080,0,0,24,YES,YES,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
         runUpscale(@"upscaler alone fails during playback",1280,720,720,0,0,24,NO,YES,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
         runUpscaleChanges([window[@"scaleActive"] boolValue]),
+        runFastVideo(NO),
+        runFastVideo(YES),
         runUnrecognizedRate(),
         runBusyMac(),
     ];
@@ -520,6 +637,12 @@ int main(int argc,const char **argv) { @autoreleasepool {
     if(argc<2 || !dlopen(argv[1],RTLD_NOW|RTLD_LOCAL)) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
     if(![NSClassFromString(@"SPLowLatencyEngine") isSupported]) { puts("SKIP: Apple low latency is unavailable on this Mac"); return 0; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {
+        if (argc>2 && !strcmp(argv[2],"game")) {
+            NSDictionary *result=runGameRate();
+            NSData *json=[NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
+            fwrite(json.bytes,1,json.length,stdout); putchar('\n');
+            exit([result[@"ok"] boolValue]?0:1);
+        }
         if (argc>2 && !strcmp(argv[2],"upscale")) {
             BOOL ok=YES;
             for (NSDictionary *item in runUpscales()) {
