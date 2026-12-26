@@ -90,6 +90,9 @@ the controls. Start and stop stay at the bottom.
   An AI assistant or a script can do the same with [one command](docs/command-line.md),
   from a movie file or a download link to a finished copy on a network drive, with a limit
   on how busy it keeps this Mac.
+- **NAS library.** In a direct build with **File → NAS Library…**, choose a dedicated
+  folder for finished downloads and the mounted NAS folder that contains `Movies` and `TV`.
+  [Background imports](docs/command-line.md#nas-library) include existing videos and leave originals in place.
 
 In the workbench, open **Settings → Control bar** to keep the bar visible, auto-hide it or hide it completely. By default, hover over the small arrow in the top right to reveal the controls. Press **⌃⌥⌘S** (US layout) to stop window or display enhancement. Change the shortcut in the same settings panel. If the shortcut is unavailable, the window keeps an exit tab. Interactive fullscreen retains its exit notice.
 

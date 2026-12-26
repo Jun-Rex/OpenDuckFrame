@@ -94,6 +94,12 @@ enum MainMenuBuilder {
                                        keyEquivalent: "e")
         workbenchItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(workbenchItem)
+#if !SP_APP_STORE
+        if !SPRifeExperiments.airBeta, Bundle.main.url(forAuxiliaryExecutable: "odf") != nil {
+            fileMenu.addItem(withTitle: L("library.title") + "…",
+                             action: #selector(AppDelegate.showLibraryWindow(_:)), keyEquivalent: "")
+        }
+#endif
 
         let recentItem = NSMenuItem(title: L("menu.recentPlays"), action: nil, keyEquivalent: "")
         let recentMenu = NSMenu(title: L("menu.recentPlays"))
@@ -342,3 +348,9 @@ enum MainMenuBuilder {
         return mainMenu
     }
 }
+
+#if !SP_APP_STORE
+extension AppDelegate {
+    @MainActor @objc func showLibraryWindow(_ sender: Any?) { LibraryWindow.show() }
+}
+#endif

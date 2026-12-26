@@ -10,6 +10,7 @@ Usage:
   odf cancel ID... [--json]          Stop queued or running jobs
   odf retry ID... [--json]           Queue failed jobs again
   odf clear [--json]                 Remove finished records only
+  odf library status                 Show the NAS library queue as JSON
   odf info MOVIE [--json]         Show size, frame rate, duration and the available outputs
   odf --version
 
@@ -648,6 +649,16 @@ func describe(_ error: Error) -> (code: String, message: String) {
 var arguments = Array(CommandLine.arguments.dropFirst())
 let store = JobStore.standard
 signal(SIGPIPE, SIG_IGN)
+if arguments == ["--library-tick"] || arguments == ["library", "status"] {
+    do {
+        if arguments.first == "--library-tick" {
+            try LibraryWorker.run()
+        } else {
+            print(String(decoding: try JSONEncoder().encode(LibraryService.rows()), as: UTF8.self))
+        }
+        exit(0)
+    } catch { note("odf: \(error.localizedDescription)"); exit(1) }
+}
 if arguments == ["--worker"] {
     Task { @MainActor in
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Exporting queued videos")

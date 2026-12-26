@@ -1,0 +1,264 @@
+import Foundation
+
+struct LibraryInput {
+    let video: URL
+    let sidecars: [URL]
+    let stamp: String
+    let folders: [String]
+    let title: String
+    let issue: String?
+}
+
+enum LibraryIntake {
+    // Report other video types recognized by the player for manual review.
+    private static let supportedTypes: Set<String> = ["mov", "mp4", "mkv", "webm", "m4v"]
+    private static let videoTypes = supportedTypes.union([
+        "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "flv", "wmv", "3gp", "rmvb", "rm",
+        "mxf", "dv", "av1", "obu", "vvc", "h266", "cavs", "dnxhd", "dnxhr"
+    ])
+    private static let companionTypes: Set<String> = [
+        "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "mks", "scc", "ttml",
+        "mka", "aac", "m4a", "ac3", "eac3", "dts", "flac", "mp3", "ogg", "opus", "wav"
+    ]
+    private static let temporary: Set<String> = [
+        "part", "partial", "filepart", "crdownload", "download", "aria2", "!qb", "!ut",
+        "bc!", "tmp", "temp", "td", "ytdl"
+    ]
+
+    static func scan(_ inbox: URL) throws -> [LibraryInput] {
+        var pending = [inbox]
+        var result: [LibraryInput] = []
+        func unreadable(_ url: URL) {
+            result.append(LibraryInput(video: url, sidecars: [], stamp: "unreadable", folders: [],
+                                       title: url.lastPathComponent, issue: "unreadable"))
+        }
+        while let directory = pending.popLast() {
+            let parents = Array(directory.pathComponents.dropFirst(inbox.pathComponents.count))
+            try visit(directory, inbox: directory == inbox, descend: { pending.append($0) },
+                      unreadable: unreadable) { video, sidecars, ambiguous in
+                let files = [video] + sidecars
+                guard let stamp = try mark(files) else { return }
+                let stem = video.deletingPathExtension().lastPathComponent
+                let (folders, title) = classify(stem, parents)
+                var issue: String?
+                if !supportedTypes.contains(video.pathExtension.lowercased()) {
+                    issue = "unsupported_format"
+                } else if folders.isEmpty {
+                    issue = "ambiguous_episode"
+                } else if title.isEmpty || files.contains(where: {
+                    title.utf8.count + $0.lastPathComponent.dropFirst(stem.count).utf8.count > 255
+                }) {
+                    issue = "unsafe_name"
+                } else if ambiguous {
+                    issue = "ambiguous_sidecar"
+                }
+                // A second video with the same stem can appear or disappear
+                // without changing the shared subtitle itself.
+                let identity = issue.map { stamp + "|" + $0 } ?? stamp
+                result.append(LibraryInput(video: video, sidecars: sidecars, stamp: identity,
+                                           folders: folders, title: title, issue: issue))
+            }
+        }
+        return result.sorted { $0.video.path < $1.video.path }
+    }
+
+    /// Recheck this directory only. A new companion can make an otherwise
+    /// unchanged job stale, even if no bytes in the original video changed.
+    static func current(_ input: LibraryInput) throws -> Bool {
+        guard input.issue == nil else { return false }
+        var valid = false
+        try visit(input.video.deletingLastPathComponent(), inbox: false, descend: { _ in },
+                  unreadable: { _ in }) { video, sidecars, ambiguous in
+            guard video.path == input.video.path, !ambiguous else { return }
+            valid = try mark([video] + sidecars) == input.stamp
+        }
+        return valid
+    }
+
+    // Downloaders rename entries while a scan is in progress. Ignore just the
+    // vanished entries; failure to open the inbox itself must still be reported.
+    private static func vanished(_ error: Error) -> Bool {
+        let failure = error as NSError
+        return failure.domain == NSCocoaErrorDomain &&
+            [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code)
+    }
+
+    private static func visit(_ directory: URL, inbox: Bool, descend: (URL) -> Void,
+                              unreadable: (URL) -> Void,
+                              group: (URL, [URL], Bool) throws -> Void) throws {
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        let children: [URL]
+        do {
+            let type = try manager.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType
+            guard type == .typeDirectory else { throw CocoaError(.fileReadInvalidFileName) }
+            children = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys),
+                                                        options: .skipsHiddenFiles)
+        } catch {
+            if inbox { throw error }
+            if !vanished(error) { unreadable(directory) }
+            return
+        }
+        var videos: [URL] = [], companions: [URL] = []
+        var unfinished = Set<String>()
+        var inaccessible = Set<URL>()
+        for child in children {
+            let values: URLResourceValues?
+            do { values = try child.resourceValues(forKeys: keys) }
+            catch where vanished(error) { continue }
+            catch { values = nil }
+            guard values?.isSymbolicLink != true else { continue }
+            let ext = child.pathExtension.lowercased()
+            let name = child.lastPathComponent.lowercased()
+            if values?.isDirectory == true {
+                if !temporary.contains(ext), !["@recycle", "#recycle", "@eadir", "__macosx"].contains(name) {
+                    descend(child)
+                }
+            } else if values?.isRegularFile != false {
+                // Still match companions by name when metadata is unavailable.
+                // Otherwise this video could be published without a subtitle.
+                if values?.isRegularFile == nil { inaccessible.insert(child) }
+                if temporary.contains(ext) {
+                    unfinished.insert(child.deletingPathExtension().lastPathComponent.lowercased())
+                } else if videoTypes.contains(ext) {
+                    let marker = child.deletingPathExtension().pathExtension.lowercased()
+                    // yt-dlp can leave intermediate streams with a playable extension.
+                    if !temporary.contains(marker), marker.range(of: #"^f\d{2,4}$"#, options: .regularExpression) == nil {
+                        videos.append(child)
+                    }
+                } else if companionTypes.contains(ext) {
+                    companions.append(child)
+                } else if inaccessible.contains(child) {
+                    unreadable(child)
+                }
+            }
+        }
+        guard !videos.isEmpty else { return }
+        let owners = Dictionary(grouping: videos) { $0.deletingPathExtension().lastPathComponent.lowercased() }
+        // Prefer Film.Part.2 over Film for Film.Part.2.en.srt.
+        func ownersOf(_ name: String) -> [URL] {
+            for i in name.indices.reversed() where ".-_ ([".contains(name[i]) {
+                guard let candidates = owners[name[..<i].lowercased()] else { continue }
+                let exact = candidates.filter { name.lowercased().hasPrefix($0.lastPathComponent.lowercased() + ".") }
+                return exact.isEmpty ? candidates : exact
+            }
+            return []
+        }
+        var matches: [URL: [URL]] = [:]
+        var ambiguous = Set<URL>()
+        for sidecar in companions.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let selected = ownersOf(sidecar.lastPathComponent)
+            for video in selected { matches[video, default: []].append(sidecar) }
+            if selected.count > 1 { ambiguous.formUnion(selected) }
+        }
+        var blocked = Set<URL>()
+        for name in unfinished {
+            if companionTypes.contains((name as NSString).pathExtension) {
+                blocked.formUnion(ownersOf(name))
+            }
+        }
+        for video in videos where !blocked.contains(video) {
+            let stem = video.deletingPathExtension().lastPathComponent
+            guard !unfinished.contains(stem.lowercased()),
+                  !unfinished.contains(video.lastPathComponent.lowercased()) else { continue }
+            let sidecars = matches[video] ?? []
+            if inaccessible.contains(video) || !inaccessible.isDisjoint(with: sidecars) {
+                unreadable(video)
+                continue
+            }
+            do { try group(video, sidecars, ambiguous.contains(video)) }
+            catch { unreadable(video) }
+        }
+    }
+
+    // A fresh stat on every poll, including before publication. Content verification
+    // is separate: unchanged timestamps alone cannot prove that two files match.
+    private static func mark(_ files: [URL]) throws -> String? {
+        var parts: [String] = []
+        for file in files {
+            let attributes: [FileAttributeKey: Any]
+            do { attributes = try FileManager.default.attributesOfItem(atPath: file.path) }
+            catch where vanished(error) { return nil }
+            guard FileManager.default.isReadableFile(atPath: file.path) else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = attributes[.size] as? UInt64, size > 0,
+                  let date = attributes[.modificationDate] as? Date else { return nil }
+            let inode = attributes[.systemFileNumber] as? UInt64 ?? 0
+            let name = file.lastPathComponent
+            parts.append("\(name.utf8.count):\(name):\(inode):\(size):\(date.timeIntervalSinceReferenceDate)")
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private static let tvFolders = ["tv", "shows", "tv shows", "series", "电视剧", "剧集"]
+    // Captures 1–3 identify a season in the three supported notations.
+    // The final capture is always the episode, including standalone "EP03".
+    private static let episode = try! NSRegularExpression(pattern: #"""
+        (?ix)
+        (?:
+            s(?:eason)?[\s._-]*(\d{1,2})[\s._-]*e(?:p(?:isode)?)?[\s._-]*
+          | (?<!\d)(\d{1,2})x(?=\d\d)
+          | (?:第([零〇一二三四五六七八九十两\d]{1,3})季[\s._-]*)?第(?=[零〇一二三四五六七八九十百两\d]{1,4}[集话話])
+          | (?:^|[\s._-])ep(?:isode)?[\s._-]*
+        )
+        ([零〇一二三四五六七八九十百两\d]{1,4})(?!\d)(?:[集话話])?
+        """#)
+    private static let season = try! NSRegularExpression(
+        pattern: #"(?i)^(?:s(?:eason)?[ ._-]*(\d{1,2})|第([零〇一二三四五六七八九十两\d]{1,3})季)$"#)
+
+    private static func number(_ text: String) -> Int? {
+        if let value = Int(text) { return value }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.numberStyle = .spellOut
+        return formatter.number(from: text)?.intValue
+    }
+
+    private static func classify(_ stem: String, _ parents: [String]) -> ([String], String) {
+        let explicitTV = parents.contains { tvFolders.contains($0.lowercased()) }
+        var path = parents
+        var seasonNumber: Int?
+        if let last = path.last, let found = season.firstMatch(in: last, range: NSRange(last.startIndex..., in: last)) {
+            let range = found.range(at: found.range(at: 1).location == NSNotFound ? 2 : 1)
+            seasonNumber = number((last as NSString).substring(with: range))
+            path.removeLast()
+        }
+        let label = path.last.flatMap { tvFolders.contains($0.lowercased()) ? nil : $0 }
+        var show = "", episodeNumber: Int?
+        if let found = episode.firstMatch(in: stem, range: NSRange(stem.startIndex..., in: stem)) {
+            show = clean((stem as NSString).substring(to: found.range.location))
+            for i in 1...3 where found.range(at: i).location != NSNotFound {
+                seasonNumber = number((stem as NSString).substring(with: found.range(at: i)))
+            }
+            episodeNumber = number((stem as NSString).substring(with: found.range(at: 4)))
+            let rest = (stem as NSString).substring(from: NSMaxRange(found.range))
+            guard episodeNumber != nil,
+                  rest.range(of: #"(?i)^[ ._-]*e(?:p)?\d"#, options: .regularExpression) == nil
+            else { return ([], stem) }
+        } else if explicitTV || seasonNumber != nil {
+            let prefix = stem.replacingOccurrences(of: #"(?i)^e"#, with: "", options: .regularExpression)
+            episodeNumber = Int(prefix)
+            guard episodeNumber != nil else { return ([], stem) }
+        }
+        if let index = episodeNumber {
+            if show.isEmpty, let label { show = clean(label) }
+            guard !show.isEmpty, (1...9999).contains(index) else { return ([], stem) }
+            let n = seasonNumber ?? 1
+            let title = show + String(format: " S%02dE%02d", n, index)
+            return (["TV", show, String(format: "Season %02d", n), title], title)
+        }
+        let title = clean(stem)
+        return (["Movies", title], title)
+    }
+
+    private static func clean(_ name: String) -> String {
+        let release = #"(?i)[ ._\-\[(]+(?:\d{3,4}[pi]|4k|8k|uhd|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux|[xh]\.?26[45]|hevc|av1|hdr(?:10)?)(?![a-z0-9]).*$"#
+        let year = #"^(.+?) [(\[]?((?:19|20)\d{2})[)\]]?$"#
+        return name.replacingOccurrences(of: release, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"[._\\/:*?"<>|\p{Cc}\s]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " -"))
+            .replacingOccurrences(of: year, with: "$1 ($2)", options: .regularExpression)
+    }
+}

@@ -161,6 +161,39 @@ source and work folder to resume delivery. The command checks the local and
 already delivered files before reusing a transfer. The movie
 is saved first. Subtitle files use its final name, including any collision suffix.
 
+## NAS library
+
+This requires a direct build with **File → NAS Library…**. Website releases
+through 0.22.5 lack this menu and the `odf library status` command.
+
+1. Mount the NAS share. Select its folder containing `Movies` and `TV` as **NAS folder**.
+2. Choose a dedicated **Watch folder** outside both library folders. The first scan
+   includes existing videos and subfolders. Start with an empty folder for new downloads only.
+3. Choose a processing mode, check **Watch in the background after login** and click **Save**.
+   The Mac checks about once a minute while you are logged in. To stop watching,
+   clear the checkbox and save again.
+
+Move each **finished** video and its matching subtitles into the watch folder together.
+A paused download can look complete after a minute without changes. For example,
+`Harbor (2025).mkv` and `Harbor (2025).en.srt` go together under `Movies/Harbor (2025)/`.
+For a series, use `Harbor S01E02.mkv` or `Harbor 1x02.mkv` to file the episode
+under `TV/Harbor/Season 01/Harbor S01E02/`. Originals stay in the watch folder.
+The worker accepts MP4, MOV, M4V, MKV and WebM. Other recognized video formats
+appear in the queue for review.
+
+**Auto** can upscale to 4K and double frame rates up to 30.5 fps when supported.
+The Mac starts exports at low load after recent keyboard or mouse activity.
+A video that needs no enhancement, such as 4K at 60 fps, goes into the library
+as an original copy. Auto also copies the original when the Mac lacks export space
+or enhancement would lose tracks or dynamic HDR metadata.
+**Copy original** skips enhancement for every video.
+
+Run `odf library status` to read this queue separately from `odf jobs`. The JSON
+array gives each row's `name`, `phase` and `detail`. For `retry`, reconnect an
+unavailable share and allow the next scan to run. For `review`, check the source
+name and matching subtitles. If a different video already occupies the destination,
+rename the source and its subtitles together to give the copy a distinct title.
+
 ## Background jobs
 
 `odf add MOVIE...` takes all the export options and prints one ID per movie

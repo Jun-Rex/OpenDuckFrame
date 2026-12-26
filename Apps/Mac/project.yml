@@ -106,6 +106,7 @@ targets:
         excludes:
           - AGENTS.md
       - path: CLI/JobStore.swift
+      - path: LibraryAutomation/LibraryService.swift
       - path: Capture
         excludes:
           - AGENTS.md
@@ -500,6 +501,7 @@ targets:
     platform: macOS
     sources:
       - path: CLI
+      - path: LibraryAutomation
       - path: UI/Enhancement/OfflineExportName.swift
     dependencies:
       - target: OpenDuckFrameMediaCore
