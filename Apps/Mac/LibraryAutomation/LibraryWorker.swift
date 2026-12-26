@@ -146,6 +146,9 @@ enum LibraryWorker {
                 var record = LibraryRecord(name: item.video.lastPathComponent, stamp: stamp, updated: now)
                 if let receipt = prior?.receipt, receipt.sourceStamp == LibraryService.key([item.videoStamp]) {
                     record.receipt = receipt
+                } else if let prior, prior.receipt == nil {
+                    record.legacy = prior.phase == "done"
+                        ? .init(stamp: prior.stamp, destination: prior.detail) : prior.legacy
                 }
                 if let issue = item.issue {
                     record.phase = "review"
@@ -167,6 +170,11 @@ enum LibraryWorker {
                     completed.receipt = receipt
                     completed.detail = (receipt.folders + [receipt.movie]).joined(separator: "/")
                     state.records[key] = completed
+                } else if let legacy = missing.legacy {
+                    var completed = LibraryRecord(name: missing.name, stamp: legacy.stamp, updated: missing.updated)
+                    completed.phase = "done"
+                    completed.detail = legacy.destination
+                    state.records[key] = completed
                 } else {
                     state.records.removeValue(forKey: key)
                 }
@@ -181,21 +189,39 @@ enum LibraryWorker {
         let item = job.item
         let root = URL(fileURLWithPath: config.root, isDirectory: true)
         var record = record
-        func unchanged() throws {
+        func unchanged(allowingAdditions: Bool = false) throws {
             guard try LibraryService.settings() == settings, try config.check() == settings.volumes,
-                  try LibraryIntake.current(item) else { throw CancellationError() }
+                  try LibraryIntake.current(item, allowingAdditions: allowingAdditions) else { throw CancellationError() }
         }
+        func beforeCommit() throws { try unchanged(allowingAdditions: true) }
         do {
             try unchanged()
-            if let receipt = record.receipt {
-                guard receipt.folders == item.folders,
-                      try LibraryPublisher.fingerprint(item.video) == receipt.sourceHash else {
-                    throw LibraryPublishError.conflict
+            if record.receipt != nil || record.legacy != nil {
+                // Old imports have no hashes. The only provable match is an
+                // exact copy at the recorded path. supplement verifies the
+                // destination bytes before writing any missing tracks.
+                let receipt: LibraryReceipt
+                if let saved = record.receipt {
+                    guard saved.folders == item.folders,
+                          try LibraryPublisher.fingerprint(item.video) == saved.sourceHash else {
+                        throw LibraryPublishError.conflict
+                    }
+                    receipt = saved
+                } else {
+                    let movie = item.title + "." + item.video.pathExtension
+                    guard record.legacy?.destination == (item.folders + [movie]).joined(separator: "/") else {
+                        throw LibraryPublishError.conflict
+                    }
+                    let digest = try LibraryPublisher.fingerprint(item.video)
+                    receipt = LibraryReceipt(sourceStamp: LibraryService.key([item.videoStamp]), sourceHash: digest,
+                                             folders: item.folders, movie: movie, movieHash: digest, generated: [])
                 }
                 let files = companions(item, reserving: [receipt.movie] + receipt.generated)
                 try LibraryPublisher.supplement(files, root: root, folders: item.folders, id: job.id,
                                                 videoName: receipt.movie, videoSHA256: receipt.movieHash,
-                                                beforeCommit: unchanged)
+                                                beforeCommit: beforeCommit)
+                record.receipt = receipt
+                record.legacy = nil
                 record.detail = files.isEmpty ? (receipt.folders + [receipt.movie]).joined(separator: "/") : "supplemented"
             } else {
                 let started = record.updated
@@ -205,7 +231,7 @@ enum LibraryWorker {
                                                        shouldYield: LibraryPlayback.busy) { fraction, remaining in
                     LibraryProgress(workID: job.id, started: started, fraction: fraction, remaining: remaining).save()
                 }
-                try unchanged()
+                try beforeCommit()
                 let movie = LibraryAsset(source: output.video, name: item.title + "." + output.video.pathExtension)
                 let external = companions(item, reserving: [movie.name])
                 let generated = assets(output.sidecars, for: output.video, title: item.title,
@@ -222,7 +248,7 @@ enum LibraryWorker {
                 }
                 var movieHash: String?
                 _ = try LibraryPublisher.publish([movie] + external + generated, root: root, folders: item.folders,
-                                                 id: stageID, videoDigest: { movieHash = $0 }, beforeCommit: unchanged)
+                                                 id: stageID, videoDigest: { movieHash = $0 }, beforeCommit: beforeCommit)
                 guard let movieHash else { throw LibraryPublishError.verification }
                 record.receipt = LibraryReceipt(sourceStamp: LibraryService.key([item.videoStamp]),
                                                 sourceHash: sourceHash ?? movieHash, folders: item.folders,

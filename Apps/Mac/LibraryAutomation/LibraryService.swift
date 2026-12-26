@@ -142,6 +142,13 @@ struct LibraryRecord: Codable, Equatable {
     var next: Date?
     var workID: String?
     var receipt: LibraryReceipt?
+    // An older queue recorded only a relative destination. Keep this until
+    // both endpoints are verified, including across retries and restarts.
+    struct LegacyImport: Codable, Equatable {
+        let stamp: String
+        let destination: String
+    }
+    var legacy: LegacyImport?
 
     var readyAt: Date? {
         guard phase == "waiting" || phase == "retry" else { return nil }

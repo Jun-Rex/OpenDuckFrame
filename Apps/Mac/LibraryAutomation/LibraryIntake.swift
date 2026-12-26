@@ -34,7 +34,7 @@ enum LibraryIntake {
         "简", "簡", "繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中", "双语", "中英", "中英双语",
         "en", "eng", "english", "英文", "ja", "jpn", "jp", "日语", "日文", "ko", "kor", "韩语",
         "fr", "fra", "fre", "de", "deu", "ger", "es", "spa", "pt", "por", "it", "ita", "ru", "rus",
-        "nl", "nld", "dut", "pl", "pol", "tr", "tur", "th", "tha", "vi", "vie", "id", "ind",
+        "nl", "nld", "dut", "pl", "pol", "uk", "ukr", "tr", "tur", "th", "tha", "vi", "vie", "id", "ind",
         "ar", "ara", "hi", "hin", "sv", "swe", "da", "dan", "fi", "fin", "und",
         "forced", "default", "sdh", "cc", "ai", "commentary", "audio", "dub", "dubbed", "track",
         "aac", "ac3", "eac3", "dts", "flac", "truehd", "atmos", "stereo", "mono"
@@ -95,12 +95,15 @@ enum LibraryIntake {
 
     /// Recheck this directory only. A new companion can make an otherwise
     /// unchanged job stale, even if no bytes in the original video changed.
-    static func current(_ input: LibraryInput) throws -> Bool {
+    static func current(_ input: LibraryInput, allowingAdditions: Bool = false) throws -> Bool {
         guard input.issue == nil,
               !input.downloadMarkers.contains(where: { FileManager.default.fileExists(atPath: $0.path) })
         else { return false }
         var valid = false
-        try visit(input.video.deletingLastPathComponent(), inbox: false, descend: { _ in },
+        // Once rendering starts, a new track (even a partial download) can
+        // wait for its own settling period. Still check every original input.
+        let tracks = allowingAdditions ? Set(input.sidecars.map { $0.lastPathComponent.lowercased() }) : nil
+        try visit(input.video.deletingLastPathComponent(), inbox: false, tracks: tracks, descend: { _ in },
                   unreadable: { _ in }) { video, sidecars, ambiguous in
             guard video.path == input.video.path, !ambiguous else { return }
             valid = try mark([video] + sidecars)?.group == input.stamp
@@ -116,7 +119,7 @@ enum LibraryIntake {
             [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code)
     }
 
-    private static func visit(_ directory: URL, inbox: Bool, descend: (URL) -> Void,
+    private static func visit(_ directory: URL, inbox: Bool, tracks: Set<String>? = nil, descend: (URL) -> Void,
                               unreadable: (URL) -> Void,
                               group: (URL, [URL], Bool) throws -> Void) throws {
         let manager = FileManager.default
@@ -163,7 +166,7 @@ enum LibraryIntake {
                         videos.append(child)
                     }
                 } else if companionTypes.contains(ext) {
-                    companions.append(child)
+                    if tracks?.contains(name) != false { companions.append(child) }
                 } else if inaccessible.contains(child) {
                     unreadable(child)
                 }
@@ -192,7 +195,7 @@ enum LibraryIntake {
         }
         var blocked = Set<URL>()
         for name in unfinished {
-            if companionTypes.contains((name as NSString).pathExtension) {
+            if tracks?.contains(name) != false && companionTypes.contains((name as NSString).pathExtension) {
                 blocked.formUnion(ownersOf(name))
             }
         }

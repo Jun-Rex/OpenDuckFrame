@@ -79,9 +79,20 @@ struct LibraryIntakeTests {
         precondition(!stale)
         let next = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
         precondition(next.videoStamp == item.videoStamp && next.stamp != item.stamp)
+        try put(movie + ".fr.vtt.part")
+        let partial = try LibraryIntake.current(next)
+        let partialDuringRender = try LibraryIntake.current(next, allowingAdditions: true)
+        precondition(!partial && partialDuringRender)
+        try put(files[0] + ".part")
+        let existingTrackBusy = try LibraryIntake.current(next, allowingAdditions: true)
+        precondition(!existingTrackBusy)
+        try manager.removeItem(at: inbox.appendingPathComponent(files[0] + ".part"))
+        try manager.removeItem(at: inbox.appendingPathComponent(movie + ".fr.vtt.part"))
         try put(movie + ".fr.vtt")
         let late = try LibraryIntake.current(next)
-        precondition(!late)
+        let extraDuringRender = try LibraryIntake.current(next, allowingAdditions: true)
+        let changedDuringRender = try LibraryIntake.current(item, allowingAdditions: true)
+        precondition(!late && extraDuringRender && !changedDuringRender)
         let updated = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
         precondition(updated.videoStamp == item.videoStamp && updated.stamp != next.stamp)
         try put(movie + ".fr.mka")
@@ -91,7 +102,8 @@ struct LibraryIntakeTests {
         try put(movie + ".MOV", "foobar")
         try manager.setAttributes([.modificationDate: original], ofItemAtPath: updated.video.path)
         let replaced = try LibraryIntake.current(dubbed)
-        precondition(!replaced)
+        let replacedDuringRender = try LibraryIntake.current(next, allowingAdditions: true)
+        precondition(!replaced && !replacedDuringRender)
         let different = try LibraryIntake.scan(inbox).first { $0.title == item.title }!
         precondition(different.videoStamp != item.videoStamp)
         try put(movie + ".MOV.aria2")
@@ -103,7 +115,7 @@ struct LibraryIntakeTests {
         try put("Late/A.srt")
         try put("Late/剧.mp4")
         try put("Late/剧 (简体).ass")
-        let tags = ["Film.mp4.ai.zh.srt", "Film.fr.commentary.mka", "Film.en.2.mka",
+        let tags = ["Film.mp4.ai.zh.srt", "Film.fr.commentary.mka", "Film.en.2.mka", "Film.uk.srt",
                     "Film.zh-Hans.forced.srt", "Film.en-US.sdh.srt", "Film.english.track2.ac3", "Film.gb.srt"]
         for name in tags { try put("Late/" + name) }
         let originalFilm = try LibraryIntake.scan(inbox).first { $0.video.lastPathComponent == "Film.mp4" }!

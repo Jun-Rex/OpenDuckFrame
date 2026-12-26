@@ -7,6 +7,10 @@ struct LibraryWorkerTests {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "info" {
             let video = URL(fileURLWithPath: CommandLine.arguments[2])
+            if video.lastPathComponent == "DuringExport.mp4" {
+                let subtitle = video.deletingPathExtension().appendingPathExtension("zh.srt")
+                try Data("new".utf8).write(to: subtitle, options: .withoutOverwriting)
+            }
             if video.lastPathComponent == "Slow.mp4" {
                 // A new download completes while the only renderer is busy.
                 let next = video.deletingLastPathComponent().appendingPathComponent("During.mp4")
@@ -152,6 +156,53 @@ struct LibraryWorkerTests {
         let between = try LibraryService.rows()
         precondition(between.contains { $0.name == "Between.mp4" && $0.phase == "waiting" },
                      "The scan deadline must span multiple short jobs")
+        let midExport = inbox.appendingPathComponent("DuringExport.mp4")
+        try bytes.write(to: midExport)
+        _ = try tick(700)
+        let published = try tick(761)
+        let extra = root.appendingPathComponent("Movies/DuringExport/DuringExport.zh.srt")
+        precondition(published["DuringExport.mp4"] == "done" && !fm.fileExists(atPath: extra.path),
+                     "A new track during export should not discard the completed movie")
+        let pending = try tick(762)
+        precondition(pending["DuringExport.mp4"] == "waiting" && !fm.fileExists(atPath: extra.path))
+        let attached = try tick(823)
+        let track = try Data(contentsOf: extra)
+        precondition(attached["DuringExport.mp4"] == "done" && track == Data("new".utf8))
+
+        // Before receipts were introduced, the queue only stored the relative path.
+        let legacy = inbox.appendingPathComponent("Old.mp4")
+        let range = inbox.appendingPathComponent("Past.S01E01-03.mp4")
+        let changed = inbox.appendingPathComponent("Changed.mp4")
+        let previous = ["Old.mp4": "Movies/Old/Old.mp4", "Changed.mp4": "Movies/Changed/Changed.mp4",
+                        "Past.S01E01-03.mp4": "TV/Past/Season 01/Past S01E01/Past S01E01.mp4"]
+        var old = try LibraryService.state(config)
+        for source in [legacy, range, changed] {
+            let name = source.lastPathComponent
+            let path = previous[name]!
+            let file = root.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: source)
+            try (source == changed ? Data("enhanced".utf8) : bytes).write(to: file)
+            try Data("later".utf8).write(to: source.deletingPathExtension().appendingPathExtension("fr.srt"))
+            let key = LibraryService.key([config.scope, source.path])
+            var record = LibraryRecord(name: name, stamp: "old", updated: start)
+            record.phase = "done"
+            record.detail = path
+            old.records[key] = record
+        }
+        try JSONEncoder().encode(old).write(to: queue, options: .atomic)
+        _ = try tick(830)
+        let marker = range.deletingPathExtension().appendingPathExtension("zh.srt.part")
+        try Data().write(to: marker)
+        _ = try tick(850)
+        try fm.removeItem(at: marker)
+        _ = try tick(860)
+        let migrated = try tick(921)
+        let savedTrack = try Data(contentsOf: root.appendingPathComponent("Movies/Old/Old.fr.srt"))
+        precondition(migrated["Old.mp4"] == "done" && savedTrack == Data("later".utf8))
+        precondition(migrated["Changed.mp4"] == "review" && migrated[range.lastPathComponent] == "review")
+        precondition(!fm.fileExists(atPath: root.appendingPathComponent("Movies/Changed/Changed.fr.srt").path))
+        precondition(!fm.fileExists(atPath: root.appendingPathComponent("TV/Past/Season 01/Past S01E01-E03").path))
         var current = try LibraryService.state(config)
         var preview = current.records[id]!
         preview.workID = "sample"

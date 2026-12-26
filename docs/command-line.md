@@ -194,6 +194,12 @@ files without rendering again. To resolve a conflicting track name, give
 the new file a distinct suffix such as `.fr.commentary.mka`. Removing a
 source track leaves the library copy intact.
 
+If a new track arrives during an export, the movie can finish first. The
+worker adds the track once it has stopped changing. For imports made before
+the worker saved hashes, it can add tracks only when the recorded path still
+matches and the library video is a byte-for-byte copy of the original.
+Other older imports with new tracks are flagged for review.
+
 **Auto** can upscale to 4K and double frame rates up to 30.5 fps when supported.
 The Mac starts exports at low load after recent keyboard or mouse activity.
 If the Mac lacks space for a new 4K export, Auto tries frame doubling at the
