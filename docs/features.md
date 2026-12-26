@@ -137,9 +137,13 @@ Apple low latency uses an adaptive buffer for enhanced windows and displays.
 With **Content** set to **Other**, it requests a starting allowance of 80 ms,
 subject to time and memory limits. **Game** has no such floor: the buffer follows
 the measured time from capture to a finished picture. On a Mac that can't keep up,
-the app reduces the detail of generated frames unless the picture is enlarged, then waits
-up to 120 ms. If most of them are still too late, it plays only the original frames
-without added delay and tries again after a minute. Each failed attempt doubles the break.
+the app can reduce the detail of generated frames unless the picture is enlarged.
+If there is no lighter detail setting left, a game running at 4× can drop to 2×.
+The workbench shows the temporary rate. After 30 consecutive seconds of smooth
+motion with spare processing time, the app tries 4× again. Your saved choice stays the same.
+If 2× also falls behind, the app can wait up to 120 ms. If most generated pictures
+are still too late, it plays only the original frames without added delay and tries again
+after a minute. Repeated failures can extend the break to 16 minutes.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves
@@ -364,6 +368,11 @@ budget. Live input defaults to a 720p maximum box; video SR may reduce it furthe
 to fit the supported factor and a 3200×1800 live output box. File input is similarly
 reduced when needed. Reducing an input can lose detail; actual quality and speed
 must be assessed on the source and device. SDR 8-bit is required.
+
+For a custom output size, enter even dimensions from 2×2 to 3840×2160. A particular
+upscaler can have stricter limits. If the workbench flags a saved size, correct the
+width and height or select **Automatic** before starting a window or display.
+For a file with frame generation enabled, playback can continue without the scaler.
 
 If the chosen upscaling can't run, frame generation starts without it and the status line
 says why: the size is out of range, this Mac can't keep up, or the engine didn't start.

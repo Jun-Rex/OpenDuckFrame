@@ -79,7 +79,7 @@ enum LiveFPSOverlay {
 
     // A fast source stays on the capture clock. Show its actual multiplier cap,
     // never infer an extra movie rate from the window's callback frequency.
-    private static func fastRate(_ stats: [String: Any]) -> (input: Double, target: Double)? {
+    static func fastRate(_ stats: [String: Any]) -> (input: Double, target: Double)? {
         guard stats["automaticVideoCadence"] as? Bool == true,
               let fps = stats["fastVideoFPS"] as? Int, [48, 50, 60].contains(fps),
               let multiplier = stats["fastVideoMultiplier"] as? Int, [1, 2, 4].contains(multiplier)

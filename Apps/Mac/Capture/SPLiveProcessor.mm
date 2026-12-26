@@ -4949,6 +4949,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     if (fast) requestedFPS = _fastVideoFPS * fast;
     if (matched) requestedFPS = matched;
     const BOOL resting = [self gameResting] && ![self matchesDisplay:raw];
+    const BOOL reducedGame = _request.favorsLatency && _gameRelief.reduced && ![self matchesDisplay:raw];
+    const int effective = resting ? 1 : reducedGame ? 2 : [self rateBudgetEnabled] ? _effectiveMultiplier : (int)_request.multiplier;
     const bool untimed = self.outputPreview.presentationTimingUnavailable;
     const auto intervals = untimed ? sp::FrameIntervals{} : _fpsMeter.intervals((int64_t)(CACurrentMediaTime() * 1e9));
     NSDictionary *result = @{
@@ -4977,13 +4979,13 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"syntheticFail": @(_syntheticFail),
         @"scheduledSynthetic": @(_scheduledSynthetic),
         @"rateRequestedMultiplier": @(_request.rateKind == SPLiveRateMultiplier ? _request.multiplier : 0),
-        @"rateEffectiveMultiplier": @(_request.rateKind == SPLiveRateMultiplier ? (fast ?: (resting ? 1 : [self rateBudgetEnabled] ? _effectiveMultiplier : _request.multiplier)) : 0),
+        @"rateEffectiveMultiplier": @(_request.rateKind == SPLiveRateMultiplier ? (fast ?: effective) : 0),
         @"rateBudgetPassthrough": @(_rateBudgetPassthrough || resting),
         @"fixedSourceReuse": @([self matchedTargetFPS] > 0 || [self usesFixedSourceReuse]),
         @"fixedSourceReused": @(_fixedSourceReused),
         @"fixedFallbackPresented": @(_fixedFallbackPresented),
         @"fixedFallbackReplaced": @(_fixedFallbackReplaced),
-        @"rateBudgetLimit": [NSString stringWithUTF8String:sp::rateBudgetLimitName(resting ? sp::RateBudgetLimit::Compute : _rateBudget.snapshot().limit)],
+        @"rateBudgetLimit": [NSString stringWithUTF8String:sp::rateBudgetLimitName(resting || reducedGame ? sp::RateBudgetLimit::Compute : _rateBudget.snapshot().limit)],
         @"rateBudgetDisplayCap": @(_rateBudget.snapshot().displayCap),
         @"rateBudgetDisplayCapChanges": @(_rateBudget.snapshot().displayCapChanges),
         @"rateBudgetRejectedPhases": @(_rifeBudgetRejectedPhases),
@@ -8046,7 +8048,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         if (seconds > 0.001) source = 1.0 / seconds;
     }
     if (!_request.interpolationEnabled) return source;
-    int multiplier = [self rateBudgetEnabled] ? _effectiveMultiplier : (_request.multiplier > 0 ? (int)_request.multiplier : 1);
+    int multiplier = [self rateBudgetEnabled] ? _effectiveMultiplier : MAX(1, [self videoBurst]);
     return source * multiplier;
 }
 
@@ -8069,6 +8071,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (int)videoBurst {
+    if (_request.favorsLatency && _gameRelief.reduced) return 2;
     const double target = [self matchedTargetFPS];
     return target ? (int)ceil(target / _videoDetectedFPS) : ([self fastVideoMultiplier] ?: (int)_request.multiplier);
 }
@@ -8119,6 +8122,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 - (void)beginMeasurementEpoch {
     [self cancelVideoDetailChange];
     _detailRetry = {};
+    if (_gameRelief.reduced && _request.favorsLatency && _request.rateKind == SPLiveRateMultiplier)
+        [self setGameRateReduced:NO];
     _gameRelief = {};
     _livePacing.reset();
     [self cancelSourceConversions];
@@ -8194,7 +8199,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         return 1.0 / _videoDetectedFPS - (aligned ? 1.0 : 0.5) / [self matchedTargetFPS];
     }
     if (_request.rateKind == SPLiveRateFixedFPS) return interval;
-    int multiplier = [self rateBudgetEnabled] ? _effectiveMultiplier : ([self fastVideoMultiplier] ?: (int)_request.multiplier);
+    int multiplier = [self rateBudgetEnabled] ? _effectiveMultiplier : [self videoBurst];
     if (multiplier < 2) multiplier = 2;
     return interval * (double)(multiplier - 1) / (double)multiplier;
 }
@@ -10239,7 +10244,10 @@ presentationHost:(int64_t)presentationHost
         return;
     }
     if (_detailPreparing) return;
-    const double nowMs = SPHostToNs(SPHostNow()) / 1e6;
+    [self advanceVideoDetailAt:SPHostToNs(SPHostNow()) / 1e6];
+}
+
+- (void)advanceVideoDetailAt:(double)nowMs {
     const BOOL reduced = _lowLatency == _reducedForLoad;
     if (_nextDetail) {
         if (_inflight) return;
@@ -10272,7 +10280,7 @@ presentationHost:(int64_t)presentationHost
         captured = _copiedFrames; shown = _epochPhysicalSource + _epochPhysicalSynthetic;
     }
     const BOOL reducedRate = matched && _displayBudget.below.num;
-    const auto change = _videoDetail.observe(nowMs, fps, planned, misses, reduced || reducedRate,
+    const auto change = _videoDetail.observe(nowMs, fps, planned, misses, reduced || reducedRate || (game && _gameRelief.reduced),
         _livePacing.readyP90ms, _livePacing.ceilingMs, _livePacing.thermalState,
         stepped, stepped && nowMs - _videoDetail.startMs >= 1000 ? [self rateBudgetMedianTaskMs] : 0, game, captured, shown);
     // Recover frames before spending any headroom on a larger inference size.
@@ -10283,6 +10291,10 @@ presentationHost:(int64_t)presentationHost
     }
     if (change == sp::DetailChange::keep) return;
     const BOOL down = change == sp::DetailChange::reduce;
+    if (!down && game && _gameRelief.reduced) {
+        [self setGameRateReduced:NO];
+        return;
+    }
     if (!down && _request.lowLatencyProcessingPreset != 0) return;
     const int preset = down ? (stepped ? (SPLiveUnscaledOutput(_request) ? sp::videoReductionPreset(pixels) : 0) : 720) : 0;
     if (down && !preset) {
@@ -10342,8 +10354,22 @@ presentationHost:(int64_t)presentationHost
     });
 }
 
-// No lighter inference is left for a game.
+// The 4x session also accepts a single midpoint. Keep the last source and
+// all frozen timestamps, including the phases just submitted for this pair.
+- (void)setGameRateReduced:(BOOL)reduced {
+    _gameRelief.reduced = reduced;
+    _gameRelief.waitsLonger = false;
+    _videoDetail = {};
+    sp::SPRateRequest rate;
+    rate.multiplier = reduced ? 2 : (int)_request.multiplier;
+    _scheduler.retargetLive(rate);
+}
+
 - (void)easeGameAt:(double)nowMs {
+    if (_request.rateKind == SPLiveRateMultiplier && _request.multiplier == 4 && !_gameRelief.reduced) {
+        [self setGameRateReduced:YES];
+        return;
+    }
     const BOOL first = !_gameRelief.waitsLonger;
     if (_gameRelief.overloaded(nowMs, _videoDetail.hopeless)) {
         _delayClampNoted = YES;
@@ -10370,7 +10396,7 @@ presentationHost:(int64_t)presentationHost
         }
     }
     [self observeSourceIdentity:identity];
-    if (_lowLatency && !SPLiveDisplayMatching(_request)) [self advanceVideoDetail];
+    if (_lowLatency && !_request.favorsLatency && !SPLiveDisplayMatching(_request)) [self advanceVideoDetail];
     if([self usesRifePairAffineClock]) [self freezeRifeSourceClockIdentity:identity generation:generation];
     [self handleEvents:events generation:generation];
 }
@@ -11012,7 +11038,7 @@ presentationHost:(int64_t)presentationHost
             (!automatic || videoPair)) {
             // An integer target can switch to a fixed grid and back. Decide once,
             // before scheduling, so the whole pair uses the same rate and session.
-            if (SPLiveDisplayMatching(_request)) [self advanceVideoDetail];
+            if (SPLiveDisplayMatching(_request) || _request.favorsLatency) [self advanceVideoDetail];
             sp::SPScheduleInput input;
             input.pts = sp::spMake(item.ptsNum, item.ptsDen);
             input.identity = identity;
@@ -11952,13 +11978,13 @@ presentationHost:(int64_t)presentationHost
         @"scope": @"production queue and policy with controlled CPU buffer/timing; no FRC inference, SCK, drawable or GUI" };
 }
 
-// A game too heavy for this Mac waits a little longer first. Losing most pictures after that leaves only
-// originals, at once and reported as a compute limit. Every new attempt comes later than the last.
+// Replay pressure at the lightest detail, recovery, and the final original-only fallback.
 + (NSDictionary<NSString *, id> *)runGameOverloadContract {
     SPLiveProcessor *p = [[SPLiveProcessor alloc] init];
     CVPixelBufferRef frame = SPCreateBuffer(320,192,kCVPixelFormatType_32BGRA);
     if (!frame) { [p stop]; return @{ @"ok":@NO, @"error":@"frame allocation" }; }
     __block BOOL counted=NO, patient=NO, resting=NO, direct=NO, reported=NO, native=NO, again=NO, longerBreak=NO, reset=NO;
+    __block BOOL reduced=NO, restored=NO, resetRate=NO;
     dispatch_sync(p->_q, ^{
         p->_request.interpolationEnabled=YES; p->_request.rateKind=SPLiveRateMultiplier; p->_request.multiplier=2;
         p->_request.engineID=@"apple.lowlatency"; p->_request.favorsLatency=YES;
@@ -11998,9 +12024,35 @@ presentationHost:(int64_t)presentationHost
         again=![p nativeBudgetForSnapshot:[p nativeCadenceSnapshot]];
         const double first=p->_gameRelief.restMs; [p easeGameAt:nowMs]; longerBreak=p->_gameRelief.restMs==2*first;
         [p beginMeasurementEpoch]; reset=![p gameResting] && !p->_gameRelief.waitsLonger;
+        p->_request.multiplier=4; p->_request.lowLatencyProcessingPreset=720;
+        p->_haveInterval=YES; p->_intervalHost=SPRationalToHost(sp::spMake(1,36));
+        p->_livePacing.readyP90ms=8;
+        [p resetSchedulerOnQueue];
+        auto push=[&](int i) {
+            return p->_scheduler.push({sp::spMake(i,36),uint64_t(i+1),p->_configVersion}).events.size();
+        };
+        push(0);
+        auto tick=[&](int i, int planned, int missed) {
+            p->_epochScheduled+=planned; p->_epochDeadline+=missed;
+            [p advanceVideoDetailAt:nowMs+i*1000];
+        };
+        tick(0,0,0); tick(1,108,108); tick(2,108,108);
+        const bool sustained=push(1)==4;
+        tick(3,108,108);
+        reduced=sustained && push(2)==2 && [p videoBurst]==2 && !p->_gameRelief.waitsLonger &&
+            ![p gameResting] && p->_request.multiplier==4 && fabs([p outputFramesPerSecond]-72)<.1;
+        for (int i=4; i<34; ++i) tick(i,36,0);
+        const bool stable=push(3)==2;
+        tick(34,36,0);
+        restored=stable && push(4)==4 && [p videoBurst]==4;
+        [p easeGameAt:nowMs+35000];
+        const bool lowered=push(5)==2;
+        [p beginMeasurementEpoch];
+        resetRate=lowered && push(6)==4 && !p->_gameRelief.reduced;
     });
     [p stop]; CVPixelBufferRelease(frame);
-    return @{ @"ok":@(counted && patient && resting && direct && reported && native && again && longerBreak && reset),
+    return @{ @"ok":@(counted && patient && resting && direct && reported && native && again && longerBreak && reset && reduced && restored && resetRate),
+        @"triesDoubleFirst":@(reduced), @"restoresQuad":@(restored), @"clearsTemporaryRate":@(resetRate),
         @"countsMissedSlotsOnce":@(counted), @"displayRateIsNoShortfall":@(native), @"waitsLongerFirst":@(patient), @"thenRests":@(resting), @"originalsWithoutDelay":@(direct), @"reportedAsComputeLimit":@(reported),
         @"triesAgainAfterRest":@(again), @"nextRestIsLonger":@(longerBreak), @"settingsChangeStartsOver":@(reset) };
 }

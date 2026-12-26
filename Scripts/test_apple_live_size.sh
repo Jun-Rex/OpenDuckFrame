@@ -1,6 +1,6 @@
 #!/bin/bash
 # Real Apple inference with large synthetic capture buffers; no screen recording.
-# Add "upscale" to check only plans that ask for upscaling, or "size" for all others.
+# Select "upscale", "size" or "game" to run one group.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 PRODUCTS="${ODF_TEST_FRAMEWORKS_DIR:-$ROOT/.build/Build/Products/Debug}"
@@ -16,5 +16,7 @@ xcrun clang++ -std=c++17 -fobjc-arc -I "$ROOT/Apps/Mac/Capture" -I "$ROOT/Module
   "$ROOT/Modules/VideoEnhancement/Tests/SPAppleLiveSizeTests.mm" \
   -framework AppKit -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
   -Wl,-rpath,"$PRODUCTS" -o "$TEST"
-[[ "${1:-}" == upscale ]] || "$TEST" "$DYLIB"
-[[ "${1:-}" == size ]] || "$TEST" "$DYLIB" upscale
+case "${1:-}" in ""|size|upscale|game) ;; *) echo "expected size, upscale or game" >&2; exit 2;; esac
+if [[ -z "${1:-}" || "$1" == size ]]; then "$TEST" "$DYLIB"; fi
+if [[ -z "${1:-}" || "$1" == upscale ]]; then "$TEST" "$DYLIB" upscale; fi
+if [[ -z "${1:-}" || "$1" == game ]]; then "$TEST" "$DYLIB" game; fi

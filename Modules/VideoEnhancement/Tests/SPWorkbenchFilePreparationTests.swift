@@ -11,6 +11,7 @@
 private let SPScaleNoteOutput = "output", SPScaleNoteFailed = "failed", SPScaleNoteSize = "size", SPScaleNoteUnsupported = "unsupported", SPScaleNoteFormat = "format"
 
 private struct Profile: Equatable {
+    let sourceKind = "file"
     var interpolationEnabled = true, scaleEnabled = true, outputFullscreen = false
     var interpolationEngineID = "apple.lowlatency", scaleEngineID = "apple.low-sr"
     var fileScaleVariant = "variant", modelID = "model", interpolationQuality = "normal"
@@ -90,6 +91,21 @@ private struct Profile: Equatable {
 
 @main private struct FilePreparationTests {
     @MainActor static func main() {
+        for interpolate in [true, false] {
+            let workbench = Workbench(), player = Player()
+            workbench.profile.interpolationEnabled = interpolate
+            workbench.profile.scaleEngineID = "apple.video-sr"
+            workbench.profile.outputWidth = 2147483648
+            workbench.profile.outputHeight = 1207959552
+            workbench.apply(player)
+            if interpolate { player.provider!(true, "") }
+            precondition(player.scaler == nil && !workbench.filePreparing)
+            if interpolate {
+                precondition(player.commits == 1 && player.committedScaler == false && workbench.fileScaleFailure == SPScaleNoteOutput)
+            } else {
+                precondition(player.commits == 0 && workbench.fileApplyError.contains("3840"))
+            }
+        }
         for providerFirst in [true, false] {
             for failedStep in [0, 1, 2] {
                 let workbench = Workbench(), player = Player()
@@ -132,6 +148,7 @@ private struct Profile: Equatable {
             player.providerSync = nil
             player.scalerSync = false
             workbench.profile.outputWidth = 2560
+            workbench.profile.outputHeight = 1440
             workbench.apply(player)
             player.provider!(true, "")
             precondition(player.commits == 1 && player.committedScaler == false && workbench.fileScaleFailure == SPScaleNoteOutput)

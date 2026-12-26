@@ -91,7 +91,8 @@ frame generation and upscaling are active.
 At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
 falls behind the sound, choose **Other**.
 For a game on macOS 26 or later, choose the **Game** configuration, or **Game** under **Content**. Pictures appear as early as
-this Mac can prepare them, without waiting for even video timing. If it can't keep up,
+this Mac can prepare them, without waiting for even video timing. Under sustained
+load, a game set to 4× can temporarily run at 2×. If 2× also falls behind,
 you see the original pictures without added delay, and the app tries again later.
 Local videos already use the file's own timestamps.
 

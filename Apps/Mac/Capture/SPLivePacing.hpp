@@ -103,10 +103,11 @@ struct VideoDetailMonitor {
     }
 };
 
-// What a game does once nothing lighter is left. First each picture may take a little longer. If that
+// At the lightest detail, a game can try just the midpoint before waiting longer. If that
 // doesn't help, only originals are shown for a while, without delay. A break is twice as long as the
 // last one, unless the game ran well for longer than that in between.
 struct GameRelief {
+    bool reduced = false;
     bool waitsLonger = false;
     double restMs = 0, restUntilMs = 0;
 
