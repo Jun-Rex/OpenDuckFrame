@@ -232,6 +232,7 @@ enum WorkbenchRate {
     static let presets: [Int64] = [24, 25, 30, 50, 60, 90, 120]
     static let fixedTag = 0
     static let displayTag = 1
+    static let fileFPSLimit = 240.0
 
     /// `matching` offers the display's own rhythm. It needs the frame rate of the video itself.
     static func segments(engine: String, source: String, matching: Bool) -> [Int] {
@@ -258,7 +259,7 @@ enum WorkbenchRate {
 
     static func fileAllows(_ rate: RateRequest, input: Double) -> Bool {
         guard case .fixedFPS = rate else { return true }
-        guard input.isFinite, input > 0, let target = target(rate, input: input) else { return false }
+        guard input.isFinite, input > 0, let target = target(rate, input: input), target <= fileFPSLimit else { return false }
         // 23.976 reaches 120 as well, the same as in the player.
         return target <= input * 5 + 0.01 || (target == 5 * input.rounded() && abs(target * 1000 / 1001 - input * 5) <= 0.01)
     }
@@ -4219,7 +4220,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
            let fps = selectedFilePlayer()?.workbenchSourceFPS, fps > 0, profile.interpolationEnabled,
            !WorkbenchRate.fileAllows(profile.rate, input: fps) {
             start.isEnabled = false
-            start.toolTip = EnhancementText.t("Choose up to 5× the source FPS.", "固定帧率不能超过片源帧率的 5 倍。")
+            start.toolTip = fps * 5 > WorkbenchRate.fileFPSLimit
+                ? EnhancementText.t("Fixed FPS limit", "固定帧率上限") + "  \(Int(WorkbenchRate.fileFPSLimit)) FPS"
+                : EnhancementText.t("Choose up to 5× the source FPS.", "固定帧率不能超过片源帧率的 5 倍。")
         }
         if start.isEnabled && !waiting && !pending {
             start.toolTip = EnhancementText.t("Start immediately with ⌘Return", "按 ⌘回车跳过倒计时")
@@ -4262,7 +4265,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     receipt: lastStatsReceipt, generation: capture.currentGeneration, config: plan.configVersion,
                     running: capture.running, paused: capture.paused) && (lastStats["pumpedInputSequence"] as? UInt64 ?? 0) > 0
                 let automatic = plan.interpolationActive && applied.usesAutomaticVideoCadence
-                let detecting = automatic && (!current || WorkbenchRate.liveInput(lastStats, automatic: true) == nil)
+                let detecting = automatic && (!current || (!LiveFPSOverlay.usingCaptureTiming(lastStats) &&
+                    WorkbenchRate.liveInput(lastStats, automatic: true) == nil))
                 let native = current && (lastStats["nativeBudgetActive"] as? Bool == true
                     || lastStats["rateEffectiveMultiplier"] as? Int == 1)
                 if plan.sourceDetailPreserved {
@@ -6840,8 +6844,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             switch planned {
             case .multiplier(let value): mode = value; numerator = 0; denominator = 1; pictures = Double(value)
             case .fixedFPS(let n, let d):
-                guard WorkbenchRate.fileAllows(request.rate, input: player.workbenchSourceFPS) else {
-                    fileApplyError = EnhancementText.t("For file playback choose a fixed rate up to 5× the source rate.", "文件固定帧率最多为来源帧率的 5 倍。")
+                guard WorkbenchRate.fileAllows(planned, input: player.workbenchSourceFPS) else {
+                    fileApplyError = player.workbenchSourceFPS * 5 > WorkbenchRate.fileFPSLimit
+                        ? EnhancementText.t("Fixed FPS limit", "固定帧率上限") + "  \(Int(WorkbenchRate.fileFPSLimit)) FPS"
+                        : EnhancementText.t("For file playback choose a fixed rate up to 5× the source rate.", "文件固定帧率最多为来源帧率的 5 倍。")
                     statusLabel.stringValue = fileApplyError; statusLabel.textColor = .systemRed; return
                 }
                 mode = 1; numerator = n; denominator = d
@@ -7388,6 +7394,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let rate = profile.rate(onDisplayHz: Double(hz))
         let matched = profile.matchesDisplay ? fps.flatMap { displayTarget(source: $0, for: profile, hz: hz) } : nil
         var target = matched.map { WorkbenchRate.target($0, input: fps) ?? 0 } ?? WorkbenchRate.target(rate, input: fps)
+        if current, profile.matchesDisplay, !hasPendingFormChanges, processor.resolvedPlan.committed,
+           processor.resolvedPlan.interpolationActive, let live = LiveFPSOverlay.matchedTarget(lastStats) {
+            target = live
+        }
         let reduced = file && fileRate == matched ?? rate ? selectedFilePlayer()?.workbenchReducedFPS ?? 0 : 0
         if reduced > 0 { target = reduced }
         let goal = EnhancementText.t("Target", "目标")
@@ -7398,7 +7408,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         } else if case .multiplier(let value) = rate {
             let detecting = current && profile.usesAutomaticVideoCadence && processor.resolvedPlan.committed &&
                 processor.resolvedPlan.interpolationActive && lastStats["automaticVideoCadence"] as? Bool == true &&
-                lastStats["pumpedInputSequence"] as? UInt64 != 0
+                lastStats["pumpedInputSequence"] as? UInt64 != 0 && !LiveFPSOverlay.usingCaptureTiming(lastStats)
             label = LiveFPSOverlay.multiplierLabel(value, detecting: detecting, chinese: EnhancementText.chinese)
             if profile.matchesDisplay {
                 label = goal + " " + EnhancementText.t("Match display", "匹配屏幕") +
@@ -7407,7 +7417,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         let limited = hz > 0 && (target ?? 0) > Double(hz) + 1
         if let fps, file, !WorkbenchRate.fileAllows(profile.rate, input: fps) {
-            label = EnhancementText.t("Fixed FPS limit", "固定帧率上限") + "  \(WorkbenchRate.formatted(fps * 5)) FPS"
+            label = EnhancementText.t("Fixed FPS limit", "固定帧率上限") + "  \(WorkbenchRate.formatted(min(fps * 5, WorkbenchRate.fileFPSLimit))) FPS"
             rateSummary.textColor = .systemOrange
         } else {
             if limited { label += "  ·  " + EnhancementText.t("Display", "屏幕") + " \(hz) Hz" }
@@ -7419,11 +7429,17 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                                                  "这里显示请求的帧率，实际输出取决于片源、处理速度和显示器。")
     }
 
-    /// The rate this display shows evenly for a video, or nil when a multiplier fits as well.
+    /// The highest even rate this display and the selected source can use.
     private func displayTarget(source fps: Double, for profile: EnhancementProfile, hz: Int) -> RateRequest? {
-        var numerator: Int64 = 0, denominator: Int64 = 0
-        guard SPDisplayMatchRate(fps, Double(hz), profile.displayMatchRatio, &numerator, &denominator) else { return nil }
-        return .fixedFPS(numerator: numerator, denominator: denominator)
+        func match(_ ratio: Double) -> RateRequest? {
+            var numerator: Int64 = 0, denominator: Int64 = 0
+            guard SPDisplayMatchRate(fps, Double(hz), ratio, &numerator, &denominator) else { return nil }
+            return .fixedFPS(numerator: numerator, denominator: denominator)
+        }
+        guard let target = match(profile.displayMatchRatio) else { return nil }
+        guard profile.sourceKind == "file", !WorkbenchRate.fileAllows(target, input: fps) else { return target }
+        // Remove the matcher's 1% tolerance on retry so the grid fits both player limits.
+        return match(min(5, WorkbenchRate.fileFPSLimit / fps) / 1.01)
     }
 
     private func reloadQualityItems() {
@@ -7458,7 +7474,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             if fresh && lastStats["automaticVideoCadence"] as? Bool == true {
                 if let fps = WorkbenchRate.liveInput(lastStats, automatic: true) {
                     parts.append(EnhancementText.t("Detected", "识别到") + " \(Int(fps)) FPS")
-                } else {
+                } else if !LiveFPSOverlay.usingCaptureTiming(lastStats) {
                     parts.append(EnhancementText.t("Detecting frame rate…", "正在识别帧率…"))
                 }
             } else {

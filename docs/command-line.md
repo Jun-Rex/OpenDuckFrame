@@ -51,11 +51,13 @@ rendering pauses while memory is short and less than 2 GB are left (`disk`).
 
 Several movies can follow `export`. They run one at a time, and a failed movie does
 not stop the next one. Running the same command again skips what it already saved.
-Files are named like the app's own exports, for example `trip 4K 48fps.mp4`. Each saved
-file remembers the size of its original and the settings used. `odf` skips only a file that
-matches. When the name belongs to anything else, such as another show's `01.mp4`, it fails
-with `name_taken` and leaves that file alone. `--overwrite` replaces the file, but never a
-movie or result of the same command.
+Files are named like the app's own exports, for example `trip 4K 48fps.mp4`. Before
+rendering or skipping, `odf` reads the entire source once to calculate its SHA-256
+fingerprint. This can take time on a network share. A saved result is skipped only
+when its source fingerprint and export settings match. A different movie of the same
+size, or an older result with no fingerprint, gives `name_taken`. The existing file
+stays in place. Choose another output name or use `--overwrite` to replace it.
+The command never replaces any of its inputs or another result from the same run.
 A result appears in the folder only when it is complete. Some network volumes show its
 name as an empty file for an instant before that. If another program saves a file
 under the same name during the export, both are kept and `done` reports the new name.

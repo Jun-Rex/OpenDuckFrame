@@ -33,6 +33,21 @@ struct DestinationRetry {
     }
 }
 
+private func digest(_ url: URL, into output: FileHandle? = nil) throws -> (Int, SHA256.Digest) {
+    try Task.checkCancellation()
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var hash = SHA256(), count = 0
+    while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty {
+        try Task.checkCancellation()
+        try output?.write(contentsOf: data)
+        hash.update(data: data)
+        count += data.count
+    }
+    try Task.checkCancellation()
+    return (count, hash.finalize())
+}
+
 struct Destination {
     let folder: URL
     let network: Bool
@@ -87,22 +102,10 @@ struct Destination {
         }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { unlink(temp.path) }
-        func digest(_ url: URL, into output: FileHandle?) throws -> (Int, SHA256.Digest) {
-            let file = try FileHandle(forReadingFrom: url)
-            defer { try? file.close() }
-            var hash = SHA256(), count = 0
-            while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty {
-                try Task.checkCancellation()
-                try output?.write(contentsOf: data)
-                hash.update(data: data)
-                count += data.count
-            }
-            return (count, hash.finalize())
-        }
         let expected = try digest(source, into: handle)
         guard fsync(fd) == 0 else { throw [ENOSPC, EDQUOT].contains(errno) ? TransferError.space : TransferError.unavailable }
         try handle.close()
-        guard try digest(temp, into: nil) == expected else { throw TransferError.unavailable }
+        guard try digest(temp) == expected else { throw TransferError.unavailable }
         try Task.checkCancellation()
         guard let saved = publish(temp) else { throw TransferError.unavailable }
         return saved
@@ -233,6 +236,18 @@ func deliverMovie(_ local: URL, subtitles: [URL], target: URL,
 }
 
 enum Origin {
+    /// Read off the main actor, in cancellable chunks. Never accept a partial read as a movie's identity.
+    static func fingerprint(_ file: URL) async throws -> String {
+        let (count, hash) = try digest(file)
+        guard String(count) == size(file) else { throw CocoaError(.fileReadUnknown) }
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Earlier size-only records cannot prove which source produced a finished export.
+    static func result(_ settings: String, source: String) -> String {
+        "v2 \(source) \(settings)"
+    }
+
     static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int, animation: Bool = false) -> String {
         if (rate == 0 || rate == 2) && slow == 1 && start == 0 && duration == 0 && cleanup == 0 && !animation { return base }
         return base + " \(rate) \(slow) \(start) \(duration) \(cleanup)" + (animation ? " animation" : "")

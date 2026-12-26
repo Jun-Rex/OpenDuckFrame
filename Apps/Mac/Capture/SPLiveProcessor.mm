@@ -4147,7 +4147,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     BOOL _havePreviousSourcePts;
     sp::SPRateScheduler _scheduler;
     sp::SPRateRequest _displayRate;
-    sp::SPRational _displayBelow;
+    sp::SPLiveDisplayBudget _displayBudget;
     uint64_t _matchedDisplayID;
     std::mutex _inMx;
     std::deque<SPLiveInbound> _inbound;
@@ -4943,6 +4943,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     const auto intervals = untimed ? sp::FrameIntervals{} : _fpsMeter.intervals((int64_t)(CACurrentMediaTime() * 1e9));
     NSDictionary *result = @{
         @"automaticVideoCadence": @([self automaticVideoCadenceActive]),
+        @"videoUsingCaptureTiming": @([self usesCaptureTimingForRequest:_request]),
         @"favorsLatency": @(_request.favorsLatency),
         @"detectedVideoFPS": @(_videoDetectedFPS),
         @"videoRetimedFrames": @(_videoRetimedFrames),
@@ -5921,15 +5922,18 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             @"delay": @(_airDelayAlignmentEvents != nullptr), @"stats": @(_airCurrentStatsCalls != nullptr) } };
 }
 
+- (BOOL)usesCaptureTimingForRequest:(SPLivePlanRequest *)request {
+    return !_videoDetectedFPS && _videoSamplingHost && SPLiveDisplayMatching(request) &&
+        SPHostToNs(SPHostNow() - _videoSamplingHost) > sp::VideoCadenceDetector::startupLimitNs;
+}
+
 // Zero while unknown. Video mode expects a movie, so scrolling or player controls don't count as its
 // rate. A video at 60 is never recognized, but matching the display doubles it too, so its rate counts
 // once recognition had its time. Elsewhere one odd interval says less than the last two seconds.
 - (double)sourceFPSForRequest:(SPLivePlanRequest *)request {
     const double fps = _fpsMeter.inputArrivalRate((int64_t)(CACurrentMediaTime() * 1e9));
     if (request.automaticVideoCadence && request.interpolationEnabled) {
-        const BOOL unrecognized = !_videoDetectedFPS && _videoSamplingHost && SPLiveDisplayMatching(request) &&
-            SPHostToNs(SPHostNow() - _videoSamplingHost) > sp::VideoCadenceDetector::startupLimitNs;
-        return unrecognized ? MAX(0, fps) : _videoDetectedFPS;
+        return [self usesCaptureTimingForRequest:request] ? MAX(0, fps) : _videoDetectedFPS;
     }
     if (fps > 0) return fps;
     return _haveInterval && _intervalHost > 0 ? 1e9 / SPHostToNs(_intervalHost) : 0;
@@ -6452,7 +6456,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     _livePacing.reset();
     [self cancelVideoPendingInput];
     _videoRetimer.reset(); _videoDetectedFPS = 0; _videoContext = 0;
-    _displayBelow = {};
+    _displayBudget = {};
     _videoConfiguration = UINT64_MAX;
     [self resetRateBudgetOnQueue];
     _fpsMeter.reset();
@@ -6581,12 +6585,12 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 - (sp::SPRational)displayTargetRate {
     if ([self matchedTargetFPS]) return _displayRate.fps;
     return SPLiveDisplayMatching(_request) && _request.multiplier > 2 ? sp::spDisplayTarget(_videoDetectedFPS, _request.displayRefreshHz,
-        _request.displayMatchRatio, _displayBelow) : sp::SPRational{0, 1};
+        _request.displayMatchRatio, _displayBudget.below) : sp::SPRational{0, 1};
 }
 
 - (void)resolveDisplaySchedule {
     _displayRate = sp::spLiveDisplayRate(_videoDetectedFPS, _request.displayRefreshHz,
-        _request.displayMatchRatio, (int)_request.multiplier, _displayBelow);
+        _request.displayMatchRatio, (int)_request.multiplier, _displayBudget.below);
     _resolved.targetNumerator = [self matchedTargetFPS] ? _displayRate.fps.num : _request.multiplier;
     _resolved.targetDenominator = [self matchedTargetFPS] ? _displayRate.fps.den : 1;
 }
@@ -6594,7 +6598,6 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 // Keep the detector, pending capture and frozen output intact.
 - (void)switchDisplaySchedule {
     [self cancelVideoDetailChange];
-    _detailRetryMs = 0;
     [self resolveDisplaySchedule];
     _scheduler.retargetLive(_displayRate);
 }
@@ -7118,7 +7121,10 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 #if ODF_AIR_BETA_DIAGNOSTIC
         if (SPAirBetaEnabled() && self->_airBetaRecipe && !self->_stopped) [self startAsyncEngine:self->_airBetaRecipe];
 #endif
-        if (matching) self->_displayBelow = {};
+        if (matching) {
+            self->_displayBudget = {};
+            self->_detailRetryMs = 0;
+        }
         const NSInteger before = self->_request.multiplier;
         [self followDisplayRate];
         if (matching && before == self->_request.multiplier) [self switchDisplaySchedule];
@@ -9818,6 +9824,10 @@ presentationHost:(int64_t)presentationHost
                 const bool reuseInput = (SPLiveVideoPaced(_request) || _request.favorsLatency) && SPLiveUnscaledOutput(_request);
                 SPLowLatencyEngine *session = _lowLatency.frames == 3 && ![self matchedTargetFPS]
                     ? [_lowLatency engineForMultiplier:(int)_request.multiplier] : _lowLatency;
+                // The cheaper midpoint session is already warm on plans that allow 2x.
+                if (_displayBudget.below.num && [self matchedTargetFPS] == 2 * _videoDetectedFPS &&
+                    phases.count == 1 && phases.firstObject.doubleValue == 0.5)
+                    session = [_lowLatency engineForMultiplier:2] ?: _lowLatency;
                 submitted = [session submitPrevious:a current:b
                     previousPTS:CMTimeMake(pa.num, (int32_t)pa.den) currentPTS:CMTimeMake(pb.num, (int32_t)pb.den)
                     previousIdentity:reuseInput ? job->frameA : 0 currentIdentity:reuseInput ? job->frameB : 0
@@ -10232,16 +10242,24 @@ presentationHost:(int64_t)presentationHost
     const BOOL stepped = matched || game;
     if (!stepped && ((!reduced && pixels <= 1280 * 720) || nowMs < _detailRetryMs)) return;
     const int fps = game ? (int)llround(1e9 / SPHostToNs(_intervalHost)) : _videoDetectedFPS;
-    const uint64_t planned = game ? _epochScheduled - _epochStaticHoldPhases - _nativeBudgetSkippedPhases : _epochScheduled;
-    const uint64_t misses = game ? _epochDeadline + _epochTurnedAway : _pendingExpiredDrops + _lateReadyDrops + _inflightLimitDrops;
+    // Count only actual motion and include frames lost after inference, e.g. queue eviction.
+    const uint64_t planned = stepped ? _epochScheduled - _epochStaticHoldPhases - _nativeBudgetSkippedPhases : _epochScheduled;
+    const uint64_t misses = stepped ? _epochDeadline + _epochTurnedAway : _pendingExpiredDrops + _lateReadyDrops + _inflightLimitDrops;
     uint64_t captured = 0, shown = 0;
     if (game && !(self.outputPreview.windowVisibleSnapshot ? self.outputPreview : self.preview).presentationTimingUnavailable) {
         std::lock_guard<std::mutex> lock(_inMx);
         captured = _copiedFrames; shown = _epochPhysicalSource + _epochPhysicalSynthetic;
     }
-    const auto change = _videoDetail.observe(nowMs, fps, planned, misses, reduced,
+    const BOOL reducedRate = matched && _displayBudget.below.num;
+    const auto change = _videoDetail.observe(nowMs, fps, planned, misses, reduced || reducedRate,
         _livePacing.readyP90ms, _livePacing.ceilingMs, _livePacing.thermalState,
         stepped, stepped && nowMs - _videoDetail.startMs >= 1000 ? [self rateBudgetMedianTaskMs] : 0, game, captured, shown);
+    // Recover frames before spending any headroom on a larger inference size.
+    if (reducedRate && change != sp::DetailChange::reduce) {
+        if (_displayBudget.raise(nowMs, _videoDetail.spare, fps, _request.displayRefreshHz, _request.displayMatchRatio))
+            [self switchDisplaySchedule];
+        return;
+    }
     if (change == sp::DetailChange::keep) return;
     const BOOL down = change == sp::DetailChange::reduce;
     if (!down && (nowMs < _detailRetryMs || _request.lowLatencyProcessingPreset != 0)) return;
@@ -10251,11 +10269,7 @@ presentationHost:(int64_t)presentationHost
             [self easeGameAt:nowMs];
             return;
         }
-        const auto lower = sp::spDisplayTarget(fps, _request.displayRefreshHz, _request.displayMatchRatio, target);
-        if (lower.num) {
-            _displayBelow = target;
-            [self switchDisplaySchedule];
-        }
+        if (matched && _displayBudget.lower(nowMs, fps, target)) [self switchDisplaySchedule];
         return;
     }
     const int multiplier = (int)_request.multiplier;
@@ -10334,7 +10348,7 @@ presentationHost:(int64_t)presentationHost
         }
     }
     [self observeSourceIdentity:identity];
-    if (_lowLatency && ![self matchedTargetFPS]) [self advanceVideoDetail];
+    if (_lowLatency && !SPLiveDisplayMatching(_request)) [self advanceVideoDetail];
     if([self usesRifePairAffineClock]) [self freezeRifeSourceClockIdentity:identity generation:generation];
     [self handleEvents:events generation:generation];
 }
@@ -10556,7 +10570,7 @@ presentationHost:(int64_t)presentationHost
 - (void)resetVideoOutputTimeline {
     [self cancelVideoPendingInput];
     _videoRetimer.reset();
-    _displayBelow = {};
+    _displayBudget = {};
     if (SPLiveDisplayMatching(_request)) _detailRetryMs = 0;
     [self retireClockTimeline];
     _haveAnchor = NO; _haveLastPts = NO; _havePreviousSourcePts = NO; _haveInterval = NO;
@@ -10969,7 +10983,9 @@ presentationHost:(int64_t)presentationHost
         BOOL engineReady = _engine != nil || _lowLatency != nil || _rife != nil || _distil != nil;
         if (_request.interpolationEnabled && _sessionReady && engineReady &&
             (!automatic || videoPair)) {
-            if ([self matchedTargetFPS]) [self advanceVideoDetail];
+            // An integer target can switch to a fixed grid and back. Decide once,
+            // before scheduling, so the whole pair uses the same rate and session.
+            if (SPLiveDisplayMatching(_request)) [self advanceVideoDetail];
             sp::SPScheduleInput input;
             input.pts = sp::spMake(item.ptsNum, item.ptsDen);
             input.identity = identity;

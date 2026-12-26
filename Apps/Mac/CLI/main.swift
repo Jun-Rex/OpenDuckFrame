@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// `odf` exports enhanced copies of movies without opening the app.
@@ -401,22 +400,21 @@ func describe(_ error: Error) -> (code: String, message: String) {
         // Two movies of one command must not end up in one file.
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
         let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)"
-        let origin = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
+        let recipe = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
                                   duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation)
         let folder = target.deletingLastPathComponent()
         let destination = try await atDestination(folder, movie) { $0 }
-        // Waiting for the destination can take hours.
+        let digest = try await sourceFingerprint(movie)
+        let origin = Origin.result(recipe, source: digest)
+        // Waiting for the destination and reading the whole source can both take a while.
         guard try StagedMovie.identity(movie) == identity else { throw refuse(13) }
         var stage: StagedMovie?
         var path: URL?
         if destination.network {
             _ = try Destination(options.work, localOnly: true)
-            let source: String
-            if input?.isFileURL == false {
-                guard let fingerprint = try await downloadOrigin(movie) else { throw TransferError.download }
-                source = fingerprint
-            } else { source = identity }
-            let settings = "\(origin) \(request.rate.rawValue) \(request.upscale.rawValue)"
+            // Preserve the staging key so that pending transfers survive an update.
+            let source = input?.isFileURL == false ? "download \(digest)" : identity
+            let settings = "\(recipe) \(request.rate.rawValue) \(request.upscale.rawValue)"
             let local = StagedMovie.path(in: options.work, source: source, settings: settings, target: target)
             path = local
             stage = StagedMovie.load(local)
@@ -567,29 +565,22 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
     }
 
-    /// Marks a saved original with its content, so running the command again does not copy the same file twice.
-    private func downloadOrigin(_ movie: URL) async throws -> String? {
-        if fingerprint == nil {
-            // Off the main actor, so a stop is heard while a large movie is read.
-            let reading = Task.detached { () -> String? in
-                guard let file = try? FileHandle(forReadingFrom: movie) else { return nil }
-                var hash = SHA256()
-                while let data = try? file.read(upToCount: 1 << 20), !data.isEmpty {
-                    try Task.checkCancellation()
-                    hash.update(data: data)
-                }
-                return "download " + hash.finalize().map { String(format: "%02x", $0) }.joined()
-            }
-            fingerprint = try await withTaskCancellationHandler { try await reading.value } onCancel: { reading.cancel() }
-        }
-        return fingerprint
+    /// Reuse one pass for the export, a staged transfer and an optional copy of the download.
+    private func sourceFingerprint(_ movie: URL) async throws -> String {
+        if let fingerprint { return fingerprint }
+        let value: String
+        do { value = try await Origin.fingerprint(movie) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw NSError(domain: SPOfflineErrorDomain, code: 2) }
+        fingerprint = value
+        return value
     }
 
     private func savedDownload(_ movie: URL, in folder: URL) async throws -> URL? {
         let target = folder.appendingPathComponent(movie.lastPathComponent)
         let size = Self.attributes(movie)[.size] as? Int64
         guard size != nil, size == Self.attributes(target)[.size] as? Int64, let origin = Origin.read(target) else { return nil }
-        return origin == (try await downloadOrigin(movie)) ? target : nil
+        return origin == "download \(try await sourceFingerprint(movie))" ? target : nil
     }
 
     private func keepDownload(_ movie: URL, in folder: URL) async throws {
@@ -608,7 +599,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         downloaded = try await deliver(movie, to: folder, placement: placement, network: volume.network)
         if let downloaded {
             used.insert(downloaded.path.lowercased())
-            if let origin = try await downloadOrigin(movie) { Origin.write(origin, to: downloaded) }
+            Origin.write("download \(try await sourceFingerprint(movie))", to: downloaded)
         }
     }
 

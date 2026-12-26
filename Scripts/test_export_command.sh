@@ -45,11 +45,29 @@ saved="$(find "$WORK/new/folder" -type f)"
 mkdir "$WORK/other"
 twin="$WORK/other/$(basename "$MOVIE")"
 cp "$MOVIE" "$twin"
+expect 0 "skipped:exists" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
 printf '\0\0\0\010free' >> "$twin"  # an empty box: the same picture, another file
 expect 1 "failed:name_taken" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
 expect 1 "skipped:exists failed:name_taken" export "$MOVIE" "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
 expect 1 "failed:name_taken" export "$MOVIE" --size 1440p --fps original --out "$saved"
 expect 1 "started done failed:name_taken" export "$twin" "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder" --overwrite
+expect 0 "skipped:exists" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
+# Change the empty box without changing the source's path, inode, byte count or modification time.
+python3 - "$twin" <<'PY'
+import os, sys
+movie = sys.argv[1]
+old = os.stat(movie)
+with open(movie, "r+b") as stream:
+    stream.seek(-4, os.SEEK_END)
+    stream.write(b"skip")
+os.utime(movie, ns=(old.st_atime_ns, old.st_mtime_ns))
+PY
+expect 1 "failed:name_taken" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
+# A pre-fingerprint export must remain protected even if every field in the old record matches.
+key=app.openduckframe.origin
+record="$(xattr -p "$key" "$saved")"
+xattr -w "$key" "${record#v2 * }" "$saved"
+expect 1 "failed:name_taken" export "$twin" --size original --fps 2x --out-dir "$WORK/new/folder"
 expect 0 "started done" export "$MOVIE" --size original --fps 2x --out-dir "$WORK/new/folder" --overwrite
 [[ "$(count "$WORK/new/folder")" -eq 1 ]] || fail "Expected one saved movie:"
 
