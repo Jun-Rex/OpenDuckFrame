@@ -56,6 +56,52 @@ static void checkBudget() {
     constexpr double film = 41667;
     SPRateRequest rate;
     rate.kind = SPRateKind::FixedFPS;
+    // Replay short bursts at 24 -> 60 and 24 -> 120. Neither should throw
+    // seconds of decoded work off the requested grid when the sink is ahead.
+    for (int hz : {60, 120}) {
+        SPFileDisplayBudget playback;
+        FileInferenceBudget available;
+        rate.fps = {hz, 1};
+        const auto finish = [&](int elapsed, size_t queued = 8) {
+            playback.completed(available, elapsed, film, rate, 24,
+                               available.waitUs(queued, film, 1e6 / hz, false));
+        };
+        const auto warm = [&] {
+            playback = {}; available.reset();
+            for (int i = 0; i < 23; ++i) finish(35000);
+        };
+        // A queue supplied by an earlier mode does not establish headroom.
+        finish(48000);
+        finish(48000);
+        assert(playback.divisor != 1);
+        warm();
+        finish(hz == 60 ? 44500 : 53600);
+        finish(hz == 60 ? 43500 : 53800);
+        assert(playback.divisor == 1);
+        for (int i = 0; i < 4; ++i) finish(31000);
+        assert(!available.pressured() && playback.deficitUs == 0);
+        // A genuinely slow provider must still drop even with a full queue.
+        for (int i = 0; i < 5; ++i) finish(55000);
+        assert(playback.divisor != 1);
+        warm();
+        finish(45000);
+        finish(45000, 1);
+        assert(playback.divisor != 1);
+        warm();
+        finish(45000);
+        finish(45000);
+        assert(playback.divisor == 1);
+        // Subsequent 43 ms pairs are too slow to pay back the loan, even
+        // though none of them crosses the sustained pressure threshold.
+        for (int i = 0; i < 28; ++i) finish(43000);
+        assert(playback.divisor != 1);
+        warm();
+        finish(45000);
+        finish(45000);
+        finish(32000);
+        finish(43000, 1);
+        assert(playback.divisor == 1 && !available.pressured());
+    }
     FileInferenceBudget wait;
     SPFileDisplayBudget budget;
     const auto slow = [&](double source = 24) {

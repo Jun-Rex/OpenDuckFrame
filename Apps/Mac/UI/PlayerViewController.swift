@@ -3622,9 +3622,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let provider = SPFileRifeEngine(modelID: modelID, quality: quality)
         core.prepare(provider, completion: completion)
     }
-    func workbenchPrepareFileLowLatency(completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileLowLatency(pictures: Double, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
-        core.prepare(SPFileLowLatencyEngine(), completion: completion)
+        core.prepare(SPFileLowLatencyEngine(sourceFPS: workbenchSourceFPS, pictures: pictures), completion: completion)
     }
     func workbenchPrepareFileDistil(completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }

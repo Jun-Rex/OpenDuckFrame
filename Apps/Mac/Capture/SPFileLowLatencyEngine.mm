@@ -14,6 +14,15 @@
 static NSError *SPFileLLError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"OpenDuckFrame.FileLowLatency" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
 }
+
+// Keep the established inference geometry. Recheck it with the real first pair
+// even when preflight has already started a session for the expected cadence.
+static void SPFileLLFit(int &width, int &height, double phasesPerSecond) {
+    if (phasesPerSecond > 80 && int64_t(width) * height > 1600 * 1000) {
+        width = width * 3 / 4 & ~1;
+        height = height * 3 / 4 & ~1;
+    }
+}
 static BOOL SPFileLLCompatible(CVPixelBufferRef b, int width, int height, OSType format) {
     if (!b || CVPixelBufferGetWidth(b)!=(size_t)width || CVPixelBufferGetHeight(b)!=(size_t)height ||
         CVPixelBufferGetPixelFormatType(b)!=format ||
@@ -71,7 +80,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 }
 
 @implementation SPFileLowLatencyEngine {
-    dispatch_queue_t _queue;
+    dispatch_queue_t _queue, _details;
     SPLowLatencyEngine *_engine;
     VTPixelTransferSessionRef _toNV12;
     SPFileOutputPool _restored;
@@ -79,6 +88,9 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     std::atomic<bool> _busy;
     uint64_t _epoch;
     int _width,_height;
+    double _expectedPhaseRate;
+    int _initialWidth, _initialHeight;
+    NSTimeInterval _retryNativeAfter;
     OSType _format;
     BOOL _ready;
 }
@@ -154,7 +166,18 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 - (instancetype)init {
     if (!(self=[super init])) return nil;
     _queue=dispatch_queue_create("app.openduckframe.file-lowlatency",DISPATCH_QUEUE_SERIAL);
+    _details = dispatch_queue_create("app.openduckframe.file-lowlatency.details", DISPATCH_QUEUE_SERIAL);
     _busy.store(false); return self;
+}
+- (instancetype)initWithSourceFPS:(double)fps pictures:(double)pictures {
+    if (!(self = [self init])) return nil;
+    if (fps > 0 && std::isfinite(fps) && pictures > 2 && std::isfinite(pictures)) {
+        // The first group starts on the source. Phases at 15/16 or beyond round
+        // to the next original. A submission can contain up to four eighths.
+        const double phases = std::min(4., std::ceil(pictures * 15 / 16) - 1);
+        if (phases > 1) _expectedPhaseRate = phases * fps;
+    }
+    return self;
 }
 - (BOOL)usesFileEighthPhases { return YES; }
 - (CGSize)fileInferenceSize {
@@ -202,8 +225,19 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
                 BOOL stale; @synchronized(self) { stale=seen!=self->_epoch; }
                 if (valid && !stale) {
                     next = [SPLowLatencyEngine new];
-                    valid = [next prepareWidth:iw height:ih frames:1 error:&nextError];
-                    if (valid && (iw != w || ih != h)) [next enableAdjacentFileInputReuse];
+                    // Multiple phases can trigger model preparation even at native
+                    // size. Keep X2 on its cheaper midpoint session.
+                    int width = iw, height = ih;
+                    SPFileLLFit(width, height, self->_expectedPhaseRate);
+                    BOOL planned = self->_expectedPhaseRate > 0 &&
+                        [next prepareWidth:width height:height frames:3 error:nullptr];
+                    if (planned && (width != w || height != h) && !self->_toNV12)
+                        planned = VTPixelTransferSessionCreate(NULL, &self->_toNV12) == noErr;
+                    valid = planned || [next prepareWidth:iw height:ih frames:1 error:&nextError];
+                    self->_initialWidth = planned ? iw : 0;
+                    self->_initialHeight = planned ? ih : 0;
+                    self->_retryNativeAfter = 0;
+                    if (valid && (next.width != w || next.height != h)) [next enableAdjacentFileInputReuse];
                 }
                 @synchronized(self) {
                     stale=seen!=self->_epoch;
@@ -239,29 +273,40 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
             CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
             completion(token,nil,0,SPFileLLError(1,@"低延迟结果属于旧会话。")); return;
         }
-        // The player preflights before it commits a rate. Keep X2 on the cheaper midpoint session.
-        int width = self->_engine.width, height = self->_engine.height;
-        // 24 to 120 FPS at 1080p takes 46 ms for each 42 ms pair on an M5 Max, and 31 ms at three quarters.
-        const bool shrink = phases.count > 1 && phases.count * 1000000 > 80 * uint64_t(currentPTSUs - previousPTSUs) && int64_t(width) * height > 1600 * 1000;
-        if (shrink || (self->_engine.frames == 1 && (phases.count > 1 || phases.firstObject.doubleValue != 0.5))) {
+        const bool checkPlan = self->_initialWidth > 0;
+        int width = checkPlan ? self->_initialWidth : self->_engine.width;
+        int height = checkPlan ? self->_initialHeight : self->_engine.height;
+        if (phases.count > 1) SPFileLLFit(width, height, phases.count * 1e6 / (currentPTSUs - previousPTSUs));
+        const bool midpoint = phases.count == 1 && phases.firstObject.doubleValue == 0.5;
+        const NSInteger frames = midpoint && (checkPlan || self->_engine.frames == 1) ? 1 : 3;
+        const bool change = width != self->_engine.width || height != self->_engine.height || frames != self->_engine.frames;
+        // The preflighted level-three session accepts every group of 1–4 eighths
+        // validated above. A failed native resize need not retire the provider.
+        const bool fallback = checkPlan && self->_engine.frames == 3 &&
+            (self->_toNV12 || (self->_engine.width == w && self->_engine.height == h));
+        bool keepFitted = change && fallback && NSProcessInfo.processInfo.systemUptime < self->_retryNativeAfter;
+        if (change && !keepFitted) {
             SPLowLatencyEngine *next = [SPLowLatencyEngine new];
             NSError *error = nil;
-            if (shrink) {
-                width = width * 3 / 4 & ~1;
-                height = height * 3 / 4 & ~1;
-            }
-            BOOL ok = [next prepareWidth:width height:height frames:3 error:&error];
+            BOOL ok = [next prepareWidth:width height:height frames:frames error:&error];
             const BOOL scaled = next.width != w || next.height != h;
             if (ok && scaled && !self->_toNV12) ok = VTPixelTransferSessionCreate(NULL, &self->_toNV12) == noErr;
             if (!ok) {
                 [next invalidate];
-                CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
-                completion(token,nil,0,error ?: SPFileLLError(2,@"低延迟输出格式转换失败。")); return;
+                if (!fallback) {
+                    CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
+                    completion(token,nil,0,error ?: SPFileLLError(2,@"低延迟输出格式转换失败。")); return;
+                }
+                self->_retryNativeAfter = NSProcessInfo.processInfo.systemUptime + 1;
+                keepFitted = true;
+            } else {
+                if (scaled) [next enableAdjacentFileInputReuse];
+                [self->_engine invalidate];
+                @synchronized(self) { self->_engine = next; }
             }
-            if (scaled) [next enableAdjacentFileInputReuse];
-            [self->_engine invalidate];
-            @synchronized(self) { self->_engine = next; }
         }
+        // Retry the original geometry after a short cooldown, not on every pair.
+        if (!keepFitted) self->_initialWidth = self->_initialHeight = 0;
         BOOL accepted=[self->_engine submitPrevious:previous current:current previousPTS:CMTimeMake(previousPTSUs,1000000)
             currentPTS:CMTimeMake(currentPTSUs,1000000) phases:phases token:token completion:^(uint64_t returned,NSArray<SPOwnedPixelBuffer *> *outputs,double seconds,NSError *error){
             dispatch_async(self->_queue, ^{
@@ -269,16 +314,26 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
                 NSError *failure=error;
                 NSMutableArray<SPOwnedPixelBuffer *> *boxes = [NSMutableArray arrayWithCapacity:phases.count];
                 if (!stale && !failure && outputs.count == phases.count) {
+                    // For fitted groups, restore detail on one output while VT resizes the
+                    // next. A single serial worker owns the scratch buffer. The boxes and
+                    // source pair stay alive until all repairs finish, including on error.
+                    const int inferenceWidth = self->_engine.width;
+                    const bool overlap = outputs.count > 1 && (inferenceWidth != w || self->_engine.height != h);
                     for (NSUInteger i = 0; i < outputs.count; ++i) {
                         CVPixelBufferRef result = SPFileLLConvert(self->_toNV12, self->_restored, outputs[i].buffer,
                             previous, self->_engine.width, self->_engine.height);
                         if (!result) break;
-                        SPFileLLRestoreDetail(result, self->_engine.width, self->_scratch);
-                        // Motion repair projects both originals to half time only.
-                        if (phases[i].doubleValue == 0.5)
-                            [SPFileLowLatencyEngine restoreStillFrom:previous current:current midpoint:result];
                         [boxes addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:result]];
+                        void (^restore)(void) = ^{
+                            SPFileLLRestoreDetail(result, inferenceWidth, self->_scratch);
+                            // Motion repair projects both originals to half time only.
+                            if (phases[i].doubleValue == 0.5)
+                                [SPFileLowLatencyEngine restoreStillFrom:previous current:current midpoint:result];
+                        };
+                        if (overlap) dispatch_async(self->_details, restore);
+                        else restore();
                     }
+                    if (overlap) dispatch_sync(self->_details, ^{});
                     @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
                 }
                 if (stale) failure=SPFileLLError(1,@"低延迟结果属于旧会话。");

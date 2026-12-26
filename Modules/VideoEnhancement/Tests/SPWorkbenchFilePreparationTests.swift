@@ -33,7 +33,8 @@ private struct Profile: Equatable {
     var commitOK = true, committedScaler: Bool?
     var variant: String?, pictures: Double?
 
-    func workbenchPrepareFileLowLatency(completion: @escaping Reply) {
+    func workbenchPrepareFileLowLatency(pictures: Double, completion: @escaping Reply) {
+        precondition(pictures == 2)
         provider = completion
         if let providerSync { completion(providerSync, "provider") }
     }

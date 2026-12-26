@@ -7052,12 +7052,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 guard self.filePreparing, self.filePrepareToken == token, pending.remove(stage) != nil else { return }
                 if !ready || pending.isEmpty { finish(ready, message) }
             }
-            player.workbenchPrepareFileLowLatency { prepared(.interpolation, $0, $1) }
+            player.workbenchPrepareFileLowLatency(pictures: pictures) { prepared(.interpolation, $0, $1) }
             prepareScaler { prepared(.scaler, $0, $1) }
         } else if useRife {
             player.workbenchPrepareFileRife(modelID: request.modelID, quality: request.interpolationQuality, completion: afterInterpolation)
         } else if useLowLatency {
-            player.workbenchPrepareFileLowLatency(completion: afterInterpolation)
+            player.workbenchPrepareFileLowLatency(pictures: pictures, completion: afterInterpolation)
         } else if useDistil {
             player.workbenchPrepareFileDistil(completion: afterInterpolation)
         } else { prepareScaler(finish) }
