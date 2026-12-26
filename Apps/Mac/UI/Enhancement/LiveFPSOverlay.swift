@@ -24,6 +24,12 @@ enum LiveFPSOverlay {
         return fps
     }
 
+    // A display-matched session can run on capture timestamps even without a movie lock.
+    // Keep the source rate unknown: capture callbacks can include unrelated desktop updates.
+    static func usingCaptureTiming(_ stats: [String: Any]) -> Bool {
+        stats["videoUsingCaptureTiming"] as? Bool == true
+    }
+
     static func multiplierLabel(_ multiplier: Int, detecting: Bool, chinese: Bool) -> String {
         let label = (chinese ? "目标" : "Target") + " \(multiplier)×"
         return detecting ? label + (chinese ? " · 识别中…" : " · Detecting…") : label
@@ -48,7 +54,7 @@ enum LiveFPSOverlay {
         } else if auto || (multiplier > 1 && (!requested.isFinite || requested <= 0)) {
             guard multiplier > 1 else { return "" }
             guard let source = input(stats, automatic: auto) else {
-                return multiplierLabel(multiplier, detecting: auto, chinese: chinese)
+                return multiplierLabel(multiplier, detecting: auto && !usingCaptureTiming(stats), chinese: chinese)
             }
             requested = source * Double(multiplier)
         }
@@ -107,7 +113,7 @@ enum LiveFPSOverlay {
         let screen = display.isFinite && display > 0 ? String(format: "%.0f", display) : "—"
         let multiplier = requestedMultiplier(stats)
         let effective = stats["rateEffectiveMultiplier"] as? Int ?? multiplier
-        let showBudget = active && (!auto || source != nil)
+        let showBudget = active && (!auto || source != nil || usingCaptureTiming(stats))
         let limited = showBudget && matchedTarget(stats) == nil && effective >= 1 && effective < multiplier
         let displayLimited = stats["rateBudgetLimit"] as? String == "display"
         let passthrough = showBudget && native(stats) ? (chinese ? " · 原生直通" : " · Native passthrough")

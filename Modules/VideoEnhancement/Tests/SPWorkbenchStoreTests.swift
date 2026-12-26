@@ -478,9 +478,21 @@ private final class SourceSizeControls {
   summary.lastStatsReceipt = ProcessInfo.processInfo.systemUptime
   summary.updateRateSummary()
   precondition(summary.rateSummary.stringValue == "Target Match display · Detecting…")
+  summary.lastStats["videoUsingCaptureTiming"] = true
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue == "Target Match display")
+  summary.lastStats["videoUsingCaptureTiming"] = false
   summary.lastStats["detectedVideoFPS"] = 24
   summary.updateRateSummary()
   precondition(summary.rateSummary.stringValue.contains("≈24 → 60 FPS"), "A movie follows the display's own rhythm")
+  summary.lastStats["matchedTargetFPS"] = 48.0
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("≈24 → 48 FPS"), "Live fallback matches the overlay")
+  summary.hasPendingFormChanges = true
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("≈24 → 60 FPS"), "Unapplied changes show the requested rate")
+  summary.hasPendingFormChanges = false
+  summary.lastStats.removeValue(forKey: "matchedTargetFPS")
   summary.profile.tierID = "custom"
   summary.profile.rate = .multiplier(4)
   summary.updateRateSummary()
@@ -608,6 +620,24 @@ private final class SourceSizeControls {
   precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: "") == "Frame generation on")
   precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: true, note: "") == "Original size · Upscaling skipped")
   precondition(EnhancementText.movieStatus(scaling: "Upscaling", interpolating: false, originalSize: false, note: "") == "Upscaling")
+
+  // A near-24 FPS file may fit the display matcher's tolerance but exceed the player's 5× limit.
+  let matchedMovie = WorkbenchActionControls()
+  matchedMovie.profile.sourceKind = "file"
+  matchedMovie.profile.interpolationEngineID = "apple.lowlatency"
+  matchedMovie.profile.tierID = "high"
+  matchedMovie.filePlayer = WorkbenchActionControls.Player()
+  for (source, hz, expected) in [(23.9, 120, 60), (23.9, 240, 80), (24000.0 / 1001, 120, 120), (24.0, 120, 120),
+                                 (60.0, 240, 240), (60.0, 300, 150)] {
+   matchedMovie.outputHz = hz
+   matchedMovie.filePlayer?.workbenchSourceFPS = source
+   matchedMovie.updateRateSummary()
+   precondition(matchedMovie.rateSummary.stringValue.hasSuffix("→ \(expected) FPS"), matchedMovie.rateSummary.stringValue)
+  }
+  matchedMovie.profile.tierID = "custom"
+  matchedMovie.filePlayer?.workbenchSourceFPS = 23.9
+  matchedMovie.updateRateSummary()
+  precondition(matchedMovie.rateSummary.stringValue.hasSuffix("→ 47.8 FPS"))
 
   // A Mac that can't carry 24 to 60 says what it does instead, in the target and in the status.
   let slowMovie = WorkbenchActionControls()

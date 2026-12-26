@@ -73,6 +73,11 @@ static void transitions() {
     assert(moved.events.size() == 5 && spCmp(moved.events.front().pts, last) > 0);
     const auto lower = spLiveDisplayRate(24, 120, 5, 4, rate.fps);
     assert(lower.kind == SPRateKind::FixedFPS && spCmp(lower.fps, {60, 1}) == 0);
+    // Once no even grid fits, use just the midpoint, even on a Mac set to 4x.
+    for (int multiplier : {2, 4}) {
+        const auto midpoint = spLiveDisplayRate(24, multiplier == 2 ? 60 : 120, 5, multiplier, lower.fps);
+        assert(midpoint.kind == SPRateKind::FixedFPS && spCmp(midpoint.fps, {48, 1}) == 0);
+    }
     scheduler.retargetLive(lower);
     auto reduced = spPushDisplayFrame(scheduler, lower, {{4323, 24}, 8, 7}, false);
     SPRational step;
@@ -107,8 +112,55 @@ static void transitions() {
     assert(relocked.events.size() == 5 && spCmp(relocked.events.front().pts, {241,120}) == 0);
 }
 
+// Change the target partway through a display cycle. Even a fractional
+// grid that has already reused the next tick must keep each original once.
+static void recoverGrid(int fps, double hz, double ratio, int multiplier) {
+    for (int offset = 0; offset < fps; ++offset) {
+        SPRateScheduler scheduler;
+        SPLiveDisplayBudget budget;
+        auto rate = spLiveDisplayRate(fps, hz, ratio, multiplier);
+        assert(scheduler.reset(rate, 7, {1, 2}));
+        auto schedule = [&] {
+            rate = spLiveDisplayRate(fps, hz, ratio, multiplier, budget.below);
+            scheduler.retargetLive(rate);
+        };
+        SPRational last{-1, 1};
+        for (int i = 0; i <= 4 * fps; ++i) {
+            if (i == 1 + offset) {
+                assert(budget.lower(3000, fps, spDisplayTarget(fps, hz, ratio)));
+                schedule();
+            }
+            if (i == 2 * fps + 1) {
+                assert(!budget.raise(12000, 9, fps, hz, ratio));
+                assert(budget.raise(13000, 10, fps, hz, ratio));
+                schedule();
+            }
+            SPScheduleInput input{{i, fps}, uint64_t(i + 1), 7};
+            auto result = rate.kind == SPRateKind::FixedFPS
+                ? spPushDisplayFrame(scheduler, rate, input, false) : scheduler.push(input);
+            assert(result.reject == SPScheduleReject::None);
+            int originals = 0;
+            for (const auto &event : result.events) {
+                assert(spCmp(last, event.pts) < 0);
+                last = event.pts;
+                if (event.action == SPScheduleAction::PresentSource) {
+                    assert(event.sourceIdentity == input.identity);
+                    ++originals;
+                }
+            }
+            assert(originals == 1);
+        }
+        assert(!budget.below.num);
+    }
+}
+
 int main() {
     transitions();
+    recoverGrid(24, 60, 2.5, 2);
+    recoverGrid(25, 59.94, 2.5, 2);
+    recoverGrid(24, 120, 5, 4);
+    recoverGrid(25, 120, 5, 4);
+    recoverGrid(30, 120, 5, 4);
     const int expected[3][4][2] = {
         {{60,60}, {50,100}, {60,120}, {48,72}},
         {{60,60}, {50,100}, {60,120}, {50,72}},

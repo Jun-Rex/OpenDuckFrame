@@ -78,6 +78,13 @@ import Foundation
                  "overlayPresentedFPS": 23.8, "estimatedRequestedFPS": -1.0]
         check(render().hasPrefix("目标 2× · 识别中…") && !render().contains("59.7"), "automatic detection before lock")
         check(render(false).hasPrefix("Target 2× · Detecting…") && footer() == "目标 2× · 识别中…", "shared detecting state")
+        stats["videoUsingCaptureTiming"] = true
+        check(footer() == "目标 2×" && !render(false).contains("Detecting") && !render().contains("59.7"),
+              "timestamp scheduling after timeout must not invent a movie rate or keep saying detecting")
+        stats["nativeBudgetActive"] = true
+        check(render().contains("原生直通") && render(false).contains("Native passthrough"), "native display while unlocked")
+        stats["nativeBudgetActive"] = false
+        stats["videoUsingCaptureTiming"] = false
         stats["estimatedRequestedFPS"] = 119.46
         stats["detectedVideoFPS"] = 60
         check(!render().contains("119.5") && render().contains("识别中"), "desktop is not a valid lock")

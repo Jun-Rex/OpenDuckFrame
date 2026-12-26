@@ -5,6 +5,7 @@
 
 #include "SPRateSchedule.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace sp {
@@ -45,12 +46,45 @@ inline int spNearestEighth(SPRational phase) {
     return (int)std::lround(std::fmin(1, std::fmax(0, value)) * 8);
 }
 
+// The first grid above the current rate is excluded while the engine catches up.
+// Only moving, cool, on-time seconds from the detail monitor count towards a retry.
+struct SPLiveDisplayBudget {
+    SPRational below{};
+    int quietSeconds = 10;
+    double lastRaiseMs = -1;
+
+    bool lower(double nowMs, int fps, SPRational current) {
+        // A 59.94 Hz grid for 30 FPS is already effectively double.
+        if (current.num <= 2.02 * fps * current.den) return false;
+        if (lastRaiseMs >= 0) {
+            quietSeconds = nowMs - lastRaiseMs < 60000 ? std::min(120, quietSeconds * 2) : 10;
+            lastRaiseMs = -1;
+        }
+        below = current;
+        return true;
+    }
+
+    bool raise(double nowMs, int spare, int fps, double hz, double ratio) {
+        if (!below.num || spare < quietSeconds) return false;
+        // Walk back one step, e.g. 48 -> 60 -> 120. Each step has to prove itself.
+        SPRational higher{};
+        for (auto grid = spDisplayTarget(fps, hz, ratio); grid.num && spCmp(grid, below) > 0;
+             grid = spDisplayTarget(fps, hz, ratio, higher)) higher = grid;
+        below = higher;
+        lastRaiseMs = nowMs;
+        return true;
+    }
+};
+
 inline SPRateRequest spLiveDisplayRate(int fps, double hz, double ratio, int multiplier, SPRational below = {}) {
     SPRateRequest rate;
     rate.multiplier = multiplier;
     if (fps != 24 && fps != 25 && fps != 30) return rate;
-    const auto target = spDisplayTarget(fps, hz, ratio, below);
-    if (target.num && spCmp(target, {fps * multiplier, 1}) != 0) {
+    auto target = spDisplayTarget(fps, hz, ratio, below);
+    // With no lower divisor, keep one midpoint per pair instead of returning to
+    // the configured multiplier. Publish the temporary target even at exactly 2x.
+    if (!target.num && below.num > 2 * fps * below.den) target = {2 * fps, 1};
+    if (target.num && (below.num || spCmp(target, {fps * multiplier, 1}) != 0)) {
         rate.kind = SPRateKind::FixedFPS;
         rate.fps = target;
         rate.reuseSources = true;

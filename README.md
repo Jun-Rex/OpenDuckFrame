@@ -92,7 +92,7 @@ the controls. Start and stop stay at the bottom.
 
 In the workbench, open **Settings → Control bar** to keep the bar visible, auto-hide it or hide it completely. By default, hover over the small arrow in the top right to reveal the controls. Press **⌃⌥⌘S** (US layout) to stop window or display enhancement. Change the shortcut in the same settings panel. If the shortcut is unavailable, the window keeps an exit tab. Interactive fullscreen retains its exit notice.
 
-While video cadence is being detected, the target shows the requested multiplier. Once the app detects 24 FPS, a 2× target reads 48 FPS. Actual output is shown separately.
+With **Match display**, a window or display can use capture timestamps while the video rate is unknown. If lowering detail is not enough, a 24 FPS video can drop from 60 to 48 FPS and return to 60 once playback is stable. The target and actual output are shown separately.
 For windows and displays, leave **Interpolation detail** on **Automatic**.
 With **Content** set to **Video** or **Game**, the app checks processing
 time and queue space at startup when upscaling is off or skipped. It can

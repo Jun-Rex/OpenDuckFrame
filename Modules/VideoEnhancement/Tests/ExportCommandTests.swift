@@ -194,7 +194,27 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         let base = "6 3840x2160 48 mp4"
         Origin.write(base, to: target)
         let same = Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0)
-        let legacy = Origin.read(target) == same
+        let sourceHash = try await Origin.fingerprint(movie)
+        let copyHash = try await Origin.fingerprint(target)
+        let result = Origin.result(same, source: sourceHash)
+        precondition(Origin.read(target) != result, "A legacy size-only record cannot prove it is the same source")
+        precondition(copyHash == sourceHash, "A different path must not change the source fingerprint")
+        Origin.write(result, to: target)
+        precondition(Origin.read(target) == result)
+        let blockMovie = root.appendingPathComponent("blocks.mp4")
+        var blocks = Data(count: 3 * 1024 * 1024)
+        try blocks.write(to: blockMovie)
+        let before = try await Origin.fingerprint(blockMovie)
+        blocks[blocks.count / 2] = 1
+        try blocks.write(to: blockMovie)
+        let after = try await Origin.fingerprint(blockMovie)
+        precondition(before != after, "Same-size edits in the middle of the original must invalidate a skip")
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await Origin.fingerprint(blockMovie)
+        }
+        do { _ = try await cancelled.value; preconditionFailure("Cancelled fingerprint completed") }
+        catch is CancellationError {}
         let planned = folder.folder.appendingPathComponent("Trip.mp4")
         let actual = folder.folder.appendingPathComponent("Trip 2.mp4")
         let source = try StagedMovie.identity(movie)
@@ -207,6 +227,8 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(StagedMovie.load(path)?.subtitles == [subtitle])
         precondition(StagedMovie.path(in: root, source: source, settings: same + " clip", target: planned) != path)
         try Data("change".utf8).write(to: movie, options: .atomic)
+        let replacementHash = try await Origin.fingerprint(movie)
+        precondition(Origin.read(target) != Origin.result(same, source: replacementHash))
         let replaced = try StagedMovie.identity(movie)
         precondition(StagedMovie.path(in: root, source: replaced, settings: same, target: planned) != path)
         var order: [String] = []
@@ -230,7 +252,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(Origin.movie(base, rate: 60, slow: 1, start: 0, duration: 0, cleanup: 0) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 1) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0, animation: true) != base)
-        precondition(legacy)
+        precondition(same == base, "Keep the staging keys of unfinished transfers stable")
         var interrupted = stage
         interrupted.deliver(path, as: actual)
         try interrupted.save(path)

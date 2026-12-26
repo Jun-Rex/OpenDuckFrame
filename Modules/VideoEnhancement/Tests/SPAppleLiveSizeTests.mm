@@ -453,9 +453,10 @@ static NSDictionary *runUnrecognizedRate(void) {
     }
     SPLiveResolvedPlan *plan=p.resolvedPlan;
     // A Mac with twice the speed needed could go on.
-    BOOL ok=plan.interpolationActive && plans.count<=2 && (plan.scaleActive ? cost<5 : plan.scaleNote.length>0);
+    BOOL fallback=[p.stats[@"videoUsingCaptureTiming"] boolValue] && ![p.stats[@"detectedVideoFPS"] intValue];
+    BOOL ok=fallback && plan.interpolationActive && plans.count<=2 && (plan.scaleActive ? cost<5 : plan.scaleNote.length>0);
     NSDictionary *result=@{@"case":@"60 FPS video while matching the display", @"ok":@(ok), @"began":@(began), @"plans":@(plans.count),
-        @"scaleActive":@(plan.scaleActive), @"note":plan.scaleNote ?: @"", @"scaleMs":@(cost), @"arrivalFPS":p.stats[@"pumpArrivalRate"] ?: @0};
+        @"captureTiming":@(fallback), @"scaleActive":@(plan.scaleActive), @"note":plan.scaleNote ?: @"", @"scaleMs":@(cost), @"arrivalFPS":p.stats[@"pumpArrivalRate"] ?: @0};
     [p stop]; return result;
 }
 

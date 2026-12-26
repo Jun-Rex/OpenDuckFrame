@@ -58,7 +58,7 @@ The workbench shows the rates available for the selected input and engine.
 For example, 2× targets 48 FPS on a 24 FPS movie. Processing time and the
 display refresh rate may limit actual output. **Show FPS** displays a dash
 when a measurement is unavailable. For ODF-VFI or Apple FRC, select **FPS**
-to set a fixed rate. File playback limits fixed targets to 5× the source rate.
+to set a fixed rate. File playback limits fixed targets to 5× the source rate and 240 FPS.
 Continuous caching is always on.
 
 **Match display** targets a rate the display can show evenly: 24 and 30 FPS video
@@ -67,10 +67,14 @@ on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac fa
 behind, the target drops to the next even rate instead of losing single pictures. A movie
 file with no even rate left, such as 24 FPS on a 60 Hz display, runs at 2× instead, or at
 its own rate if that is still too much. The full target is tried again after ten seconds, then
-after longer waits. The workbench shows the current target and the reason. For
-windows and displays it needs **Content** set to **Video**; until a rate is detected, the
-target shows the multiplier. It waits for one more source picture than 2×, about 12 ms
-at 24 FPS. Choosing 2×, 4× or a fixed rate turns it off.
+after longer waits. The workbench shows the current target and the reason.
+
+For windows and displays, set **Content** to **Video**. When upscaling is off or
+skipped and reducing interpolation detail is no longer enough, a 24 FPS movie can
+step from 120 to 60 to 48 FPS. The app tries one step up after ten seconds of
+smooth motion with spare processing time. Heat, missed frames and still pictures
+interrupt the count. Repeated overloads extend the wait. Choosing 2×, 4× or a
+fixed rate turns off display matching.
 
 For windows and displays, **Show FPS** also shows the delay from capture to display,
 the share of missed pictures and the likely reason: this Mac can't keep up, it is
@@ -146,10 +150,11 @@ approximate rates. For example, 23.976 and 29.97 FPS video fall into the
 24 and 30 FPS groups. The option requests a 60 FPS capture ceiling and
 preserves the saved capture limit for the other choices.
 
-During initial detection, sessions started with the global window shortcut can
-interpolate using capture timestamps for up to 4.2 seconds or until the first lock,
-whichever comes first. Other sessions show source pictures
-until detection locks. Once locked, the
+With **Match display**, the app can use capture timestamps while the movie rate
+is unknown. After the initial detection period the target still shows a multiplier,
+and the source FPS stays unknown until the detector locks. With a manual multiplier,
+the global window shortcut can use capture timestamps for up to 4.2 seconds or until
+the first lock. Other manual starts show source pictures until detection locks. Once locked, the
 processor selects the latest full capture for each video interval, or the only one
 while nothing but the video changes, and
 schedules intermediate frames at uniform phases. It keeps tracking when

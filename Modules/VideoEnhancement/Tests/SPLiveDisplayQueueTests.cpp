@@ -1,5 +1,6 @@
 #include "SPLiveDisplayQueue.h"
 #include "SPLivePacing.hpp"
+#include "SPDisplayMatch.hpp"
 #include "SPPresentationBudget.hpp"
 #include "SPAirDisplayPolicyB.hpp"
 #include <cstdio>
@@ -436,6 +437,31 @@ static void testMatchedLoad() {
     require(sp::videoReductionPreset(1920 * 1080) == 900, "skipped intermediate detail");
     require(sp::videoReductionPreset(1600 * 900) == 720, "stuck at intermediate detail");
     require(sp::videoReductionPreset(1280 * 720) == 0, "must lower target at minimum detail");
+
+    // 24 FPS, unscaled and already at minimum detail. Count only seconds of
+    // moving video that could keep up. A rapid relapse delays the next retry.
+    sp::SPLiveDisplayBudget budget;
+    sp::VideoDetailMonitor monitor;
+    int now = 0, planned = 0, missed = 0;
+    auto rate = [&] { return sp::spLiveDisplayRate(24, 120, 5, 4, budget.below).fps; };
+    auto play = [&](int seconds, int drops, int thermal = 0, bool moving = true) {
+        for (int i = 0; i < seconds; ++i) {
+            now += 1000;
+            planned += moving ? int(rate().num) - 24 : 0;
+            missed += drops;
+            const auto change = monitor.observe(now, 24, planned, missed, budget.below.num, 12, 100, thermal, true, 10);
+            if (change == Change::reduce ? budget.lower(now, 24, rate()) : budget.raise(now, monitor.spare, 24, 120, 5))
+                monitor = {};
+        }
+        return rate().num;
+    };
+    require(play(3, 20) == 120 && play(1, 20) == 60 && play(4, 12) == 48, "wrong overload steps");
+    require(play(12, 0, 2) == 48 && play(12, 0, 0, false) == 48, "heat or idle time counted as headroom");
+    require(play(9, 0) == 48 && play(1, 1) == 48, "a missed picture must restart the quiet interval");
+    require(play(9, 0) == 48 && play(1, 0) == 60 && play(11, 0) == 120, "failed to restore one step at a time");
+    require(play(4, 20) == 60 && play(20, 0) == 60 && play(1, 0) == 120, "repeated overload did not back off");
+    require(play(62, 0) == 120 && play(3, 20) == 60 && play(11, 0) == 120, "successful retry kept the long wait");
+    require(!budget.lower(now, 30, {60, 1}), "already doubled output should stay at 60 FPS");
 }
 
 struct GameTrace {
