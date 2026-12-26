@@ -4300,7 +4300,7 @@ static BOOL spThumbsEnabled(void) {
     // refresh are known at open time, so publish the unavailable state before
     // interaction. Fast playback is transient; unknown FPS remains a runtime gate.
     const double cadenceRate = _playbackRate.load();
-    if (!_selectedFileProvider && cadenceRate <= 1.0001 && _videoFps > 0.0 &&
+    if (_generator.fileUsesDefaultDoubleRate && cadenceRate <= 1.0001 && _videoFps > 0.0 &&
         _videoFps * 2.0 * cadenceRate > _displayMaximumFPS.load() + 0.5) {
         return sp::SPInterpolationPolicyCode::DisplayCadence;
     }

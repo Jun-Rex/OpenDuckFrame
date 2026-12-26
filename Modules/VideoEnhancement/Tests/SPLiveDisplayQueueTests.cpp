@@ -427,6 +427,15 @@ static void testVideoDetail() {
 
 static void testMatchedLoad() {
     using Change = sp::DetailChange;
+    sp::VideoDetailRetry retry;
+    retry.largerMs = 90000;
+    require(retry.ready(3000, true), "successful downshift blocked a second reduction");
+    retry.failed(3000, true);
+    require(!retry.ready(17999, true) && retry.ready(18000, true), "failed reduction retried before 15 seconds");
+    require(!retry.ready(18000, false), "failed reduction shortened the restoration cooldown");
+    retry.failed(90000, false);
+    require(retry.ready(90001, true) && !retry.ready(179999, false) && retry.ready(180000, false),
+            "failed restoration blocked load shedding or retried too early");
     for (const double cost : {15.6, 16.7, 44.1, 60.2}) {
         sp::VideoDetailMonitor monitor;
         Change change = Change::keep;

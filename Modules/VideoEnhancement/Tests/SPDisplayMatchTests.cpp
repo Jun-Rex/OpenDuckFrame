@@ -88,6 +88,7 @@ static void transitions() {
     assert(spCmp(spDisplayTarget(30, 120, 5), {120, 1}) == 0 && spCmp(spLiveDisplayRate(30, 120, 5, 4, {120, 1}).fps, {60, 1}) == 0);
     assert(spLiveDisplayRate(0, 120, 5, 4).multiplier == 4);
     assert(spLiveDisplayRate(60, 120, 5, 4).kind == SPRateKind::Multiplier);
+    assert(spLiveDisplayRate(60, 120, 5, 4).multiplier == 2);
 
     // At 7/24 the 50 Hz schedule has already assigned the original to 300 ms.
     rate = spLiveDisplayRate(24, 100, 2.5, 2);
@@ -154,8 +155,50 @@ static void recoverGrid(int fps, double hz, double ratio, int multiplier) {
     }
 }
 
+// Leave the capture timestamps alone. Only a display that can show another
+// complete set of pictures should cause work between those timestamps.
+static void fastMotion(int fps, double hz, int tier, int expected) {
+    const int multiplier = spFastVideoMultiplier(fps, hz, tier);
+    assert(multiplier == expected);
+    const auto rate = spLiveDisplayRate(fps, hz, tier == 2 ? 2.5 : 5, tier);
+    assert(rate.kind == SPRateKind::Multiplier);
+    SPRateScheduler scheduler;
+    assert(scheduler.reset(rate, 1, {1, 2}));
+    int originals = 0, generated = 0;
+    for (int i = 0; i <= fps * 10; ++i) {
+        if (multiplier == 1) { ++originals; continue; }
+        auto result = scheduler.push({{i, fps}, uint64_t(i + 1), 1});
+        assert(result.reject == SPScheduleReject::None);
+        for (const auto &event : result.events) {
+            if (event.action == SPScheduleAction::PresentSource) {
+                assert(spCmp(event.pts, {i, fps}) == 0);
+                ++originals;
+            } else {
+                assert(event.action == SPScheduleAction::Interpolate);
+                ++generated;
+            }
+        }
+    }
+    assert(originals == 10 * fps + 1 && generated == 10 * fps * (expected - 1));
+}
+
 int main() {
     transitions();
+    assert(!spFastVideoMultiplier(0, 60, 2) && !spFastVideoMultiplier(24, 60, 2));
+    fastMotion(60, 60, 2, 1);
+    // Low, medium and any upscaled tier use the 2x movie preset. They
+    // should not double fast sources past the 60 FPS tier limit.
+    fastMotion(60, 120, 2, 1);
+    fastMotion(50, 120, 2, 1);
+    fastMotion(48, 120, 2, 1);
+    fastMotion(60, 119.88, 4, 2);
+    fastMotion(60, 120, 4, 2);
+    fastMotion(60, 240, 4, 2);
+    fastMotion(60, 240, 2, 1);
+    fastMotion(50, 60, 2, 1);
+    fastMotion(50, 100, 4, 2);
+    fastMotion(50, 120, 4, 2);
+    fastMotion(48, 96, 4, 2);
     recoverGrid(24, 60, 2.5, 2);
     recoverGrid(25, 59.94, 2.5, 2);
     recoverGrid(24, 120, 5, 4);

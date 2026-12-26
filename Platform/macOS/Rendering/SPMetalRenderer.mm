@@ -379,9 +379,7 @@ enum class SPSubmitOutcome {
 
 struct SPCVTexGuard {
     CVMetalTextureRef refs[10] = {};
-    bool armed = false;
     ~SPCVTexGuard() {
-        if (!armed) return;
         for (CVMetalTextureRef r : refs) {
             if (r) CFRelease(r);
         }
@@ -2075,7 +2073,7 @@ static bool spRenderInlineMode(void) {
     MTLPixelFormat uvFmt = planar ? yFmt
                                   : (is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
 
-    SPCVTexGuard texGuard;
+    auto texGuard = std::make_shared<SPCVTexGuard>();
     CVMetalTextureRef yRef = NULL, uvRef = NULL, vRef = NULL;
     CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
                                               buffer, NULL, yFmt, w0, h0, 0, &yRef);
@@ -2085,10 +2083,9 @@ static bool spRenderInlineMode(void) {
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
                                                   buffer, NULL, uvFmt, w1, h1, 2, &vRef);
     }
-    texGuard.refs[0] = yRef;
-    texGuard.refs[1] = uvRef;
-    texGuard.refs[4] = vRef;
-    texGuard.armed = true;
+    texGuard->refs[0] = yRef;
+    texGuard->refs[1] = uvRef;
+    texGuard->refs[4] = vRef;
     if (!yRef || !uvRef || (planar && !vRef)) {
         _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
         return SPSubmitOutcome::Transient;
@@ -2104,9 +2101,9 @@ static bool spRenderInlineMode(void) {
     id<MTLTexture> elYTex = nil, elUVTex = nil;
     if (frameDovi && needsEnhancement) {
         // A resource failure must not turn full FEL metadata into BL-only DV.
-        if (spDoviCreateEnhancementTextures(_textureCache, enhancement, &texGuard.refs[6])) {
-            elYTex = CVMetalTextureGetTexture(texGuard.refs[6]);
-            elUVTex = CVMetalTextureGetTexture(texGuard.refs[7]);
+        if (spDoviCreateEnhancementTextures(_textureCache, enhancement, &texGuard->refs[6])) {
+            elYTex = CVMetalTextureGetTexture(texGuard->refs[6]);
+            elUVTex = CVMetalTextureGetTexture(texGuard->refs[7]);
         }
         if (!elYTex || !elUVTex) { frameDovi = nullptr; missingEnhancement = true; }
     }
@@ -2160,9 +2157,9 @@ static bool spRenderInlineMode(void) {
             cmpVTex = nil;
         }
     }
-    texGuard.refs[2] = cmpYRef;
-    texGuard.refs[3] = cmpUVRef;
-    texGuard.refs[5] = cmpVRef;
+    texGuard->refs[2] = cmpYRef;
+    texGuard->refs[3] = cmpUVRef;
+    texGuard->refs[5] = cmpVRef;
     if (cmpYTex && frameDovi) {
         const auto *cmpDovi = spDoviFrameUniforms(cmpSrc);
         // FRC pairs require identical descriptions. Reject stale comparison
@@ -2171,9 +2168,9 @@ static bool spRenderInlineMode(void) {
         if (!cmpDovi || memcmp(cmpDovi,frameDovi,sizeof(*frameDovi))) cmpYTex = nil;
         else if (cmpDovi->values[sp::dovi_gpu::NeedsEnhancement] > .5f && !cmpReconstructed) {
             cmpEnhancement = spDoviEnhancementFrame(_compareBuffer);
-            if (spDoviCreateEnhancementTextures(_textureCache, cmpEnhancement, &texGuard.refs[8])) {
-                cmpElYTex = CVMetalTextureGetTexture(texGuard.refs[8]);
-                cmpElUVTex = CVMetalTextureGetTexture(texGuard.refs[9]);
+            if (spDoviCreateEnhancementTextures(_textureCache, cmpEnhancement, &texGuard->refs[8])) {
+                cmpElYTex = CVMetalTextureGetTexture(texGuard->refs[8]);
+                cmpElUVTex = CVMetalTextureGetTexture(texGuard->refs[9]);
             }
             if (!cmpElYTex || !cmpElUVTex) cmpYTex = nil;
         }
@@ -2503,21 +2500,12 @@ static bool spRenderInlineMode(void) {
 #endif
     if (presented) [drawable addPresentedHandler:^(id<MTLDrawable> d) { presented(d.presentedTime); }];
 
-    CVMetalTextureRef elYRef = texGuard.refs[6], elUVRef = texGuard.refs[7];
-    CVMetalTextureRef cmpElYRef = texGuard.refs[8], cmpElUVRef = texGuard.refs[9];
     BOOL usedSpec = (activePipeline != fallbackPipeline);
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        CFRelease(yRef);
-        CFRelease(uvRef);
-        if (vRef) CFRelease(vRef);
-        if (cmpYRef) CFRelease(cmpYRef);
-        if (cmpUVRef) CFRelease(cmpUVRef);
-        if (cmpVRef) CFRelease(cmpVRef);
-        if (elYRef) CFRelease(elYRef);
-        if (elUVRef) CFRelease(elUVRef);
-        if (cmpElYRef) CFRelease(cmpElYRef);
-        if (cmpElUVRef) CFRelease(cmpElUVRef);
-        if (spDebug()) {
+        // Metal may invoke this handler when dropping an uncommitted buffer.
+        // Share one owner with the submitter so both paths release textures once.
+        (void)texGuard;
+        if (spDebug() && cb.status == MTLCommandBufferStatusCompleted) {
 
             int64_t ns = (int64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
             if (ns > 0) {
@@ -2533,13 +2521,11 @@ static bool spRenderInlineMode(void) {
         }
     }];
     {
-        // Registration can re-enter the renderer. Validate only afterwards and
-        // keep the guard responsible for textures if this command is abandoned.
+        // Registration can re-enter the renderer. Validate only afterwards.
         std::unique_lock<std::mutex> fence(_commitMtx, std::try_to_lock);
         if (!fence.owns_lock()) return SPSubmitOutcome::ConfigGenRace;
         if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
         if (_submitsSuspended.load()) return SPSubmitOutcome::Transient;
-        texGuard.armed = false;
         [cmd presentDrawable:drawable];
         [cmd commit];
         if (!speculative) _committedFrames.fetch_add(1, std::memory_order_relaxed);

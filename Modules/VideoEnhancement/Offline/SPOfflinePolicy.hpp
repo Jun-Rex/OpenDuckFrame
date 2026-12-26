@@ -82,7 +82,7 @@ inline double remainingSeconds(double elapsedAfterWarmup, double warmupFraction,
 }
 
 enum class Mode { none, generate, repeat };
-struct Step { Mode mode; CMTime pts; float phase = 0; bool next = false; };
+struct Step { Mode mode; CMTime pts; float phase = 0; bool next = false; int64_t copies = 1; };
 inline Step between(CMTime a, CMTime b, bool twice, bool cut, double nominalFPS = 0) {
     if (!twice || CMTimeCompare(b, a) <= 0) return {Mode::none, kCMTimeInvalid};
     CMTime delta = CMTimeSubtract(b, a);
@@ -141,8 +141,12 @@ struct Grid {
         return CMTimeAdd(start, CMTimeMultiply(CMTimeSubtract(time, start), slow));
     }
 
+    CMTime fixedTick(CMTime base, int64_t index) const {
+        return CMTimeAdd(base, CMTimeMake(index * (fractionalRate(fps) ? 1001 : 1000), int(rate) * 1000));
+    }
+
     // Half-open pairs share no ticks. Seek and resume use the same absolute grid.
-    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false) const {
+    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false, CMTime resume = kCMTimeInvalid) const {
         CMTime left = output(a), right = output(b);
         if (CMTimeCompare(right, left) <= 0) return {};
         auto mode = between(a, b, true, cut || last, fps).mode;
@@ -153,16 +157,19 @@ struct Grid {
                              time, float(phase), !last && phase > .5});
         };
         if (rate == SPOfflineRate60 || rate == SPOfflineRate120) {
-            int unit = fractionalRate(fps) ? 1001 : 1000;
-            int scale = int(rate) * 1000;
-            CMTime offset = CMTimeSubtract(CMTimeMaximum(left, start), start);
-            int64_t ticks = CMTimeConvertScale(offset, scale, kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
-            for (int64_t i = (ticks + unit - 1) / unit; ; ++i) {
-                CMTime time = CMTimeAdd(start, CMTimeMake(i * unit, scale));
-                if (CMTimeCompare(time, right) >= 0) break;
-                add(time);
-                if (mode == Mode::none) break;
-            }
+            auto firstTick = [&](CMTime time) {
+                const int unit = fractionalRate(fps) ? 1001 : 1000;
+                CMTime offset = CMTimeSubtract(CMTimeMaximum(time, start), start);
+                int64_t ticks = CMTimeConvertScale(offset, int(rate) * 1000, kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
+                return (ticks + unit - 1) / unit;
+            };
+            const int64_t first = firstTick(CMTIME_IS_NUMERIC(resume) ? CMTimeMaximum(left, resume) : left);
+            const int64_t end = firstTick(right);
+            // Hold the last known source picture until the next one arrives, even across
+            // a cut. A long pause needs one resize and a count, not a vector per tick.
+            if (mode == Mode::none && end > first)
+                return {{Mode::none, fixedTick(start, first), 0, false, end - first}};
+            for (int64_t i = first; i < end; ++i) add(fixedTick(start, i));
         } else {
             int count = mode == Mode::none ? 1 : slow * (rate == SPOfflineRateTwice ? 2 : 1);
             CMTime delta = CMTimeSubtract(right, left);

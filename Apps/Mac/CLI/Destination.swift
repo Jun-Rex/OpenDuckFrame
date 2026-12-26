@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum TransferError: Error {
-    case unavailable, space, writing, download, html
+    case unavailable, space, writing, download, html, resultChanged
 }
 
 func volumeRoot(_ path: String) -> String? {
@@ -91,7 +91,7 @@ struct Destination {
     }
 
     /// Copies through the hidden file `temp`.
-    func copy(_ source: URL, through temp: URL, publish: @Sendable (URL) -> URL?) async throws -> URL {
+    func copy(_ source: URL, through temp: URL, fingerprint: String? = nil, publish: @Sendable (URL) -> URL?) async throws -> URL {
         let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard fd >= 0 else {
             switch errno {
@@ -103,6 +103,7 @@ struct Destination {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { unlink(temp.path) }
         let expected = try digest(source, into: handle)
+        if let fingerprint, Origin.hex(expected.1) != fingerprint { throw TransferError.resultChanged }
         guard fsync(fd) == 0 else { throw [ENOSPC, EDQUOT].contains(errno) ? TransferError.space : TransferError.unavailable }
         try handle.close()
         guard try digest(temp) == expected else { throw TransferError.unavailable }
@@ -172,10 +173,28 @@ struct StagedMovie: Codable {
     let droppedDynamicMetadata: Bool?
     var delivered: [URL: URL] = [:]
     private var marks: [URL: Mark] = [:]
+    private(set) var hashes: [URL: String] = [:]
 
-    init(movie: URL, subtitles: [URL], droppedDynamicMetadata: Bool? = nil) {
+    init(movie: URL, subtitles: [URL], droppedDynamicMetadata: Bool? = nil) async throws {
         (self.movie, self.subtitles, self.droppedDynamicMetadata) = (movie, subtitles, droppedDynamicMetadata)
-        for file in [movie] + subtitles { marks[file] = Mark(file) }
+        for file in [movie] + subtitles {
+            marks[file] = Mark(file)
+            hashes[file] = try await Origin.fingerprint(file)
+        }
+    }
+
+    /// Size and timestamp are only a quick filter. A sync may preserve both.
+    func verify() async throws {
+        for file in [movie] + subtitles {
+            guard try await Origin.fingerprint(file) == hashes[file] else { throw TransferError.resultChanged }
+            if let saved = delivered[file] {
+                guard try await Origin.fingerprint(saved) == hashes[file] else { throw TransferError.resultChanged }
+            }
+        }
+        if let saved = delivered[movie] {
+            let known = subtitles.compactMap { delivered[$0]?.lastPathComponent }
+            guard try Origin.hasOnlyKnownSubtitles(saved, known) else { throw TransferError.resultChanged }
+        }
     }
 
     func fits(_ file: URL) -> Bool { marks[file]?.fits(file) == true }
@@ -236,16 +255,74 @@ func deliverMovie(_ local: URL, subtitles: [URL], target: URL,
 }
 
 enum Origin {
+    static func hex(_ hash: SHA256.Digest) -> String {
+        hash.map { String(format: "%02x", $0) }.joined()
+    }
+
     /// Read off the main actor, in cancellable chunks. Never accept a partial read as a movie's identity.
     static func fingerprint(_ file: URL) async throws -> String {
         let (count, hash) = try digest(file)
         guard String(count) == size(file) else { throw CocoaError(.fileReadUnknown) }
-        return hash.map { String(format: "%02x", $0) }.joined()
+        return hex(hash)
     }
 
-    /// Earlier size-only records cannot prove which source produced a finished export.
+    /// The input and requested transformation. The receipt below also checks what was saved.
     static func result(_ settings: String, source: String) -> String {
-        "v2 \(source) \(settings)"
+        "v3 \(source) \(settings)"
+    }
+
+    private struct Receipt: Codable {
+        let recipe: String
+        let movie: String
+        let subtitles: [String: String]
+    }
+
+    static func finish(_ file: URL, subtitles: [URL], recipe: String, staged: StagedMovie? = nil) async throws {
+        let stem = file.deletingPathExtension().lastPathComponent
+        var hashes = [String: String]()
+        for (index, subtitle) in subtitles.enumerated() {
+            let suffix = String(subtitle.lastPathComponent.dropFirst(stem.count))
+            if let staged { hashes[suffix] = staged.hashes[staged.subtitles[index]] }
+            else { hashes[suffix] = try await fingerprint(subtitle) }
+        }
+        let movie: String
+        if let staged, let hash = staged.hashes[staged.movie] { movie = hash }
+        else { movie = try await fingerprint(file) }
+        let receipt = Receipt(recipe: recipe, movie: movie, subtitles: hashes)
+        write(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self), to: file)
+    }
+
+    static func hasOnlyKnownSubtitles(_ file: URL, _ known: [String]) throws -> Bool {
+        let stem = file.deletingPathExtension().lastPathComponent.lowercased()
+        let names = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+        for name in names where !known.contains(name) {
+            let lower = name.lowercased()
+            guard lower.hasSuffix(".ass") || lower.hasSuffix(".mks") else { continue }
+            let base = lower.dropLast(4)
+            if base == stem || (base.hasPrefix(stem + ".") && !base.dropFirst(stem.count + 1).contains(".")) { return false }
+        }
+        return true
+    }
+
+    enum Match { case intact, changed, other }
+
+    static func check(_ file: URL, recipe: String) async throws -> Match {
+        guard let record = read(file),
+              let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(record.utf8)),
+              receipt.recipe == recipe else { return .other }
+        do {
+            guard try await fingerprint(file) == receipt.movie else { return .changed }
+            let base = file.deletingPathExtension()
+            guard try hasOnlyKnownSubtitles(file, receipt.subtitles.keys.map { base.lastPathComponent + $0 }) else { return .changed }
+            for (suffix, hash) in receipt.subtitles {
+                guard suffix.hasPrefix("."), !suffix.contains("/"), !suffix.contains("\0"),
+                      suffix.hasSuffix(".ass") || suffix.hasSuffix(".mks") else { return .changed }
+                let subtitle = base.deletingLastPathComponent().appendingPathComponent(base.lastPathComponent + suffix)
+                guard try await fingerprint(subtitle) == hash else { return .changed }
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { return .changed }
+        return .intact
     }
 
     static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int, animation: Bool = false) -> String {
@@ -260,12 +337,15 @@ enum Origin {
     }
 
     static func read(_ file: URL) -> String? {
-        var bytes = [UInt8](repeating: 0, count: 256)
-        let count = getxattr(file.path, key, &bytes, bytes.count, 0, 0)
-        if count > 0 { return String(decoding: bytes[..<count], as: UTF8.self) }
+        let count = getxattr(file.path, key, nil, 0, 0, 0)
+        if count > 0 {
+            var bytes = [UInt8](repeating: 0, count: count)
+            guard getxattr(file.path, key, &bytes, count, 0, 0) == count else { return nil }
+            return String(decoding: bytes, as: UTF8.self)
+        }
         // The record outlives a movie that was moved or replaced by hand, so it also names the size.
         guard let saved = try? String(contentsOf: record(file), encoding: .utf8).split(separator: "\n"), saved.count == 2,
-              saved[1] == size(file) else { return nil }
+              saved[0].hasPrefix("{") || saved[1] == size(file) else { return nil }
         return String(saved[0])
     }
 

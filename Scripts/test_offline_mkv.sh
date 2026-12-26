@@ -111,7 +111,7 @@ if [[ "${1:-}" == --native ]]; then
   ./probe --in "$WORK/tracks.mkv" --out "$WORK/export.mp4" --fps2x --start 0.5 --seconds 1
   ./probe --in "$WORK/tracks.mkv" --out "$WORK/export.mov" --fps2x --codec prores
   test -s export.zh.ass
-  test -s 'export.zh 2.ass'
+  test -s 'export 2.zh.ass'
 fi
 python3 - "$@" <<'PY'
 from pathlib import Path
@@ -145,7 +145,7 @@ for codec in ["ac3", "eac3", "alac", "opus", "flac", "mp3"]:
 
 files = ["native.mp4", "aac.mp4", "clip.mp4"]
 if "--native" in sys.argv:
-    files += ["aux.mp4", "export.mp4", "export.mov"]
+    files += ["aux.mp4", "export.mp4", "export 2.mov"]
     assert "Goodbye" in captions("web.mp4", 0)
 for path in files:
     streams = probe(path, "-show_streams")["streams"]
@@ -163,7 +163,7 @@ for path in files:
 for i in range(2):
     hashes = lambda path: [p["data_hash"] for p in packets(path, f"a:{i}")]
     assert hashes("copy.mkv") == hashes("aac.mp4")
-assert "Style: Default" in Path("result.zh 2.ass").read_text()
+assert "Style: Default" in Path("result 2.zh.ass").read_text()
 assert "Dialogue: 0,0:00:00.00,0:00:00.30" in Path("4.ass").read_text()
 print("Offline MKV/WebM frame, timing, audio, subtitle and sidecar checks passed.")
 PY

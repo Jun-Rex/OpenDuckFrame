@@ -4422,8 +4422,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             contentPopup.lastItem?.representedObject = content.rawValue
         }
         contentPopup.toolTip = EnhancementText.t(
-            "Video detects 24, 25 or 30 FPS and buffers for even motion. Game shows each picture as early as this Mac can. If video lags behind its audio, choose Other.",
-            "「视频」会识别 24、25 或 30 帧，用缓冲换平稳。「游戏」让每张画面尽早出现，操作更跟手。视频画面跟不上声音时，可以选「其他」。")
+            "Video detects the frame rate and buffers for even motion. Game shows each picture as early as this Mac can. If video lags behind its audio, choose Other.",
+            "「视频」会识别帧率，用缓冲换平稳。「游戏」让每张画面尽早出现，操作更跟手。视频画面跟不上声音时，可以选「其他」。")
         lowLatencySizePopup.setAccessibilityLabel(EnhancementText.t("Interpolation detail", "补帧细节"))
         lowLatencySizePopup.removeAllItems()
         lowLatencySizePopup.addItems(withTitles: [
@@ -4879,11 +4879,15 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     @objc private func foregroundApplicationChanged(_ note: Notification) {
-        if let session = quickWindow,
-           let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           app.processIdentifier != session.owner {
-            stopQuickWindow()
-            return
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            if let session = quickWindow, app.processIdentifier != session.owner {
+                stopQuickWindow()
+                return
+            }
+            if autoPrevious != nil, case let .window(_, owner) = capture.target, app.processIdentifier != owner {
+                stopImmediately()
+                return
+            }
         }
         updateTargetPanels()
         updateFPSOverlay()
@@ -7166,7 +7170,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 receipt: lastStatsReceipt, generation: capture.currentGeneration,
                 config: processor.resolvedPlan.configVersion, running: capture.running, paused: capture.paused)
         let input = current ? WorkbenchRate.liveInput(lastStats, automatic: profile.usesAutomaticVideoCadence) : nil
-        let target = WorkbenchRate.target(effectiveRate, input: input)
+        let liveTarget = current && profile.matchesDisplay && !hasPendingFormChanges
+            ? LiveFPSOverlay.matchedTarget(lastStats) : nil
+        let target = liveTarget ?? WorkbenchRate.target(effectiveRate, input: input)
         let limited = profile.interpolationEnabled && screenHz > 0 && (target ?? 0) > Double(screenHz) + 1
         let reason = EnhancementText.runtime(processor.resolvedPlan.unavailableReason ?? "")
         let liveEngine = processor.resolvedPlan.engineID ?? ""
@@ -7478,7 +7484,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     parts.append(EnhancementText.t("Detecting frame rate…", "正在识别帧率…"))
                 }
             } else {
-                parts.append(EnhancementText.t("Detects 24, 25 or 30 FPS", "可识别 24、25 或 30 FPS"))
+                parts.append(profile.matchesDisplay
+                    ? EnhancementText.t("Detects video frame rate", "自动识别视频帧率")
+                    : EnhancementText.t("Detects 24, 25 or 30 FPS", "可识别 24、25 或 30 FPS"))
             }
         }
         if detailsExpanded, fresh, processor.resolvedPlan.interpolationActive, processor.resolvedPlan.engineID == "apple.lowlatency",
@@ -8566,9 +8574,9 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
 
     private var availableForApps: Bool {
         // A remembered empty tab after relaunch isn't an intentional source choice. A window chosen by
-        // hand holds its place while it is captured, not after it was stopped.
+        // hand holds its place through startCapture and playback, not after it was stopped.
         quickWindow == nil && (profile.sourceKind == "window" || (!manualSourceChoice && activeSourceKind.isEmpty)) &&
-        !capture.running && !capture.paused &&
+        capture.idleForShortcut &&
         !choosingWindow && !delayedWindowSelection && !startImmediatelyAfterPreparation && !countdown.active &&
         pendingApply == nil && !filePreparing && fileOutputPlayer == nil && selectedFilePlayer() == nil &&
         guideStep == nil && !guideStartScheduled && NSApp.modalWindow == nil && window?.attachedSheet == nil
@@ -8595,9 +8603,14 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= autoNextCheck else { return }
         autoNextCheck = now + (autoStarting == nil ? 0.6 : 0.2)
-        // A window chosen by hand stays under manual control. IINA is the exception: it
-        // reuses its window for the next movie.
-        if let target = selectedAppWindow, autoPrevious != nil || target.namesMovies {
+        let front = NSWorkspace.shared.frontmostApplication
+        // Track a manually selected IINA window only while capturing. After a manual
+        // stop it must not prevent a different remembered app from starting.
+        if let target = selectedAppWindow, autoPrevious != nil || (target.namesMovies && capture.running) {
+            if autoPrevious != nil, let front, front.processIdentifier != target.pid {
+                stopImmediately()
+                return
+            }
             // During a playlist change even a player can be titled "IINA".
             // Always check liveness before classifying the new title.
             guard let windows = AppWindow.windows(pid: target.pid) else {
@@ -8608,7 +8621,7 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
             // A manually chosen movie can be on another Space while the user
             // configures it. Only retire it when IINA itself is in front.
             let movieInFront = target.namesMovies && AppWindow.isMovie(activeSourceTitle) &&
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+                front?.processIdentifier == target.pid
             if !current.onscreen && (autoPrevious != nil || movieInFront) {
                 finishAutomaticSource()
                 return
@@ -8624,11 +8637,7 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
                 applyAfterCountdown(snapshot: profile)
             } else if !capture.running || (!liveApplyFailure.isEmpty && !isEnhancing) {
                 stopImmediately(suppressAuto: true)
-            } else if !target.namesMovies, appWatch.ended(playing: isActive(target), now: now) {
-                stopImmediately()
-            } else if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, front != target.bundle,
-                      appRules.rule(for: front) != nil, case .single = AppWindow.foreground(front) {
-                // The viewer went on to another remembered app that is playing too.
+            } else if appWatch.ended(playing: isActive(target), now: now) {
                 stopImmediately()
             }
             return
@@ -8637,9 +8646,8 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         if let target = selectedAppWindow, !capture.running, let windows = AppWindow.windows(pid: target.pid),
            !windows.contains(where: { $0.id == target.id }) { clearAutomaticSource() }
         guard autoPrevious == nil, appWatch.ticket == nil else { return }
-        let front = NSWorkspace.shared.frontmostApplication
         guard let bundle = front?.bundleIdentifier, appRules.rule(for: bundle) != nil, availableForApps else { appWatch.cancel(); return }
-        guard let target = appWatch.observe(AppWindow.foreground(bundle), frontPID: front?.processIdentifier, bundle: bundle),
+        guard let target = appWatch.observe(AppWindow.foreground(bundle), frontPID: front?.processIdentifier, bundle: bundle, now: now),
               let ticket = appWatch.ticket else { return }
         let generation = capture.currentGeneration
         capture.refreshShareable { [weak self] result in

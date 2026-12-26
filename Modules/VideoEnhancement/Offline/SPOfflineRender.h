@@ -113,6 +113,8 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 @property (nonatomic) double startTime;
 @property (nonatomic) double duration; // Source seconds. Zero runs to the end.
 @property (nonatomic) BOOL keepsProgress;
+/// The exporter's content fingerprint, shared with saved-result and transfer checks.
+@property (nonatomic, copy, nullable) NSString *sourceFingerprint;
 /// Space for a downloaded original being saved on the same volume.
 @property (nonatomic) int64_t additionalBytes;
 @property (nonatomic) SPOfflineCleanup cleanup; // Before anything else, at the source size.

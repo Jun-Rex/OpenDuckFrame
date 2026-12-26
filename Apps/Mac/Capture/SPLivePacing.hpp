@@ -44,6 +44,21 @@ inline int videoReductionPreset(int64_t pixels) {
     return pixels > 1600 * 900 ? 900 : (pixels > 1280 * 720 ? 720 : 0);
 }
 
+// A failed smaller session must not immediately start preparing again. Cool
+// it down separately so a successful step down can still be followed by another.
+struct VideoDetailRetry {
+    double smallerMs = 0, largerMs = 0;
+
+    void failed(double nowMs, bool reducing) {
+        if (reducing) smallerMs = nowMs + 15000;
+        else largerMs = nowMs + 90000;
+    }
+
+    bool ready(double nowMs, bool reducing) const {
+        return nowMs >= (reducing ? smallerMs : largerMs);
+    }
+};
+
 struct VideoDetailMonitor {
     double startMs = -1;
     uint64_t startPlanned = 0, startMisses = 0;

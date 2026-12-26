@@ -20,6 +20,7 @@ struct VideoCaptureTiming {
     int64_t phaseNs = 0;
     bool concentrated = false, catchUp = false;
     Kind kind = Uncertain;
+    int fastFPS = 0; // Saturation hint only. High-rate pictures stay on capture timestamps.
 };
 
 class VideoCadenceDetector {
@@ -41,7 +42,7 @@ class VideoCadenceDetector {
     bool havePrevious_ = false;
     double gridOrigin_ = 0, lastTime_ = 0, evaluated_ = -1, candidateSince_ = 0, supported_ = 0;
     int candidate_ = 0;
-    int fps_ = 0;
+    int fps_ = 0, fastFPS_ = 0;
     int64_t phaseNs_ = 0, previousChangeNs_ = 0;
     bool concentratedPhase_ = false, redrawLock_ = false;
 
@@ -333,12 +334,65 @@ class VideoCadenceDetector {
         // The nearest other nominal video rate is a full frame/s away.
         return fps_ && span >= inputWindowSeconds && std::abs((pictures_.size() - 1) / span - fps_) <= 0.65;
     }
+
+    // Sampling 18 FPS at 60 Hz yields a 3,3,4 tick pattern whose second
+    // harmonic aliases to 24 Hz. Check the actual spacing of broad changes
+    // before interpreting their phase. Ignore local overlays and quiet shots.
+    double steadyPictureRate(const std::deque<double> &changes) const {
+        if (changes.size() < 12 || changes.back() - motionWindowSeconds < changes.front()) return 0;
+        const auto first = std::upper_bound(changes.begin(), changes.end(), changes.back() - motionWindowSeconds) - 1;
+        const auto count = changes.end() - first;
+        if (count < 12) return 0;
+        const double rate = (count - 1) / (changes.back() - *first);
+        if ((lastTime_ - changes.back()) * rate > 1.5) return 0;
+        if (rate < 21) {
+            // Allow one missed capture. Intermittent regions in real film
+            // can have the same average but repeatedly go quiet for longer.
+            unsigned gaps = 0;
+            for (auto it = first + 1; it != changes.end(); ++it) {
+                const double step = (*it - it[-1]) * rate;
+                if (step < 0.45 || step > 2.5 || (step > 1.5 && ++gaps > 1)) return 0;
+            }
+            return rate;
+        }
+        // A missed 60 Hz capture leaves a whole tick empty. Check that the
+        // remaining pictures still land on that clock before counting the gap.
+        // Otherwise a couple of missed callbacks can restart a 4x plan.
+        if (rate >= 57 && rate < 61) {
+            long previous = 0;
+            for (auto it = first + 1; it != changes.end(); ++it) {
+                const double tick = (*it - *first) * 60;
+                const long slot = std::lround(tick);
+                if (slot <= previous || slot - previous > 2 || std::abs(tick - slot) > 0.3) break;
+                if (it + 1 == changes.end()) return 60;
+                previous = slot;
+            }
+        }
+        // Common playback speeds can approach throttled film. Require a
+        // consistent phase across the window so dropped frames or a burst
+        // of scrolling cannot masquerade as a speed change.
+        for (double fps : {22.5, 31.25, 36., 37.5, 45., 48., 50., 60.}) {
+            if (std::abs(rate - fps) >= 1) continue;
+            double low = 0, high = 0;
+            for (auto it = first + 1; it != changes.end(); ++it) {
+                const double offset = *it - *first - (it - first) / fps;
+                low = std::min(low, offset);
+                high = std::max(high, offset);
+            }
+            if (high - low <= (fps == 22.5 ? 0.030 : 0.025)) return fps;
+        }
+        return 0;
+    }
 public:
     static constexpr int64_t startupLimitNs = static_cast<int64_t>((historySeconds + confirmationSeconds) * 1e9);
     int fps() const { return fps_; }
 
     VideoCaptureTiming timing() const {
-        if (!fps_) return {};
+        if (!fps_) {
+            VideoCaptureTiming result;
+            result.fastFPS = fastFPS_;
+            return result;
+        }
         VideoCaptureTiming result{fps_, phaseNs(), concentratedPhase_, filmCatchUp()};
         const double span = lastTime_ - pictures_.front().time;
         const double limit = span * (fps_ + 0.65) + 1;
@@ -491,9 +545,12 @@ public:
         } else if (burst) {
             matchingInput_ = false;
         }
-        unsigned videoChanges = 0, supportingZones = 0, fastZones = 0;
+        unsigned videoChanges = 0, supportingZones = 0, fastZones = 0, recentFast = 0;
         for (size_t zone = 0; zone < changed.size(); ++zone) {
             auto &history = changes_[zone];
+            // Four prior changes in five 50 Hz ticks plus capture jitter.
+            // Expire a high-rate hint between evaluations after a pause.
+            if (fastFPS_ && history.size() >= 4 && time - history[history.size() - 4] < 0.105) ++recentFast;
             if (changed[zone]) history.push_back(time);
             if (resuming && burst && history.size() >= 4 &&
                 (time - history[history.size() - 4]) * fps_ < 1.9) ++fastZones;
@@ -510,6 +567,7 @@ public:
         // A new high-rate scene changes most regions rapidly. Release a
         // stale lock early so we don't coalesce its pictures at the old rate.
         if (fastZones >= 4) fps_ = 0;
+        if (recentFast < 4) fastFPS_ = 0;
         // 23.976/29.97 content slips one whole picture against a 24/30 Hz
         // clock every 1000 pictures. With competing page motion, track only
         // regions supporting the lock. A matching input can bridge still shots.
@@ -609,6 +667,25 @@ public:
         unsigned active = 0, continuing = 0;
         if (!resuming) matchingInput_ = agreesWithLock();
         zoneFPS_.fill(0);
+        constexpr std::array<int, 3> fastRates{48, 50, 60};
+        std::array<unsigned, 3> fastVotes{};
+        unsigned slow = 0, quick = 0, moving = 0;
+        fastFPS_ = 0;
+        for (const auto &history : changes_) {
+            const double rate = steadyPictureRate(history);
+            slow += rate > 0 && rate < 24;
+            quick += rate > 30;
+            moving += !history.empty() && time - history.back() < 0.2;
+            for (size_t i = 0; i < fastRates.size(); ++i)
+                if (rate == fastRates[i] && ++fastVotes[i] >= 4) fastFPS_ = fastRates[i];
+        }
+        // Leave unsupported speeds on capture timestamps. Allow up to two
+        // other moving regions for overlays. Require a majority to admit a
+        // high-rate hint, since comments alone can cover an entire row.
+        if ((slow >= 2 && slow + 2 >= moving) || quick >= 4) {
+            fps_ = candidate_ = 0;
+            return;
+        }
         updateCaptureGrid();
         const bool centered = !intervalPhase_ && redrawPhase(fps_, phaseNs_);
         redrawLock_ = centered;

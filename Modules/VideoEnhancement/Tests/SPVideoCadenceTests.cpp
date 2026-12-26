@@ -4,7 +4,7 @@
 #include <cstdlib>
 
 static void require(bool ok, const char *message) { if (!ok) { std::fprintf(stderr,"%s\n",message); std::exit(1); } }
-static void feed(sp::VideoCadenceDetector &detector, int fps, int capture, double begin, double seconds, int zones = 6) {
+static void feed(sp::VideoCadenceDetector &detector, double fps, int capture, double begin, double seconds, int zones = 6) {
     int previous = -1;
     for (int tick = 0; tick < int(seconds*capture); ++tick) {
         double time = begin + double(tick)/capture;
@@ -842,7 +842,71 @@ static void checkSparseFilmControls(bool moving, int stride) {
     }
 }
 
+// Replay the same visible motion as deduplicated captures, display copies,
+// and a page repainting two regions continuously above the player.
+static void checkPlaybackRate(double rate, int fastFPS, int mode, bool jitter,
+                              int capture = 60, int zones = 6, int dropEvery = 0) {
+    sp::VideoCadenceDetector detector;
+    int previous = -1;
+    for (int tick = 0; tick < capture * 10; ++tick) {
+        const int frame = int(tick * rate / capture);
+        if (dropEvery && frame % dropEvery == dropEvery - 2) continue;
+        if (!mode && frame == previous) continue;
+        std::array<bool, 6> changed{};
+        std::fill_n(changed.rbegin(), zones, previous >= 0 && frame != previous);
+        if (mode == 2) changed[0] = changed[1] = true;
+        previous = frame;
+        const int offset = jitter ? (tick * 7919 % 4001 - 2000) * 1000 : 0;
+        detector.observeChanges(changed, 10000000000LL + std::llround(tick * 1e9 / capture) + offset);
+        const auto timing = detector.timing();
+        require(!timing.fps, "playback speed acquired a spurious movie clock");
+        if (!fastFPS || tick >= 3 * capture)
+            require(timing.fastFPS == fastFPS, "wrong high-rate motion hint");
+    }
+}
+
+static void checkSpeedChanges() {
+    sp::VideoCadenceDetector detector;
+    feed(detector, 24, 60, 10, 8);
+    require(detector.fps() == 24, "normal playback never locked");
+    feed(detector, 18, 60, 18, 2);
+    require(!detector.fps(), "0.75x playback kept the original movie clock");
+    feed(detector, 30, 60, 20, 8);
+    require(detector.fps() == 30, "1.25x playback failed to reacquire 30 FPS");
+    feed(detector, 60, 60, 28, 2);
+    require(!detector.fps() && detector.timing().fastFPS == 60, "new 60 FPS scene retained the old clock");
+    detector.observeChanges({}, 31000000000LL);
+    require(!detector.timing().fastFPS, "pause kept the high-rate motion hint");
+    feed(detector, 60, 60, 32, 1);
+    require(!detector.timing().fastFPS, "brief scroll identified as high-rate content");
+    feed(detector, 60, 60, 33, 4, 3);
+    require(!detector.timing().fastFPS, "a row of comments identified as high-rate content");
+    feed(detector, 50, 60, 37, 4);
+    require(detector.timing().fastFPS == 50, "50 FPS did not recover after a pause");
+    feed(detector, 24, 60, 41, 0.2);
+    require(!detector.timing().fastFPS, "film inherited a high-rate hint");
+    feed(detector, 24, 60, 42, 8);
+    require(detector.fps() == 24, "film did not relock after a high-rate scene");
+    feed(detector, 18, 60, 55, 2);
+    require(!detector.fps(), "slow playback inherited a paused movie clock");
+    feed(detector, 25, 60, 57, 8);
+    require(detector.fps() == 25, "25 FPS did not recover after slow playback");
+    feed(detector, 31.25, 60, 65, 2);
+    require(!detector.fps(), "1.25x playback kept the 25 FPS clock");
+}
+
 int main() {
+    for (int mode : {0, 1, 2}) for (bool jitter : {false, true}) {
+        for (double rate : {18., 18000. / 1001, 18.75, 22.5, 31.25, 36., 37.5, 45.})
+            checkPlaybackRate(rate, 0, mode, jitter);
+        for (double rate : {48., 50., 60000. / 1001, 60.})
+            checkPlaybackRate(rate, std::lround(rate), mode, jitter);
+    }
+    checkPlaybackRate(18., 0, 2, true, 60, 2, 71);
+    checkPlaybackRate(22.5, 0, 2, true, 30);
+    checkPlaybackRate(48., 48, 0, true, 50);
+    checkPlaybackRate(60., 60, 0, true, 60, 6, 31); // Occasional missed capture on a 60 Hz clock.
+    checkSpeedChanges();
     {
         sp::VideoCadenceStartup startup;
         constexpr int64_t first = 5000000000;

@@ -23,6 +23,7 @@ import UniformTypeIdentifiers
         case "destination_unavailable": return EnhancementText.t("The folder to save in isn't connected.", "要存的文件夹没有连上。")
         case "download": return EnhancementText.t("The download didn't finish. Try again.", "下载没有完成，请再试一次。")
         case "name_taken": return EnhancementText.t("Another file already has this name. Move it and try again.", "这个名字已经有别的文件了，请移开它再试。")
+        case "result_changed": return EnhancementText.t("The saved video or subtitles changed or are missing. Export under a new name.", "成片或字幕已变更或缺失，请换个文件名重新导出。")
         case "not_a_movie": return EnhancementText.t("This link doesn't lead to a video file.", "这个链接不是视频文件。")
         case "stopped": return EnhancementText.t("Stopped", "已停止")
         case "mac_restarted": return EnhancementText.t("Stopped after two Mac restarts. Update macOS or choose a smaller size.", "导出时电脑重启了两次，已停下。请升级系统，或把画面选小一点。")

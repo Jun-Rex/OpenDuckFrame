@@ -27,6 +27,7 @@ NSError *sp::offline::failure(NSInteger code, NSString *detail, NSError *cause) 
     copy.startTime = _startTime;
     copy.duration = _duration;
     copy.keepsProgress = _keepsProgress;
+    copy.sourceFingerprint = _sourceFingerprint;
     copy.additionalBytes = _additionalBytes;
     copy.cleanup = _cleanup;
     copy.animation = _animation;

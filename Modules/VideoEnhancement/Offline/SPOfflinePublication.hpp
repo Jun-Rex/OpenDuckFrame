@@ -40,7 +40,17 @@ inline Placement reserveAndRename(const char *from, const char *to) {
     return Placement::failed;
 }
 
+// exFAT and some network volumes lack an exclusive rename.
+template<class Rename = decltype(&renameatx_np)>
+inline Placement placeExclusive(NSURL *from, NSURL *to, Rename move = renameatx_np) {
+    const char *src = from.fileSystemRepresentation, *dst = to.fileSystemRepresentation;
+    if (!move(AT_FDCWD, src, AT_FDCWD, dst, RENAME_EXCL)) return Placement::saved;
+    if (errno == EEXIST) return Placement::occupied;
+    return unsupportedRename(errno) ? reserveAndRename(src, dst) : Placement::failed;
+}
+
 struct OutputFiles {
+    bool protectSubtitles = false;
     FileID source{};
     std::optional<FileID> initial;
     NSFileHandle *destinationHandle = nil;
@@ -58,25 +68,52 @@ struct OutputFiles {
     }
 
     template<class Rename = decltype(&renameatx_np)>
-    NSURL *publish(NSURL *src, NSURL *dst, Rename move = renameatx_np) {
-        const char *from = movie.fileSystemRepresentation;
-        if (destinationHandle && stillApproved(src, dst))
-            return rename(from, dst.fileSystemRepresentation) == 0 ? dst : nil;
-        // Every other name must be new. exFAT and network volumes lack an exclusive rename.
-        const bool free = publication(source, initial, identity(dst)) == Publication::exclusive;
+    Placement placeMovie(NSURL *src, NSURL *dst, bool replace, Rename move = renameatx_np) {
+        if (!replace) return placeExclusive(movie, dst, move);
+        if (!stillApproved(src, dst)) return Placement::occupied;
+        return rename(movie.fileSystemRepresentation, dst.fileSystemRepresentation) == 0
+            ? Placement::saved : Placement::failed;
+    }
+
+    template<class Place>
+    NSURL *publishGroup(NSURL *src, NSURL *dst, Place place) {
         NSURL *parent = dst.URLByDeletingLastPathComponent;
-        for (NSUInteger n = free ? 1 : 2; ; ++n) @autoreleasepool {
+        // Players may load an old subtitle even when this export has no sidecars.
+        // Protect both "movie.ass" and "movie.language[ 2].ass" (also MKS).
+        NSMutableSet<NSString *> *taken = nil;
+        if (protectSubtitles) {
+            auto names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent.path error:nil];
+            if (!names) return nil;
+            taken = [NSMutableSet set];
+            for (NSString *name in names) {
+                NSString *ext = name.pathExtension.lowercaseString;
+                if (![ext isEqual:@"ass"] && ![ext isEqual:@"mks"]) continue;
+                NSString *stem = name.stringByDeletingPathExtension.lowercaseString;
+                [taken addObject:stem];
+                // A language suffix can contain a space ("zh 2"), which
+                // Foundation doesn't treat as a path extension.
+                NSRange dot = [stem rangeOfString:@"." options:NSBackwardsSearch];
+                if (dot.location != NSNotFound) [taken addObject:[stem substringToIndex:dot.location]];
+            }
+        }
+        const bool replace = destinationHandle && stillApproved(src, dst);
+        const bool available = replace || publication(source, initial, identity(dst)) == Publication::exclusive;
+        for (NSUInteger n = available ? 1 : 2; ; ++n) @autoreleasepool {
             NSURL *candidate = n == 1 ? dst : [parent URLByAppendingPathComponent:numberedName(dst.lastPathComponent, n)];
-            const char *path = candidate.fileSystemRepresentation;
-            if (!move(AT_FDCWD, from, AT_FDCWD, path, RENAME_EXCL)) return candidate;
-            if (errno == EEXIST) continue;
-            if (!unsupportedRename(errno)) return nil;
-            switch (reserveAndRename(from, path)) {
+            if ([taken containsObject:candidate.lastPathComponent.stringByDeletingPathExtension.lowercaseString]) continue;
+            switch (place(candidate, n == 1 && replace)) {
                 case Placement::saved: return candidate;
                 case Placement::occupied: continue;
                 case Placement::failed: return nil;
             }
         }
+    }
+
+    template<class Rename = decltype(&renameatx_np)>
+    NSURL *publish(NSURL *src, NSURL *dst, Rename move = renameatx_np) {
+        return publishGroup(src, dst, [&](NSURL *candidate, bool replace) {
+            return placeMovie(src, candidate, replace, move);
+        });
     }
 };
 } // namespace sp::offline

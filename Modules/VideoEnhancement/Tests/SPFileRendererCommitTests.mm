@@ -6,7 +6,7 @@
 // Interrupt submission exactly during callback registration, after encoding.
 // The queue records present/commit requests without sending a drawable to Metal.
 static dispatch_semaphore_t finished;
-static std::atomic<int> presentations{0}, commits{0};
+static std::atomic<int> presentations{0}, commits{0}, abandonedCompletions{0};
 static void (^interrupt)(void);
 
 @interface SPFenceLayer : CAMetalLayer
@@ -43,8 +43,18 @@ static void (^interrupt)(void);
 - (void)commit {
     ++commits;
     self.completion(self.actual);
+    self.completion = nil;
 }
-- (void)dealloc { dispatch_semaphore_signal(finished); }
+- (void)dealloc {
+    // Metal can deliver a completion even for a command dropped before commit.
+    // Exercise both this case and silent cancellation in a single run.
+    if (_completion && !abandonedCompletions.load()) {
+        assert(_actual.status == MTLCommandBufferStatusNotEnqueued);
+        _completion(_actual);
+        ++abandonedCompletions;
+    }
+    dispatch_semaphore_signal(finished);
+}
 @end
 @interface SPFenceQueue : NSObject
 @property (nonatomic, strong) id<MTLCommandQueue> actual;
@@ -82,6 +92,7 @@ int main() { @autoreleasepool {
         interrupt = nil;
     };
     submit(^{ [renderer discardPendingSubmits]; });
+    assert(abandonedCompletions == 1);
     submit(^{ [renderer setFileLanczosScaler:nil]; });
     submit(^{ [renderer setFileViewMode:1]; });
     submit(^{ [renderer setSubmitsSuspended:YES]; });

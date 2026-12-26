@@ -88,6 +88,24 @@ import Foundation
         stats["estimatedRequestedFPS"] = 119.46
         stats["detectedVideoFPS"] = 60
         check(!render().contains("119.5") && render().contains("识别中"), "desktop is not a valid lock")
+        stats["detectedVideoFPS"] = 0
+        stats["fastVideoFPS"] = 60
+        stats["fastVideoMultiplier"] = 1
+        stats["nativeBudgetActive"] = true
+        check(footer() == "目标 ≈60" && render().contains("原生直通") && !render().contains("识别中"), "native 60 Hz video")
+        stats["fastVideoMultiplier"] = 2
+        stats["rateRequestedMultiplier"] = 4
+        stats["rateEffectiveMultiplier"] = 2
+        stats["nativeBudgetActive"] = false
+        stats["displayRefreshHz"] = 120.0
+        check(footer() == "目标 ≈120" && !render().contains("算力受限"), "cap high tier without a false load warning")
+        stats["fastVideoFPS"] = 50
+        check(footer() == "目标 ≈100", "50 Hz source uses its own cadence")
+        stats.removeValue(forKey: "fastVideoFPS")
+        stats.removeValue(forKey: "fastVideoMultiplier")
+        stats.removeValue(forKey: "rateEffectiveMultiplier")
+        stats["displayRefreshHz"] = 60.0
+        stats["rateRequestedMultiplier"] = 2
         stats["detectedVideoFPS"] = 24
         check(render().contains("片源 ≈24.0 · 目标 ≈48.0 (2×)") && footer() == "目标 ≈48", "24 FPS film overrides desktop rate")
         check(render().contains("呈现 23.8 FPS"), "actual presentation remains separate from target")

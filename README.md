@@ -24,7 +24,7 @@ your Mac, without an account or uploading your picture.
   Achieved performance depends on the source, settings and Mac.
 - **Upscaling.** Choose Apple real-time or Apple video super resolution on supported macOS 26+ systems. Larger inputs may be reduced before processing. Live Apple video SR currently requires frame generation to be off.
 - **See what it does.** Drag a line between the original and the enhanced picture, and watch the delay and missed pictures.
-- **A workbench for everyday use.** Save profiles for games, films and animation, enhance only part of a window, and let remembered apps start by themselves.
+- **A workbench for everyday use.** Save profiles for games, films and animation, or enhance part of a window. Remembered apps can start enhancement automatically and stop it when you switch apps.
   Window and display output follow the
   source; video-file output can go fullscreen on a selected display.
 - **A local video player, too.** Open formats including MKV, MP4, MOV and WebM,
@@ -85,7 +85,8 @@ the controls. Start and stop stay at the bottom.
 - **Enhanced copy.** On the **Input** page, use **Export Enhanced Video → Choose Video…**.
   Pick a size, frame rate, speed and format. **Try 10 Seconds** compares the result with the
   original and estimates the whole video. Exports go on after you quit the app, and the
-  menu bar duck shows the progress.
+  menu bar duck shows the progress. If an ASS or MKS subtitle file already uses
+  the output name, the new movie and its subtitles get the same number.
   An AI assistant or a script can do the same with [one command](docs/command-line.md),
   from a movie file or a download link to a finished copy on a network drive, with a limit
   on how busy it keeps this Mac.
@@ -165,8 +166,11 @@ little delay. The buffer shrinks again when processing settles.
 choose **Game**: the buffer follows this Mac's measured processing time, so controls feel closer.
 If this Mac can't keep up even with reduced detail, the game's own frames play without added delay and the app tries again later.
 **Video** suits web video. It tracks the movie when the capture speed varies.
-It estimates 24, 25 or 30 FPS and initially requests a 140 ms buffer, subject
-to limits. At 2×, and at 4× without upscaling, the app can shorten the buffer as processing settles,
+It estimates 24, 25 or 30 FPS. **Match display** can also estimate a target for
+48, 50 or 60 FPS video. For example, once the app recognizes 60 FPS video on a
+60 Hz display, it uses the original frames. Moving overlays can affect the estimate.
+**Video** initially requests a 140 ms buffer, subject to limits. At 2×, and at
+4× without upscaling, the app can shorten the buffer as processing settles,
 including when Apple real-time super resolution is active. Audio stays in the source app, so you may
 notice an audio/video offset. New and reset Apple low-latency profiles use this option. You can change it at any time. While detecting the initial frame rate, the
 window shortcut uses capture timestamps for interpolation. Manual starts show the original frames during detection. After
