@@ -135,6 +135,7 @@ static void SPSRSleepUntil(uint64_t when) {
     uint64_t _epoch;
     BOOL _inflight;
     double _generationSeconds; // An added frame, timed beside the upscaler. 0 without one.
+    double _generationShare; // Fraction of the output stream generated for this plan.
 }
 
 - (instancetype)init {
@@ -281,6 +282,7 @@ static int SPSRHalfWidth(int width) {
             ++_epoch;
         }
         _secondsPerFrame = _generationSeconds = 0;
+        _generationShare = 0.5;
         if (halves) {
             if (_onTiming) _onTiming(YES);
             const BOOL measured = [self measure:error];
@@ -294,11 +296,11 @@ static int SPSRHalfWidth(int width) {
 }
 
 // One flat picture; it takes as long as any other.
-- (double)timePicture:(CVPixelBufferRef)sample index:(int)index error:(NSError **)error {
+- (double)timePicture:(CVPixelBufferRef)sample index:(int)index rate:(double)rate error:(NSError **)error {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block double seconds = 0;
     __block NSError *failure = nil;
-    const BOOL accepted = [self submitSource:sample pts:CMTimeMake(index, 60) token:0 completion:^(uint64_t, CVPixelBufferRef output, double elapsed, NSError *problem) {
+    const BOOL accepted = [self submitSource:sample pts:CMTimeMakeWithSeconds(index / rate, 60000) token:0 completion:^(uint64_t, CVPixelBufferRef output, double elapsed, NSError *problem) {
         if (output) CVPixelBufferRelease(output);
         else failure = problem ?: SPSRError(7, @"低延迟超分模型准备失败。 ");
         seconds = elapsed;
@@ -312,7 +314,7 @@ static int SPSRHalfWidth(int width) {
 
 // Alone, the best of a few pictures is what the size needs: the Neural Engine sleeps in between and may be
 // busy with something else. Beside frame generation the usual time counts, waiting included. Half a second
-// then runs like a movie at 24 that is shown at 60; without its pauses, one would always wait for the other.
+// then runs at the planned cadence; without its pauses, one would always wait for the other.
 - (BOOL)measure:(NSError **)error {
     CVPixelBufferRef sample = NULL;
     CVPixelBufferCreate(NULL, _width, _height, kCVPixelFormatType_32BGRA,
@@ -321,36 +323,70 @@ static int SPSRHalfWidth(int width) {
     // It belongs to the app, and this file also to the media framework.
     Class generatorClass = _besideFrameGeneration ? NSClassFromString(@"SPLowLatencyEngine") : Nil;
     SPLowLatencyEngine *generator = [generatorClass isSupported] ? [[generatorClass alloc] init] : nil;
-    if (![generator prepareLiveWidth:_width height:_height frames:1 error:nil]) generator = nil;
+    const BOOL fitted = _besideFrameGeneration && _liveGenerationSize.width >= 2 && _liveGenerationSize.height >= 2;
+    const int generationWidth = fitted ? (int)_liveGenerationSize.width : _width;
+    const int generationHeight = fitted ? (int)_liveGenerationSize.height : _height;
+    if (![generator prepareLiveWidth:generationWidth height:generationHeight frames:1 error:nil]) generator = nil;
+    // A smaller fallback or an unavailable generator cannot prove a live plan.
+    if (fitted && (!generator || generator.width != generationWidth || generator.height != generationHeight)) {
+        [generator invalidate];
+        CVPixelBufferRelease(sample);
+        if (error) *error = SPSRError(7, @"低延迟超分模型准备失败。 ");
+        return NO;
+    }
+    const BOOL planned = generator && _liveInputRate >= 1 && _liveOutputRate > _liveInputRate &&
+                         std::isfinite(_liveOutputRate);
+    // Count at least one generated picture per pair on the live path. A display
+    // match such as 24 → 60 has more than half its pictures generated.
+    const double outputRate = planned ? _liveOutputRate : 60;
+    const double generatedRate = planned ? MAX(outputRate / 2, outputRate - _liveInputRate) : 36;
+    if (planned) _generationShare = generatedRate / outputRate;
+    const uint64_t generationInterval = (uint64_t)llround(NSEC_PER_SEC / generatedRate);
+    const uint64_t outputInterval = (uint64_t)llround(NSEC_PER_SEC / outputRate);
     std::vector<double> times;
     auto generation = std::make_shared<std::vector<double>>();
+    __block BOOL generationFailed = NO;
     // The first picture also loads the model.
-    BOOL ok = [self timePicture:sample index:0 error:error] > 0;
+    BOOL ok = [self timePicture:sample index:0 rate:outputRate error:error] > 0;
     auto stop = std::make_shared<std::atomic<bool>>(false);
     dispatch_group_t group = dispatch_group_create();
     if (ok && generator) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         uint64_t next = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         double seconds = 0;
-        while (!stop->load() && ![generator verifyPreparedSession:&seconds phaseCount:1]) {
+        while (!stop->load()) {
+            if ([generator verifyPreparedSession:&seconds phaseCount:1]) {
+                generationFailed = YES;
+                break;
+            }
             generation->push_back(seconds);
-            SPSRSleepUntil(next += NSEC_PER_SEC / 36);
+            SPSRSleepUntil(next += generationInterval);
         }
     });
     uint64_t next = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    for (int i = 1; ok && i <= (generator ? 30 : 4); ++i) {
-        const double seconds = [self timePicture:sample index:i error:error];
+    const int pictures = generator ? MAX(4, (int)lround(outputRate / 2)) : 4;
+    for (int i = 1; ok && i <= pictures; ++i) {
+        const double seconds = [self timePicture:sample index:i rate:outputRate error:error];
         ok = seconds > 0;
         times.push_back(seconds);
-        if (generator) SPSRSleepUntil(next += NSEC_PER_SEC / 60);
+        if (generator) SPSRSleepUntil(next += outputInterval);
     }
     stop->store(true);
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    const int timedWidth = generator.width, timedHeight = generator.height;
     [generator invalidate];
     CVPixelBufferRelease(sample);
     if (!ok) return NO;
+    if ((fitted || planned) && (generationFailed || generation->empty())) {
+        if (error) *error = SPSRError(7, @"低延迟超分模型准备失败。 ");
+        return NO;
+    }
     std::sort(times.begin(), times.end());
     std::sort(generation->begin(), generation->end());
     NSString *work = [NSString stringWithFormat:@"%dx%d %g", _width, _height, _scale];
+    if (!generation->empty()) {
+        work = [work stringByAppendingFormat:@" at %g fps, %dx%d at %g added fps",
+                outputRate, timedWidth, timedHeight, generatedRate];
+    }
     _generationSeconds = generation->empty() ? 0 : SPSRProvenSeconds([work stringByAppendingString:@" generation"], (*generation)[generation->size() / 2]);
     _secondsPerFrame = generation->empty() ? SPSRProvenSeconds(work, times.front())
         : SPSRProvenSeconds([work stringByAppendingString:@" beside generation"], times[times.size() / 2]);
@@ -364,7 +400,7 @@ static int SPSRHalfWidth(int width) {
     if (_secondsPerFrame <= 0) return YES;
     const double share = _secondsPerFrame * picturesPerSecond;
     if (_generationSeconds <= 0) return share <= 0.5;
-    return ahead ? share <= 0.9 : share + _generationSeconds * picturesPerSecond / 2 <= 0.95;
+    return ahead ? share <= 0.9 : share + _generationSeconds * picturesPerSecond * _generationShare <= 0.95;
 }
 
 // Called on the queue with the whole picture in the session's format. Each half writes

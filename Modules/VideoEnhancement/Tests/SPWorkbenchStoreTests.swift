@@ -199,6 +199,50 @@ private final class SourceSizeControls {
   old.rate = .multiplier(4)
   let kept = try saved(old, without: "tierID")
   precondition(kept.tierID == "custom" && kept.rate(onDisplayHz: 60) == .multiplier(4), "An older 4× choice stays")
+  for kind in ["window", "display", "file"] {
+   var preset = EnhancementProfile()
+   preset.sourceKind = kind
+   for light in [false, true] {
+    precondition(ScalerSelection.supportsDuo(source: kind, efficient: light, realtime: true, metalFX: false))
+    precondition(!ScalerSelection.supportsDuo(source: kind, efficient: light, realtime: false, metalFX: false))
+    precondition(ScalerSelection.supportsDuo(source: kind, efficient: light, realtime: false, metalFX: true)
+        == (!light && kind != "file"))
+   }
+   preset.applyDualPreset(efficient: false, metalFX: true)
+   precondition(preset.matchesDisplay && !preset.canUseSpatialFallback)
+   precondition(preset.selectedScaler == (kind == "file" ? "apple.low-sr" : ScalerSelection.metalFX))
+   precondition(preset.effectiveSRInput == (kind == "file" ? 720 : 0))
+   var spatialPreset = try saved(preset)
+   precondition(spatialPreset == preset)
+   spatialPreset.sourceKind = "file"
+   precondition(spatialPreset.selectedScaler == "apple.low-sr")
+   spatialPreset.sourceKind = "display"
+   precondition(spatialPreset.selectedScaler == ScalerSelection.metalFX)
+   spatialPreset.selectedScaler = "apple.low-sr"
+   let manualApple = try saved(spatialPreset)
+   precondition(manualApple.selectedScaler == "apple.low-sr")
+   preset.applyDualPreset(efficient: false, metalFX: false)
+   precondition(preset.matchesDisplay == (kind == "file"))
+   precondition(preset.canUseSpatialFallback == (kind != "file"))
+   precondition(preset.tierID == (kind == "file" ? "auto" : "custom") && preset.rate == .multiplier(2))
+   let reopened = try saved(preset)
+   precondition(reopened == preset)
+   guard kind != "file" else { continue }
+   for change: (inout EnhancementProfile) -> Void in [
+    { $0.interpolationEnabled = false }, { $0.scaleEnabled = false }, { $0.tierID = "auto" },
+    { $0.rate = .multiplier(4) }, { $0.interpolationEngineID = "rife.metal" }, { $0.interpolationEngineID = "apple.frc" },
+    { $0.liveContent = .game }, { $0.liveContent = .other }, { $0.srInputPreset = 720 }, { $0.srInputPreset = 1080 },
+    { $0.selectedScaler = "apple.video-sr" }, { $0.selectedScaler = ScalerSelection.metalFX },
+    { $0.outputWidth = 2880; $0.outputHeight = 1620 }, { $0.efficientScaling = true }
+   ] {
+    var other = preset
+    change(&other)
+    precondition(!other.canUseSpatialFallback)
+   }
+   preset.tierID = "auto"
+   let match = try saved(preset)
+   precondition(match.matchesDisplay && !match.canUseSpatialFallback && match.effectiveSRInput == -1)
+  }
   var light = EnhancementProfile(); light.applyDualPreset(efficient: true)
   precondition(light.lowLatencyProcessingPreset == 720 && light.effectiveSRInput == 480 && light.tierID == "auto")
  }
@@ -538,6 +582,28 @@ private final class SourceSizeControls {
   live.refreshPlanLabel()
   precondition(live.statusLabel.stringValue == "Generating frames and upscaling",
                "A late capture callback must not describe an active plan as preview")
+  let ordinary = live.applied
+  live.applied.tierID = "custom"
+  live.applied.srInputPreset = -1
+  live.processor.resolvedPlan.scaleEngineID = ScalerSelection.metalFX
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation · MetalFX spatial upscaling")
+  live.lastStats["nativeBudgetActive"] = true
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "MetalFX spatial upscaling")
+  live.lastStats.removeValue(forKey: "nativeBudgetActive")
+  live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.processor.resolvedPlan.scaleActive = true
+  live.applied.srInputPreset = 1080
+  live.refreshActions()
+  precondition(!live.statusLabel.stringValue.contains("MetalFX"))
+  live.applied.srInputPreset = -1
+  live.processor.resolvedPlan.scaleEngineID = "apple.low-sr"
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Generating frames and upscaling")
+  live.applied = ordinary
   live.lastStats["detectedVideoFPS"] = 0
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Detecting frame rate…")
@@ -789,6 +855,25 @@ private final class SourceSizeControls {
     var game=timing; game.liveContent = .game
     let savedGame=EnhancementProfileStore.decode(try JSONEncoder().encode(game),fallbackName:"game")!
     precondition(savedGame.liveContent == .game && savedGame.usesLowestLatency == active)
+    precondition(!savedGame.usesGamePrediction && !legacyTiming.usesGamePrediction)
+    var prediction = savedGame
+    prediction.liveContent = .predictiveGame
+    let predictive = EnhancementProfileStore.decode(try JSONEncoder().encode(prediction), fallbackName: "predict")!
+    precondition(predictive.liveContent == .predictiveGame && predictive.usesLowestLatency == active)
+    precondition(predictive.usesGamePrediction == active && !predictive.usesAutomaticVideoCadence)
+    precondition(!active || predictive.rate(onDisplayHz: 120) == .multiplier(2) && !predictive.followsDisplayRate)
+    prediction.scaleEnabled = true
+    precondition(!prediction.usesGamePrediction && prediction.usesLowestLatency == active)
+    prediction.scaleEnabled = false
+    prediction.tierID = "custom"
+    prediction.rate = .multiplier(4)
+    precondition(!prediction.usesGamePrediction)
+    prediction.rate = .multiplier(2)
+    precondition(prediction.usesGamePrediction == active)
+    prediction.interpolationEnabled = false
+    precondition(!prediction.usesGamePrediction)
+    prediction.liveContent = .game
+    precondition(prediction.predictsGameFrames == nil)
     precondition(!savedGame.usesAutomaticVideoCadence && !savedGame.matchesDisplay || source == "file")
     precondition(savedGame.effectiveCaptureLimit == 30 && changes.hasChanges(relativeTo:game) == active)
     precondition(baseline.liveContent == .other && !baseline.usesLowestLatency)
@@ -925,6 +1010,7 @@ private final class SourceSizeControls {
    let factory = EnhancementProfileStore.load()
    precondition(factory.sourceKind == "window" && factory.usesAutomaticVideoCadence
      && factory.rate == .multiplier(2) && factory.lowLatencyProcessingPreset == 0 && !factory.scaleEnabled)
+   precondition(factory.selectedScaler == (ScalerSelection.supportsMetalFX ? ScalerSelection.metalFX : "apple.low-sr"))
    var manual = factory
    manual.automaticVideoCadence = false; manual.captureLimit = "30"; manual.lowLatencyProcessingPreset = 720
    manual.configID = "preset:default"
@@ -953,7 +1039,34 @@ private final class SourceSizeControls {
    dual.applyDualPreset(efficient: false)
    precondition(dual.scaleEnabled && dual.interpolationEnabled && dual.rate == .multiplier(2))
    precondition(dual.scaleEngineID == "apple.low-sr" && dual.sourceWindowPreset == 0)
-   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == 720)
+   let liveFX = source != "file" && ScalerSelection.supportsMetalFX
+   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == (source == "file" ? 720 : (liveFX ? 0 : -1)))
+   precondition(dual.selectedScaler == (liveFX ? ScalerSelection.metalFX : "apple.low-sr"))
+   let automatic = EnhancementProfileStore.decode(try JSONEncoder().encode(dual), fallbackName: "dual")
+   precondition(automatic == dual)
+   var oldDual = dual
+   oldDual.presetRevision = 1
+   oldDual.liveSpatialScaler = nil
+   oldDual.srInputPreset = 720
+   oldDual.tierID = "custom"
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"), "Keep a previously chosen fixed multiplier")
+   oldDual.tierID = "auto"
+   precondition(EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"))
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "custom:dual"))
+   oldDual.presetRevision = EnhancementProfile.currentPresetRevision
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"), "Preserve a deliberate 720p selection")
+   oldDual.presetRevision = 1
+   oldDual.srInputPreset = 1080
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"))
+   var withSize = dual
+   withSize.selectedScaler = "apple.low-sr"
+   withSize.outputWidth = 1920
+   withSize.outputHeight = 1080
+   precondition(withSize.effectiveSRInput == 720)
+   withSize.outputWidth = 0
+   withSize.outputHeight = 0
+   withSize.selectedScaler = "apple.video-sr"
+   precondition(withSize.effectiveSRInput == 720)
    let normal = dual
    dual.applyDualPreset(efficient: true)
    precondition(dual.sourceKind == source && dual.usesEfficientScaling && dual.effectiveSRInput == 480)
@@ -996,7 +1109,7 @@ private final class SourceSizeControls {
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
   precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
-  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
   let takenOver = ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.video-sr")
   precondition(takenOver != "Upscaling" && takenOver.hasPrefix("Upscaling")
       && ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.low-sr") == "Upscaling"
@@ -1029,10 +1142,78 @@ private final class SourceSizeControls {
     for scaler in ScalerSelection.ids {
      var combined = EnhancementProfile()
      combined.sourceKind = source; combined.interpolationEngineID = engine
-     combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.scaleEngineID = scaler
+     combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.selectedScaler = scaler
      LiveEngineSelection.normalize(&combined)
      let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(combined), fallbackName:"combined")
-     precondition(restored == combined, "Interpolation and Apple SR choices must survive together")
+     precondition(restored == combined, "Interpolation and scaling choices must survive together")
+     if ScalerSelection.spatial.contains(scaler) {
+      if source == "file" {
+       precondition(combined.selectedScaler == "apple.low-sr" && combined.liveSpatialScaler == nil)
+      } else {
+       precondition(combined.selectedScaler == scaler && combined.effectiveSRInput == 0)
+       combined.sourceKind = "file"
+       precondition(combined.selectedScaler == "apple.low-sr" && !combined.usesSpatialScaler)
+       combined.sourceKind = "display"
+       precondition(combined.selectedScaler == scaler && combined.usesSpatialScaler)
+       combined.selectedScaler = "apple.low-sr"
+       precondition(combined.liveSpatialScaler == nil && combined.effectiveSRInput == 720)
+      }
+     }
+    }
+   }
+  }
+  // A reloaded spatial profile shows an inactive source-size popup. Switching
+  // back to Apple must not copy that value over an earlier input limit.
+  for source in ["window", "display"] {
+   for scaler in ScalerSelection.spatial {
+    for input in ScalerSelection.inputSizes {
+     var live = EnhancementProfile()
+     live.sourceKind = source
+     live.srInputPreset = input
+     live.scaleEnabled = true
+     live.selectedScaler = scaler
+     var restored = EnhancementProfileStore.decode(try JSONEncoder().encode(live), fallbackName: "Spatial")!
+     let hidden = ScalerSelection.inputSizes.firstIndex(of: restored.effectiveSRInput)!
+     precondition(hidden == 0 && restored.selectedScaler == scaler)
+     restored.sourceKind = "file"
+     restored.readScaler(engineIndex: ScalerSelection.popupIndex(scaler), inputIndex: hidden)
+     precondition(restored.selectedScaler == "apple.low-sr" && restored.srInputPreset == input)
+     restored.sourceKind = source
+     precondition(restored.selectedScaler == scaler)
+     let apple = ScalerSelection.popupIndex("apple.low-sr")
+     restored.readScaler(engineIndex: apple, inputIndex: hidden)
+     precondition(restored.selectedScaler == "apple.low-sr" && restored.effectiveSRInput == input)
+     restored.outputWidth = 1920
+     restored.outputHeight = 1080
+     let shown = ScalerSelection.inputSizes.firstIndex(of: restored.effectiveSRInput)!
+     restored.readScaler(engineIndex: apple, inputIndex: shown)
+     restored.outputWidth = 0
+     restored.outputHeight = 0
+     precondition(restored.effectiveSRInput == input)
+     restored.readScaler(engineIndex: apple, inputIndex: ScalerSelection.inputSizes.firstIndex(of: 480)!)
+     precondition(restored.effectiveSRInput == 480)
+    }
+   }
+  }
+  for scaler in ScalerSelection.spatial {
+   for efficient in [true, false] {
+    var toggle = EnhancementProfile()
+    toggle.applyDualPreset(efficient: false, metalFX: true)
+    toggle.selectedScaler = scaler
+    toggle.sourceKind = "file"
+    toggle.outputWidth = efficient ? 0 : 1920
+    toggle.outputHeight = efficient ? 0 : 1080
+    toggle.efficientScaling = efficient ? true : nil
+    let movie = toggle
+    for source in ["window", "display"] {
+     toggle.sourceKind = source
+     try EnhancementProfileStore.save(toggle)
+     toggle = EnhancementProfileStore.load()
+     let output = WorkbenchDimensionPolicy.output(toggle)
+     precondition(toggle.selectedScaler == scaler && !toggle.usesEfficientScaling)
+     precondition(output?.width == 0 && output?.height == 0, "A file size must never constrain spatial output")
+     toggle.sourceKind = "file"
+     precondition(toggle == movie, "Switching live sources must preserve file output size and Efficient")
     }
    }
   }

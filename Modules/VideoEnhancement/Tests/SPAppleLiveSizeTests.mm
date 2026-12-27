@@ -290,17 +290,34 @@ static CVPixelBufferRef moviePicture(int width, int height, int index) {
     return picture;
 }
 
+// The UI's 8 ms stats read may fall back to the previous cached snapshot.
+// Fence each measurement on the processor queue without stalling the frame feed.
+static NSDictionary *measurementBoundary(SPLiveProcessor *processor) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSDictionary *sample = nil;
+    [processor requestStatsSnapshotOnQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)
+                               completion:^(NSDictionary *stats) {
+        sample = stats;
+        dispatch_semaphore_signal(done);
+    }];
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return nil;
+    return sample;
+}
+
 // Frame generation must run whatever becomes of upscaling, and the plan says why a picture keeps its size.
 // Films get what an M5 Max uses on a 120 Hz display, and upscaling must not make the added frames late.
 static NSDictionary *runUpscale(NSString *name, int width, int height, int preset, int outWidth, int outHeight,
-                                int fps, BOOL interpolate, BOOL breaks, BOOL (^expected)(SPLiveResolvedPlan *plan)) {
+                                int fps, BOOL interpolate, BOOL breaks, BOOL (^expected)(SPLiveResolvedPlan *plan),
+                                SPLiveScaleEngine scaler=SPLiveScaleAppleLowLatencySR, BOOL match=YES, BOOL startsLight=NO) {
     SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
     [p adoptSourceGeneration:1];
     SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
     r.interpolationEnabled=interpolate; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
     r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier; r.multiplier=2;
     r.displayRefreshHz=120; r.automaticVideoCadence=r.interpolateDuringStartup=r.matchesDisplayRate=fps<=30; r.displayMatchRatio=2.5;
-    r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleAppleLowLatencySR; r.srInputPreset=preset;
+    if (!match) { r.matchesDisplayRate=NO; r.displayRefreshHz=60; r.interpolateDuringStartup=NO; }
+    r.startsLight=startsLight;
+    r.scaleEnabled=YES; r.scaleEngine=scaler; r.srInputPreset=preset;
     r.outputWidth=outWidth; r.outputHeight=outHeight;
     [p updateRequest:r];
     // Drawing these takes longer than a frame, so do it first to keep the rate.
@@ -326,19 +343,31 @@ static NSDictionary *runUpscale(NSString *name, int width, int height, int prese
     // Once the movie is recognized, 24 becomes 60 and the added frames are the most.
     if (p.resolvedPlan.scaleActive && interpolate && fps<=30) play(fps*10, ^BOOL{ return [p.stats[@"detectedVideoFPS"] intValue]==fps; });
     play(fps, ^BOOL{ return NO; });
-    NSDictionary *was=p.stats;
-    play(fps*3, ^BOOL{ return NO; });
-    NSDictionary *s=p.stats;
+    NSDictionary *was=measurementBoundary(p);
+    if (was) play(fps*3, ^BOOL{ return NO; });
+    NSDictionary *s=was ? measurementBoundary(p) : nil;
+    const BOOL stale=[was[@"snapshotStale"] boolValue] || [s[@"snapshotStale"] boolValue];
+    if (!was || !s || stale) {
+        [p stop];
+        return @{@"case":name, @"ok":@NO, @"snapshotStale":@(stale),
+                 @"error":stale ? @"stale snapshot" : (!was ? @"start snapshot timed out" : @"end snapshot timed out")};
+    }
     auto during=^int(NSString *key) { return [s[key] intValue]-[was[key] intValue]; };
     const int made=during(@"syntheticOK"), lost=during(@"pendingExpiredDrops")+during(@"lateReadyDrops")+during(@"queueDrops");
     SPLiveResolvedPlan *plan=p.resolvedPlan;
     BOOL generates=!interpolate || (plan.interpolationActive && made>0), inTime=!plan.scaleActive || lost*4<=made;
     NSDictionary *result=@{@"case":name, @"ok":@(recovered && generates && inTime && expected(plan)), @"generates":@(generates),
+        @"snapshotStale":@(stale), @"inputSequences":@[was[@"pumpedInputSequence"] ?: @0, s[@"pumpedInputSequence"] ?: @0],
+        @"snapshotEndHostTicks":@[was[@"statsSampling"][@"endHostTicks"] ?: NSNull.null, s[@"statsSampling"][@"endHostTicks"] ?: NSNull.null],
+        @"pendingExpired":@(during(@"pendingExpiredDrops")), @"lateReady":@(during(@"lateReadyDrops")), @"queueDrops":@(during(@"queueDrops")),
         @"made":@(made), @"lost":@(lost), @"neededMs":s[@"r9RequiredBudgetMs"] ?: @0, @"allowedMs":s[@"r9AllowedBudgetMs"] ?: @0,
         @"scaleActive":@(plan.scaleActive), @"output":[NSString stringWithFormat:@"%dx%d",plan.outputWidth,plan.outputHeight],
         @"srInput":[NSString stringWithFormat:@"%@x%@",s[@"srInputWidth"],s[@"srInputHeight"]],
         @"note":plan.scaleNote ?: @"", @"error":plan.unavailableReason ?: @"", @"scaleMs":s[@"scaleP95ms"] ?: @0,
-        @"generated":s[@"syntheticOK"] ?: @0, @"submitted":s[@"submitted"] ?: @0, @"arrivalFPS":s[@"pumpArrivalRate"] ?: @0, @"videoFPS":s[@"detectedVideoFPS"] ?: @0};
+        @"generated":s[@"syntheticOK"] ?: @0, @"submitted":s[@"submitted"] ?: @0, @"arrivalFPS":s[@"pumpArrivalRate"] ?: @0, @"videoFPS":s[@"detectedVideoFPS"] ?: @0,
+        @"scaleEngine":plan.scaleEngineID ?: @"", @"scheduleDelta":@(during(@"epochScheduled")), @"config":s[@"configVersion"] ?: @0,
+        @"inflightDrops":@(during(@"inflightLimitDropsLifetime")), @"native":s[@"nativeBudgetActive"] ?: @NO,
+        @"staticHolds":@(during(@"staticHoldPhases")), @"unseen":@(during(@"unseenPhases"))};
     [p stop]; return result;
 }
 
@@ -459,20 +488,23 @@ static NSDictionary *runGameRate() {
     };
     for(int i=0;i<12 && !p.resolvedPlan.committed;++i) play(12);
     play(18);
-    NSDictionary *start=p.stats;
+    NSDictionary *start=measurementBoundary(p);
     play(18);
-    NSDictionary *quad=p.stats;
+    NSDictionary *quad=measurementBoundary(p);
     dispatch_sync((dispatch_queue_t)[(id)p valueForKey:@"q"], ^{
         [p easeGameAt:clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e6];
     });
     play(12);
-    NSDictionary *before=p.stats;
+    NSDictionary *before=measurementBoundary(p);
     play(72);
-    NSDictionary *after=p.stats;
+    NSDictionary *after=measurementBoundary(p);
     int (^delta)(NSString *)=^int(NSString *key){ return [after[key] intValue]-[before[key] intValue]; };
     int inputs=delta(@"pumpedInputSequence"), scheduled=delta(@"scheduledSynthetic"), made=delta(@"syntheticOK");
     int first=[quad[@"scheduledSynthetic"] intValue]-[start[@"scheduledSynthetic"] intValue];
-    BOOL ok=p.resolvedPlan.committed && first>0 && first==3*([quad[@"pumpedInputSequence"] intValue]-[start[@"pumpedInputSequence"] intValue]) &&
+    BOOL fresh = start && quad && before && after;
+    for (NSDictionary *snapshot in @[start ?: @{},quad ?: @{},before ?: @{},after ?: @{}])
+        fresh &= ![snapshot[@"snapshotStale"] boolValue];
+    BOOL ok=fresh && p.resolvedPlan.committed && first>0 && first==3*([quad[@"pumpedInputSequence"] intValue]-[start[@"pumpedInputSequence"] intValue]) &&
         [after[@"rateRequestedMultiplier"] intValue]==4 && [after[@"rateEffectiveMultiplier"] intValue]==2 &&
         [after[@"rateBudgetLimit"] isEqual:@"compute"] && ![after[@"rateBudgetPassthrough"] boolValue] &&
         [after[@"configVersion"] isEqual:quad[@"configVersion"]] && [after[@"clockEpoch"] isEqual:quad[@"clockEpoch"]] &&
@@ -575,6 +607,85 @@ static NSDictionary *runUnrecognizedRate(void) {
     [p stop]; return result;
 }
 
+@interface SPSpatialScaler (SpatialTesting)
+- (BOOL)encodeSource:(CVPixelBufferRef)source result:(CVPixelBufferRef *)result
+               token:(uint64_t)token completion:(SPFRCEngineCompletion)completion error:(NSError **)error;
+@end
+
+// Stop can discard the scaler while its GPU commands are still running.
+// The source outlives those commands, as it does in the live job queue.
+static NSDictionary *runSpatialTeardown(SPLiveScaleEngine engine) {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    Class scalerClass = NSClassFromString(@"SPSpatialScaler");
+    const int rounds = 16;
+    auto received = std::make_shared<std::atomic<int>>(0);
+    int submitted = 0;
+    for (int round = 0; round < rounds; ++round) {
+        dispatch_group_t jobs = dispatch_group_create();
+        @autoreleasepool {
+            SPSpatialScaler *scaler = [[scalerClass alloc] initWithDevice:device inputW:1920 inputH:1080
+                outputW:3840 outputH:2160 engine:engine error:NULL];
+            for (int i = 0; i < 2; ++i) {
+                CVPixelBufferRef input = source(1920,1080,2*round+i);
+                if (!input) continue;
+                dispatch_group_enter(jobs);
+                BOOL accepted = [scaler encodeSource:input result:NULL token:i
+                    completion:^(uint64_t token, CVPixelBufferRef output, double, NSError *error) {
+                        if (output && !error && token == (uint64_t)i &&
+                            CVPixelBufferGetWidth(output) == 3840 && CVPixelBufferGetHeight(output) == 2160)
+                            ++*received;
+                        if (output) CVPixelBufferRelease(output);
+                        CVPixelBufferRelease(input);
+                        dispatch_group_leave(jobs);
+                    } error:NULL];
+                if (accepted) ++submitted;
+                else { CVPixelBufferRelease(input); dispatch_group_leave(jobs); }
+            }
+            scaler = nil;
+        }
+        if (dispatch_group_wait(jobs, dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC))) break;
+    }
+    return @{@"case":engine == SPLiveScaleMetalFX ? @"MetalFX stop while busy" : @"Lanczos stop while busy",
+             @"ok":@(submitted == rounds*2 && received->load() == submitted),
+             @"submitted":@(submitted), @"completed":@(received->load())};
+}
+
+// The automatic spatial plan must survive a source resize, including a window
+// already at the output ceiling. Use the same processor and the original request.
+static NSDictionary *runSpatialResizes(SPLiveScaleEngine engine) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.scaleEnabled=YES; r.scaleEngine=engine; r.captureSourceKind=SPLiveCaptureSourceKindWindow;
+    [p updateRequest:r];
+    int pts=0;
+    auto verify = [&](int w, int h, int outW, int outH) {
+        CVPixelBufferRef frame=source(w,h,0);
+        if (!frame) return false;
+        const bool scales=w<outW || h<outH;
+        bool ok=false;
+        for (int i=0;i<100 && !ok;++i) {
+            [p pushPixelBuffer:frame ptsNum:pts++ ptsDen:30 host:mach_absolute_time() generation:1];
+            usleep(33000);
+            NSDictionary *s=p.stats;
+            ok=[s[@"sourceWidth"] intValue]==w && [s[@"sourceHeight"] intValue]==h &&
+                [s[@"resolvedOutputWidth"] intValue]==outW && [s[@"resolvedOutputHeight"] intValue]==outH &&
+                [s[@"scaleActive"] boolValue]==scales && [s[@"sourceDetailPreserved"] boolValue]!=scales &&
+                !p.resolvedPlan.interpolationActive && (!scales || [s[@"scaleP95ms"] doubleValue]>0);
+        }
+        CVPixelBufferRelease(frame);
+        return ok;
+    };
+    BOOL wide=verify(2560,1600,3456,2160);
+    BOOL kept=verify(3840,2160,3840,2160);
+    BOOL portrait=verify(720,1440,1080,2160);
+    BOOL doubled=verify(1280,720,2560,1440);
+    [p stop];
+    return @{@"case":engine==SPLiveScaleMetalFX ? @"MetalFX resize" : @"Lanczos resize",
+             @"ok":@(wide && kept && portrait && doubled && !r.outputWidth && !r.outputHeight),
+             @"wide":@(wide), @"kept4K":@(kept), @"portrait":@(portrait), @"doubled":@(doubled)};
+}
+
 static NSArray *runUpscales(void) {
     BOOL (^enlarged)(SPLiveResolvedPlan *)=^BOOL(SPLiveResolvedPlan *plan) {
         // A slower Mac keeps the size, but never without a reason.
@@ -586,6 +697,33 @@ static NSArray *runUpscales(void) {
     return @[
         window,
         runUpscale(@"captured size is too large, so 1080p follows",2560,1440,0,0,0,24,YES,NO,enlarged),
+        runUpscale(@"ordinary live X2 with a 1080p movie",1920,1080,-1,0,0,30,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive && plan.outputWidth==2880 && plan.outputHeight==1620 &&
+                ([plan.scaleEngineID isEqual:@"apple.low-sr"] || [plan.scaleEngineID isEqual:@"metalfx.spatial"]);
+        },SPLiveScaleAppleLowLatencySR,NO),
+        runUpscale(@"smart input enlarges a 1440p window",2560,1440,-1,0,0,24,YES,NO,enlarged),
+        runUpscale(@"smart input keeps one session for a smaller window",1600,900,-1,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive && plan.outputWidth==1920 && plan.outputHeight==1080;
+        }),
+        runUpscale(@"automatic MetalFX with interpolation",2560,1440,0,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive && [plan.scaleEngineID isEqual:@"metalfx.spatial"] && plan.outputWidth==3840 && plan.outputHeight==2160;
+        },SPLiveScaleMetalFX),
+        runUpscale(@"light MetalFX keeps a full 1080p input",1920,1080,0,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive && [plan.scaleEngineID isEqual:@"metalfx.spatial"] &&
+                   plan.outputWidth==3840 && plan.outputHeight==2160;
+        },SPLiveScaleMetalFX,YES,YES),
+        runUpscale(@"light MetalFX budgets the full burst",2560,1440,0,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive && [plan.scaleEngineID isEqual:@"metalfx.spatial"] &&
+                   plan.outputWidth==3840 && plan.outputHeight==2160 &&
+                   plan.targetNumerator==2 && plan.targetDenominator==1;
+        },SPLiveScaleMetalFX,YES,YES),
+        runUpscale(@"automatic Lanczos with interpolation",1280,720,0,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive && [plan.scaleEngineID isEqual:@"lanczos"] && plan.outputWidth==2560 && plan.outputHeight==1440;
+        },SPLiveScaleLanczos),
+        runSpatialTeardown(SPLiveScaleMetalFX),
+        runSpatialTeardown(SPLiveScaleLanczos),
+        runSpatialResizes(SPLiveScaleMetalFX),
+        runSpatialResizes(SPLiveScaleLanczos),
         runUpscale(@"720p input cannot enlarge it",2560,1440,720,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && !plan.scaleNote.length; }),
         runUpscale(@"720p window",1280,720,1080,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) { return plan.scaleActive && plan.outputWidth==1920; }),
         runUpscale(@"impossible output size",2560,1440,1080,2560,1440,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) { return kept(plan) && plan.scaleNote.length; }),
@@ -643,9 +781,11 @@ int main(int argc,const char **argv) { @autoreleasepool {
             fwrite(json.bytes,1,json.length,stdout); putchar('\n');
             exit([result[@"ok"] boolValue]?0:1);
         }
-        if (argc>2 && !strcmp(argv[2],"upscale")) {
+        const BOOL teardown = argc>2 && !strcmp(argv[2],"teardown");
+        if (teardown || (argc>2 && !strcmp(argv[2],"upscale"))) {
             BOOL ok=YES;
-            for (NSDictionary *item in runUpscales()) {
+            NSArray *cases=teardown ? @[runSpatialTeardown(SPLiveScaleMetalFX), runSpatialTeardown(SPLiveScaleLanczos)] : runUpscales();
+            for (NSDictionary *item in cases) {
                 ok=ok && [item[@"ok"] boolValue];
                 NSData *json=[NSJSONSerialization dataWithJSONObject:item options:NSJSONWritingSortedKeys error:nil];
                 fwrite(json.bytes,1,json.length,stdout); putchar('\n');

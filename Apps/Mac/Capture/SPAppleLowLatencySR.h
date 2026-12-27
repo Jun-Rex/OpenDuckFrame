@@ -23,6 +23,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Set before preparing when frame generation will run at the same time. A picture is then timed
 /// with both at work.
 @property (nonatomic) BOOL besideFrameGeneration;
+/// Optional live workload, set before preparation. Pass the verified inference size,
+/// not the capture size. Without a cadence pair the timing pass uses 24 → 60.
+@property (nonatomic) NSSize liveGenerationSize;
+@property (nonatomic) double liveInputRate;
+@property (nonatomic) double liveOutputRate;
 /// Called before and after that. Other frame generation has to pause, or two of them run at once.
 @property (nonatomic, copy, nullable) void (^onTiming)(BOOL active);
 /// Measured while preparing a picture that takes two halves, otherwise 0.

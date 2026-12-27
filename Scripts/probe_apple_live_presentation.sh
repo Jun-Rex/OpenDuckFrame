@@ -12,11 +12,23 @@ OBSERVATION_SECONDS="${4:-20}"
 case "$OBSERVATION_SECONDS" in 20|90) ;; *) echo 'expected observation duration 20 or 90 seconds' >&2; exit 2 ;; esac
 case "$PROCESSING_PRESET" in 0|720) ;; *) echo 'expected processing preset 0 or 720' >&2; exit 2 ;; esac
 case "$PROFILE" in steady|jitter|source25|auto24|auto25|auto30|match60|match120|fast120|display58|game60|game40|game30|gamespike) ;; *) echo 'expected steady, jitter, source25, auto24, auto25, auto30, match60, match120, fast120, display58, game60, game40, game30 or gamespike' >&2; exit 2 ;; esac
+# Compare the same moving texture with ODF_PROBE_PAN=1 on both runs.
+case "${ODF_PROBE_PAN-0}:${ODF_PROBE_PREDICT-0}" in
+  0:0) ;;
+  1:0|0:1|1:1)
+    [[ "$PROFILE" == game* ]] || { echo 'pan and prediction require game30, game40, game60 or gamespike' >&2; exit 2; } ;;
+  *) echo 'expected ODF_PROBE_PAN and ODF_PROBE_PREDICT to be 0 or 1' >&2; exit 2 ;;
+esac
+if [[ "${ODF_PROBE_PREDICT-0}" == 1 ]]; then
+  [[ "${ODF_PROBE_GAME-1}" == 1 && "${ODF_PROBE_MULTIPLIER-2}" == 2 &&
+     "${ODF_PROBE_SR_INPUT-0}" == 0 && "${ODF_PROBE_ARTCNN-0}" == 0 ]] ||
+    { echo 'game prediction requires latency mode, 2x and no scaling' >&2; exit 2; }
+fi
 if [[ "$PROFILE" == game* || "$PROFILE" == display58 ]]; then
   case "${ODF_PROBE_GAME:-1}" in 0|1) ;; *) echo 'expected ODF_PROBE_GAME=0 or 1' >&2; exit 2 ;; esac
   case "${ODF_PROBE_WIDTH:-1920}x${ODF_PROBE_HEIGHT:-1080}" in
-    1920x1080|2560x1440|3840x2160) ;;
-    *) echo 'expected 1920x1080, 2560x1440 or 3840x2160' >&2; exit 2 ;;
+    1920x1080|2560x1440|2940x1912|3840x2160) ;;
+    *) echo 'expected 1920x1080, 2560x1440, 2940x1912 or 3840x2160' >&2; exit 2 ;;
   esac
 fi
 PRODUCTS="${ODF_TEST_FRAMEWORKS_DIR:-$ROOT/.build/Build/Products/Debug}"

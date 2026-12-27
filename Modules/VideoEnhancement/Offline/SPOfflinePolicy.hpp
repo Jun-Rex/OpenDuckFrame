@@ -146,15 +146,17 @@ struct Grid {
     }
 
     // Half-open pairs share no ticks. Seek and resume use the same absolute grid.
-    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false, CMTime resume = kCMTimeInvalid) const {
+    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false,
+                               CMTime resume = kCMTimeInvalid, bool still = false) const {
         CMTime left = output(a), right = output(b);
         if (CMTimeCompare(right, left) <= 0) return {};
         auto mode = between(a, b, true, cut || last, fps).mode;
+        const bool hold = mode == Mode::none || still;
         std::vector<Step> steps;
         auto add = [&](CMTime time) {
             double phase = CMTimeGetSeconds(CMTimeSubtract(time, left)) / CMTimeGetSeconds(CMTimeSubtract(right, left));
-            steps.push_back({CMTimeCompare(time, left) == 0 || mode == Mode::none ? Mode::none : mode,
-                             time, float(phase), !last && phase > .5});
+            steps.push_back({CMTimeCompare(time, left) == 0 || hold ? Mode::none : mode,
+                             time, float(phase), !hold && !last && phase > .5});
         };
         if (rate == SPOfflineRate60 || rate == SPOfflineRate120) {
             auto firstTick = [&](CMTime time) {
@@ -167,10 +169,11 @@ struct Grid {
             const int64_t end = firstTick(right);
             // Hold the last known source picture until the next one arrives, even across
             // a cut. A long pause needs one resize and a count, not a vector per tick.
-            if (mode == Mode::none && end > first)
+            if (hold && end > first)
                 return {{Mode::none, fixedTick(start, first), 0, false, end - first}};
             for (int64_t i = first; i < end; ++i) add(fixedTick(start, i));
         } else {
+            // Still pairs keep all requested output timestamps, unlike gaps.
             int count = mode == Mode::none ? 1 : slow * (rate == SPOfflineRateTwice ? 2 : 1);
             CMTime delta = CMTimeSubtract(right, left);
             for (int i = 0; i < count; ++i) {

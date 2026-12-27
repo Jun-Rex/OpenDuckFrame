@@ -22,7 +22,7 @@ struct EnhancementFailure: Equatable {
     var interrupted: Bool { reason.hasPrefix("准备已取消") || reason.hasPrefix("视频已改变") }
 
     private static let rules: [(cause: Cause, words: [String])] = [
-        (.settings, ["请先关闭帧生成", "倍率只接受", "分子和分母", "固定帧率里", "低延迟只提供", "整数倍率", "宽高比", "2× 来源尺寸"]),
+        (.settings, ["请先关闭帧生成", "请关闭缩放", "倍率只接受", "分子和分母", "固定帧率里", "低延迟只提供", "整数倍率", "宽高比", "2× 来源尺寸"]),
         (.unsupported, ["这台 Mac 不支持", "这台系统没有", "这台系统上不可用", "需要 macOS", "没有 Metal 设备", "不可用。", "运行库"]),
         (.resources, ["分配", "缓冲", "输出池", "纹理"]),
         (.format, ["SDR", "HDR", "NV12", "BGRA", "色彩信息", "色彩矩阵", "裁切", "画面格式"]),
@@ -37,6 +37,7 @@ struct EnhancementFailure: Equatable {
         if reason.contains("采集尺寸或几何已改变") {
             return ("The window changed size. Start enhancement again.", "窗口大小刚刚变了，请重新开启增强。")
         }
+        if reason.hasPrefix("游戏预测") { return (EnhancementText.english(reason), reason) }
         // The output size comes from the upscaling settings.
         let scaling = scales && (mentionsScaling || !interpolates || reason.contains("输出尺寸"))
         switch (cause, scaling) {

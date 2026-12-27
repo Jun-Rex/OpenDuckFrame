@@ -502,11 +502,15 @@ private struct DelayedSelection {
         rules.set(AppRule(bundle: AppWindow.iina, name: "IINA", profile: source))
         var game = source
         game.scaleEnabled = false
+        game.liveContent = .predictiveGame
+        game.liveSpatialScaler = ScalerSelection.metalFX
         rules.set(AppRule(bundle: browser, name: "Safari", profile: game))
         try AppRules.save(rules)
         let decoded = AppRules.load()
         precondition(decoded == rules && !decoded.paused && decoded.apps.count == 2)
         precondition(decoded.rule(for: browser)?.quality.scaleEnabled == false && decoded.rule(for: "other") == nil)
+        precondition(decoded.rule(for: browser)?.quality.liveSpatialScaler == ScalerSelection.metalFX)
+        precondition(decoded.rule(for: browser)?.quality.liveContent == .predictiveGame)
         let saved = decoded.rule(for: AppWindow.iina)!.quality
         precondition(saved.rate == source.rate && saved.scaleEnabled && saved.srInputPreset == 480)
         precondition(saved.captureLimit == "30" && saved.lowLatencyProcessingPreset == 720)

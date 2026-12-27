@@ -14,7 +14,24 @@
 @end
 
 
-static CVPixelBufferRef image(int width,int height,int frame,bool timingPattern,CVPixelBufferPoolRef pool) {
+// An identical textured world for both arms. Prepare it outside the timed
+// loop so drawing the fixture does not compete with the predictor.
+static NSData *panTexture(int width,int height) {
+    NSMutableData *pixels=[NSMutableData dataWithLength:size_t(width)*height*sizeof(uint32_t)];
+    auto cell=[](unsigned x,unsigned y) {
+        uint32_t v=x*0x85ebca6bu+y*0x9e3779b9u;
+        v=(v^(v>>16))*0xc2b2ae35u;
+        return (v^(v>>13))&63u;
+    };
+    auto dst=(uint32_t *)pixels.mutableBytes;
+    for(int y=0;y<height;++y) for(int x=0;x<width;++x) {
+        const auto luma=32+cell(x/4,y/4)+cell(x/17,y/17)+cell(x/49,y/49);
+        *dst++=0xff000000u | (luma*0x010101u);
+    }
+    return pixels;
+}
+
+static CVPixelBufferRef image(int width,int height,int frame,bool timingPattern,CVPixelBufferPoolRef pool,NSData *pan) {
     CVPixelBufferRef b=NULL;
     if (pool) CVPixelBufferPoolCreatePixelBuffer(NULL,pool,&b);
     else CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)@{
@@ -22,8 +39,21 @@ static CVPixelBufferRef image(int width,int height,int frame,bool timingPattern,
     if(!b)return NULL;
     CVPixelBufferLockBaseAddress(b,0);
     uint8_t *base=(uint8_t *)CVPixelBufferGetBaseAddress(b); size_t stride=CVPixelBufferGetBytesPerRow(b);
+    const auto texture=(const uint32_t *)pan.bytes;
+    const int shift=(frame*4)%width;
     for(int y=0;y<height;++y) {
         uint32_t *row=(uint32_t *)(base+y*stride);
+        if(texture) {
+            const auto src=texture+y*width;
+            std::copy_n(src+width-shift,shift,row);
+            std::copy_n(src,width-shift,row+shift);
+            if(y>=28 && y<44)std::fill(row+32,row+256,0xff28ce74u);
+            if(abs(y-height/2)<=14) {
+                int radius=abs(y-height/2)<=1 ? 14 : 1;
+                std::fill(row+width/2-radius,row+width/2+radius+1,0xffffffffu);
+            }
+            continue;
+        }
         for(int x=0;x<width;++x) row[x]=timingPattern ? (0xff000000u | (uint32_t(32+(((x/32+y/32+frame)&1)*12))*0x010101)) : 0xff202020;
         int left=(frame*4)%(width-100);
         if(y>height/3 && y<height*2/3) for(int x=left;x<left+100;++x) row[x]=0xffdddddd;
@@ -62,6 +92,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     const int sourceW=option("ODF_PROBE_WIDTH",game ? 1920 : 2560), sourceH=option("ODF_PROBE_HEIGHT",game ? 1080 : 1410);
     const int multiplier=matchHz ? (matchHz==120 ? 4 : 2) : option("ODF_PROBE_MULTIPLIER",2);
     const int srInput=option("ODF_PROBE_SR_INPUT",0), maximumHz=matchHz ?: option("ODF_PROBE_HZ",game ? 120 : 60);
+    const BOOL predict=option("ODF_PROBE_PREDICT",0);
+    NSData *pan=option("ODF_PROBE_PAN",0) ? panTexture(sourceW,sourceH) : nil;
     const int lateStart=option("ODF_PROBE_LATE_START_MS",0);
     // 0 leaves only the video changing, as in full-screen playback.
     const BOOL animated=option("ODF_PROBE_ANIMATION",matchHz ? 0 : 1)!=0;
@@ -125,6 +157,12 @@ int main(int argc,char **argv) { @autoreleasepool {
     request.rateKind=SPLiveRateMultiplier;request.multiplier=multiplier;request.startsLight=option("ODF_PROBE_LIGHT",0)!=0;request.captureSourceKind=SPLiveCaptureSourceKindWindow;
     if(displaySource) request.captureSourceKind=SPLiveCaptureSourceKindDisplay;
     request.favorsLatency=game && option("ODF_PROBE_GAME",displaySource ? 0 : 1);
+    if(predict) {
+        if(![request respondsToSelector:@selector(setPredictsGameFrames:)]) {
+            fprintf(stderr,"This build does not support game prediction.\n");return 2;
+        }
+        request.predictsGameFrames=YES;
+    }
     // A game request must override any movie settings retained by the workbench.
     request.automaticVideoCadence=automatic || request.favorsLatency;
     request.matchesDisplayRate=request.favorsLatency;
@@ -135,13 +173,36 @@ int main(int argc,char **argv) { @autoreleasepool {
         request.followsDisplayRate=matchHz==120;
     }
     request.lowLatencyProcessingPreset=argc>=5 ? atoi(argv[4]) : 0;
-    request.displayRefreshHz=requestedDisplayHz>0?requestedDisplayHz:window.screen.maximumFramesPerSecond;request.scaleEnabled=srInput>0;if(srInput>0){request.scaleEngine=option("ODF_PROBE_ARTCNN",0)?SPLiveScaleArtCNN16:SPLiveScaleAppleLowLatencySR;request.scaleQualityID=@"none";request.srInputPreset=srInput;request.efficientSuperResolution=srInput==480;}request.requestID=1;
+    request.displayRefreshHz=requestedDisplayHz>0?requestedDisplayHz:window.screen.maximumFramesPerSecond;
+    request.scaleEnabled=srInput!=0;
+    if(request.scaleEnabled) {
+        request.scaleEngine=option("ODF_PROBE_ARTCNN",0)?SPLiveScaleArtCNN16:SPLiveScaleAppleLowLatencySR;
+        request.scaleQualityID=@"none";request.srInputPreset=srInput;request.efficientSuperResolution=srInput==480;
+    }
+    if (const char *spatial = getenv("ODF_PROBE_SPATIAL"); spatial && *spatial) {
+        if (strcmp(spatial, "metalfx") == 0) request.scaleEngine = SPLiveScaleMetalFX;
+        else if (strcmp(spatial, "lanczos") == 0) request.scaleEngine = SPLiveScaleLanczos;
+        else return 2;
+        if (predict || !request.scaleEnabled) return 2;
+        request.srInputPreset = 0;
+        request.efficientSuperResolution = NO;
+    }
+    // Exercise a Match display request on a light tier with a strict 2x
+    // expected schedule. The separate match60 probe still requires 60 Hz.
+    const BOOL lightBurst=option("ODF_PROBE_LIGHT_BURST",0);
+    if (lightBurst) {
+        if (![profile isEqual:@"auto24"] || !request.startsLight || !request.scaleEnabled ||
+            request.scaleEngine!=SPLiveScaleMetalFX || multiplier!=2) return 2;
+        request.matchesDisplayRate=YES;
+        request.displayMatchRatio=2.5;
+    }
+    request.requestID=1;
     [p updateRequest:request];
     __block int frame=0,tick=0,lastVideo=-1;__block NSDictionary *baseline=nil; NSMutableArray *samples=[NSMutableArray array];
     // Like capture, recycle surfaces only when all consumers have released
-    // them. Allocating a fresh 4K IOSurface on every tick can stall the feed.
+    // them. Allocating a fresh IOSurface on every tick can stall the feed.
     CVPixelBufferPoolRef pool = nullptr;
-    if (displaySource && CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{
+    if ((displaySource || pan) && CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{
         (id)kCVPixelBufferWidthKey:@(sourceW), (id)kCVPixelBufferHeightKey:@(sourceH),
         (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
         (id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES}, &pool)) return 2;
@@ -158,7 +219,7 @@ int main(int argc,char **argv) { @autoreleasepool {
     };
     __block NSDictionary *startStats=nil;
     NSMutableArray *captures=[NSMutableArray array];
-    NSMutableSet *measuredHosts=[NSMutableSet set];
+    NSMutableDictionary *measuredPTS=[NSMutableDictionary dictionary];
     NSTimer *feed=[NSTimer timerWithTimeInterval:1.0/(game?gameFPS:(jitter?60.0:30.0)) repeats:YES block:^(NSTimer *t) {
         int video=frame;
         // The capture that starts the clock, held up as if an engine were still loading.
@@ -172,7 +233,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             lastVideo=video;
         }
         double drawStart=CACurrentMediaTime();
-        CVPixelBufferRef b=image(sourceW,sourceH,video,videoFixture,(__bridge CVPixelBufferPoolRef)poolOwner);
+        CVPixelBufferRef b=image(sourceW,sourceH,video,videoFixture,(__bridge CVPixelBufferPoolRef)poolOwner,pan);
         if(!b){fprintf(stderr,"pixel buffer allocation failed\n");exit(1);}
         if(jitter){CVPixelBufferLockBaseAddress(b,0);uint32_t *pixels=(uint32_t*)CVPixelBufferGetBaseAddress(b);for(int x=0;x<32;++x)pixels[x]=0xff000000 | (frame&1?0xffffff:0x888888);CVPixelBufferUnlockBaseAddress(b,0);}
         const int64_t pts=game ? gamePTS(frame) : (int64_t)llround((CACurrentMediaTime()-began)*60000);
@@ -182,7 +243,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             [p noteRawCapturePTSNum:pts ptsDen:60000 host:host width:sourceW height:sourceH generation:1];
             if(startStats) {
                 if(!captures.count){[recordLock lock];firstMeasuredHost=host;[recordLock unlock];}
-                [measuredHosts addObject:@(host)];
+                measuredPTS[@(host)]=@(pts);
                 [captures addObject:@{@"pts60000":@(pts),@"captureHost":@(host),
                     @"fixtureMs":@((CACurrentMediaTime()-drawStart)*1000)}];
             }
@@ -207,12 +268,16 @@ int main(int argc,char **argv) { @autoreleasepool {
         for(NSString *k in @[@"overlayInputEstimateFPS",@"overlayPresentedFPS",@"estimatedRequestedFPS",@"matchedTargetFPS",@"syntheticOK",@"syntheticFail",@"presentedSource",@"presentedSynthetic",@"presentationFailuresEpoch",@"sourceGeneration",@"configVersion",@"frcEwmaMs",@"delayMs",@"captureToOutputReadyP95ms",@"outputWidth",@"outputHeight",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"renderDrops",@"nativeBudgetActive",@"snapshotStale",@"automaticVideoCadence",@"detectedVideoFPS",@"videoRetimedFrames",@"videoCoalescedInputs",@"videoPendingInput",@"processingWidth",@"processingHeight",@"lowLatencyProcessingPreset"])
             if(s[k])v[k]=s[k];
         if(game || matchHz) v[@"displayToSelectionMs"]=@([view presentationSelectionLeadNs]/1e6);
+        if(srInput) for(NSString *k in @[@"scaleActive",@"scaleEngineID",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"scaleNote",@"srInputWidth",@"srInputHeight",
+            @"srOutputWidth",@"srOutputHeight",@"sourceDetailPreserved",@"resolvedOutputWidth",@"resolvedOutputHeight"])
+            if(s[k])v[k]=s[k];
         if(fast) {
             v[@"fastVideoFPS"]=s[@"fastVideoFPS"] ?: @0;
             v[@"fastVideoMultiplier"]=s[@"fastVideoMultiplier"] ?: @0;
         }
         if(game) for(NSString *k in @[@"favorsLatency",@"livePacing",@"captureToDisplayP95ms",@"liveDetailSwitches",
-            @"sourceDueMergeDrops",@"pendingExpiredDrops",@"lateReadyDrops",@"inflightLimitDropsLifetime"])
+            @"sourceDueMergeDrops",@"pendingExpiredDrops",@"lateReadyDrops",@"inflightLimitDropsLifetime",
+            @"predictionEnabled",@"predictedFrames",@"predictionSkipped",@"predictionFailures",@"predictionLastMs",@"predictionConfidence"])
             if(s[k])v[k]=s[k];
         v[@"elapsed"]=@(CACurrentMediaTime()-began);v[@"visible"]=@(view.windowVisibleSnapshot);
         v[@"drawableVisible"]=@(view.drawableVisibleSnapshot);v[@"exposed"]=@(view.exposedSnapshot);
@@ -231,14 +296,15 @@ int main(int argc,char **argv) { @autoreleasepool {
         }];
         NSUInteger reversals=0,duplicates=0,onTime=0;
         NSDictionary *previous=nil;
-        std::vector<double> gaps, sourceAges, syntheticAges;
+        std::vector<double> gaps, sourceAges, syntheticAges, predictedAges, interpolatedAges;
         const double target=game ? MIN(requestedDisplayHz,gameFPS*multiplier) : (matchHz ?: (videoFixture?videoFPS:(jitter?24:30))*multiplier);
         const BOOL native=game && gameFPS>=requestedDisplayHz;
         mach_timebase_info_data_t clock;
         mach_timebase_info(&clock);
         NSMutableDictionary *histogram=[NSMutableDictionary dictionary];
         for(NSDictionary *event in ordered) {
-            if(game ? ![measuredHosts containsObject:event[@"captureHost"]] : [event[@"presentedTime"] doubleValue]<began+warmup)continue;
+            NSNumber *sourcePTS=game ? measuredPTS[event[@"captureHost"]] : nil;
+            if(game ? !sourcePTS : [event[@"presentedTime"] doubleValue]<began+warmup)continue;
             if(previous && [event[@"generation"] isEqual:previous[@"generation"]] &&
                 [event[@"configVersion"] isEqual:previous[@"configVersion"]] &&
                 (long double)[event[@"ptsNum"] longLongValue]*[previous[@"ptsDen"] longLongValue] <
@@ -246,7 +312,17 @@ int main(int argc,char **argv) { @autoreleasepool {
             if((matchHz || game) && [event[@"captureHost"] longLongValue]>0) {
                 const double capture=[event[@"captureHost"] doubleValue]*clock.numer/clock.denom/1e9;
                 auto &ages=[event[@"synthetic"] boolValue] ? syntheticAges : sourceAges;
-                ages.push_back(1000*([event[@"presentedTime"] doubleValue]-capture));
+                const double age=1000*([event[@"presentedTime"] doubleValue]-capture);
+                ages.push_back(age);
+                // Both paths stamp the newest real input B. Classify the
+                // displayed phase by its position relative to B, not by a
+                // setting, submission count or callback completion.
+                if(game && [event[@"synthetic"] boolValue]) {
+                    const __int128 delta=(__int128)[event[@"ptsNum"] longLongValue]*60000-
+                        (__int128)sourcePTS.longLongValue*[event[@"ptsDen"] longLongValue];
+                    if(delta>0)predictedAges.push_back(age);
+                    if(delta<0)interpolatedAges.push_back(age);
+                }
             }
             if((matchHz || game) && previous) {
                 const double gap=1000*([event[@"presentedTime"] doubleValue]-[previous[@"presentedTime"] doubleValue]);
@@ -290,6 +366,8 @@ int main(int argc,char **argv) { @autoreleasepool {
             ![last[@"automaticVideoCadence"] boolValue] && ![last[@"matchedTargetFPS"] doubleValue] &&
             !sourceAges.empty() && (native ? (syntheticAges.empty() && (!request.favorsLatency || [last[@"delayMs"] doubleValue]==0))
                                            : !syntheticAges.empty()) && rateOK && inputComplete;
+        if(predict) ok=ok && [s[@"predictionEnabled"] boolValue] && ![s[@"predictionFailures"] unsignedLongLongValue] &&
+            (native || (!predictedAges.empty() && [s[@"predictedFrames"] unsignedLongLongValue]>0));
         NSDictionary *result=@{@"ok":@(ok),@"ptsReversals":@(reversals),@"allMeasuredDrawableVisible":@(visible),
             @"displayLinkRequestedHz":@(request.displayRefreshHz),@"physicalMaximumHz":@(window.screen.maximumFramesPerSecond),
             @"backingScale":@(backingScale),@"windowPoints":@[@(canvas.size.width),@(canvas.size.height)],
@@ -305,6 +383,28 @@ int main(int argc,char **argv) { @autoreleasepool {
         NSDictionary *stopped=p.stats;
         const BOOL released=![stopped[@"videoPendingInput"] boolValue];
         NSMutableDictionary *final=[result mutableCopy];final[@"stopPendingInputReleased"]=@(released);
+        if(lightBurst) {
+            for (NSDictionary *sample in samples) {
+                ok = ok && [sample[@"matchedTargetFPS"] doubleValue]==0 &&
+                     [sample[@"estimatedRequestedFPS"] doubleValue]==2*videoFPS &&
+                     [sample[@"scaleEngineID"] isEqual:@"metalfx.spatial"];
+            }
+            final[@"lightBurst"]=@YES;
+            final[@"ok"]=@(ok);
+        }
+        if(srInput) {
+            NSUInteger scaled=0;
+            for(NSDictionary *v in samples) if([v[@"scaleActive"] boolValue])++scaled;
+            final[@"srInputPresetRequested"]=@(srInput);
+            final[@"scaleActiveSamples"]=@(scaled);
+            final[@"allMeasuredScaleActive"]=@(samples.count>0 && scaled==samples.count && [s[@"scaleActive"] boolValue]);
+            // Smart dual and the spatial profiles are end-to-end checks:
+            // reaching cadence with the scaler off must never pass.
+            if (srInput == -1) {
+                ok = ok && rateOK && [final[@"allMeasuredScaleActive"] boolValue];
+                final[@"ok"] = @(ok);
+            }
+        }
         if(matchHz) {
             std::sort(gaps.begin(),gaps.end());
             std::sort(sourceAges.begin(),sourceAges.end());
@@ -322,6 +422,10 @@ int main(int argc,char **argv) { @autoreleasepool {
                 "Observation includes captures after warmup and their presentations through drain. Synthetic age starts at B. "
                 "Misses compare delivered captures and requested phases with actual presentations. Reason counters overlap and include pipeline boundary effects.";
             final[@"favorsLatency"]=@(request.favorsLatency);
+            final[@"predictionRequested"]=@(predict);
+            final[@"gameFixture"]=pan ? @"pan4-hud-pooled" : @"moving-bar";
+            final[@"predictedCaptureToDisplay"]=distribution(predictedAges);
+            final[@"interpolatedCaptureToDisplay"]=distribution(interpolatedAges);
             std::vector<double> inputGaps, drawTimes;
             uint64_t lastHost=0;
             for(NSDictionary *sample in captures) {

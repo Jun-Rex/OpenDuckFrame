@@ -16,6 +16,8 @@ in a narrow window, at the top. To replay the three tips, choose
   For a movie already open in the player, click **Motion+** below the picture, or choose
   **Playback → Motion Boost → Quality Workbench…** for more settings.
 - **Save an enhanced copy.** Open the **Input** page and choose **Export Enhanced Video**.
+  Export has its own settings. It uses Apple frame-rate conversion to add
+  frames and ArtCNN to enlarge pictures when you choose those effects.
   See [Exporting an enhanced copy](features.md#exporting-an-enhanced-copy).
 - **Entire display.** Select **Display → Choose Display**.
 - **Part of a window or display.** After choosing it, click **Select Area** and drag over
@@ -38,10 +40,9 @@ may ask once more for any of them the app uses.
 
 On a fresh installation or when resetting the default preset, frame generation
 uses Apple low latency matched to the display when macOS 26+ and the runtime support it.
-A 24 FPS movie then becomes 60 FPS, or 120 on a 120 Hz display and a
+A 24 FPS movie can then target 60 FPS, or 120 on a 120 Hz display and a
 [high-tier Mac](features.md#performance-tiers). Where 60 is too much for the Mac, a movie file
-runs at 48. Other
-supported devices use ODF-VFI, fast quality and X2. Window output follows the
+can run at 48. Other supported devices use ODF-VFI, fast quality and X2. Window output follows the
 source, and scaling is off. **Performance** shows the tier
 this Mac was given and lets you choose another.
 Continuous caching is always on. Profiles saved with RIFE 4.25 use ODF-VFI.
@@ -94,7 +95,10 @@ For a game on macOS 26 or later, choose the **Game** configuration, or **Game** 
 this Mac can prepare them, without waiting for even video timing. Under sustained
 load, a game set to 4× can temporarily run at 2×. If 2× also falls behind,
 you see the original pictures without added delay, and the app tries again later.
-Local videos already use the file's own timestamps.
+To try prediction on a window or display, use **Apple low latency** with an
+automatic tier or **2×**. Turn off **Scale**, then select **Content → Game prediction (Beta)**.
+Switch back to **Game** if fast turns distort the picture. Local videos use
+the file's own timestamps.
 
 Leave **Interpolation detail** on **Automatic** for everyday viewing. With
 **Content** set to **Video** or **Game** and no active upscaling, the app can reduce detail in
@@ -108,26 +112,30 @@ For a 1080p or higher-resolution movie, play the same scene first with
 subtitles at the same window size. If you also want to upscale, open the
 menu next to **Enhancement** and try one of these profiles.
 
-- **Frames + Upscale** starts with 2× frame generation and Apple real-time
-  super resolution. Output sizing is automatic.
-- **Efficient Duo** starts with the same two effects and limits the upscaler
-  input to 480p. It selects the smallest supported enlargement for that input.
-  On windows and displays, it also limits Apple low-latency interpolation to
-  a 720p processing budget. This 720p limit applies only to live sources.
+- **Frames + Upscale** on a window or display starts with **MetalFX Spatial**
+  where supported. It enlarges the full captured picture. Apple low latency
+  matches the video to the display. Macs without Apple low latency use
+  ODF-VFI fast at 2×. For local playback the profile uses Apple real-time
+  super resolution instead of MetalFX.
+- **Efficient Duo** limits Apple real-time super resolution to 480p input and
+  picks the smallest supported enlargement. On windows and displays it also
+  limits Apple low-latency interpolation to a 720p processing budget.
 
-Both entries are disabled unless the Mac supports Apple real-time super
-resolution on macOS 26 or later. Both use Apple low latency for frame
-generation where available. Your default and saved profiles stay unchanged.
+Apple real-time super resolution requires macOS 26 or later and a compatible
+Mac. If MetalFX is unavailable, **Frames + Upscale** on a window or display
+starts with Apple real-time super resolution, [automatic 720p or 1080p input](features.md#1080p-input)
+and 2× frame generation. Manually saved choices take priority.
+Check the status line for the active scaler. If scaling stops, frame generation
+can continue.
+
 **Apple video super resolution** is a separate option. Turn off frame generation
 to use it on a window or display. When the Mac can't keep up with it at an
 automatic output size, the real-time one takes over.
 
-**Check the output against the original.** For example, with its initial 720p
-input, Apple real-time super resolution can produce 1920 × 1080. A window that is
-at least that large keeps its original dimensions, and frame generation continues.
-To enlarge a 1080p video that fills a larger window, set **SR input size** to
-**1080p**. If this Mac can't keep up, the status line says so and frame
-generation goes on without upscaling.
+To try spatial scaling directly on a window or display, open **Scale → Technology**.
+Choose **Lanczos** or, where supported, **MetalFX Spatial**. Both enlarge the
+captured picture by up to 2× within 3840 × 2160 and work with or without frame
+generation. Compare fine detail at the same window size.
 
 **Efficient Duo** keeps the 480p cap and can produce a smaller, softer picture.
 To lift it, set **Output size** to **Automatic (supported factor)**. For live

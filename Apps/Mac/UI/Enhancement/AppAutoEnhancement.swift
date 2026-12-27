@@ -28,6 +28,7 @@ struct AppRule: Codable, Equatable {
         copy.captureLimit = profile.captureLimit
         copy.scaleEnabled = profile.scaleEnabled
         copy.scaleEngineID = profile.scaleEngineID
+        copy.liveSpatialScaler = profile.liveSpatialScaler
         copy.scaleQualityID = profile.scaleQualityID
         copy.srInputPreset = profile.srInputPreset
         copy.efficientScaling = profile.efficientScaling

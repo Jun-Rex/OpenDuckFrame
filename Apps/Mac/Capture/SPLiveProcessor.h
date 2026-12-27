@@ -87,6 +87,7 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL scaleEnabled;
 @property (nonatomic) SPLiveScaleEngine scaleEngine;
 @property (nonatomic, copy) NSString *scaleQualityID;
+/// -1 is automatic live dual sizing. Explicit 480/720/1080 limits stay fixed.
 @property (nonatomic) int srInputPreset;
 /// Opt-in minimum supported factor for automatic Apple low-latency SR output.
 @property (nonatomic) BOOL efficientSuperResolution;
@@ -114,6 +115,8 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL automaticVideoCadence;
 /// Live Apple multiplier pacing without movie detection or display matching.
 @property (nonatomic) BOOL favorsLatency;
+/// Opt-in half-step prediction for unscaled X2 live game capture only.
+@property (nonatomic) BOOL predictsGameFrames;
 /// Global window shortcut only. Use capture timestamps during bounded initial detection.
 @property (nonatomic) BOOL interpolateDuringStartup;
 /// Live Apple inference budget: 0 preserves API limits, 720 favors throughput.

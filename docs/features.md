@@ -149,9 +149,22 @@ the Mac's thermal state. A burst of slow frames can add a little delay. The buff
 gradually after work settles. This affects newly arriving frames and leaves
 already scheduled presentation times in place.
 
-With Apple low latency, **Content** offers **Video**, **Game** and **Other** for window
-and display capture. New and reset Apple low-latency profiles use **Video**.
-Saved settings are preserved. The detector compares changes in
+For a window or display, **Content → Game prediction (Beta)** offers a different
+way to add frames. Choose **Apple low latency**, keep an automatic tier or
+select **2×**, and turn off **Scale**. The ordinary **Game** mode waits for the next picture to fill
+the gap. Prediction uses the two most recent captures to estimate motion half
+a frame ahead. A small neural network estimates how far to move each region
+based on the reliability of the motion estimate. Neighbouring regions help
+resolve uncertain motion near moving edges. All processing stays on this Mac.
+
+When the scene changes abruptly or motion is uncertain, the app can skip a
+prediction and keep the original picture. Fast turns can still distort edges.
+Select **Game** to return to interpolation. Choosing 4× or enabling scaling
+also uses ordinary game interpolation. Check the status line to see whether
+prediction is active.
+
+New and reset Apple low-latency profiles use **Content → Video** for window
+and display capture. Saved settings are preserved. The detector compares changes in
 several regions of the picture to estimate 24, 25 or 30 FPS. These are
 approximate rates. For example, 23.976 and 29.97 FPS video fall into the
 24 and 30 FPS groups. The option requests a 60 FPS capture ceiling and
@@ -199,9 +212,9 @@ tier. You can also pick one.
 
 For 24, 25 and 30 FPS video, **Match display** uses 2× or, on the high tier, 4×
 where no even rate fits. Choosing a rate yourself changes the control to **Custom** and keeps that
-choice. The rate follows the display showing the picture. For a 1080p file at 120 FPS,
-motion is estimated at three quarters of the size. An M3 MacBook Air needed about 50 ms to
-bring each 42 ms of a 1080p, 24 FPS file to 60 FPS, so it plays such files at 48. The low tier's
+choice. The rate follows the display showing the picture. For local movies, the app tests
+how long a group of intermediate frames takes. It can reduce the processing
+size to keep up, or fall back to a slower rate under load. The low tier's
 smaller start needs **Content** set to **Video**, the default. A tier is a starting point: every tier still reduces detail when
 generated frames repeatedly miss their time.
 
@@ -252,14 +265,21 @@ overlay. Actual presentation remains limited by the Mac and display.
 every frame of an MP4, MOV, M4V, MKV or WebM and writes a new file, so nothing is skipped
 to keep up with playback. Choose or drop several videos to give them the same settings.
 
+Export uses its own settings. Changing the frame generator or scaler for
+playback leaves the exported file unchanged. When you enable both effects,
+the app adds frames at the source size, then enlarges the pictures.
+
 - **Size.** Keep the original size or fit the picture inside 2560×1440 or
-  3840×2160. The bundled ArtCNN model enlarges each frame. The result is checked
+  3840×2160. The bundled ArtCNN C4F32 model enlarges each frame. The result is checked
   against the original, so texture and tone stay true to it. The source can be at
   most 1920×1080.
-- **Frame rate.** Keep it, double it, or choose 60 or 120 FPS. Apple frame rate conversion
-  adds the pictures in between and restores some of the sharpness it loses. At a cut it
-  repeats a neighbouring picture instead. For 60 or 120 FPS exports, the app fills
-  long gaps between source frames by repeating the last picture at the selected rate.
+- **Frame rate.** Keep it, double it, or choose 60 or 120 FPS. Apple frame-rate
+  conversion (Normal) generates the intermediate pictures. The app sharpens
+  those pictures slightly. In regular video, two identical inputs keep the
+  original picture at the requested times, without interpolation or sharpening
+  for that pair. At a cut it repeats a neighbouring picture.
+  For 60 or 120 FPS exports, the app fills long gaps between source frames
+  by repeating the last picture at the selected rate.
 - **Speed.** 2× or 4× slow motion with new pictures in between. It is saved without sound
   or subtitles.
 - **Content.** Choose **Animation** for cartoons and anime. A drawing that stays for two
@@ -342,6 +362,11 @@ candidate that fits. The test includes generating a midpoint and converting
 it back to the original NV12 dimensions and color range. Other preparation
 errors can still prevent interpolation.
 
+If the target calls for several intermediate frames between two originals,
+the app also warms up that group of frames. It times the conversion and detail
+restoration along with interpolation. A smaller processing size can give these
+frames more time to reach the display, at the cost of some fine detail.
+
 When a smaller size passes, only the generated frames need resizing back to
 the original dimensions. Moving edges may look softer. The decoded originals
 keep their resolution through interpolation. Scaling remains a separate step
@@ -364,27 +389,41 @@ to retry the same pending frame, it can reuse the existing upscaled result.
 
 ## Scaling and super resolution
 
-The workbench offers Apple real-time and Apple video super resolution on
-supported macOS 26+ devices, and [Animation upscaling](#animation). Scaling is off by default. Apple video SR may need
-the system model to be downloaded and live capture currently requires frame
-generation to be off. File playback uses the existing independent-frame video SR
-path; it is not a claim of temporal video history in file playback.
+Scaling is off by default. For windows and displays, a new or reset default
+profile selects **MetalFX Spatial** where supported. You can also choose
+**Lanczos** under **Scale → Technology**. Both work on
+the full captured picture, with or without frame generation. **Automatic (up to 2×)**
+keeps the aspect ratio and limits the output to 3840 × 2160. For example, a
+2560 × 1440 window can grow to 3840 × 2160 at 1.5×. On the low tier, matching
+the display while upscaling also budgets the input and output of a full
+burst. If the extra frames would exceed that budget, the app keeps the
+output size and doubles the frame rate. For example, a 24 FPS video in
+that window targets 48 FPS. At the size limit, the picture keeps its
+original resolution. These are spatial scalers. The **SR input
+size** control stays hidden. Switching to a file restores the file's scaler.
+Return to a window or display to use your spatial scaler again.
+
+The workbench also offers [Animation upscaling](#animation) and, on supported
+macOS 26+ devices, Apple real-time and Apple video super resolution. Apple
+video SR may require a system model download. Turn off frame generation
+to use it on a window or display. For files, Apple video SR processes each
+picture independently.
 
 Automatic output chooses a supported factor within the current 3840×2160 output
-budget. Live input defaults to a 720p maximum box; video SR may reduce it further
-to fit the supported factor and a 3200×1800 live output box. File input is similarly
-reduced when needed. Reducing an input can lose detail; actual quality and speed
-must be assessed on the source and device. SDR 8-bit is required.
+budget. For **SR input size**, 720p limits the input to 1280 × 720.
+Apple video SR may reduce the input further to fit the supported factor and
+a 3200 × 1800 live output box. File input is similarly reduced when needed.
+Reducing an input can lose detail. Use 8-bit SDR sources and check the result
+on your Mac.
 
 For a custom output size, enter even dimensions from 2×2 to 3840×2160. A particular
 upscaler can have stricter limits. If the workbench flags a saved size, correct the
 width and height or select **Automatic** before starting a window or display.
 For a file with frame generation enabled, playback can continue without the scaler.
 
-If the chosen upscaling can't run, frame generation starts without it and the status line
-says why: the size is out of range, this Mac can't keep up, or the engine didn't start.
-The same happens when it stops during playback. Input and output sizes that Apple real-time
-super resolution can't handle are dimmed in their menus.
+If upscaling fails at startup or stops during playback, frame generation
+can continue. Check the status line for the reason. Input and output sizes
+that Apple real-time super resolution can't handle are dimmed in their menus.
 
 Apple video SR needs tens of milliseconds for a picture even on the fastest Macs. With automatic
 output the app times it first. If it can't follow the source, added frames included, Apple
@@ -394,43 +433,52 @@ frame with supported 601 or 709 color metadata.
 
 ### Frame generation with real-time super resolution
 
-**Frames + Upscale** and **Efficient Duo** are optional profiles for files,
-windows and displays. Their menu entries require Apple real-time super
-resolution. Both start at 2× frame generation using Apple low latency when
-available or ODF-VFI fast otherwise. The 2× setting refers to frame rate.
-The scaler chooses its own enlargement factor for the actual input size.
+Both profiles use Apple low latency where available, otherwise ODF-VFI fast
+at 2×. The frame rate and the enlargement factor are separate settings.
+For example, a 24 FPS movie in a window on a 60 Hz display can target 60 FPS
+while MetalFX enlarges the picture from 2560 × 1440 to 3840 × 2160.
 
 | Initial setting | Frames + Upscale | Efficient Duo |
 |---|---|---|
-| Upscaler input limit | 720p (1280 × 720) | 480p (854 × 480) |
-| Automatic enlargement | Largest supported factor that fits | Smallest supported factor that fits |
-| Apple low-latency interpolation for windows and displays | Automatic | 720p processing budget |
+| Windows and displays | MetalFX Spatial where supported, using the full capture | Apple real-time SR, up to 480p input |
+| Local file playback | Apple real-time SR, [up to 1080p input when possible](#1080p-input) | Apple real-time SR, up to 480p input |
+| Automatic enlargement | Up to 2× for MetalFX, largest supported factor that fits for Apple real-time SR | Smallest supported factor that fits |
+| Apple low-latency interpolation for windows and displays | Automatic detail | 720p processing budget |
 | Apple low-latency interpolation for files | [Original size first](#local-movies) | [Original size first](#local-movies) |
 
-Input dimensions are rounded down to multiples of four. A supported scale
-factor must produce even output dimensions within 3840 × 2160.
+On a window or display, **Frames + Upscale** pairs MetalFX with **Match display**
+when using Apple low latency for video. Without MetalFX, the preset starts at
+a fixed 2× frame rate and uses Apple real-time SR with automatic 720p or
+1080p input. Saved manual settings take priority.
+
+Apple real-time SR requires a supported Mac with macOS 26 or later. It rounds
+input dimensions down to multiples of four. Output dimensions must be even
+and fit within 3840 × 2160.
 
 #### 1080p input
 
-A 1080p video that fills a 2560 × 1440 or larger window is already larger than what the
-720p input can produce, so upscaling is skipped. Set **SR input size** to **1080p** to enlarge
-it from 1920 × 1080 to 2880 × 1620 instead. Apple real-time super resolution takes at most
-1280 pixels on the longer side at 1.5× on the Mac tested, so the app upscales the left and right halves
-together and joins them. Both halves read past the seam, and it stays invisible.
+For a window or display, choose Apple real-time super resolution, automatic
+output and **SR input size → Auto (720p or 1080p)**. The app tries a 720p
+input first. If that wouldn't enlarge the captured picture, it tries 1080p.
+For example, a 1080p movie filling a 2560 × 1440 window can be processed
+at 1920 × 1080 and enlarged to 2880 × 1620. Text elsewhere in the window
+can lose detail when reduced to 1080p.
 
-This takes more than twice as long as 720p. The app times it before enhancement starts, together
-with frame generation if both are on, and uses it only if that leaves enough time. Otherwise it
-goes on with the 720p input, or with the original size if that can't enlarge the picture. On an
-M5 Max a picture took about 7 ms, or 8 ms beside frame generation: enough for 24 or 30 FPS video
-at 60 FPS, but not for 60 FPS video at 2×. An M3 MacBook Air needed 13 ms, so a live window there
-only gets added frames. When the rate shows only after the start, or the Mac gets too busy later
-and many added frames miss their time, upscaling stops after a few seconds and the status line
-says why.
-Content that is sharper than 1080p, such as text on a web page, loses detail this way.
+The app can process two overlapping halves when one session can't handle
+the full width. It times this work alongside frame generation. With Apple
+low latency, **Content → Video** and a fixed 2× rate, the app can use a
+smaller picture for motion estimation while keeping the original frames
+at the chosen SR input size. If the 1080p timing check fails, it can instead
+use **MetalFX Spatial** on the full captured picture. The status line shows
+the active scaler. Selecting **Match display** or choosing **720p** or
+**1080p** manually disables this automatic switch to MetalFX.
+
+If the Mac can't sustain upscaling, frame generation can continue at the
+original size. Check the output dimensions and **Show FPS** during playback.
 
 Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough and
-frame generation is off or at 2×. The player works ahead, so the M3 MacBook Air played 24 and 30 FPS
-files at twice the rate with both on. Above 2×, such as 24 FPS matched to 60, frame generation alone
+frame generation is off or at 2×. The player can prepare frames ahead of time,
+so a file may keep both effects on even if a live window can't. Above 2×, such as 24 FPS matched to 60, frame generation alone
 takes most of the time, so the movie keeps its size. Slower Macs keep the previous behavior.
 
 For regular **Automatic (supported factor)** output, Apple's upscalers
@@ -473,8 +521,8 @@ set to **Animation** goes further and spreads the motion evenly, see
 
 Window inputs can optionally resize the selected source window before capture;
 that requires Accessibility permission and a resizable window. The source video
-must fill the captured window. The repository retains Lanczos/MetalFX, Anime4K and
-Real-CUGAN implementations but they are not selectable in the normal workbench.
+must fill the captured window. The repository also retains Anime4K and
+Real-CUGAN implementations outside the normal workbench.
 
 ## Local playback and subtitles
 
