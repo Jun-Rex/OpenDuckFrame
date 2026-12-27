@@ -63,9 +63,12 @@ verify their fingerprints. This can take time on a network share.
   the movie was truncated or a separate subtitle was removed.
 
 Both errors leave the files in place. Choose another name to keep your edits.
-Even with `--overwrite`, an existing ASS or MKS subtitle reserves the base name.
+Even with `--overwrite`, the exporter avoids names that could mix up subtitles
+with another movie. It checks ASS, SSA, SRT, VTT and MKS files.
 The new movie and its subtitles take a free name together, such as `trip 2.mp4`
-and `trip 2.en.ass`. Read the actual paths from `done`.
+and `trip 2.en.ass`. Read the actual paths from `done`. While the original name
+is blocked, a repeat export can reuse that numbered copy if its receipt links
+it to the requested name and the source, settings and saved files still match.
 The command never replaces any of its inputs or another result from the same run.
 A result appears in the folder only when it is complete. Some network volumes show its
 name as an empty file for an instant before that. If another program saves a file
@@ -186,7 +189,7 @@ For a series, use `Harbor S01E02.mkv` or `Harbor 1x02.mkv` to file the episode
 under `TV/Harbor/Season 01/Harbor S01E02/`. Originals stay in the watch folder.
 In a season folder, `Harbor Season 2/03.1080p.mp4` is episode 3 and
 `Harbor Season 2/E04-E05.mkv` covers episodes 4 and 5. Chinese names such as
-`海边日记第二季/03.mp4` and `海边日记第2季第04-05集.mkv` also work. If the folder
+`海边日记第二季.1080p.WEB-DL/03.mp4` and `海边日记第2季第04-05集.mkv` also work. If the folder
 and filename disagree about the season, the queue asks you to check the name.
 The worker accepts MP4, MOV, M4V, MKV and WebM. Other recognized video formats
 appear in the queue for review.
@@ -199,7 +202,11 @@ the new file a distinct suffix such as `.fr.commentary.mka`. Removing a
 source track leaves the library copy intact.
 
 If a new track arrives during an export, the movie can finish first. The
-worker adds the track once it has stopped changing. For imports made before
+worker adds the track once it has stopped changing. Adding a track also
+keeps an interrupted video export's checkpoint when the video and mode
+are unchanged. Generated captions follow the saved movie's full filename.
+For example, `03.mkv.ai.en.srt` becomes `Harbor S02E03.mp4.ai.en.srt` if
+the episode is saved as `Harbor S02E03.mp4`. For imports made before
 the worker saved hashes, it can add tracks only when the recorded path still
 matches and the library video is a byte-for-byte copy of the original.
 Other older imports with new tracks are flagged for review.
@@ -223,6 +230,10 @@ Search by filename or folder across the full import history and filter by status
 **Show Original in Finder** to locate the source. For completed imports, double-click
 the row or click **Play** to watch the saved copy. If the same video is already
 paused in the player, it resumes in that window.
+Opening the original or the library copy requires only its own verified volume.
+Older network configurations need one check with both locations online first.
+Changing folders stops the previous worker at a cancellation check. Switch
+back to the original folders to resume eligible work.
 The window refreshes every three seconds and shows the last scan or an offline
 warning. During rendering, the queue shows progress and estimated time left
 when available. Reconnect the share and click **Scan Now** to check for files. Select

@@ -85,8 +85,8 @@ the controls. Start and stop stay at the bottom.
 - **Enhanced copy.** On the **Input** page, use **Export Enhanced Video → Choose Video…**.
   Pick a size, frame rate, speed and format. **Try 10 Seconds** compares the result with the
   original and estimates the whole video. Exports go on after you quit the app, and the
-  menu bar duck shows the progress. If an ASS or MKS subtitle file already uses
-  the output name, the new movie and its subtitles get the same number.
+  menu bar duck shows the progress. If a player could pick up an old subtitle,
+  the new movie and its subtitles get the same number to keep them together.
   In builds with **Export load**, choose a lower setting to leave more time for other
   apps. Use **Pause** and **Resume** on eligible [local file jobs](docs/command-line.md#background-jobs).
   An AI assistant or a script can [export with one command](docs/command-line.md),
