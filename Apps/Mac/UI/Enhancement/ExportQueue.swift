@@ -9,8 +9,8 @@ import Foundation
     private let store = JobStore.standard
     private(set) var jobs: [Job] = []
     var changed: (() -> Void)?
-    /// A job ended since the last refresh.
-    var ended: (() -> Void)?
+    /// A job ended since the last refresh. Paused jobs can finish out of order.
+    var ended: ((Job) -> Void)?
     /// The window is open. Other programs can add exports with `odf` at any time.
     var watching = false { didSet { refresh() } }
     private var timer: Timer?
@@ -43,7 +43,9 @@ import Foundation
         let working = Set(active.map(\.id))
         jobs = latest
         changed?()
-        if latest.contains(where: { $0.exitCode != nil && working.contains($0.id) }) { ended?() }
+        let finished = latest.filter { $0.exitCode != nil && working.contains($0.id) }
+        // Don't hide a failure behind a success from the same refresh.
+        if let job = finished.last(where: { $0.state == .failed }) ?? finished.last { ended?(job) }
         if active.isEmpty && !watching {
             timer?.invalidate()
             timer = nil

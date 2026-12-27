@@ -16,7 +16,7 @@ def part(start, end):
     at = ui.index(start)
     return ui[at:ui.index(end, at)]
 
-# Replace only the process launch. Deliver the actual button actions to the queue.
+# Replace process launch and Dock attention. Deliver actual button actions to the queue.
 stop = queue.index("{", queue.index("private func run(")) + 1
 Path(sys.argv[1]).write_text("""import AppKit
 let SPOfflineErrorDomain = "fixture"
@@ -35,9 +35,11 @@ enum EnhancementText {
 @MainActor final class Controls {
     private let queue = ExportQueue.shared
     private var unseen: Job?
+    private var window: NSWindow?
     private let loadPopup = NSPopUpButton()
     private var popups: [NSPopUpButton] { [loadPopup] }
 """ + part("    var statusTitle:", "    /// The command is always") +
+      part("    private func exportEnded(", "    /// Each state").replace("NSApp.requestUserAttention(.informationalRequest)", "") +
       part("    private var load:", "    private var hasWork:") +
       "    func choices(keeping: Bool) {\n" +
       part("        let chosen = popups", "        func sized") +
@@ -72,6 +74,7 @@ enum EnhancementText {
         }
         var job = Job(input: path.path, arguments: [])
         job.start()
+        job.output = "/fixture/First.mp4"
         job.phase = "progress"
         job.fraction = 0.42
         let running = show(job)
@@ -87,14 +90,75 @@ enum EnhancementText {
         precondition(OfflineExportText.status(job) == EnhancementText.t("Paused · 42%", "已暂停 · 42%"))
         let paused = show(job)
         precondition(paused.count == 2 && paused[0].title == EnhancementText.t("Resume", "继续"))
+        let name = row.subviews.compactMap { $0 as? NSTextField }.first!
+        let bar = row.subviews.compactMap { $0 as? NSProgressIndicator }.first!
+        precondition(name.stringValue == "First.mp4" && name.toolTip?.contains(path.path) == true)
+        precondition(paused[0].accessibilityLabel()?.contains("First.mp4") == true)
         paused[0].performClick(nil)
         precondition(queue.sent == ["resume", job.id])
         paused[1].performClick(nil)
         precondition(queue.sent == ["cancel", job.id])
         let link = Job(input: "https://example.invalid/video.mp4", arguments: [])
         precondition(show(link).count == 1)
+        precondition(name.toolTip == nil)
         queue.set([job, link])
         precondition(queue.runnable.map(\.id) == [link.id])
+        var transfer = link
+        transfer.start()
+        for phase in ["downloading", "waiting"] {
+            transfer.phase = phase
+            queue.set([transfer])
+            precondition(statusTitle == OfflineExportText.status(transfer))
+        }
+        transfer.cancelRequested = true
+        queue.set([transfer])
+        precondition(statusTitle == EnhancementText.t("Stopping…", "正在停止…"))
+
+        // The first job can finish after a newer export of the same source.
+        var other = Job(input: path.path, arguments: ["--out", "/fixture/Second.mp4"])
+        other.created = job.created.addingTimeInterval(1)
+        _ = show(other)
+        precondition(name.stringValue == "Second.mp4")
+        other.finish(nil)
+        job.resume()
+        _ = show(job)
+        precondition(name.stringValue == "First.mp4" && !bar.isHidden && bar.doubleValue == 0.42)
+        precondition(OfflineExportText.status(job) == EnhancementText.t("Waiting · 42%", "排队中 · 42%"))
+        queue.set([job, other])
+        job.start()
+        job.finish("source_changed")
+        let expected = EnhancementText.t("The original changed. Check it before retrying.", "原片已更改，请确认文件后再试。")
+        precondition(OfflineExportText.status(job) == expected)
+        precondition(OfflineExportText.error(NSError(domain: SPOfflineErrorDomain, code: 13)) == expected)
+        let store = JobStore.standard
+        precondition(FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path ==
+                     URL(fileURLWithPath: CommandLine.arguments[2]).resolvingSymlinksInPath().path)
+        try! store.transaction { try store.save(job); try store.save(other) }
+        queue.ended = { [weak self] in self?.exportEnded($0) }
+        queue.refresh()
+        precondition(unseen?.id == job.id && statusTitle == EnhancementText.t("Export didn't finish", "导出没有完成"))
+        unseen = nil
+        queue.refresh()
+        precondition(unseen == nil)
+        job.retry()
+        queue.set([job, other])
+        job.finish(nil)
+        try! store.save(job)
+        queue.refresh()
+        precondition(unseen?.id == job.id && statusTitle == EnhancementText.t("Export finished", "导出完成"))
+        // Simultaneous completion must also surface the failure.
+        job.retry()
+        other.retry()
+        queue.set([job, other])
+        job.finish("incomplete_source")
+        other.finish(nil)
+        try! store.transaction { try store.save(job); try store.save(other) }
+        queue.refresh()
+        precondition(unseen?.error == "incomplete_source")
+        precondition(OfflineExportText.status(job) == OfflineExportText.error(NSError(domain: SPOfflineErrorDomain, code: 14)))
+        precondition(OfflineExportText.status(job) != OfflineExportText.error(nil))
+        queue.set([])
+        precondition(statusTitle == nil)
         print("Export load, pause, resume, stop and menu status passed", CommandLine.arguments[1])
     }
 }
@@ -104,5 +168,6 @@ Controls().run()
 PY
 xcrun swiftc -swift-version 6 -target arm64-apple-macosx14.0 Apps/Mac/CLI/JobStore.swift "$work/main.swift" -o "$work/controls"
 for language in en zh; do
-    HOME="$work/home" CFFIXED_USER_HOME="$work/home" "$work/controls" "$language"
+    mkdir "$work/home/$language"
+    HOME="$work/home/$language" CFFIXED_USER_HOME="$work/home/$language" "$work/controls" "$language" "$work/home/$language"
 done

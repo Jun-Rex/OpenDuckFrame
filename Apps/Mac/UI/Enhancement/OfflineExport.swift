@@ -10,6 +10,8 @@ import UniformTypeIdentifiers
         case "unsupported_system": return EnhancementText.t("This Mac can't do that yet. Update macOS and try again.", "这台 Mac 暂时做不了，请升级系统后再试。")
         case "unreadable": return EnhancementText.t("This file can't be exported. Try another video.", "这个文件没法导出，请换一个视频。")
         case "not_found": return EnhancementText.t("The original was moved or deleted.", "原片被移走或删除了。")
+        case "source_changed": return EnhancementText.t("The original changed. Check it before retrying.", "原片已更改，请确认文件后再试。")
+        case "incomplete_source": return EnhancementText.t("The original is incomplete. Wait for the file to finish copying or downloading.", "原片不完整，请等复制或下载完成后再试。")
         case "protected": return EnhancementText.t("Protected videos can't be exported.", "受版权保护的视频不能导出。")
         case "hdr", "linear_hdr", "hdr_bit_depth", "hdr_metadata":
             return EnhancementText.t("This kind of HDR can't be exported without losing it.", "这种 HDR 视频导出后保不住 HDR 效果，所以没有导出。")
@@ -22,7 +24,7 @@ import UniformTypeIdentifiers
         case "writing": return EnhancementText.t("Couldn't save the video here. Choose another folder.", "没法存到这里，请换个文件夹。")
         case "destination_unavailable": return EnhancementText.t("The folder to save in isn't connected.", "要存的文件夹没有连上。")
         case "download": return EnhancementText.t("The download didn't finish. Try again.", "下载没有完成，请再试一次。")
-        case "name_taken": return EnhancementText.t("Another file already has this name. Move it and try again.", "这个名字已经有别的文件了，请移开它再试。")
+        case "name_taken": return EnhancementText.t("Name in use. Check paused exports or choose another name.", "文件名已占用，请检查暂停的任务或换个名字。")
         case "result_changed": return EnhancementText.t("The saved video or subtitles changed or are missing. Export under a new name.", "成片或字幕已变更或缺失，请换个文件名重新导出。")
         case "not_a_movie": return EnhancementText.t("This link doesn't lead to a video file.", "这个链接不是视频文件。")
         case "stopped": return EnhancementText.t("Stopped", "已停止")
@@ -34,7 +36,7 @@ import UniformTypeIdentifiers
     static func error(_ error: Error) -> String {
         let error = error as NSError
         let names = [1: "unsupported_system", 2: "unreadable", 3: "protected", 4: "hdr", 5: "interlaced", 6: "unsupported_size",
-                     8: "unsupported_rate", 9: "disk_space", 11: "writing",
+                     8: "unsupported_rate", 9: "disk_space", 11: "writing", 13: "source_changed", 14: "incomplete_source",
                      15: "dolby_vision", 16: "linear_hdr", 17: "hdr_bit_depth", 18: "hdr_cleanup", 19: "hdr_metadata"]
         return self.error(error.domain == SPOfflineErrorDomain ? names[error.code] : nil)
     }
@@ -61,11 +63,8 @@ import UniformTypeIdentifiers
     static func status(_ job: Job) -> String {
         switch job.state {
         case .queued:
-            if job.isPaused {
-                let label = EnhancementText.t("Paused", "已暂停")
-                return job.fraction > 0 ? "\(label) · \(Int(job.fraction * 100))%" : label
-            }
-            return EnhancementText.t("Waiting", "排队中")
+            let label = job.isPaused ? EnhancementText.t("Paused", "已暂停") : EnhancementText.t("Waiting", "排队中")
+            return job.fraction > 0 ? "\(label) · \(Int(job.fraction * 100))%" : label
         case .completed:
             if job.output == nil { return EnhancementText.t("Nothing to change, so no file was made", "没有要改的，没有生成文件") }
             return job.dropsDynamicMetadata == true
@@ -164,6 +163,7 @@ import UniformTypeIdentifiers
     var statusTitle: String? {
         let runnable = queue.runnable
         if let job = runnable.first(where: { $0.state == .running }) {
+            if job.cancelRequested || job.phase == "waiting" || job.phase == "downloading" { return OfflineExportText.status(job) }
             if job.pauseRequested == true { return EnhancementText.t("Pausing export…", "正在暂停导出…") }
             if job.phase == "paused" { return EnhancementText.t("Export paused", "导出已暂停") }
             let percent = Int(job.fraction * 100)
@@ -176,7 +176,7 @@ import UniformTypeIdentifiers
         if !queue.active.isEmpty {
             return EnhancementText.t("Exports paused · \(queue.active.count)", "导出已暂停 · \(queue.active.count) 个")
         }
-        guard let unseen else { return nil }
+        guard let unseen, queue.jobs.contains(where: { $0.id == unseen.id && $0.state == unseen.state }) else { return nil }
         return unseen.state == .completed ? EnhancementText.t("Export finished", "导出完成") : EnhancementText.t("Export didn't finish", "导出没有完成")
     }
 
@@ -211,7 +211,7 @@ import UniformTypeIdentifiers
         build()
         window.center()
         queue.changed = { [weak self] in self?.refreshQueue() }
-        queue.ended = { [weak self] in self?.exportEnded() }
+        queue.ended = { [weak self] job in self?.exportEnded(job) }
         queue.refresh()
     }
 
@@ -602,9 +602,9 @@ import UniformTypeIdentifiers
         }
     }
 
-    private func exportEnded() {
+    private func exportEnded(_ job: Job) {
         guard window?.isKeyWindow != true else { return }
-        unseen = queue.jobs.last { $0.exitCode != nil }
+        unseen = job
         NSApp.requestUserAttention(.informationalRequest)
     }
 
@@ -865,9 +865,16 @@ import UniformTypeIdentifiers
     func show(_ job: Job, changing: Bool, failed: Bool, togglePause: @escaping () -> Void, action: @escaping () -> Void) {
         self.action = action
         self.togglePause = togglePause
-        // The finished file has the name to look for.
-        let title = URL(fileURLWithPath: job.output ?? job.input).lastPathComponent
+        // Keep distinct exports of the same original identifiable before a
+        // worker starts, while paused, and if the worker drops its output on failure.
+        let chosen = job.arguments.firstIndex(of: "--out").flatMap { job.arguments.dropFirst($0 + 1).first }
+        let path = job.output ?? job.checkpointTarget ?? chosen ?? job.input
+        let title = URL(fileURLWithPath: path).lastPathComponent
         if name.stringValue != title { name.stringValue = title }
+        let tip = if job.input.hasPrefix("/") && job.input != path {
+            "\(job.input)\n→ \(path)"
+        } else { path.hasPrefix("/") ? path : nil }
+        if name.toolTip != tip { name.toolTip = tip }
         let pauseFailed = failed && (job.canPause || job.isPaused)
         let text = if pauseFailed {
             job.isPaused ? EnhancementText.t("Couldn't resume. Try again.", "未能继续，请重试。")
@@ -875,7 +882,7 @@ import UniformTypeIdentifiers
         } else { OfflineExportText.status(job) }
         if status.stringValue != text { status.stringValue = text; status.toolTip = text }
         status.textColor = pauseFailed || (job.state == .failed && job.error != "stopped") ? .systemRed : .secondaryLabelColor
-        bar.isHidden = job.state != .running && !(job.isPaused && job.fraction > 0)
+        bar.isHidden = job.state != .running && !(job.state == .queued && job.fraction > 0)
         beforeBar?.isActive = !bar.isHidden
         bar.doubleValue = job.fraction
         pauseButton.isHidden = !(job.canPause || job.isPaused || job.pauseRequested == true)
@@ -888,6 +895,10 @@ import UniformTypeIdentifiers
         }
         button.isEnabled = !(job.state == .running && job.cancelRequested)
         button.isHidden = job.state == .completed && job.output == nil
+        for control in [pauseButton, button] where !control.isHidden {
+            let label = "\(control.title) · \(title)"
+            if control.accessibilityLabel() != label { control.setAccessibilityLabel(label) }
+        }
     }
 
     @objc private func pausePressed() { togglePause?() }
