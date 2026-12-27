@@ -306,6 +306,19 @@ static void regressions() {
         ++index;
     }
     expect(index == 308, @"late VFR frame count");
+    expect(!CMTIME_IS_NUMERIC(source.regularVideoEnd), @"do not snap a variable-rate ending");
+
+    info = inspect(@"cadence.mkv");
+    expect(CMTimeGetSeconds(info.movieEnd) > 16.01, @"audio extends beyond regular ending");
+    for (int start : {0, 14}) {
+        auto span = CMTimeRangeFromTimeToTime(CMTimeMake(start, 1), info.movieEnd);
+        source = [SPOfflineMatroska new];
+        check([source open:info range:span attributes:@{} cancelled:&cancel]);
+        while ([source nextFrame:&error].pixels) {}
+        check(error);
+        expect(CMTimeCompare(source.regularVideoEnd, CMTimeMake(16, 1)) == 0,
+               @"same video ending before and after a seek past a timing change");
+    }
 
     for (NSString *name in @[@"short.mkv", @"early-eof.mkv", @"short-video.mkv", @"untagged.mkv",
                               @"stale.mkv", @"same-zero.mkv", @"extended-zero.mkv"]) {

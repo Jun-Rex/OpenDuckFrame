@@ -928,6 +928,11 @@ NSError *writingError(AVAssetWriter *writer) {
             if (!advance(repeat, last, false)) break;
         }
         if (!raw.pixels) {
+            // Do not spread audio padding over the final pair. The full
+            // movie range still governs audio and subtitles.
+            if (previous.pixels && info.matroskaURL && CMTIME_IS_NUMERIC(_matroska.regularVideoEnd) &&
+                CMTimeCompare(_matroska.regularVideoEnd, previous.pts) > 0)
+                _videoEnd = CMTimeMinimum(_videoEnd, _matroska.regularVideoEnd);
             if (previous.pixels) sendPair({nil, _videoEnd}, {}, false, true);
             break;
         }
@@ -980,7 +985,6 @@ NSError *writingError(AVAssetWriter *writer) {
     auto lastReport = Clock::now(), warmupEnd = lastReport;
     double warmupFraction = 0;
     int64_t count = 0;
-    CMTime end = _grid.output(_videoEnd);
     CGSize size = info.rotated ? CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output;
     double seconds = CMTimeGetSeconds(_range.duration);
     while (!_cancelled.load()) @autoreleasepool {
@@ -1023,7 +1027,8 @@ NSError *writingError(AVAssetWriter *writer) {
     if (!previous.pixels || _videoReader.status == AVAssetReaderStatusFailed)
         return failure(SPOfflineErrorUnreadable, @"Incomplete video", _videoReader.error);
     if (!_throttle->begin()) return nil;
-    NSError *error = [self append:previous until:end rewind:_rewind];
+    // Both handoffs have drained, so the decoder has resolved the video end.
+    NSError *error = [self append:previous until:_grid.output(_videoEnd) rewind:_rewind];
     _throttle->end();
     return error;
 }
