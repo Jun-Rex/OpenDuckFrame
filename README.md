@@ -84,12 +84,24 @@ the controls. Start and stop stay at the bottom.
 - **Entire display.** Use **Display → Choose Display**, then click **Start Enhancement**.
 - **Enhanced copy.** On the **Input** page, use **Export Enhanced Video → Choose Video…**.
   Pick a size, frame rate, speed and format. **Try 10 Seconds** compares the result with the
-  original and estimates the whole video. Exports go on after you quit the app, and the
-  menu bar duck shows the progress. If an ASS or MKS subtitle file already uses
-  the output name, the new movie and its subtitles get the same number.
-  An AI assistant or a script can do the same with [one command](docs/command-line.md),
+  original and estimates the whole video. For a batch, the trial uses the first video
+  that needs the chosen changes. Check the warning before exporting if the format
+  would leave out audio or subtitles. Exports go on after you quit the app, and the
+  menu bar duck shows the progress. If a player could pick up an old subtitle,
+  the new movie and its subtitles get the same number to keep them together.
+  In builds with **Export load**, choose a lower setting to leave more time for other
+  apps. Use **Pause** and **Resume** on eligible [local file jobs](docs/command-line.md#background-jobs).
+  An AI assistant or a script can [export with one command](docs/command-line.md),
   from a movie file or a download link to a finished copy on a network drive, with a limit
   on how busy it keeps this Mac.
+- **NAS library.** In a direct build with **File → NAS Library…**, choose a dedicated
+  folder for finished downloads and the mounted NAS folder that contains `Movies` and `TV`.
+  [Background imports](docs/command-line.md#nas-library) include existing videos and leave originals in place.
+  Press **⌘F** to search by filename or folder. Press **Return** to select a result,
+  then **Return** again to play a completed video. You can also double-click a completed
+  video to play it. For a naming conflict, use **Show Original in Finder** to locate the file.
+  To add subtitles or audio later, put matching files beside the unchanged original.
+  The Mac verifies both videos and only adds missing files.
 
 In the workbench, open **Settings → Control bar** to keep the bar visible, auto-hide it or hide it completely. By default, hover over the small arrow in the top right to reveal the controls. Press **⌃⌥⌘S** (US layout) to stop window or display enhancement. Change the shortcut in the same settings panel. If the shortcut is unavailable, the window keeps an exit tab. Interactive fullscreen retains its exit notice.
 

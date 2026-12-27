@@ -51,9 +51,11 @@ inline Placement placeExclusive(NSURL *from, NSURL *to, Rename move = renameatx_
 
 struct OutputFiles {
     bool protectSubtitles = false;
+    NSArray<NSString *> *subtitleSuffixes = nil;
     FileID source{};
     std::optional<FileID> initial;
     NSFileHandle *destinationHandle = nil;
+    NSNumber *(^reservedSibling)(NSURL *) = nil;
     NSURL *directory = nil;
     NSURL *movie = nil;
 
@@ -78,29 +80,92 @@ struct OutputFiles {
     template<class Place>
     NSURL *publishGroup(NSURL *src, NSURL *dst, Place place) {
         NSURL *parent = dst.URLByDeletingLastPathComponent;
-        // Players may load an old subtitle even when this export has no sidecars.
-        // Protect both "movie.ass" and "movie.language[ 2].ass" (also MKS).
+        // A player can load an old track even when this export has no sidecars.
+        // Keep the boundaries and longest-movie rule in sync with Origin and
+        // SPSubtitleAutoload. "Trip 2.zh.srt" belongs to "Trip 2.mkv" if present.
         NSMutableSet<NSString *> *taken = nil;
+        NSMutableSet<NSString *> *owners = nil;
+        NSMutableSet<NSString *> *otherContainers = nil;
+        static NSCharacterSet *boundary = [NSCharacterSet characterSetWithCharactersInString:@".-_ ([（【"];
         if (protectSubtitles) {
             auto names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent.path error:nil];
             if (!names) return nil;
+            NSString *prefix = dst.lastPathComponent.stringByDeletingPathExtension.lowercaseString.precomposedStringWithCanonicalMapping;
+            static NSSet *movies = [NSSet setWithArray:[@"mkv mp4 m4v mov webm avi ts m2ts mts flv wmv mpg mpeg 3gp rm rmvb mxf dv av1 obu vvc h266 cavs dnxhd dnxhr" componentsSeparatedByString:@" "]];
+            static NSSet *tracks = [NSSet setWithArray:@[@"ass", @"ssa", @"srt", @"vtt", @"mks"]];
+            owners = [NSMutableSet set];
+            otherContainers = [NSMutableSet set];
+            NSMutableArray<NSString *> *subtitles = [NSMutableArray array];
             taken = [NSMutableSet set];
+            auto regular = [parent](NSString *name) {
+                struct stat st;
+                return !stat([parent URLByAppendingPathComponent:name].fileSystemRepresentation, &st) && S_ISREG(st.st_mode);
+            };
             for (NSString *name in names) {
-                NSString *ext = name.pathExtension.lowercaseString;
-                if (![ext isEqual:@"ass"] && ![ext isEqual:@"mks"]) continue;
-                NSString *stem = name.stringByDeletingPathExtension.lowercaseString;
-                [taken addObject:stem];
-                // A language suffix can contain a space ("zh 2"), which
-                // Foundation doesn't treat as a path extension.
-                NSRange dot = [stem rangeOfString:@"." options:NSBackwardsSearch];
-                if (dot.location != NSNotFound) [taken addObject:[stem substringToIndex:dot.location]];
+                if ([name hasPrefix:@"."]) continue;
+                NSString *lower = name.lowercaseString.precomposedStringWithCanonicalMapping;
+                if (![lower hasPrefix:prefix]) continue;
+                if ([movies containsObject:lower.pathExtension] && regular(name)) {
+                    [owners addObject:lower.stringByDeletingPathExtension];
+                    if (![lower.pathExtension isEqual:dst.pathExtension.lowercaseString])
+                        [otherContainers addObject:lower.stringByDeletingPathExtension];
+                }
+                if (![tracks containsObject:lower.pathExtension]) continue;
+                // Captions generated for a different container carry the full source filename.
+                NSString *base = name.stringByDeletingPathExtension;
+                NSRange ai = [base rangeOfString:@".ai." options:NSBackwardsSearch | NSCaseInsensitiveSearch];
+                if ([lower.pathExtension isEqual:@"srt"] && ai.location != NSNotFound) {
+                    NSString *owner = [base substringToIndex:ai.location];
+                    if ([movies containsObject:owner.pathExtension.lowercaseString]) {
+                        NSArray *tags = [[base substringFromIndex:NSMaxRange(ai)].lowercaseString componentsSeparatedByString:@"."];
+                        static NSSet *languages = [NSSet setWithArray:NSLocale.ISOLanguageCodes];
+                        bool valid = tags.count <= 2;
+                        for (NSString *tag in tags)
+                            valid &= [languages containsObject:tag] || [tag isEqual:@"zh-hans"] || [tag isEqual:@"zh-hant"];
+                        if (valid) {
+                            if ([owner.pathExtension.lowercaseString isEqual:dst.pathExtension.lowercaseString])
+                                [taken addObject:owner.stringByDeletingPathExtension.lowercaseString.precomposedStringWithCanonicalMapping];
+                            continue;
+                        }
+                    }
+                }
+                [subtitles addObject:lower.stringByDeletingPathExtension];
+            }
+            for (NSString * __strong stem in subtitles) {
+                while (stem.length >= prefix.length) {
+                    [taken addObject:stem];
+                    if ([owners containsObject:stem]) break;
+                    NSRange sep = [stem rangeOfCharacterFromSet:boundary options:NSBackwardsSearch];
+                    if (sep.location == NSNotFound) break;
+                    stem = [stem substringToIndex:sep.location];
+                }
             }
         }
         const bool replace = destinationHandle && stillApproved(src, dst);
         const bool available = replace || publication(source, initial, identity(dst)) == Publication::exclusive;
         for (NSUInteger n = available ? 1 : 2; ; ++n) @autoreleasepool {
             NSURL *candidate = n == 1 ? dst : [parent URLByAppendingPathComponent:numberedName(dst.lastPathComponent, n)];
-            if ([taken containsObject:candidate.lastPathComponent.stringByDeletingPathExtension.lowercaseString]) continue;
+            NSString *base = candidate.lastPathComponent.stringByDeletingPathExtension.lowercaseString.precomposedStringWithCanonicalMapping;
+            if ([taken containsObject:base] || (subtitleSuffixes.count && [otherContainers containsObject:base])) continue;
+            // A new Film.en.ass would belong to an existing Film.en.mkv.
+            // Select one free stem for the whole group before writing any files.
+            bool shadowed = false;
+            for (NSString *suffix in subtitleSuffixes) {
+                NSString *track = [base stringByAppendingFormat:@".%@", suffix.stringByDeletingPathExtension.lowercaseString.precomposedStringWithCanonicalMapping];
+                while (track.length > base.length) {
+                    if ([owners containsObject:track]) { shadowed = true; break; }
+                    NSRange sep = [track rangeOfCharacterFromSet:boundary options:NSBackwardsSearch];
+                    track = [track substringToIndex:sep.location];
+                }
+                if (shadowed) break;
+            }
+            if (shadowed) continue;
+            if (n > 1 && reservedSibling) {
+                if (identity(candidate)) continue;
+                NSNumber *held = reservedSibling(candidate);
+                if (!held) return nil;
+                if (held.boolValue) continue;
+            }
             switch (place(candidate, n == 1 && replace)) {
                 case Placement::saved: return candidate;
                 case Placement::occupied: continue;

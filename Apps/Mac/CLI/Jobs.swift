@@ -25,10 +25,25 @@ extension Options {
 }
 
 extension JobStore {
+    /// Checkpoints share a path across batches and direct exports. Starting
+    /// another recipe there can discard segments before a movie even exists.
+    func reservesCheckpoint(at target: URL, except owner: String?) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: root.path) else { return false }
+        let path = target.path.lowercased()
+        return try transaction {
+            try list().contains { job in
+                guard job.id != owner else { return false }
+                let held = job.checkpointTarget ?? (job.pauseRequested == true ? job.output : nil)
+                return held?.lowercased() == path
+            }
+        }
+    }
+
     // Called under the store lock. Pass the locked open file description to the new
     // session so two simultaneous add commands cannot both launch a worker.
     func launchIfNeeded() throws {
-        guard try list().contains(where: { $0.exitCode == nil }), let lock = try workerLock() ?? replaceOlderWorker() else { return }
+        guard try list().contains(where: { $0.exitCode == nil && !$0.isPaused }),
+              let lock = try workerLock() ?? replaceOlderWorker() else { return }
         defer { try? lock.close() }
         guard let executable = Bundle.main.executablePath else { throw CocoaError(.executableNotLoadable) }
         var actions: posix_spawn_file_actions_t?
@@ -69,7 +84,8 @@ extension JobStore {
         }
         for _ in 0..<100 {
             if let lock = try workerLock() {
-                job.state = .queued
+                if job.pauseRequested == true && !job.cancelRequested { job.hold() }
+                else { job.state = .queued }
                 try save(job)
                 return lock
             }
@@ -103,13 +119,22 @@ extension JobStore {
 
     func next() throws -> (Job, Options)? {
         let jobs = try list()
-        for var job in jobs where job.exitCode == nil {
+        for var job in jobs where job.exitCode == nil && !job.isPaused {
+            // A worker can exit after a pause was requested but before it
+            // acknowledged it. Holding the worker lock proves it is gone.
+            if job.pauseRequested == true && !job.cancelRequested {
+                job.hold()
+                try save(job)
+                continue
+            }
             job.start(written: written(job))
             try save(job)
             if job.exitCode != nil { continue }
             let path = source(job.id)
             let input = FileManager.default.fileExists(atPath: path.path) ? try String(contentsOf: path, encoding: .utf8) : job.input
             var options = parse("add", job.arguments + ["--", input])
+            options.jobID = job.id
+            options.checkpointFingerprint = job.checkpointFingerprint
             if job.eased == true { options.load = options.load > 60 ? 60 : max(10, options.load / 2) }
             options.originals = job.originals.map(file)
             options.reserved = Set(jobs.filter { $0.batch == job.batch && $0.id != job.id }
@@ -119,13 +144,25 @@ extension JobStore {
         return nil
     }
 
-    func record(_ id: String, _ event: String, _ values: [String: Any]) throws {
+    /// Return true when a cooperative stop acknowledged the user's pause.
+    func record(_ id: String, _ event: String, _ values: [String: Any], fingerprint: String?) throws -> Bool {
         try transaction {
             var job = try load(id)
+            guard job.state == .running else { return false }
+            if job.input.hasPrefix("/"), let fingerprint { job.checkpointFingerprint = fingerprint }
             if event == "saved" {
                 // On record before anything else can fail, so a restart still knows about it.
                 if let path = values["output"] as? String { job.delivered.insert(path) }
-                return try save(job)
+                job.pauseRequested = nil
+                try save(job)
+                return false
+            }
+            if event == "failed", values["error"] as? String == "stopped",
+               job.pauseRequested == true, !job.cancelRequested, values["output"] == nil {
+                job.hold()
+                job.kept = values["kept"] as? String
+                try save(job)
+                return true
             }
             job.phase = event
             job.reason = values["reason"] as? String
@@ -148,6 +185,7 @@ extension JobStore {
             }
             if ["done", "skipped", "failed"].contains(event) { job.delivered.formUnion([job.output, job.download].compactMap { $0 }) }
             try save(job)
+            return false
         }
     }
 
@@ -163,12 +201,13 @@ extension JobStore {
             return next
         }) {
             let exporter = Exporter(options)
-            exporter.onEvent = { event, values in
-                do { try record(job.id, event, values) }
+            exporter.onEvent = { [weak exporter] event, values in
+                let held: Bool
+                do { held = try record(job.id, event, values, fingerprint: exporter?.fingerprint) }
                 catch { note("Could not update job \(job.id)."); exit(1) }
                 if event == "progress" { return } // The record has it; the log would only grow.
-                var line = values
-                line["event"] = event
+                var line: [String: Any] = held ? ["reason": "user"] : values
+                line["event"] = held ? "paused" : event
                 line["input"] = job.input
                 line["id"] = job.id
                 line["pid"] = getpid()
@@ -176,14 +215,19 @@ extension JobStore {
                     note(String(decoding: data, as: UTF8.self))
                 }
             }
+            let active = Task { await exporter.run("export") }
+            exporter.active = active
             let monitor = Task {
                 while !Task.isCancelled {
-                    if (try? load(job.id))?.cancelRequested == true { exporter.stop(); return }
+                    if let current = try? load(job.id), current.state == .running {
+                        if current.cancelRequested { exporter.stopQueuedJob(pause: false); return }
+                        // A finishing renderer can ignore suspend. Keep monitoring
+                        // through the subsequent network transfer in that case.
+                        if current.pauseRequested == true { exporter.stopQueuedJob(pause: true) }
+                    }
                     try await Task.sleep(for: .milliseconds(200))
                 }
             }
-            let active = Task { await exporter.run("export") }
-            exporter.active = active
             _ = await active.value
             monitor.cancel()
         }
@@ -195,6 +239,7 @@ func printJob(_ job: Job, event: String, json: Bool) throws {
         let fields: [String: Any] = [
             "id": job.id, "event": event, "input": job.input, "state": job.state.rawValue,
             "fraction": decimal(job.fraction, places: 3), "seconds_remaining": job.remaining as Any,
+            "pause_requested": job.pauseRequested == true,
             "output": job.output as Any, "error": job.error as Any, "kept": job.kept as Any,
             "dynamic_range": job.dynamicRange as Any, "drops_dynamic_metadata": job.dropsDynamicMetadata as Any,
             "phase": job.phase as Any, "reason": job.reason as Any, "download": job.download as Any
@@ -204,7 +249,8 @@ func printJob(_ job: Job, event: String, json: Bool) throws {
     } else if event == "added" { print(job.id) }
     else {
         let time = job.remaining.map { "\($0)s" } ?? "-"
-        print([job.id, job.state.rawValue, "\(Int(job.fraction * 100))%", time, job.input, job.output, job.error, job.kept]
+        let state = job.isPaused ? "paused" : job.pauseRequested == true ? "pausing" : job.state.rawValue
+        print([job.id, state, "\(Int(job.fraction * 100))%", time, job.input, job.output, job.error, job.kept]
             .compactMap { $0 }.joined(separator: "  "))
     }
 }
@@ -225,11 +271,35 @@ func manage(_ command: String, _ arguments: [String], store: JobStore) throws ->
             let rows: [Job]
             if let options { rows = try store.enqueue(options) }
             else if command == "clear" {
-                // Movies added together must not replace each other, so their records go together.
-                let jobs = try store.list(), unfinished = Set(jobs.filter { $0.exitCode == nil }.map(\.batch))
-                rows = jobs.filter { !unfinished.contains($0.batch) }
+                rows = Job.clearable(in: try store.list())
                 for job in rows { try store.remove(job) }
             } else if ids.isEmpty { rows = try store.list() }
+            else if command == "pause" || command == "resume" {
+                let jobs = try ids.map(store.load)
+                // Validate the whole selection before holding any of its members.
+                guard jobs.allSatisfy({ $0.input.hasPrefix("/") }) else {
+                    wrongUsage("only local file jobs can be paused or resumed")
+                }
+                if command == "pause", !jobs.allSatisfy({ $0.canPause || $0.pauseRequested == true }) {
+                    wrongUsage("pause needs unfinished jobs that have not published a file")
+                }
+                // An older worker reading a link is normally left running. It
+                // would ignore a hold on the local movie behind that link.
+                if command == "pause", try store.list().contains(where: {
+                    $0.state == .running && !$0.input.hasPrefix("/") && ($0.build ?? 0) < Job.build
+                }), try store.workerLock() == nil {
+                    wrongUsage("wait for the download in the previous version before pausing local jobs")
+                }
+                if command == "resume", !jobs.allSatisfy(\.isPaused) {
+                    wrongUsage("resume needs manually paused jobs; wait for any pending pause to finish")
+                }
+                rows = try jobs.map { current in
+                    var job = current
+                    if command == "pause" { job.requestPause() } else { job.resume() }
+                    try store.save(job)
+                    return job
+                }
+            }
             else {
                 rows = try ids.map { id in
                     var job = try store.load(id)

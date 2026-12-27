@@ -29,6 +29,7 @@ SOURCE_LANG = "en"
 REFERENCE_LANG = "zh-Hans"
 SOURCE_DIRS = (
     "Apps/Mac/UI",
+    "Apps/Mac/LibraryAutomation",
     "Apps/Mac/QuickLook",
     "Apps/Mac/CaptionsHost",
     "Apps/Mac/CaptionsUI",

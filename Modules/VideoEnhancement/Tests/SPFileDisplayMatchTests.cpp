@@ -56,6 +56,91 @@ static void checkBudget() {
     constexpr double film = 41667;
     SPRateRequest rate;
     rate.kind = SPRateKind::FixedFPS;
+    // Replay short bursts at 24 -> 60 and 24 -> 120. Neither should throw
+    // seconds of decoded work off the requested grid when the sink is ahead.
+    for (int hz : {60, 120}) {
+        SPFileDisplayBudget playback;
+        FileInferenceBudget available;
+        rate.fps = {hz, 1};
+        const auto finish = [&](int elapsed, size_t queued = 8) {
+            playback.completed(available, elapsed, film, rate, 24,
+                               available.waitUs(queued, film, 1e6 / hz, false));
+        };
+        const auto warm = [&] {
+            playback = {}; available.reset();
+            for (int i = 0; i < 23; ++i) finish(35000);
+        };
+        // A queue supplied by an earlier mode does not establish headroom.
+        finish(48000);
+        finish(48000);
+        assert(playback.divisor != 1);
+        warm();
+        finish(hz == 60 ? 44500 : 53600);
+        finish(hz == 60 ? 43500 : 53800);
+        assert(playback.divisor == 1);
+        for (int i = 0; i < 4; ++i) finish(31000);
+        assert(!available.pressured() && playback.deficitUs == 0);
+        // A genuinely slow provider must still drop even with a full queue.
+        for (int i = 0; i < 5; ++i) finish(55000);
+        assert(playback.divisor != 1);
+        warm();
+        finish(45000);
+        finish(45000, 1);
+        assert(playback.divisor != 1);
+        warm();
+        finish(45000);
+        finish(45000);
+        assert(playback.divisor == 1);
+        // Subsequent 43 ms pairs are too slow to pay back the loan, even
+        // though none of them crosses the sustained pressure threshold.
+        for (int i = 0; i < 28; ++i) finish(43000);
+        assert(playback.divisor != 1);
+        warm();
+        finish(45000);
+        finish(45000);
+        finish(32000);
+        finish(43000, 1);
+        assert(playback.divisor == 1 && !available.pressured());
+        // Even without an initial pair of spikes, a steady 43 ms provider
+        // falls a whole frame behind a 24 FPS movie in 32 groups.
+        warm();
+        for (int i = 0; i < 31; ++i) finish(43000, std::max(1, 8 - i / 6));
+        assert(playback.divisor == 1 && !available.pressured());
+        finish(43000, 1);
+        assert(playback.reducedFPS(rate, 24) == (hz == 120 ? 60 : 48));
+        assert(!playback.played(available, 9e6) && playback.played(available, 1e6));
+        finish(43000, 1);
+        assert(playback.divisor == 1);
+        // A faster group between slower ones clears the spike counter. Count
+        // both durations in full so the same mean load also triggers relief.
+        for (int slow : {42200, 44500}) {
+            warm();
+            for (int i = 0; i < 60 && playback.divisor == 1; ++i) {
+                finish(slow, 1);
+                finish(84400 - slow, 1);
+            }
+            assert(playback.reducedFPS(rate, 24) == (hz == 120 ? 60 : 48));
+        }
+        warm();
+        for (int i = 0; i < 120; ++i) {
+            finish(44500, 1);
+            finish(38834, 1);
+        }
+        assert(playback.divisor == 1 && playback.deficitUs == 0);
+        for (int i = 0; i < 24; ++i) finish(43000, 1);
+        for (int i = 0; i < 3; ++i) finish(30000, 1);
+        assert(playback.divisor == 1 && playback.deficitUs == 0);
+        for (int i = 0; i < 24; ++i) finish(43000, 1);
+        assert(playback.divisor == 1);
+        // One large stall followed by alternating jitter is not sustained overload.
+        warm();
+        finish(100000, 1);
+        for (int i = 0; i < 120; ++i) {
+            finish(43000, 1);
+            finish(40000, 1);
+        }
+        assert(playback.divisor == 1);
+    }
     FileInferenceBudget wait;
     SPFileDisplayBudget budget;
     const auto slow = [&](double source = 24) {
@@ -135,6 +220,13 @@ static void checkSlowPlayback() {
                     assert(!budget.played(wait, 1e6));
                     return budget.reducedFPS(rate, source);
                 };
+                for (int i = 0; i < 48; ++i)
+                    budget.completed(wait, int64_t(wallUs * 1.02), wallUs, rate, source);
+                assert(budget.divisor == 1);
+                for (int i = 0; i < 4; ++i)
+                    budget.completed(wait, int64_t(wallUs * 1.02), wallUs, rate, source);
+                assert(budget.divisor != 1);
+                budget = {}; wait.reset();
                 if (speed < 1) {
                     for (int i = 0; i < 2; ++i)
                         budget.completed(wait, int64_t(1.2e6 / source), wallUs, rate, source);

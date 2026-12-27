@@ -33,6 +33,7 @@ NSError *sp::offline::failure(NSInteger code, NSString *detail, NSError *cause) 
     copy.animation = _animation;
     copy.codec = _codec;
     copy.replaceableFile = _replaceableFile;
+    copy.reservedSibling = _reservedSibling;
     copy.loadPercent = _loadPercent;
     copy.threads = _threads;
     copy.pauseOnBattery = _pauseOnBattery;

@@ -248,10 +248,11 @@ static void companions() {
     assert([updated writeToURL:files.movie atomically:NO]);
     SourceTracks plain;
     auto saved = plain.publish(files, request, &urls);
-    assert([saved.lastPathComponent isEqual:@"result 4.mp4"] && !urls.count);
+    assert([saved.lastPathComponent isEqual:@"result 5.mp4"] && !urls.count);
     assert([[NSData dataWithContentsOfURL:saved] isEqual:updated]);
     assert([[NSData dataWithContentsOfURL:request.destinationURL] isEqual:original]);
     assert([[NSData dataWithContentsOfURL:url(@"result 3.ja 2.MKS")] isEqual:original]);
+    assert([[NSData dataWithContentsOfURL:url(@"result 4.fr.srt")] isEqual:original]);
 }
 
 static void regressions() {
@@ -306,6 +307,19 @@ static void regressions() {
         ++index;
     }
     expect(index == 308, @"late VFR frame count");
+    expect(!CMTIME_IS_NUMERIC(source.regularVideoEnd), @"do not snap a variable-rate ending");
+
+    info = inspect(@"cadence.mkv");
+    expect(CMTimeGetSeconds(info.movieEnd) > 16.01, @"audio extends beyond regular ending");
+    for (int start : {0, 14}) {
+        auto span = CMTimeRangeFromTimeToTime(CMTimeMake(start, 1), info.movieEnd);
+        source = [SPOfflineMatroska new];
+        check([source open:info range:span attributes:@{} cancelled:&cancel]);
+        while ([source nextFrame:&error].pixels) {}
+        check(error);
+        expect(CMTimeCompare(source.regularVideoEnd, CMTimeMake(16, 1)) == 0,
+               @"same video ending before and after a seek past a timing change");
+    }
 
     for (NSString *name in @[@"short.mkv", @"early-eof.mkv", @"short-video.mkv", @"untagged.mkv",
                               @"stale.mkv", @"same-zero.mkv", @"extended-zero.mkv"]) {

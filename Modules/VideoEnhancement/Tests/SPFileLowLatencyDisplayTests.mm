@@ -59,13 +59,14 @@ static void pace(int64_t target) {
 }
 
 static bool probe(int hz) {
-    TimedLowLatency *provider = [TimedLowLatency new];
+    TimedLowLatency *provider = [[TimedLowLatency alloc] initWithSourceFPS:24 pictures:hz/24.0];
     provider.hz = hz;
     provider.jobs = dispatch_group_create();
     auto sample = picture(0);
     if (!sample) { fprintf(stderr, "1080p IOSurface unavailable\n"); return false; }
     dispatch_semaphore_t prepared = dispatch_semaphore_create(0);
     __block BOOL ready = NO;
+    const int64_t preparing = spNowUs();
     [provider prepareWithSample:sample completion:^(BOOL ok, NSString *message) {
         ready = ok;
         if (!ok) fprintf(stderr, "preflight: %s\n", message.UTF8String);
@@ -74,6 +75,9 @@ static bool probe(int hz) {
     CVPixelBufferRelease(sample);
     dispatch_semaphore_wait(prepared, DISPATCH_TIME_FOREVER);
     if (!ready) return false;
+    const CGSize preparedSize = provider.fileInferenceSize;
+    printf("preflight hz=%d inference=%.0fx%.0f elapsed_ms=%.3f\n",
+           hz, preparedSize.width, preparedSize.height, (spNowUs()-preparing)/1000.);
     std::atomic<int64_t> generation{1};
     std::atomic<bool> seek{false}, first{false}, running{true}, paused{false}, active{false};
     std::atomic<int> mode{SPFrameInterpolationModeDoubleRate};
@@ -129,7 +133,7 @@ static bool probe(int hz) {
     printf("1080p 24->%d inference=%.0fx%.0f pairs=%d target_slots=%d generated=%d missing=%d held=%d off_grid_or_duplicate=%d late=%d\n",
            hz, size.width, size.height, pairs, target, generatedCount, missing, held, offGrid, lateSlots);
     [provider invalidate];
-    return !missing && !held && !offGrid && !lateSlots;
+    return CGSizeEqualToSize(preparedSize, size) && !missing && !held && !offGrid && !lateSlots;
 }
 
 int main() { @autoreleasepool {

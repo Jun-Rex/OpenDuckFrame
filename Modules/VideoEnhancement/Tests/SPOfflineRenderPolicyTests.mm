@@ -99,7 +99,7 @@ static void testHandoff() {
     assert(full.receive(item) && full.receive(item) && item == 2 && !full.receive(item));
 }
 
-enum class Scenario { empty, occupied, replaced, original, approvedOriginal, approved, lateCollision };
+enum class Scenario { empty, occupied, replaced, original, approvedOriginal, approved, lateCollision, heldSibling, trackOwner };
 
 static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) {
     NSURL *dir = [root URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
@@ -125,12 +125,23 @@ static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) 
     if (scenario == Scenario::replaced || scenario == Scenario::approvedOriginal) assert(!unlink(dst.fileSystemRepresentation));
     if (scenario == Scenario::occupied || scenario == Scenario::replaced) put(dst, @"other");
     if (scenario == Scenario::occupied) put(second, @"busy");
+    if (scenario == Scenario::trackOwner) {
+        files.protectSubtitles = true;
+        files.subtitleSuffixes = @[@"en 2.ass"];
+        put(file(@"Movie.EN.mkv"), @"different movie");
+        put(file(@"movie 2.mkv"), @"unrelated");
+    }
+    if (scenario == Scenario::heldSibling) {
+        files.protectSubtitles = true;
+        put(file(@"movie.srt"), @"old");
+        files.reservedSibling = ^NSNumber *(NSURL *candidate) { return @([candidate.lastPathComponent isEqual:@"movie 3.mp4"]); };
+    }
     if (scenario == Scenario::original || scenario == Scenario::approvedOriginal) assert(!link(src.fileSystemRepresentation, dst.fileSystemRepresentation));
 
     bool raced = false;
     auto move = [&](int fromDir, const char *from, int toDir, const char *to, unsigned flags) {
-        if (!raced && scenario == Scenario::lateCollision) {
-            put(dst, @"other");
+        if (!raced && (scenario == Scenario::lateCollision || scenario == Scenario::heldSibling)) {
+            put(scenario == Scenario::heldSibling ? second : dst, @"other");
             raced = true;
         }
         if (exclusiveError) { errno = exclusiveError; return -1; }
@@ -138,14 +149,16 @@ static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) 
     };
     NSURL *result = files.publish(src, dst, move);
     NSURL *expected = scenario == Scenario::empty || scenario == Scenario::approved ? dst :
-                      scenario == Scenario::occupied ? file(@"movie 3.mp4") : second;
+                      scenario == Scenario::occupied || scenario == Scenario::trackOwner ? file(@"movie 3.mp4") :
+                      scenario == Scenario::heldSibling ? file(@"movie 4.mp4") : second;
     assert([result isEqual:expected] && [read(result) isEqual:@"render"]);
     assert(identity(src) == files.source && [read(src) isEqual:@"source"]);
     if (scenario == Scenario::original || scenario == Scenario::approvedOriginal) assert(identity(dst) == files.source);
     if (scenario == Scenario::occupied || scenario == Scenario::replaced || scenario == Scenario::lateCollision)
         assert([read(dst) isEqual:@"other"]);
     if (scenario == Scenario::occupied) assert([read(second) isEqual:@"busy"]);
-    assert(raced == (scenario == Scenario::lateCollision));
+    if (scenario == Scenario::heldSibling) assert([read(second) isEqual:@"other"] && !identity(file(@"movie 3.mp4")));
+    assert(raced == (scenario == Scenario::lateCollision || scenario == Scenario::heldSibling));
 }
 
 static void testHeldDrawings() {
@@ -370,7 +383,8 @@ int main(int argc, char **argv) {
         testHeldDrawings();
         testResume(root);
         for (auto scenario : {Scenario::empty, Scenario::occupied, Scenario::replaced, Scenario::original,
-                              Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision})
+                              Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision, Scenario::heldSibling,
+                              Scenario::trackOwner})
             for (int error : {0, ENOTSUP, EINVAL}) testPublication(root, scenario, error);
         // A missing render forces the ordinary rename to fail after reservation.
         NSURL *missing = [root URLByAppendingPathComponent:@"missing.mp4"];

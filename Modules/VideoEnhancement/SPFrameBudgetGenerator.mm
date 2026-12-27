@@ -650,7 +650,14 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 
 - (void)recordFileGroupLocked:(int64_t)elapsedUs period:(double)periodUs {
     const int previous = _fileDisplay.divisor;
-    _fileDisplay.completed(_fileWait, elapsedUs, periodUs, _activeFileRate, _media.videoFps);
+    int64_t availableUs = 0;
+    if (_activeFileRate.kind == SPRateKind::FixedFPS && previous == 1 && _queueDepth &&
+        !_thermalCap && !_live.paused->load() && !_live.seekPending->load()) {
+        const double slotUs = (1e6 * _activeFileRate.fps.den / _activeFileRate.fps.num)
+            / std::max(_live.playbackRate->load(), 0.01);
+        availableUs = _fileWait.waitUs(_queueDepth(), periodUs, slotUs, false);
+    }
+    _fileDisplay.completed(_fileWait, elapsedUs, periodUs, _activeFileRate, _media.videoFps, availableUs);
     if (previous == _fileDisplay.divisor) return;
     [self clearCoverageLocked];
     // Decode can be seconds ahead. Retire only work that has not started.

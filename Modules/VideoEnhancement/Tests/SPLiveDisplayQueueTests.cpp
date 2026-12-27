@@ -531,7 +531,7 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower, int lat
             require(target > lastTarget, "game target repeated or reversed");
             lastTarget = target;
             bool source = event.action == SPScheduleAction::PresentSource;
-            frames.push_back({{pts, target, frames.size()+1, true}, now + (source ? 1 : age), source});
+            frames.push_back({{pts, target, frames.size()+1, true, false, !source}, now + (source ? 1 : age), source});
         }
         previous = now;
         previousAge = age;
@@ -558,7 +558,7 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower, int lat
             else miss(p);
             ++next;
         }
-        auto pick = spAirDisplayPolicyB::decide(pending, ns, history.intervals, history.count, true).selected;
+        auto pick = spAirDisplayPolicyB::decide(pending, ns, history.intervals, history.count, true, game).selected;
         if (pick == pending.size()) continue;
         for (size_t k = 0; k < pick; ++k) miss(frames[pending[k].frameID-1]);
         const auto &chosen = pending[pick];
@@ -595,6 +595,53 @@ static void testGame() {
             later, slow.delay, slow.peak, slow.sourceMisses, slow.phaseMisses, slow.crowded);
         require(!slow.crowded && slow.phaseMisses <= 1 && !slow.sourceMisses, "slow game crowds its added pictures");
     }
+}
+
+static void testGameRecovery() {
+    using namespace sp;
+    // A 60 -> 120 Hz game settling after a late capture. The buffer shrinks
+    // by 1.39 ms per pair, placing three due pictures in two refresh periods.
+    constexpr int64_t now = 1000000000, tick = 8333500, step = 7638889;
+    constexpr int64_t first = now - 16510000;
+    spAirDisplayPolicyB::RefreshHistory history;
+    history.observe(now - tick);
+    history.observe(now);
+    const std::vector<DisplayQueueFrame> batch{
+        {{1,120}, first,          1, true, false, true},
+        {{2,120}, first + step,   2, true, false, false},
+        {{3,120}, first + 2*step, 3, true, false, true},
+    };
+    auto choose = [&](const auto &queue, int64_t slot, bool game) {
+        return spAirDisplayPolicyB::decide(queue, slot, history.intervals, history.count, true, game).selected;
+    };
+    auto play = [&](bool game) {
+        auto queue = batch;
+        std::vector<uint64_t> shown;
+        for (int64_t slot : {now, now + tick}) {
+            const auto i = choose(queue, slot, game);
+            require(i < queue.size(), "recovery wasted a display slot");
+            shown.push_back(queue[i].frameID);
+            queue.erase(queue.begin(), queue.begin() + i + 1);
+        }
+        return shown;
+    };
+    require(play(false) == std::vector<uint64_t>{1,3}, "ordinary display selection changed");
+    require(play(true) == std::vector<uint64_t>{2,3}, "game lost an original between two due midpoints");
+    auto changed = batch;
+    changed.back().logicalTargetNs = now + 1;
+    require(choose(changed, now, true) == 0, "a future picture displaced a game midpoint");
+    changed.pop_back();
+    require(choose(changed, now, true) == 0, "a missing successor displaced a game midpoint");
+    changed = batch;
+    changed[1].logicalTargetNs = now - tick + 1;
+    require(choose(changed, now, true) == 0, "a viable game source displaced a midpoint");
+    changed[1].logicalTargetNs = now - tick;
+    require(choose(changed, now, true) == 1, "an original on the expiry boundary was lost");
+    changed[1].redraw = true;
+    require(choose(changed, now, true) == 0, "a redraw displaced a game midpoint");
+    changed = batch;
+    changed[1].logicalTargetNs = now - 2*tick;
+    require(choose(changed, now, true) == 0, "an expired original displaced a game midpoint");
 }
 
 static void testGameNative() {
@@ -739,12 +786,66 @@ static void testLargeDisplay() {
         require(queueSlots(bytes, budget, 0, 60) == std::max<uint64_t>(budget / bytes, 3), "bytes alone changed");
     }
     require(queueSlots(1920 * 1080 * 4, budget, 16ull << 30, 60) == 20, "ordinary windows changed");
+    constexpr uint64_t bytes = 3840ull * 2160 * 4;
+    for (double fps : {116., 120.}) {
+        const auto direct = queueSlots(bytes, budget, 16ull << 30, fps, .090);
+        require((direct - 2) / fps >= .090, "raw pair queue clamps below its delay budget");
+        const auto recovery = queueSlots(bytes, budget, 16ull << 30, fps, .120);
+        require(videoQueueSeconds(recovery, fps) >= .120, "game recovery exceeds its queue");
+        require(queueSlots(bytes * 2, budget, 8ull << 30, fps, .120) * bytes * 2 <= (8ull << 30) / 16,
+                "recovery exceeded memory limit");
+    }
+}
+
+static void testDisplayInterruption() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    const int64_t tick = 8333333;
+    RefreshHistory history;
+    history.observe(tick);
+    history.observe(2 * tick);
+    auto picture = [](int n) {
+        return DisplayQueueFrame{{n,116}, n * 1000000000LL / 116, uint64_t(n), true, false, n % 2 == 1};
+    };
+    std::vector<DisplayQueueFrame> frames{picture(1), picture(2), picture(3), picture(4)};
+    auto next = picture(5);
+    const int64_t expiry = frames.front().logicalTargetNs + 2 * tick;
+    require(!canRetireHead(frames, next, expiry - 1, history), "expired a viable picture");
+    require(!canRetireHead(frames, next, expiry, {}), "guessed an unknown refresh period");
+    require(!canRetireHead(frames, picture(2), expiry, history), "made room for an old frame");
+    next.redraw = true;
+    require(!canRetireHead(frames, next, expiry, history), "redraw evicted a timed frame");
+    next.redraw = false;
+    auto sparse = frames;
+    for (size_t i=1; i<sparse.size(); ++i) sparse[i] = picture(int(i + 4));
+    require(!canRetireHead(sparse, picture(9), expiry, history), "lost the only eligible frame");
+    frames.front().redraw = true;
+    require(!canRetireHead(frames, next, expiry, history), "removed a pending redraw");
+    frames.front().redraw = false;
+
+    // Continue submitting 58 Hz pairs through a 550 ms display-link stall.
+    // The queue stays bounded and the first resumed slot uses recent input.
+    constexpr int64_t resume = 550000000, prepare = 20667000;
+    for (int i=5; picture(i).logicalTargetNs - prepare < resume; ++i) {
+        const auto item = picture(i);
+        const auto now = item.logicalTargetNs - prepare;
+        require(admitDisplayFrame(frames, item, false, {}) == DisplayAdmission::full, "capacity changed");
+        if (!canRetireHead(frames, item, now, history)) continue;
+        frames.erase(frames.begin());
+        frames.push_back(item);
+    }
+    const auto first = decide(frames, resume, history.intervals, history.count, true);
+    require(first.selected < frames.size(), "recovery has no eligible picture");
+    const auto age = resume - frames[first.selected].logicalTargetNs;
+    require(age >= 0 && age < 2*tick, "recovery displayed a stale backlog");
 }
 
 int main() {
+    testDisplayInterruption();
     testLargeDisplay();
     testGameOnBaseMac();
     testGameNative();
+    testGameRecovery();
     testGame();
     testMatchedLoad();
     testVideoBuffer();
@@ -803,6 +904,10 @@ int main() {
     DisplaySlotContext context{7, 5, 4, 11};
     DisplaySlotWindow slot{42, context, absolute + 8000000, absolute + 25000000};
     require(displayPreparationLeadNs(slot) == 19000000, "prepare lead used callback-to-display horizon");
+    auto lowLatency = slot;
+    lowLatency.selectionGuardNs = presentationSelectionGuardNs(true, 1000000);
+    require(displayPreparationLeadNs(lowLatency) >= 17000000 + lowLatency.selectionGuardNs + 1000000,
+            "low latency handoff arrives after the display selects its frame");
     require(displaySlotDecision(slot,42,context,absolute) == DisplaySlotDecision::waiting, "selected at callback instead of near deadline");
     std::vector<DisplayQueueFrame> arriving;
     arriving.push_back({{10,120},absolute+17000000,1,true});

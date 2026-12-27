@@ -124,6 +124,9 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 /// Nil by default. When set, only the file with this file number may be replaced at the destination.
 /// Any other file there stays and the result gets a numbered sibling name. Zero replaces nothing.
 @property (nonatomic, copy, nullable) NSNumber *replaceableFile;
+/// A late collision can redirect publication to a numbered path held by
+/// another job. Called off the main thread. Nil result means lookup failed.
+@property (nonatomic, copy, nullable) NSNumber * _Nullable (^reservedSibling)(NSURL *candidate);
 /// Zero selects the default (full speed and unrestricted frame concurrency).
 @property (nonatomic) NSUInteger loadPercent;
 @property (nonatomic) NSUInteger threads;
@@ -143,6 +146,7 @@ NS_SWIFT_SENDABLE
 @interface SPOfflinePlacement : NSObject
 - (nullable instancetype)initWithRequest:(SPOfflineRequest *)request error:(NSError **)error;
 - (nullable NSURL *)publishTemporaryFile:(NSURL *)file;
+- (nullable NSURL *)publishTemporaryFile:(NSURL *)file subtitleSuffixes:(NSArray<NSString *> *)suffixes;
 @end
 
 @interface SPOfflineProgress : NSObject

@@ -17,6 +17,13 @@ struct Job: Codable {
     /// It already went on after such a restart since someone last asked for it. Another one ends it.
     var wentDown: Bool?
     var cancelRequested = false
+    /// Set while the worker closes a segment and while the job is held in the queue.
+    /// Nil in records from earlier versions.
+    var pauseRequested: Bool?
+    /// The local input used by the saved segments. An explicit retry may select a changed file.
+    var checkpointFingerprint: String?
+    /// A second job aiming at this output could discard the suspended movie's segments.
+    var checkpointTarget: String?
     var fraction = 0.0
     var remaining: Int?
     var output: String?
@@ -29,6 +36,40 @@ struct Job: Codable {
     var dropsDynamicMetadata: Bool?
     /// Files this job has saved, also in earlier attempts. Other jobs of the command must not replace them.
     var delivered: Set<String> = []
+
+    static func clearable(in jobs: [Job]) -> [Job] {
+        // Siblings share output reservations until the last one finishes.
+        let unfinished = Set(jobs.filter { $0.exitCode == nil }.map(\.batch))
+        return jobs.filter { !unfinished.contains($0.batch) }
+    }
+
+    var isPaused: Bool { state == .queued && pauseRequested == true && !cancelRequested }
+    var canPause: Bool {
+        input.hasPrefix("/") && exitCode == nil && !cancelRequested && pauseRequested != true && delivered.isEmpty
+    }
+
+    mutating func requestPause() {
+        guard canPause else { return }
+        pauseRequested = true
+        if state == .queued { hold() }
+    }
+
+    mutating func hold() {
+        if let output { checkpointTarget = output }
+        state = .queued
+        pauseRequested = true
+        phase = "paused"
+        reason = "user"
+        remaining = nil
+        output = nil
+    }
+
+    mutating func resume() {
+        guard isPaused else { return }
+        pauseRequested = nil
+        phase = nil
+        reason = nil
+    }
 
     var exitCode: Int32? {
         switch state {
@@ -70,6 +111,9 @@ struct Job: Codable {
     }()
 
     mutating func finish(_ failure: String?) {
+        pauseRequested = nil
+        checkpointFingerprint = nil
+        checkpointTarget = nil
         state = failure == nil ? .completed : .failed
         error = failure
         remaining = failure == nil ? 0 : nil
@@ -81,6 +125,9 @@ struct Job: Codable {
 
     mutating func retry() {
         state = .queued
+        pauseRequested = nil
+        checkpointFingerprint = nil
+        checkpointTarget = nil
         build = Self.build
         restarts = 0
         wentDown = nil

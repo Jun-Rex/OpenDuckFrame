@@ -158,6 +158,7 @@ NSURL *SourceTracks::publish(OutputFiles &files, SPOfflineRequest *request, NSAr
     auto src = request.sourceURL, dst = request.destinationURL;
     files.protectSubtitles = true;
     if (sidecars.empty()) {
+        files.subtitleSuffixes = nil;
         *urls = @[];
         return files.publish(src, dst);
     }
@@ -173,6 +174,7 @@ NSURL *SourceTracks::publish(OutputFiles &files, SPOfflineRequest *request, NSAr
         originals.push_back(identity(item.file));
     }
     NSMutableArray<NSURL *> *saved = [NSMutableArray array];
+    files.subtitleSuffixes = suffixes;
     NSURL *result = files.publishGroup(src, dst, [&](NSURL *movie, bool replace) {
         if (!replace && identity(movie)) return Placement::occupied;
         NSString *stem = movie.lastPathComponent.stringByDeletingPathExtension;

@@ -14,9 +14,10 @@
 @end
 
 
-static CVPixelBufferRef image(int width,int height,int frame,bool timingPattern) {
+static CVPixelBufferRef image(int width,int height,int frame,bool timingPattern,CVPixelBufferPoolRef pool) {
     CVPixelBufferRef b=NULL;
-    CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)@{
+    if (pool) CVPixelBufferPoolCreatePixelBuffer(NULL,pool,&b);
+    else CVPixelBufferCreate(NULL,width,height,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)@{
         (id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES},&b);
     if(!b)return NULL;
     CVPixelBufferLockBaseAddress(b,0);
@@ -55,8 +56,9 @@ int main(int argc,char **argv) { @autoreleasepool {
     NSString *profile=@(argv[3]);
     const BOOL fast=[profile isEqual:@"fast120"];
     const int matchHz=fast || [profile isEqual:@"match120"] ? 120 : ([profile isEqual:@"match60"] ? 60 : 0);
-    const BOOL game=[profile hasPrefix:@"game"], spike=[profile isEqual:@"gamespike"];
-    const int gameFPS=[profile isEqual:@"game30"] ? 30 : ([profile isEqual:@"game40"] ? 40 : 60);
+    const BOOL displaySource=[profile isEqual:@"display58"];
+    const BOOL game=displaySource || [profile hasPrefix:@"game"], spike=[profile isEqual:@"gamespike"];
+    const int gameFPS=displaySource ? 58 : [profile isEqual:@"game30"] ? 30 : ([profile isEqual:@"game40"] ? 40 : 60);
     const int sourceW=option("ODF_PROBE_WIDTH",game ? 1920 : 2560), sourceH=option("ODF_PROBE_HEIGHT",game ? 1080 : 1410);
     const int multiplier=matchHz ? (matchHz==120 ? 4 : 2) : option("ODF_PROBE_MULTIPLIER",2);
     const int srInput=option("ODF_PROBE_SR_INPUT",0), maximumHz=matchHz ?: option("ODF_PROBE_HZ",game ? 120 : 60);
@@ -80,12 +82,35 @@ int main(int argc,char **argv) { @autoreleasepool {
     window.title=@"OpenDuckFrame — timed presentation component test";
     window.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     window.contentView=view;window.level=NSFloatingWindowLevel; window.releasedWhenClosed=NO;
+    if (option("ODF_PROBE_EDGE",0)) {
+        // Preserve the full drawable while leaving the desktop available.
+        NSRect screen=NSScreen.mainScreen.frame;
+        [window setFrameOrigin:NSMakePoint(NSMaxX(screen)-160,NSMinY(screen)+90-NSHeight(canvas))];
+        window.ignoresMouseEvents=YES;
+    }
     [window orderFrontRegardless];
     const double requestedDisplayHz=MIN(maximumHz,window.screen.maximumFramesPerSecond);
     [view setGeneration:1];[view refreshVisibilitySnapshot];
     SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
     p.outputPreview=view; [p installPresentationHooks]; [p adoptSourceGeneration:1];
     NSMutableArray *presentations=[NSMutableArray array];NSLock *recordLock=[NSLock new];
+    // Keep a bounded sample of failures for the same input window as the
+    // game counts. An earlier capture may complete during the measured run.
+    NSMutableArray *gameFailures=game ? [NSMutableArray array] : nil;
+    __block uint64_t firstMeasuredHost=0;
+    __block NSUInteger failureCount=0;
+    if(game) {
+        void (^productionFailure)(NSDictionary *)=[view.presentationFailure copy];
+        view.presentationFailure=^(NSDictionary *event) {
+            if(productionFailure)productionFailure(event);
+            [recordLock lock];
+            if(firstMeasuredHost && [event[@"captureHost"] unsignedLongLongValue]>=firstMeasuredHost) {
+                ++failureCount;
+                if(gameFailures.count<128)[gameFailures addObject:event];
+            }
+            [recordLock unlock];
+        };
+    }
     void (^productionPresented)(NSDictionary *)=[view.presented copy];
     view.presented=^(NSDictionary *event) {
         if(productionPresented)productionPresented(event);
@@ -98,7 +123,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     SPLivePlanRequest *request=[NSClassFromString(@"SPLivePlanRequest") new];
     request.interpolationEnabled=YES;request.engineID=@"apple.lowlatency";request.modelID=multiplier==4?@"vt.llfi.temporal.2":@"vt.llfi.temporal.1";
     request.rateKind=SPLiveRateMultiplier;request.multiplier=multiplier;request.startsLight=option("ODF_PROBE_LIGHT",0)!=0;request.captureSourceKind=SPLiveCaptureSourceKindWindow;
-    request.favorsLatency=game && option("ODF_PROBE_GAME",1);
+    if(displaySource) request.captureSourceKind=SPLiveCaptureSourceKindDisplay;
+    request.favorsLatency=game && option("ODF_PROBE_GAME",displaySource ? 0 : 1);
     // A game request must override any movie settings retained by the workbench.
     request.automaticVideoCadence=automatic || request.favorsLatency;
     request.matchesDisplayRate=request.favorsLatency;
@@ -112,6 +138,14 @@ int main(int argc,char **argv) { @autoreleasepool {
     request.displayRefreshHz=requestedDisplayHz>0?requestedDisplayHz:window.screen.maximumFramesPerSecond;request.scaleEnabled=srInput>0;if(srInput>0){request.scaleEngine=option("ODF_PROBE_ARTCNN",0)?SPLiveScaleArtCNN16:SPLiveScaleAppleLowLatencySR;request.scaleQualityID=@"none";request.srInputPreset=srInput;request.efficientSuperResolution=srInput==480;}request.requestID=1;
     [p updateRequest:request];
     __block int frame=0,tick=0,lastVideo=-1;__block NSDictionary *baseline=nil; NSMutableArray *samples=[NSMutableArray array];
+    // Like capture, recycle surfaces only when all consumers have released
+    // them. Allocating a fresh 4K IOSurface on every tick can stall the feed.
+    CVPixelBufferPoolRef pool = nullptr;
+    if (displaySource && CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{
+        (id)kCVPixelBufferWidthKey:@(sourceW), (id)kCVPixelBufferHeightKey:@(sourceH),
+        (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES}, &pool)) return 2;
+    id poolOwner = CFBridgingRelease(pool);
     NSTimeInterval began=CACurrentMediaTime();
     const double observationSeconds=argc==6 ? atof(argv[5]) : 20;
     if(observationSeconds!=20 && observationSeconds!=90)return 2;
@@ -137,7 +171,8 @@ int main(int argc,char **argv) { @autoreleasepool {
             if(video==lastVideo && (!animated || tick%12!=(videoFixture?1:0)))return;
             lastVideo=video;
         }
-        CVPixelBufferRef b=image(sourceW,sourceH,video,videoFixture);
+        double drawStart=CACurrentMediaTime();
+        CVPixelBufferRef b=image(sourceW,sourceH,video,videoFixture,(__bridge CVPixelBufferPoolRef)poolOwner);
         if(!b){fprintf(stderr,"pixel buffer allocation failed\n");exit(1);}
         if(jitter){CVPixelBufferLockBaseAddress(b,0);uint32_t *pixels=(uint32_t*)CVPixelBufferGetBaseAddress(b);for(int x=0;x<32;++x)pixels[x]=0xff000000 | (frame&1?0xffffff:0x888888);CVPixelBufferUnlockBaseAddress(b,0);}
         const int64_t pts=game ? gamePTS(frame) : (int64_t)llround((CACurrentMediaTime()-began)*60000);
@@ -146,8 +181,10 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(game) {
             [p noteRawCapturePTSNum:pts ptsDen:60000 host:host width:sourceW height:sourceH generation:1];
             if(startStats) {
+                if(!captures.count){[recordLock lock];firstMeasuredHost=host;[recordLock unlock];}
                 [measuredHosts addObject:@(host)];
-                [captures addObject:@{@"pts60000":@(pts),@"captureHost":@(host)}];
+                [captures addObject:@{@"pts60000":@(pts),@"captureHost":@(host),
+                    @"fixtureMs":@((CACurrentMediaTime()-drawStart)*1000)}];
             }
             const double next=gamePTS(frame+1)/60000.;
             if(next>warmup+observationSeconds) [t invalidate];
@@ -185,7 +222,10 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(elapsed<warmup+observationSeconds+(game ? .25 : 0))return;
         const BOOL inputComplete=!feed.valid;
         [feed invalidate];[t invalidate];
-        [recordLock lock];NSArray *recorded=[presentations copy];[recordLock unlock];
+        [recordLock lock];
+        NSArray *recorded=[presentations copy], *failuresRecorded=[gameFailures copy];
+        const NSUInteger failureTotal=failureCount;
+        [recordLock unlock];
         NSArray *ordered=[recorded sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b) {
             return [a[@"presentedTime"] compare:b[@"presentedTime"]];
         }];
@@ -282,7 +322,19 @@ int main(int argc,char **argv) { @autoreleasepool {
                 "Observation includes captures after warmup and their presentations through drain. Synthetic age starts at B. "
                 "Misses compare delivered captures and requested phases with actual presentations. Reason counters overlap and include pipeline boundary effects.";
             final[@"favorsLatency"]=@(request.favorsLatency);
+            std::vector<double> inputGaps, drawTimes;
+            uint64_t lastHost=0;
+            for(NSDictionary *sample in captures) {
+                uint64_t host=[sample[@"captureHost"] unsignedLongLongValue];
+                if(lastHost) inputGaps.push_back(double(host-lastHost)*clock.numer/clock.denom/1e6);
+                lastHost=host;
+                drawTimes.push_back([sample[@"fixtureMs"] doubleValue]);
+            }
+            final[@"captureIntervals"]=distribution(inputGaps);
+            final[@"fixtureTime"]=distribution(drawTimes);
             final[@"captures"]=captures;
+            final[@"presentationFailureEvents"]=failuresRecorded;
+            final[@"presentationFailureEventCount"]=@(failureTotal);
             final[@"inputComplete"]=@(inputComplete);
             final[@"sourceCaptureToDisplay"]=distribution(sourceAges);
             final[@"syntheticCaptureToDisplay"]=distribution(syntheticAges);

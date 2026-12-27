@@ -62,6 +62,8 @@ bool containerAccepts(AVFileType container, CMFormatDescriptionRef format, AVMed
 }
 
 @interface SPOfflineMatroska : NSObject
+/// Available only at true EOF when decoded timestamps confirm a regular video grid.
+@property(nonatomic, readonly) CMTime regularVideoEnd;
 - (NSError *)open:(SPOfflineMediaInfo *)info range:(CMTimeRange)range attributes:(NSDictionary *)attributes
         cancelled:(std::atomic_bool *)cancelled;
 - (sp::offline::Frame)nextFrame:(NSError **)error;

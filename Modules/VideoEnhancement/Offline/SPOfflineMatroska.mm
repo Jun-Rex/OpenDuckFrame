@@ -207,7 +207,8 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     AVCodecContext *_decoder;
     AVFrame *_frame, *_preceding;
     Frame _pending;
-    CMTime _lastEnd;
+    CMTime _lastEnd, _nextGridPTS;
+    BOOL _regularTail;
     SwsContext *_scale;
     CVPixelBufferPoolRef _pool;
     SPOfflineMediaInfo *_info;
@@ -220,6 +221,8 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     _info = info;
     _range = range;
     _lastEnd = kCMTimeZero;
+    _regularVideoEnd = _nextGridPTS = kCMTimeInvalid;
+    _regularTail = NO;
     if (info.truncatedSegment) return failure(SPOfflineErrorIncompleteSource, @"Incomplete source movie");
     if (NSError *changed = [info checkSource]) return changed;
     // MP4 and MOV seek by decode time. That can end at a keyframe shown after the wanted picture, which the
@@ -310,6 +313,16 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
                 *error = failure(SPOfflineErrorIncompleteSource, @"Incomplete source movie");
                 return {};
             }
+            // An AAC track can extend the container a few milliseconds past
+            // the last picture. PTS and frame duration each round to milliseconds.
+            // Keep deliberate holds, longer gaps and variable timing unchanged.
+            if (_info.matroskaURL && _regularTail) {
+                CMTime extra = CMTimeSubtract(_info.movieEnd, _nextGridPTS);
+                CMTime mismatch = CMTimeAbsoluteValue(CMTimeSubtract(_lastEnd, _nextGridPTS));
+                if (extra.value > 0 && CMTimeCompare(extra, _info.frameDuration) < 0 &&
+                    CMTimeCompare(mismatch, CMTimeMake(2, 1000)) <= 0)
+                    _regularVideoEnd = _nextGridPTS;
+            }
             return leading();
         }
         if (status == AVERROR(EAGAIN) && !_draining) {
@@ -339,7 +352,16 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
         if (CMTIME_IS_NUMERIC(period) && CMTIME_IS_NUMERIC(_info.firstPTS)) {
             int64_t n = llround(CMTimeGetSeconds(CMTimeSubtract(pts, _info.firstPTS)) / CMTimeGetSeconds(period));
             CMTime grid = CMTimeAdd(_info.firstPTS, CMTimeMake(n * period.value, period.timescale));
-            if (CMTimeCompare(CMTimeAbsoluteValue(CMTimeSubtract(pts, grid)), CMTimeMake(1, 1000)) <= 0) pts = grid;
+            // Check the final adjacent pictures, not the whole decoding
+            // history: a resumed job may start after an earlier timing gap.
+            if (CMTimeCompare(CMTimeAbsoluteValue(CMTimeSubtract(pts, grid)), CMTimeMake(1, 1000)) <= 0) {
+                pts = grid;
+                _regularTail = CMTIME_IS_NUMERIC(_nextGridPTS) && CMTimeCompare(pts, _nextGridPTS) == 0;
+                _nextGridPTS = CMTimeAdd(pts, period);
+            } else {
+                _regularTail = NO;
+                _nextGridPTS = kCMTimeInvalid;
+            }
         }
         int order = CMTimeCompare(pts, _range.start);
         if (order < 0) {

@@ -293,14 +293,18 @@ class VideoCadenceDetector {
     // simultaneous changes as one event, excluding the fast overlay. Each
     // event votes for phases in (previous capture, current capture]. A
     // circular range sum tests 64 phases in one pass over the pictures.
-    PhaseFit fitIntervals(unsigned regions, double rate) const {
+    PhaseFit fitIntervals(unsigned regions, double rate, double captureRate = 0) const {
         constexpr int bins = 64;
         std::array<int, bins + 1> delta{};
         int observations = 0;
         double expectedMisses = 0;
         for (size_t i = 1; i < pictures_.size(); ++i) {
             if (!(pictures_[i].changed & regions)) continue;
-            const double prior = pictures_[i - 1].time, t = pictures_[i].time;
+            double prior = pictures_[i - 1].time, t = pictures_[i].time;
+            if (captureRate) {
+                prior = lastTime_ - std::round((lastTime_ - prior) * captureRate) / captureRate;
+                t = lastTime_ - std::round((lastTime_ - t) * captureRate) / captureRate;
+            }
             const double duration = (t - prior) * rate;
             if (duration >= 1) continue; // Every phase fits.
             const int start = int64_t(std::floor(prior * rate * bins)) & (bins - 1);
@@ -368,6 +372,38 @@ class VideoCadenceDetector {
                 previous = slot;
             }
         }
+        // Sampling at twice one film rate mirrors the other rate: at 48 Hz
+        // 23 FPS has the same phase concentration as 25 FPS, and at 50 Hz
+        // 26 FPS resembles 24 FPS. Require the full confirmation window:
+        // a shorter run of 23.976 FPS can look just like 23 FPS.
+        constexpr double aliasWindow = motionWindowSeconds + confirmationSeconds;
+        if (changes.back() - aliasWindow >= changes.front()) {
+            const auto begin = std::upper_bound(changes.begin(), changes.end(), changes.back() - aliasWindow) - 1;
+            for (double fps : {23., 26.}) {
+                const double missed = (changes.back() - *begin) * fps - (changes.end() - begin - 1);
+                if (missed < -1 || missed > 2) continue;
+                // Allow one capture tick plus jitter across both endpoints.
+                // A single missing picture shifts the remaining offsets by
+                // one period. An irregular sequence keeps drifting.
+                constexpr double tolerance = 1.0 / 30 + 0.0045;
+                auto fits = [&](auto gap) {
+                    double low = 0, high = 0;
+                    for (auto it = begin + 1; it != changes.end(); ++it) {
+                        const auto index = (it - begin) + (it >= gap);
+                        const double offset = *it - *begin - index / fps;
+                        low = std::min(low, offset);
+                        high = std::max(high, offset);
+                        if (high - low > tolerance) return false;
+                    }
+                    return true;
+                };
+                if (fits(changes.end())) return fps;
+                // Only a long interval can hide a picture. Its phase error
+                // may not cross the tolerance until several ticks later.
+                for (auto it = begin + 1; it != changes.end(); ++it)
+                    if (*it - it[-1] > 1.5 / fps - 0.0045 && fits(it)) return fps;
+            }
+        }
         // Common playback speeds can approach throttled film. Require a
         // consistent phase across the window so dropped frames or a burst
         // of scrolling cannot masquerade as a speed change.
@@ -424,7 +460,7 @@ public:
         const auto moved = std::bitset<6>(changed & movie).count();
         // Subtitles alone can cover two regions.
         if (zones >= 3 && moved >= std::min<size_t>(zones, 4)) result.kind = VideoCaptureTiming::Movie;
-        else if (zones >= 2 && changed && !(changed & ~fast)) {
+        else if (zones >= 2 && ((changed && !(changed & ~fast)) || (!fast && intervalPhase_ && !changed))) {
             result.kind = VideoCaptureTiming::Overlay;
             // Lock may start on a repaint halfway between movie pictures.
             result.concentrated = true;
@@ -432,7 +468,7 @@ public:
 
         // Center the last second of movie paints. Local motion can mark
         // a full slot even when it cannot authorize immediate release.
-        if (!fast) return result;
+        if (!fast && !intervalPhase_) return result;
         double low = 0, high = 0;
         int count = 0;
         for (auto it = pictures_.rbegin(); it != pictures_.rend() && count < fps_; ++it) {
@@ -673,7 +709,7 @@ public:
         fastFPS_ = 0;
         for (const auto &history : changes_) {
             const double rate = steadyPictureRate(history);
-            slow += rate > 0 && rate < 24;
+            slow += rate > 0 && rate < 30;
             quick += rate > 30;
             moving += !history.empty() && time - history.back() < 0.2;
             for (size_t i = 0; i < fastRates.size(); ++i)
@@ -713,17 +749,43 @@ public:
         const bool fasterMovie = motion > 26 * motionWindowSeconds;
         const bool smooth30 = fasterMovie && span > motionWindowSeconds &&
             std::abs((pictures_.size() - 1) / span - 30) < 0.65;
-        const bool mixed = span > motionWindowSeconds && fastRegions > 0 && fastRegions <= 2;
+        // Changes outside the six samples can keep captures coming at 30 Hz
+        // even when all six still show the same movie picture. A few empty
+        // ticks on that grid play the same role as control-only paints.
+        const bool dense = span > motionWindowSeconds && pictures_.size() >= span * 28.5;
+        const bool copies = dense && !fastRegions &&
+            std::count_if(pictures_.begin(), pictures_.end(), [](const auto &p) { return !p.changed; }) >= 3;
+        bool mixed = span > motionWindowSeconds && fastRegions > 0 && fastRegions <= 2;
         std::array<PhaseFit, 2> film{};
-        if (mixed) {
-            film[0] = fitIntervals(filmRegions, 24);
-            film[1] = fitIntervals(filmRegions, 25);
-            constexpr double fractional = 24000.0 / 1001;
-            auto fit = fitIntervals(filmRegions, fractional);
-            if (fit.confidence > film[0].confidence) {
-                fit.angle += tau * std::remainder(time * (24 - fractional), 1.0);
-                film[0] = fit;
+        if (mixed || copies) {
+            auto scoreFilm = [&](double captureRate) {
+                const auto pal = fitIntervals(filmRegions, 25, captureRate);
+                if (pal.confidence > film[1].confidence) film[1] = pal;
+                for (double rate : {24., 24000. / 1001}) {
+                    auto fit = fitIntervals(filmRegions, rate, captureRate);
+                    if (fit.confidence > film[0].confidence) {
+                        fit.angle += tau * std::remainder(time * (24 - rate), 1.0);
+                        film[0] = fit;
+                    }
+                }
+            };
+            // Remove capture jitter only for scoring. Either grid may fit
+            // a short history. Let the visible movie changes distinguish them.
+            bool aligned = false;
+            if (dense) for (double hz : {30., 30000. / 1001}) {
+                double low = 0, high = 0;
+                for (const auto &p : pictures_) {
+                    const double offset = std::remainder(time - p.time, 1 / hz);
+                    low = std::min(low, offset);
+                    high = std::max(high, offset);
+                    if (high - low > 0.0045) break;
+                }
+                if (high - low > 0.0045) continue;
+                scoreFilm(hz);
+                aligned = true;
             }
+            if (!aligned && mixed) scoreFilm(0);
+            mixed |= aligned;
         }
         const size_t preferred = film[1].confidence > film[0].confidence ? 1 : 0;
         const auto &fit = film[preferred];

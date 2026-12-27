@@ -96,6 +96,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
     private var core: SPPlayerCore?
     private let playbackSleep = SPPlaybackSleepController()
+#if !SP_APP_STORE
+    private let libraryPlayback = LibraryPlayback.Session()
+#endif
 
     private lazy var dragEffect = WindowDragEffect()
 
@@ -1817,15 +1820,20 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     @discardableResult
     func handleDuplicateMediaOpen(url: URL,
-                                  incomingSecurityScopedGrant: Bool = true) -> Bool {
+                                  incomingSecurityScopedGrant: Bool = true,
+                                  resumePaused: Bool = false) -> Bool {
         let path = SPMainThreadSentinel.phase("open.normalizePath") {
             url.standardizedFileURL.path
         }
         guard openMediaPath == path, hasMediaSession, let core else { return false }
         let replaying = core.state == .ended
         switch core.state {
-        case .opening, .playing, .paused:
+        case .opening, .playing:
             break
+        case .paused:
+            // An explicit Play in the NAS queue should resume this window.
+            // Finder's normal duplicate-open action only brings it forward.
+            if resumePaused { core.play() }
         case .ended:
             yieldDirectoryScanToForegroundIO()
             core.play()
@@ -1944,6 +1952,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 videoFileName: videoFileName,
                 candidates: subtitleFileNames,
                 uiLanguage: uiLanguage,
+                mediaFiles: snapshot.mediaFiles,
                 shouldCancel: { cancellation.isCancelled })
             guard !cancellation.isCancelled else { return }
             let names = Array(rankedNames.prefix(12))
@@ -2251,6 +2260,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     func handleWindowClose(destroyingWindow: Bool = false) {
         playbackSleep.stop()
+#if !SP_APP_STORE
+        libraryPlayback.update(false)
+#endif
         playbackCursor?.setHasVideo(false)
         if destroyingWindow { windowDestructionPending = true }
         dismissOpenPanelPresentation() // Close a standalone panel but retain its cached instance.
@@ -2415,6 +2427,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             installPendingChromeSoon()
         }
         playbackSleep.update(isPlaying: state == .playing, hasVideo: hasVideoSession)
+#if !SP_APP_STORE
+        libraryPlayback.update(state == .playing && hasVideoSession)
+#endif
         playbackCursor?.setHasVideo(hasVideoSession)
         WindowDragEffect.applyTestHookIfNeeded(core: core, state: state, view: playerView)
 
@@ -3612,9 +3627,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let provider = SPFileRifeEngine(modelID: modelID, quality: quality)
         core.prepare(provider, completion: completion)
     }
-    func workbenchPrepareFileLowLatency(completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileLowLatency(pictures: Double, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
-        core.prepare(SPFileLowLatencyEngine(), completion: completion)
+        core.prepare(SPFileLowLatencyEngine(sourceFPS: workbenchSourceFPS, pictures: pictures), completion: completion)
     }
     func workbenchPrepareFileDistil(completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
