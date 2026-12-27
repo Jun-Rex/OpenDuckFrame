@@ -14,6 +14,14 @@ import Foundation
         precondition(matches(2, names) == ["课程 - 20.zh.vtt"])
         precondition(matches(0, ["课程.srt", "课程.en.srt", "课程.zh.srt"]) == ["课程.srt", "课程.zh.srt", "课程.en.srt"])
         precondition(matches(0, ["课程.mp4.ai.zh.srt", "课程.mkv.ai.zh.srt"]) == ["课程.mp4.ai.zh.srt"])
+        for tag in ["【简中】", "（简体）", ".簡體中文", ".简体中文", ".繁體中文", ".中英雙語", ".简英双语", ".中文字幕"] {
+            let localized = "课程" + tag + ".srt"
+            precondition(matches(0, ["课程.alt.ass", localized]).first == localized, tag)
+        }
+        precondition(matches(0, ["课程【第二部】.srt", "课程（2026）.zh.srt"]).isEmpty)
+        let other = URL(fileURLWithPath: "/Shows/课程【简中】.mov")
+        precondition(SPSubtitleAutoload.rankedMatches(videoFileName: "课程.mp4",
+            candidates: ["课程【简中】.srt"], uiLanguage: "zh", mediaFiles: movies + [other]).isEmpty)
         precondition(SPSubtitleAutoload.rankedMatches(videoFileName: "课程.mp4", candidates: names,
                                                        uiLanguage: "zh", mediaFiles: movies, shouldCancel: { true }).isEmpty)
         let cues = ["1\r\n00:00:01,000 --> 00:00:04,000\r\nHello\r\n",

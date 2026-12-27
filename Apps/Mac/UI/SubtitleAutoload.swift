@@ -13,7 +13,10 @@ enum SPSubtitleAutoload {
         "zh-hans": "zh", "zh-hant": "zh", "zh-cn": "zh", "zh-tw": "zh",
         "zh-hk": "zh", "简体": "zh", "繁體": "zh", "繁体": "zh",
         "简中": "zh", "繁中": "zh", "简": "zh", "繁": "zh",
-        "中文": "zh", "双语": "zh", "簡": "zh",
+        "中文": "zh", "双语": "zh", "簡": "zh", "簡中": "zh", "簡體": "zh",
+        "简体中文": "zh", "繁体中文": "zh", "簡體中文": "zh", "繁體中文": "zh", "中文字幕": "zh",
+        "中英": "zh", "中英双语": "zh", "中英雙語": "zh", "简英双语": "zh", "繁英双语": "zh",
+        "簡英雙語": "zh", "繁英雙語": "zh", "cmn": "zh", "yue": "zh",
         "en": "en", "eng": "en", "英文": "en",
         "ja": "ja", "jpn": "ja", "jp": "ja", "日文": "ja", "日语": "ja",
         "ko": "ko", "kor": "ko",
@@ -63,8 +66,8 @@ enum SPSubtitleAutoload {
         let videoName = normalize(videoFileName)
         guard !videoBase.isEmpty else { return [] }
         let lang = primaryLanguage(uiLanguage)
-        let boundary: Set<Character> = [".", "-", "_", " ", "(", "["]
-        let tagSeparators = CharacterSet(charactersIn: ". _()[]&+")
+        let boundary: Set<Character> = [".", "-", "_", " ", "(", "[", "（", "【"]
+        let tagSeparators = CharacterSet(charactersIn: ". _()[]&+（）【】")
         // A language match for "Film - 2" must never win while playing "Film".
         // Use the same directory snapshot as the subtitles, without new file access.
         var longerStems = Set<String>()
@@ -97,6 +100,10 @@ enum SPSubtitleAutoload {
 
                     .map { $0.hasPrefix("-") ? String($0.dropFirst()) : $0 }
                     .filter { !$0.isEmpty }
+                // Full-width brackets can also introduce a sequel or year.
+                if sep == "【" || sep == "（" {
+                    guard let first = tags.first, mapLanguage(first) != nil else { continue }
+                }
             } else {
                 continue
             }

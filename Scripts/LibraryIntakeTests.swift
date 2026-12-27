@@ -138,6 +138,18 @@ struct LibraryIntakeTests {
         precondition(matches("Film.mkv").contains("Film.mkv.ai.zh.srt"))
         precondition(!matches("Film.mkv").contains("Film.mp4.ai.zh.srt"))
         precondition(matches("A.mkv") == ["A.srt"] && matches("剧.mp4") == ["剧 (简体).ass"])
+        let chinese = [".简体中文.srt", ".繁體中文.srt", ".普通话.mka", ".yue.mka", ".简英双语.ass",
+                       ".中文字幕.srt", "（简体）.srt", "【简中】.srt"].map { "边城第01集" + $0 }
+        try put("Late/边城第01集.mp4")
+        for name in chinese + ["边城第01集【第二季】.简体中文.srt", "边城第01集（2026）.普通话.mka",
+                               "边城第01集【花絮】.繁體中文.srt", "边城第02集.简体中文.srt"] {
+            try put("Late/" + name)
+        }
+        let chineseVideo = try LibraryIntake.scan(inbox).first { $0.video.lastPathComponent == "边城第01集.mp4" }!
+        precondition(chineseVideo.sidecars.map(\.lastPathComponent) == chinese.sorted(), "Missing or misassigned Chinese tracks")
+        try put("Late/边城第01集【简中】.srt.part")
+        let pendingChinese = try LibraryIntake.current(chineseVideo, allowingAdditions: true)
+        precondition(!pendingChinese)
 
         try put("Pack/Top.mp4")
         try put("Pack/Nested/Nested.mp4")
@@ -161,6 +173,31 @@ struct LibraryIntakeTests {
             "TV/The Show/Season 02/04.mp4": ["TV", "The Show", "Season 02", "The Show S02E04"],
             "Another.Show.1x07.1080p.WEB-DL.mkv": ["TV", "Another Show", "Season 01", "Another Show S01E07"],
             "TV/节目/第二季/第十二集.mkv": ["TV", "节目", "Season 02", "节目 S02E12"],
+            "节目第二季/01.mp4": ["TV", "节目", "Season 02", "节目 S02E01"],
+            "节目 第二季/第03集.mp4": ["TV", "节目", "Season 02", "节目 S02E03"],
+            "剧集/节目第二季/EP04.mp4": ["TV", "节目", "Season 02", "节目 S02E04"],
+            "节目 Season 02/E05.mp4": ["TV", "节目", "Season 02", "节目 S02E05"],
+            "节目第二季/节目.S02E06.mp4": ["TV", "节目", "Season 02", "节目 S02E06"],
+            "节目第二季/Season 02/第7集.mp4": ["TV", "节目", "Season 02", "节目 S02E07"],
+            "剧集/节目/第二季/03.1080p.mp4": ["TV", "节目", "Season 02", "节目 S02E03"],
+            "山顶第三季/E01-02.mp4": ["TV", "山顶", "Season 03", "山顶 S03E01-E02"],
+            "剧集/日落/E01-E02.mkv": ["TV", "日落", "Season 01", "日落 S01E01-E02"],
+            "节目 Season 02/E05.WEB-DL.mkv": ["TV", "节目", "Season 02", "节目 S02E05"],
+            "TV/日落/S02/e08-e10.2160p.WEB-DL.mkv": ["TV", "日落", "Season 02", "日落 S02E08-E10"],
+            "电影/03.1080p.mp4": ["Movies", "03"],
+            "电影/E01-02.mp4": ["Movies", "E01-02"],
+            "电影/1917.1080p.mp4": ["Movies", "1917"],
+            "边城.第二季.EP03.mkv": ["TV", "边城", "Season 02", "边城 S02E03"],
+            "边城EP04.1080p.mkv": ["TV", "边城", "Season 01", "边城 S01E04"],
+            "边城 第 3 集.mp4": ["TV", "边城", "Season 01", "边城 S01E03"],
+            "边城.第二季.05集.mp4": ["TV", "边城", "Season 02", "边城 S02E05"],
+            "边城第2季第01-02集.mkv": ["TV", "边城", "Season 02", "边城 S02E01-E02"],
+            "边城 第 三 季 第三集至第五集.mp4": ["TV", "边城", "Season 03", "边城 S03E03-E05"],
+            "边城第六話-第七話.mp4": ["TV", "边城", "Season 01", "边城 S01E06-E07"],
+            "电影/第一天.mp4": ["Movies", "第一天"],
+            "电影/边城 第 3 部.mp4": ["Movies", "边城 第 3 部"],
+            "亲友们Friends02/01.mp4": ["Movies", "01"],
+            "精彩瞬间.48x60秒.mp4": ["Movies", "精彩瞬间 48x60秒"],
             "节目第1季第108集.m4v": ["TV", "节目", "Season 01", "节目 S01E108"],
             "Daily.Season.4.Episode.7.mp4": ["TV", "Daily", "Season 04", "Daily S04E07"],
             "Daily.EP05.mp4": ["TV", "Daily", "Season 01", "Daily S01E05"],
@@ -183,6 +220,12 @@ struct LibraryIntakeTests {
         ]
         for name in cases.keys { try put(name) }
         let ambiguous = ["TV/Show/Unknown.mp4", "Gap.S01E01E03.mkv", "Cross.S01E01-S02E01.mkv",
+                         "节目第二季/节目.S01E08.mp4", "剧集/节目/S02/节目第一季第8集.mkv",
+                         "节目第二季/Season 03/第9集.mp4", "剧集 第二季/03.mp4",
+                         "TV/节目/2024.1080p.mp4", "节目第二季/1917.mp4", "节目第二季/1080.mp4",
+                         "节目第二季/E03-01.mkv", "节目第二季/E01-E02-E03.mp4", "节目第二季/E01-2025.mp4",
+                         "节目第二季/03.04.mp4", "节目第二季/01 - 起点.mp4", "剧集/03.WEB-DL.mkv",
+                         "边城第3-1集.mp4", "边城第1-1集.mp4", "边城第3集-第四季第5集.mp4",
                          "Back.S01E03-E02.mp4", "Repeat.S01E01E01.mp4"]
         for name in ambiguous { try put(name) }
         try put("Double.S01E01E02.fr.srt")

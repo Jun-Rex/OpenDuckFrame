@@ -31,6 +31,8 @@ enum LibraryIntake {
     // must wait for Film.Part.2 even when Film was already imported.
     private static let trackTags: Set<String> = [
         "zh", "zho", "chi", "chs", "cht", "sc", "tc", "cn", "gb", "big5", "中文", "国语", "粤语",
+        "cmn", "yue", "普通话", "普通話", "國語", "粵語", "简体中文", "簡體中文", "繁体中文", "繁體中文",
+        "中文字幕", "简英双语", "繁英双语", "簡英雙語", "繁英雙語", "中英雙語",
         "简", "簡", "繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中", "双语", "中英", "中英双语",
         "en", "eng", "english", "英文", "ja", "jpn", "jp", "日语", "日文", "ko", "kor", "韩语",
         "fr", "fra", "fre", "de", "deu", "ger", "es", "spa", "pt", "por", "it", "ita", "ru", "rus",
@@ -42,7 +44,7 @@ enum LibraryIntake {
 
     private static func isTrackSuffix(_ suffix: Substring) -> Bool {
         if suffix.isEmpty { return true }
-        let tags = suffix.lowercased().split(whereSeparator: { " .-_()[]+&".contains($0) })
+        let tags = suffix.lowercased().split(whereSeparator: { " .-_()[]+&（）【】".contains($0) })
         for (index, tag) in tags.enumerated() {
             if trackTags.contains(String(tag)) { continue }
             // Bare numbers can be sequel titles. Put a language or audio tag first.
@@ -177,7 +179,7 @@ enum LibraryIntake {
         // Prefer Film.Part.2 over Film for Film.Part.2.en.srt.
         func ownersOf(_ name: String) -> [URL] {
             let base = (name as NSString).deletingPathExtension
-            for i in name.indices.reversed() where ".-_ ([".contains(name[i]) {
+            for i in name.indices.reversed() where ".-_ ([（【".contains(name[i]) {
                 guard let candidates = owners[name[..<i].lowercased()] else { continue }
                 let exact = candidates.filter { name.lowercased().hasPrefix($0.lastPathComponent.lowercased() + ".") }
                 let ownerLength = exact.first?.lastPathComponent.count ?? name[..<i].count
@@ -244,21 +246,27 @@ enum LibraryIntake {
         (?ix)
         (?:
             s(?:eason)?[\s._-]*(\d{1,2})[\s._-]*e(?:p(?:isode)?)?[\s._-]*
-          | (?<!\d)(\d{1,2})x(?=\d\d)
-          | (?:第([零〇一二三四五六七八九十两\d]{1,3})季[\s._-]*)?第(?=[零〇一二三四五六七八九十百两\d]{1,4}[集话話])
-          | (?:^|[\s._-])ep(?:isode)?[\s._-]*
+          | (?<!\d)(\d{1,2})x(?=\d{2,4}(?:$|[\s._()\[\]集话話-]))
+          | (?:第\s*([零〇一二三四五六七八九十两\d]{1,3})\s*季[\s._-]*(?:第\s*)?|第\s*)
+            (?=[零〇一二三四五六七八九十百两\d]{1,4}\s*(?:[-–至]\s*第?\s*[零〇一二三四五六七八九十百两\d]{1,4}\s*)?[集话話])
+          | (?:^|[\s._-]|(?<=\p{Han}))ep(?:isode)?[\s._-]*
         )
-        ([零〇一二三四五六七八九十百两\d]{1,4})(?!\d)(?:[集话話])?
+        ([零〇一二三四五六七八九十百两\d]{1,4})(?!\d)(?:\s*[集话話])?
         """#)
     private static let continuation = try! NSRegularExpression(pattern: #"""
         (?ix) ^[\s._]*
         (?:
             ([-–])?[\s._]*(?:s(\d{1,2})[\s._-]*)?ep?(\d+)
+          | [-–至]\s*第?\s*([零〇一二三四五六七八九十百两\d]{1,4})\s*[集话話]
           | [-–][\s._]*(\d{1,3})(?=$|[\s._()\[\]-])
         )
         """#)
     private static let season = try! NSRegularExpression(
-        pattern: #"(?i)^(?:s(?:eason)?[ ._-]*(\d{1,2})|第([零〇一二三四五六七八九十两\d]{1,3})季)$"#)
+        pattern: #"(?i)(?:(?:^|[ ._-])s(?:eason)?[ ._-]*(\d{1,2})|第\s*([零〇一二三四五六七八九十两\d]{1,3})\s*季)[ ._-]*$"#)
+    // Only in a show folder. Bare four-digit numbers can be years or resolutions.
+    // Require an E on ranges to distinguish them from dates.
+    private static let shortEpisode = try! NSRegularExpression(
+        pattern: #"(?i)^(?:e(\d{1,4})(?:[-–](?:e\d{1,4}|\d{1,3}))?|(\d{1,3}))$"#)
 
     private static func number(_ text: String) -> Int? {
         if let value = Int(text) { return value }
@@ -275,11 +283,11 @@ enum LibraryIntake {
         var remaining = NSRange(rest.startIndex..., in: rest)
         var rangeSeen = false
         while let match = continuation.firstMatch(in: rest, range: remaining) {
-            let bare = match.range(at: 4).location != NSNotFound
-            let explicit = bare || match.range(at: 1).location != NSNotFound
+            let explicit = match.range(at: 3).location == NSNotFound || match.range(at: 1).location != NSNotFound
             if match.range(at: 2).location != NSNotFound,
                Int((rest as NSString).substring(with: match.range(at: 2))) != season { return nil }
-            guard !rangeSeen, let next = Int((rest as NSString).substring(with: match.range(at: bare ? 4 : 3))),
+            guard !rangeSeen, let index = (3...5).first(where: { match.range(at: $0).location != NSNotFound }),
+                  let next = number((rest as NSString).substring(with: match.range(at: index))),
                   next > last, next <= 9999, explicit ? last == first : next == last + 1 else { return nil }
             rangeSeen = explicit
             last = next
@@ -291,30 +299,48 @@ enum LibraryIntake {
 
     private static func classify(_ stem: String, _ parents: [String]) -> ([String], String) {
         let explicitTV = parents.contains { tvFolders.contains($0.lowercased()) }
-        var path = parents
         var seasonNumber: Int?
-        if let last = path.last, let found = season.firstMatch(in: last, range: NSRange(last.startIndex..., in: last)) {
-            let range = found.range(at: found.range(at: 1).location == NSNotFound ? 2 : 1)
-            seasonNumber = number((last as NSString).substring(with: range))
-            path.removeLast()
+        func acceptSeason(_ number: Int?) -> Bool {
+            guard let number, seasonNumber == nil || seasonNumber == number else { return false }
+            seasonNumber = number
+            return true
         }
-        let label = path.last.flatMap { tvFolders.contains($0.lowercased()) ? nil : $0 }
+        // A season may stand alone or follow a show name, in either a
+        // directory or the prefix of a filename such as "节目.第二季.EP03".
+        func withoutSeason(_ text: String) -> String? {
+            guard let found = season.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return text }
+            let range = found.range(at: found.range(at: 1).location == NSNotFound ? 2 : 1)
+            guard acceptSeason(number((text as NSString).substring(with: range))) else { return nil }
+            return (text as NSString).substring(to: found.range.location)
+        }
+        var label: String?
+        for folder in parents.reversed() {
+            guard let name = withoutSeason(folder) else { return ([], stem) }
+            if name.isEmpty { continue }
+            label = name.trimmingCharacters(in: CharacterSet(charactersIn: " ._-"))
+            break
+        }
         var show = "", rest = "", episodeNumber: Int?
         if let found = episode.firstMatch(in: stem, range: NSRange(stem.startIndex..., in: stem)) {
-            show = clean((stem as NSString).substring(to: found.range.location))
+            guard let name = withoutSeason((stem as NSString).substring(to: found.range.location)) else { return ([], stem) }
+            show = clean(name)
             for i in 1...3 where found.range(at: i).location != NSNotFound {
-                seasonNumber = number((stem as NSString).substring(with: found.range(at: i)))
+                guard acceptSeason(number((stem as NSString).substring(with: found.range(at: i)))) else { return ([], stem) }
             }
             episodeNumber = number((stem as NSString).substring(with: found.range(at: 4)))
             rest = (stem as NSString).substring(from: NSMaxRange(found.range))
             guard episodeNumber != nil else { return ([], stem) }
         } else if explicitTV || seasonNumber != nil {
-            let prefix = stem.replacingOccurrences(of: #"(?i)^e"#, with: "", options: .regularExpression)
-            episodeNumber = Int(prefix)
+            let base = withoutRelease(stem)
+            guard let found = shortEpisode.firstMatch(in: base, range: NSRange(base.startIndex..., in: base))
+            else { return ([], stem) }
+            let digits = found.range(at: found.range(at: 1).location == NSNotFound ? 2 : 1)
+            episodeNumber = Int((base as NSString).substring(with: digits))
+            rest = (base as NSString).substring(from: NSMaxRange(digits))
             guard episodeNumber != nil else { return ([], stem) }
         }
         if let index = episodeNumber {
-            if show.isEmpty, let label { show = clean(label) }
+            if show.isEmpty, let label, !tvFolders.contains(label.lowercased()) { show = clean(label) }
             guard !show.isEmpty, (1...9999).contains(index) else { return ([], stem) }
             let n = seasonNumber ?? 1
             guard let range = episodeRange(rest, season: n, first: index) else { return ([], stem) }
@@ -325,10 +351,14 @@ enum LibraryIntake {
         return (["Movies", title], title)
     }
 
-    private static func clean(_ name: String) -> String {
+    private static func withoutRelease(_ name: String) -> String {
         let release = #"(?i)[ ._\-\[(]+(?:\d{3,4}[pi]|4k|8k|uhd|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|remux|[xh]\.?26[45]|hevc|av1|hdr(?:10)?)(?![a-z0-9]).*$"#
-        let year = #"^(.+?) [(\[]?((?:19|20)\d{2})[)\]]?$"#
         return name.replacingOccurrences(of: release, with: "", options: .regularExpression)
+    }
+
+    private static func clean(_ name: String) -> String {
+        let year = #"^(.+?) [(\[]?((?:19|20)\d{2})[)\]]?$"#
+        return withoutRelease(name)
             .replacingOccurrences(of: #"[._\\/:*?"<>|\p{Cc}\s]+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: " -"))
             .replacingOccurrences(of: year, with: "$1 ($2)", options: .regularExpression)
