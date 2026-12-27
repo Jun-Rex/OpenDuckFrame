@@ -348,9 +348,3 @@ enum MainMenuBuilder {
         return mainMenu
     }
 }
-
-#if !SP_APP_STORE
-extension AppDelegate {
-    @MainActor @objc func showLibraryWindow(_ sender: Any?) { LibraryWindow.show() }
-}
-#endif

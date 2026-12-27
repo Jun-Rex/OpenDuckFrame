@@ -115,6 +115,7 @@ enum LibraryWorker {
         var pending: [Job] = []
         var present = Set<String>()
         var inaccessible: [String: String] = [:]
+        let depth = URL(fileURLWithPath: config.inbox, isDirectory: true).pathComponents.count
         for item in input {
             let key = LibraryService.key([scope, item.video.path])
             present.insert(key)
@@ -127,6 +128,10 @@ enum LibraryWorker {
             let stamp = LibraryService.key([item.stamp])
             let prior = state.records[key]
             if var record = prior, record.stamp == stamp {
+                if record.relativeSource == nil {
+                    record.relativeSource = item.video.pathComponents.dropFirst(depth).joined(separator: "/")
+                    state.records[key] = record
+                }
                 if let issue = item.issue {
                     record.phase = "review"
                     record.detail = issue == "unsupported_format" ? issue : "identify"
@@ -144,6 +149,7 @@ enum LibraryWorker {
             } else {
                 discard(prior?.workID)
                 var record = LibraryRecord(name: item.video.lastPathComponent, stamp: stamp, updated: now)
+                record.relativeSource = item.video.pathComponents.dropFirst(depth).joined(separator: "/")
                 if let receipt = prior?.receipt, receipt.sourceStamp == LibraryService.key([item.videoStamp]) {
                     record.receipt = receipt
                 } else if let prior, prior.receipt == nil {
@@ -168,12 +174,14 @@ enum LibraryWorker {
                                                   updated: missing.updated)
                     completed.phase = "done"
                     completed.receipt = receipt
+                    completed.relativeSource = missing.relativeSource
                     completed.detail = (receipt.folders + [receipt.movie]).joined(separator: "/")
                     state.records[key] = completed
                 } else if let legacy = missing.legacy {
                     var completed = LibraryRecord(name: missing.name, stamp: legacy.stamp, updated: missing.updated)
                     completed.phase = "done"
                     completed.detail = legacy.destination
+                    completed.relativeSource = missing.relativeSource
                     state.records[key] = completed
                 } else {
                     state.records.removeValue(forKey: key)

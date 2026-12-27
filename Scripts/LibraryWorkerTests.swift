@@ -68,6 +68,10 @@ struct LibraryWorkerTests {
         try bytes.write(to: inbox.appendingPathComponent("Show.S02E03.mp4"))
         let first = try tick(0)
         precondition(first.count == 3 && Set(first.values) == ["waiting"])
+        let originalPaths = try LibraryService.snapshot().rows.compactMap(\.relativeSource)
+        precondition(Set(originalPaths) == Set(first.keys))
+        let cli = try LibraryService.rows()
+        precondition(cli.allSatisfy { $0.relativeSource == nil })
         let early = try tick(45)
         precondition(first == early)
         let subtitle = movie.deletingPathExtension().appendingPathExtension("en.srt")
@@ -104,6 +108,9 @@ struct LibraryWorkerTests {
         let companion = target.deletingPathExtension().appendingPathExtension("fr.srt")
         try Data("arrived later".utf8).write(to: late)
         _ = try tick(310)
+        let addingTrack = try LibraryService.snapshot().rows.first { $0.name == movie.lastPathComponent }
+        precondition(addingTrack?.phase == "waiting" && addingTrack?.destination == target.path,
+                     "The verified library movie must stay playable while a new track settles")
         _ = try tick(369.99)
         precondition(!fm.fileExists(atPath: companion.path))
         let supplemented = try tick(370)
@@ -123,6 +130,8 @@ struct LibraryWorkerTests {
         try Data("late audio".utf8).write(to: movie.deletingPathExtension().appendingPathExtension("fr.mka"))
         _ = try tick(390)
         let rejected = try tick(451)
+        let blocked = try LibraryService.snapshot().rows.first { $0.name == movie.lastPathComponent }
+        precondition(blocked?.destination == nil)
         let audio = target.deletingPathExtension().appendingPathExtension("fr.mka")
         precondition(rejected[movie.lastPathComponent] == "review" && !fm.fileExists(atPath: audio.path))
         try saved.write(to: target)

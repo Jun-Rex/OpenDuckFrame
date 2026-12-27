@@ -2,15 +2,15 @@
 import AppKit
 
 /// Settings and status only. The library worker owns the queue even after the window closes.
-@MainActor final class LibraryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+@MainActor final class LibraryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private static var current: LibraryWindow?
 
-    static func show() {
-        if current == nil { current = LibraryWindow() }
+    static func show(play: ((URL) -> Void)? = nil) {
+        if current == nil { current = LibraryWindow(play: play) }
         current?.window.makeKeyAndOrderFront(nil)
     }
 
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 530),
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 600),
                                   styleMask: [.titled, .resizable, .closable, .miniaturizable],
                                   backing: .buffered, defer: false)
     private let inbox = NSTextField(labelWithString: "")
@@ -24,38 +24,33 @@ import AppKit
     private let save = NSButton(title: L("library.save"), target: nil, action: nil)
     private let busy = NSProgressIndicator()
     private let table = NSTableView()
+    private let search = NSSearchField()
+    private let filter = NSPopUpButton()
     private let empty = NSTextField(wrappingLabelWithString: "")
+    private let emptyAction = NSButton(title: L("library.openInbox"), target: nil, action: nil)
     private let scanStatus = NSTextField(labelWithString: "")
     private let scan = NSButton(title: L("library.scanNow"), target: nil, action: nil)
     private let retry = NSButton(title: L("library.retryNow"), target: nil, action: nil)
     private let reveal = NSButton(title: L("library.reveal"), target: nil, action: nil)
+    private let playButton = NSButton(title: L("library.play"), target: nil, action: nil)
+    private let play: ((URL) -> Void)?
     private var snapshot: LibrarySnapshot?
-    private var rows: [LibraryRow] { snapshot?.rows ?? [] }
+    private var rows: [LibraryRow] = []
     private var scanning = false
     private var opening = false
     private var timer: Timer?
     private var reading = false
     private var saved: LibraryConfiguration?
 
-    private override init() {
+    private init(play: ((URL) -> Void)?) {
+        self.play = play
         super.init()
         window.title = L("library.title")
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentMinSize = NSSize(width: 540, height: 410)
+        window.contentMinSize = NSSize(width: 540, height: 460)
         window.center()
         build()
-        do {
-            saved = try LibraryService.configuration()
-            if let saved {
-                setPath(saved.inbox, on: inbox)
-                setPath(saved.root, on: root)
-                mode.selectItem(at: modes.firstIndex(of: saved.mode) ?? 0)
-                enabled.state = saved.enabled ? .on : .off
-            }
-        } catch {
-            DispatchQueue.main.async { self.report(error) }
-        }
         changed()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
@@ -143,32 +138,56 @@ import AppKit
             button.toolTip = button.title + " (" + shortcut + ")"
         }
         let header = NSStackView(views: [title, NSView(), scanStatus, scan])
-        let rowActions = NSStackView(views: [NSView(), retry, reveal])
+        search.placeholderString = L("library.search")
+        search.setAccessibilityLabel(L("library.search"))
+        search.delegate = self
+        search.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        filter.identifier = NSUserInterfaceItemIdentifier("library.filter")
+        filter.setAccessibilityLabel(L("library.filter"))
+        filter.addItems(withTitles: filters)
+        filter.target = self
+        filter.action = #selector(filterChanged)
+        let tools = NSStackView(views: [search, filter])
+        playButton.target = self
+        playButton.action = #selector(playSelected)
+        playButton.image = NSImage(systemSymbolName: "play.fill", accessibilityDescription: nil)
+        playButton.imagePosition = .imageLeading
+        playButton.isHidden = play == nil
+        let rowActions = NSStackView(views: [retry, NSView(), reveal, playButton])
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         table.headerView = nil
-        table.rowHeight = 44
+        table.rowHeight = 48
         table.style = .fullWidth
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("item")))
         table.delegate = self
         table.dataSource = self
+        table.target = self
+        table.doubleAction = #selector(openClickedRow)
         table.setAccessibilityLabel(title.stringValue)
         scroll.documentView = table
         empty.alignment = .center
         empty.textColor = .secondaryLabelColor
-        empty.translatesAutoresizingMaskIntoConstraints = false
+        emptyAction.target = self
+        emptyAction.action = #selector(openSavedInbox)
+        emptyAction.isHidden = true
+        let placeholder = NSStackView(views: [empty, emptyAction])
+        placeholder.orientation = .vertical
+        placeholder.alignment = .centerX
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [grid, hint, actions, header, scroll, rowActions])
+        let stack = NSStackView(views: [grid, hint, actions, header, tools, scroll, rowActions])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
         stack.setCustomSpacing(20, after: actions)
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
-        content.addSubview(empty)
-        for view in [grid, hint, actions, header, scroll, rowActions] {
+        content.addSubview(placeholder)
+        for view in stack.arrangedSubviews {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         NSLayoutConstraint.activate([
@@ -176,8 +195,8 @@ import AppKit
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -22),
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
-            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
-            empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            placeholder.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            placeholder.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             empty.widthAnchor.constraint(equalTo: scroll.widthAnchor, constant: -32)
         ])
     }
@@ -251,7 +270,19 @@ import AppKit
             }
             do {
                 let latest = try await Task.detached { try LibraryService.snapshot() }.value
-                if config == saved { display(latest) }
+                guard config == saved else { return }
+                if saved != latest.config {
+                    let editing = window.isDocumentEdited
+                    saved = latest.config
+                    if !editing {
+                        setPath(saved?.inbox ?? "", on: inbox)
+                        setPath(saved?.root ?? "", on: root)
+                        mode.selectItem(at: modes.firstIndex(of: saved?.mode ?? "") ?? 0)
+                        enabled.state = saved?.enabled == true ? .on : .off
+                    }
+                    changed()
+                }
+                display(latest)
             } catch {
                 display(nil)
                 empty.stringValue = error.localizedDescription
@@ -260,13 +291,50 @@ import AppKit
     }
 
     private func display(_ latest: LibrarySnapshot?) {
+        let previous = snapshot?.rows
+        snapshot = latest
+        if previous != latest?.rows {
+            filterChanged()
+        } else {
+            updateActions()
+        }
+    }
+
+    private let filters = [L("library.all"), L("library.active"), L("library.review"), L("library.done")]
+
+    func controlTextDidChange(_ notification: Notification) { filterChanged() }
+
+    @objc private func filterChanged() {
         let selectedID = selected?.id
         let previous = rows
-        snapshot = latest
-        empty.stringValue = L("library.empty")
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var counts = [Int](repeating: 0, count: filters.count)
+        let group = filter.indexOfSelectedItem
+        rows = (snapshot?.rows ?? []).filter { row in
+            if !query.isEmpty && !(row.relativeSource ?? row.name).localizedStandardContains(query)
+                && row.destination?.localizedStandardContains(query) != true { return false }
+            let kind: Int
+            switch row.phase {
+            case "waiting", "running": kind = 1
+            case "done": kind = 3
+            default: kind = 2
+            }
+            counts[0] += 1
+            counts[kind] += 1
+            return group == 0 || group == kind
+        }
+        for index in filters.indices {
+            filter.item(at: index)?.title = "\(filters[index]) (\(counts[index]))"
+        }
+        empty.stringValue = query.isEmpty && group == 0 ? L("library.empty") : L("library.noMatches")
         empty.isHidden = !rows.isEmpty
         defer { updateActions() }
         guard previous != rows else { return }
+        if previous.map(\.id) == rows.map(\.id) {
+            let changed = IndexSet(rows.indices.filter { rows[$0] != previous[$0] })
+            table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
+            return
+        }
         table.reloadData()
         if let selectedID, let index = rows.firstIndex(where: { $0.id == selectedID }) {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
@@ -298,9 +366,16 @@ import AppKit
         save.isEnabled = ready && window.isDocumentEdited
         let current = ready && saved == selection
         openInbox.isEnabled = current && !opening && !inbox.stringValue.isEmpty
+        emptyAction.isHidden = snapshot?.enabled != true || snapshot?.rows.isEmpty != true
+        emptyAction.isEnabled = openInbox.isEnabled
         scan.isEnabled = current && snapshot?.enabled == true
         retry.isEnabled = scan.isEnabled && selected?.id != nil && (selected?.phase == "retry" || selected?.phase == "review")
-        reveal.isEnabled = current && selected?.phase == "done" && selected?.destination?.hasPrefix("/") == true
+        let completed = selected?.phase == "done"
+        let destination = selected?.destination?.hasPrefix("/") == true
+        reveal.title = selected == nil || completed ? L("library.reveal") : L("library.showSource")
+        reveal.toolTip = reveal.title + " (⇧⌘F)"
+        reveal.isEnabled = current && !opening && (completed ? destination : selected?.relativeSource != nil)
+        playButton.isEnabled = current && !opening && play != nil && destination
     }
 
     @objc private func openSavedInbox() {
@@ -315,6 +390,7 @@ import AppKit
             do {
                 // Check the network path only on request, off the UI thread.
                 let directory = try await Task.detached {
+                    try LibraryService.checkLocation(for: config)
                     let attributes = try FileManager.default.attributesOfItem(atPath: config.inbox)
                     guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw LibraryIssue.path }
                     return URL(fileURLWithPath: config.inbox, isDirectory: true)
@@ -328,8 +404,46 @@ import AppKit
     }
 
     @objc private func revealSelected() {
-        guard reveal.isEnabled, let path = selected?.destination else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: false)])
+        if reveal.isEnabled { openSelection(playMovie: false) }
+    }
+
+    @objc private func playSelected() {
+        if playButton.isEnabled { openSelection(playMovie: true) }
+    }
+
+    @objc private func openClickedRow() {
+        guard table.clickedRow >= 0, table.clickedRow == table.selectedRow else { return }
+        if playButton.isEnabled { playSelected() } else { revealSelected() }
+    }
+
+    private func openSelection(playMovie: Bool) {
+        guard let row = selected, let config = saved else { return }
+        let useOutput = playMovie || row.phase == "done"
+        let directory = useOutput ? config.root : config.inbox
+        guard let path = useOutput ? row.destination : row.relativeSource.map({ config.inbox + "/" + $0 }) else { return }
+        opening = true
+        updateActions()
+        Task {
+            defer { opening = false; updateActions() }
+            do {
+                let file = try await Task.detached {
+                    try LibraryService.checkLocation(for: config)
+                    let url = URL(fileURLWithPath: path, isDirectory: false)
+                    let base = URL(fileURLWithPath: directory, isDirectory: true)
+                    guard url.resolvingSymlinksInPath().path.hasPrefix(base.resolvingSymlinksInPath().path + "/"),
+                          (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                        throw LibraryIssue.missing
+                    }
+                    return url
+                }.value
+                guard Self.current === self, selection == config, selected?.id == row.id,
+                      selected?.destination == row.destination, selected?.relativeSource == row.relativeSource else { return }
+                if playMovie { play?(file) }
+                else { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+            } catch {
+                if Self.current === self, selection == config, selected?.id == row.id { report(error) }
+            }
+        }
     }
 
     @objc private func retrySelected() {
@@ -343,11 +457,12 @@ import AppKit
     }
 
     private func requestScan(retrying id: String?) {
+        guard let config = saved else { return }
         scanning = true
         updateActions()
         Task {
             do {
-                try await Task.detached { try LibraryService.scanNow(retrying: id) }.value
+                try await Task.detached { try LibraryService.scanNow(retrying: id, for: config) }.value
             } catch {
                 if Self.current === self { report(error) }
             }
@@ -380,12 +495,13 @@ import AppKit
         case "retry": phase = row.retryAt.map { L("library.retryAt", time($0)) } ?? L("library.retry")
         default: phase = L("library.review")
         }
-        let name = NSTextField(labelWithString: row.name)
+        let name = NSTextField(labelWithString: row.relativeSource ?? row.name)
         name.lineBreakMode = .byTruncatingMiddle
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         name.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let status = NSTextField(labelWithString: phase)
-        if row.phase == "review" || row.phase == "retry" { status.font = .boldSystemFont(ofSize: NSFont.systemFontSize) }
+        status.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        if row.phase == "done" || row.phase == "waiting" { status.textColor = .secondaryLabelColor }
         let top = NSStackView(views: [name, status])
         top.distribution = .fill
         let detail = NSTextField(labelWithString: row.detail)
@@ -393,15 +509,37 @@ import AppKit
         detail.lineBreakMode = .byTruncatingTail
         detail.textColor = .secondaryLabelColor
         detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let cell = NSStackView(views: [top, detail])
-        cell.orientation = .vertical
-        cell.alignment = .leading
-        cell.spacing = 2
-        cell.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        top.widthAnchor.constraint(equalTo: cell.widthAnchor, constant: -20).isActive = true
-        detail.widthAnchor.constraint(equalTo: top.widthAnchor).isActive = true
-        cell.toolTip = [row.name, phase, row.detail].joined(separator: "\n")
+        let text = NSStackView(views: [top, detail])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 3
+        top.widthAnchor.constraint(equalTo: text.widthAnchor).isActive = true
+        detail.widthAnchor.constraint(equalTo: text.widthAnchor).isActive = true
+        let icon = indicator(row)
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        icon.setAccessibilityElement(false)
+        let cell = NSStackView(views: [icon, text])
+        cell.alignment = .centerY
+        cell.distribution = .fill
+        cell.spacing = 8
+        cell.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
+        cell.toolTip = [name.stringValue, phase, row.detail].joined(separator: "\n")
         return cell
+    }
+
+    private func indicator(_ row: LibraryRow) -> NSView {
+        let (symbol, color): (String, NSColor) = switch row.phase {
+        case "waiting": ("clock", .secondaryLabelColor)
+        case "running": ("timelapse", .controlAccentColor)
+        case "retry": ("arrow.triangle.2.circlepath", .systemOrange)
+        case "done": ("checkmark.circle", .systemGreen)
+        default: ("exclamationmark.triangle.fill", .systemOrange)
+        }
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.contentTintColor = color
+        return icon
     }
 }
 #endif

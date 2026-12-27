@@ -95,7 +95,8 @@ the controls. Start and stop stay at the bottom.
 - **NAS library.** In a direct build with **File → NAS Library…**, choose a dedicated
   folder for finished downloads and the mounted NAS folder that contains `Movies` and `TV`.
   [Background imports](docs/command-line.md#nas-library) include existing videos and leave originals in place.
-  The folder button opens the saved watch folder. The queue shows rendering progress when available.
+  Search the queue by filename or folder, or filter by status. Double-click a completed
+  video to play it. For a naming conflict, use **Show Original in Finder** to locate the file.
   To add subtitles or audio later, put matching files beside the unchanged original.
   The Mac verifies both videos and only adds missing files.
 

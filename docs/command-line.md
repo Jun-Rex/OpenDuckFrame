@@ -184,6 +184,10 @@ A paused download can look complete after a minute without changes. For example,
 `Harbor (2025).mkv` and `Harbor (2025).en.srt` go together under `Movies/Harbor (2025)/`.
 For a series, use `Harbor S01E02.mkv` or `Harbor 1x02.mkv` to file the episode
 under `TV/Harbor/Season 01/Harbor S01E02/`. Originals stay in the watch folder.
+In a season folder, `Harbor Season 2/03.1080p.mp4` is episode 3 and
+`Harbor Season 2/E04-E05.mkv` covers episodes 4 and 5. Chinese names such as
+`海边日记第二季/03.mp4` and `海边日记第2季第04-05集.mkv` also work. If the folder
+and filename disagree about the season, the queue asks you to check the name.
 The worker accepts MP4, MOV, M4V, MKV and WebM. Other recognized video formats
 appear in the queue for review.
 
@@ -214,6 +218,11 @@ the encoder and retries after playback ends. It can still copy originals or add
 matching tracks. A manual export runs independently.
 
 The folder button beside **Watch folder** opens the saved location in Finder.
+Search by filename or folder across the full import history and filter by status.
+**Needs attention** includes scheduled retries. Select a pending job and use
+**Show Original in Finder** to locate the source. For completed imports, double-click
+the row or click **Play** to watch the saved copy. If the same video is already
+paused in the player, it resumes in that window.
 The window refreshes every three seconds and shows the last scan or an offline
 warning. During rendering, the queue shows progress and estimated time left
 when available. Reconnect the share and click **Scan Now** to check for files. Select
@@ -221,7 +230,8 @@ a job and use **Retry** after resolving a problem, or **Show in Finder** to
 locate a completed video. If the worker is busy, try again after the job ends.
 
 `odf library status` prints this queue separately from `odf jobs` as a JSON
-array. Rows have `name`, `phase` and `detail`. Job rows include `id` and may
+array. It lists unfinished jobs first and fills up to 200 rows with the most
+recent completed jobs. Rows have `name`, `phase` and `detail`. Job rows include `id` and may
 include `destination` for completed imports or `retryAt` for scheduled retries
 (Unix time in seconds). During rendering, `fraction` runs from 0 to 1 and
 `remaining` gives the estimated seconds left when available. Use `phase` for scripts. Possible values

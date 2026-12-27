@@ -1820,15 +1820,20 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     @discardableResult
     func handleDuplicateMediaOpen(url: URL,
-                                  incomingSecurityScopedGrant: Bool = true) -> Bool {
+                                  incomingSecurityScopedGrant: Bool = true,
+                                  resumePaused: Bool = false) -> Bool {
         let path = SPMainThreadSentinel.phase("open.normalizePath") {
             url.standardizedFileURL.path
         }
         guard openMediaPath == path, hasMediaSession, let core else { return false }
         let replaying = core.state == .ended
         switch core.state {
-        case .opening, .playing, .paused:
+        case .opening, .playing:
             break
+        case .paused:
+            // An explicit Play in the NAS queue should resume this window.
+            // Finder's normal duplicate-open action only brings it forward.
+            if resumePaused { core.play() }
         case .ended:
             yieldDirectoryScanToForegroundIO()
             core.play()

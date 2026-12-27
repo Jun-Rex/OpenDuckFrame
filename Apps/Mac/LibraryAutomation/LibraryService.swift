@@ -76,13 +76,14 @@ struct LibraryConfiguration: Codable, Equatable, Sendable {
 }
 
 enum LibraryIssue: LocalizedError {
-    case path, offline, agent, busy
+    case path, offline, agent, busy, missing
     var errorDescription: String? {
         switch self {
         case .path: NSLocalizedString("library.pathError", comment: "")
         case .offline: NSLocalizedString("library.offline", comment: "")
         case .agent: NSLocalizedString("library.agentError", comment: "")
         case .busy: NSLocalizedString("library.agentBusy", comment: "")
+        case .missing: NSLocalizedString("library.missing", comment: "")
         }
     }
 }
@@ -90,8 +91,9 @@ enum LibraryIssue: LocalizedError {
 struct LibrarySnapshot: Sendable {
     let rows: [LibraryRow]
     let checked: Date?
-    let enabled: Bool
+    let config: LibraryConfiguration?
     let offline: Bool
+    var enabled: Bool { config?.enabled == true }
 }
 
 struct LibraryRow: Codable, Equatable, Sendable {
@@ -103,6 +105,7 @@ struct LibraryRow: Codable, Equatable, Sendable {
     var retryAt: Date?
     var fraction: Double?
     var remaining: Int?
+    var relativeSource: String?
 }
 
 /// Progress is temporary. Keep it separate from durable records, so an
@@ -142,6 +145,7 @@ struct LibraryRecord: Codable, Equatable {
     var next: Date?
     var workID: String?
     var receipt: LibraryReceipt?
+    var relativeSource: String?
     // An older queue recorded only a relative destination. Keep this until
     // both endpoints are verified, including across retries and restarts.
     struct LegacyImport: Codable, Equatable {
@@ -209,6 +213,15 @@ enum LibraryService {
 
     static func settings() throws -> Settings? { try read(Settings.self, at: preferences) }
     static func configuration() throws -> LibraryConfiguration? { try settings()?.config }
+
+    /// A reconnected share may reuse the path of a different volume. Only
+    /// probe the mount when the user opens a file, never on a UI refresh.
+    static func checkLocation(for config: LibraryConfiguration) throws {
+        guard let current = try settings(), current.config == config else { throw LibraryIssue.offline }
+        if config.enabled || !current.volumes.isEmpty {
+            guard (try? config.check()) == current.volumes else { throw LibraryIssue.offline }
+        }
+    }
     static func queue(_ config: LibraryConfiguration) -> URL {
         directory.appendingPathComponent(config.scope + ".json")
     }
@@ -223,11 +236,13 @@ enum LibraryService {
         return state
     }
 
-    static func rows() throws -> [LibraryRow] { try snapshot().rows }
+    // Keep the bounded CLI status response. The window searches the entire
+    // local history, without walking the NAS or exposing inbox paths to tools.
+    static func rows() throws -> [LibraryRow] { try snapshot(includeHistory: false).rows }
 
-    static func snapshot() throws -> LibrarySnapshot {
+    static func snapshot(includeHistory: Bool = true) throws -> LibrarySnapshot {
         guard let config = try configuration() else {
-            return LibrarySnapshot(rows: [], checked: nil, enabled: false, offline: false)
+            return LibrarySnapshot(rows: [], checked: nil, config: nil, offline: false)
         }
         let state = try state(config)
         let progress = try? read(LibraryProgress.self, at: LibraryProgress.url)
@@ -240,17 +255,19 @@ enum LibraryService {
         }
         var rows: [LibraryRow] = []
         for (id, record) in sorted {
-            if record.phase == "done" && rows.count >= 200 { break }
+            if !includeHistory && record.phase == "done" && rows.count >= 200 { break }
             if state.inaccessible?[id] != nil { continue }
             var row = record.row
             row.id = id
+            if includeHistory { row.relativeSource = record.relativeSource }
             row.retryAt = record.next
             if record.phase == "running", let progress, progress.workID == record.workID,
                progress.started == record.updated {
                 row.fraction = progress.fraction
                 row.remaining = progress.remaining
             }
-            if let receipt = record.receipt, record.phase == "done" {
+            let addingTracks = includeHistory && (record.phase == "waiting" || record.phase == "running")
+            if let receipt = record.receipt, record.phase == "done" || addingTracks {
                 row.destination = ([config.root] + receipt.folders + [receipt.movie]).joined(separator: "/")
             }
             rows.append(row)
@@ -262,21 +279,22 @@ enum LibraryService {
             rows.insert(LibraryRow(name: config.inbox, phase: "retry",
                                    detail: LibraryIssue.offline.localizedDescription), at: 0)
         }
-        return LibrarySnapshot(rows: rows, checked: state.checked, enabled: config.enabled, offline: state.offline)
+        return LibrarySnapshot(rows: rows, checked: state.checked, config: config, offline: state.offline)
     }
 
     /// Change only the chosen job, under the same lock as the worker. Never
     /// terminate an active export to run a manual scan.
-    static func scanNow(retrying id: String? = nil) throws {
-        try requestScan(retrying: id) {
+    static func scanNow(retrying id: String? = nil, for config: LibraryConfiguration) throws {
+        try requestScan(retrying: id, expected: config) {
             guard try control(["kickstart", "gui/\(getuid())/\(label)"]) else { throw LibraryIssue.agent }
         }
     }
 
-    static func requestScan(retrying id: String?, launch: () throws -> Void) throws {
+    static func requestScan(retrying id: String?, expected: LibraryConfiguration? = nil, launch: () throws -> Void) throws {
         let store = JobStore(root: directory)
         try store.transaction {
             guard let config = try configuration(), config.enabled else { throw LibraryIssue.agent }
+            if let expected, expected != config { throw LibraryIssue.offline }
             guard let lock = try store.workerLock() else { throw LibraryIssue.busy }
             do {
                 defer { try? lock.close() }
@@ -317,7 +335,8 @@ enum LibraryService {
             let domain = "gui/\(getuid())"
             let service = "\(domain)/\(label)"
             let previous = try settings()
-            let volumes = config.enabled ? try config.check() : ""
+            let previousVolumes = previous?.config.scope == config.scope ? previous?.volumes : nil
+            let volumes = config.enabled ? try config.check() : (previousVolumes ?? "")
             let updated = Settings(config: config, volumes: volumes)
             let oldPlist = try? Data(contentsOf: agent)
             let loaded = try control(["print", service])
