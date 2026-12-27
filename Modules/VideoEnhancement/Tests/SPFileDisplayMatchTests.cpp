@@ -101,6 +101,45 @@ static void checkBudget() {
         finish(32000);
         finish(43000, 1);
         assert(playback.divisor == 1 && !available.pressured());
+        // Even without an initial pair of spikes, a steady 43 ms provider
+        // falls a whole frame behind a 24 FPS movie in 32 groups.
+        warm();
+        for (int i = 0; i < 31; ++i) finish(43000, std::max(1, 8 - i / 6));
+        assert(playback.divisor == 1 && !available.pressured());
+        finish(43000, 1);
+        assert(playback.reducedFPS(rate, 24) == (hz == 120 ? 60 : 48));
+        assert(!playback.played(available, 9e6) && playback.played(available, 1e6));
+        finish(43000, 1);
+        assert(playback.divisor == 1);
+        // A faster group between slower ones clears the spike counter. Count
+        // both durations in full so the same mean load also triggers relief.
+        for (int slow : {42200, 44500}) {
+            warm();
+            for (int i = 0; i < 60 && playback.divisor == 1; ++i) {
+                finish(slow, 1);
+                finish(84400 - slow, 1);
+            }
+            assert(playback.reducedFPS(rate, 24) == (hz == 120 ? 60 : 48));
+        }
+        warm();
+        for (int i = 0; i < 120; ++i) {
+            finish(44500, 1);
+            finish(38834, 1);
+        }
+        assert(playback.divisor == 1 && playback.deficitUs == 0);
+        for (int i = 0; i < 24; ++i) finish(43000, 1);
+        for (int i = 0; i < 3; ++i) finish(30000, 1);
+        assert(playback.divisor == 1 && playback.deficitUs == 0);
+        for (int i = 0; i < 24; ++i) finish(43000, 1);
+        assert(playback.divisor == 1);
+        // One large stall followed by alternating jitter is not sustained overload.
+        warm();
+        finish(100000, 1);
+        for (int i = 0; i < 120; ++i) {
+            finish(43000, 1);
+            finish(40000, 1);
+        }
+        assert(playback.divisor == 1);
     }
     FileInferenceBudget wait;
     SPFileDisplayBudget budget;
@@ -181,6 +220,13 @@ static void checkSlowPlayback() {
                     assert(!budget.played(wait, 1e6));
                     return budget.reducedFPS(rate, source);
                 };
+                for (int i = 0; i < 48; ++i)
+                    budget.completed(wait, int64_t(wallUs * 1.02), wallUs, rate, source);
+                assert(budget.divisor == 1);
+                for (int i = 0; i < 4; ++i)
+                    budget.completed(wait, int64_t(wallUs * 1.02), wallUs, rate, source);
+                assert(budget.divisor != 1);
+                budget = {}; wait.reset();
                 if (speed < 1) {
                     for (int i = 0; i < 2; ++i)
                         budget.completed(wait, int64_t(1.2e6 / source), wallUs, rate, source);

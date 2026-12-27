@@ -39,20 +39,25 @@ struct SPFileDisplayBudget {
     int divisor = 1;
     int64_t anchorUs = 0;
     double heldUs = 0, retryUs = 0;
-    double deficitUs = 0, earnedUs = 0;
+    double deficitUs = 0, earnedUs = 0, spikeUs = 0;
     bool deferredReduction = false;
 
     void completed(FileInferenceBudget &wait, int64_t elapsedUs, double wallPeriodUs,
                    const SPRateRequest &rate, double sourceFPS, int64_t availableUs = 0) {
         wait.completed(elapsedUs, wallPeriodUs);
+        if (rate.kind != SPRateKind::FixedFPS || divisor == original || wallPeriodUs <= 0 || elapsedUs <= 0) return;
+        // Alternating slow and fast groups may never trip the spike counter.
+        // Accumulate their actual net cost. Discount only the largest single
+        // excess above the 4% margin until the deficit is repaid.
+        const double balance = deficitUs + elapsedUs - wallPeriodUs;
+        deficitUs = std::max(0., balance);
+        spikeUs = std::min(deficitUs, std::max(spikeUs, elapsedUs - 1.04 * wallPeriodUs));
         // Two slightly late groups can still fit in the frames already queued.
         // Count only lost time, retire it with faster groups, and never spend
         // more than one source period or borrow from a future presentation.
-        if (divisor == 1 && rate.kind == SPRateKind::FixedFPS && wallPeriodUs > 0) {
+        if (divisor == 1) {
             // At startup the queued pictures can be originals from the old
             // mode. Only count time earned by this provider on this grid.
-            const double balance = deficitUs + elapsedUs - wallPeriodUs;
-            deficitUs = std::max(0., balance);
             earnedUs = std::min(wallPeriodUs, earnedUs + std::max(0., -balance));
             // Small overruns can clear the pressure counter without ever
             // making back the time borrowed from the queue.
@@ -62,8 +67,8 @@ struct SPFileDisplayBudget {
                 return;
             }
         }
-        if (rate.kind != SPRateKind::FixedFPS || (!wait.pressured() && !deferredReduction) ||
-            divisor == original || (divisor != 1 && heldUs < 1e6)) return;
+        if ((!wait.pressured() && !deferredReduction && deficitUs - spikeUs < wallPeriodUs) ||
+            (divisor != 1 && heldUs < 1e6)) return;
         const double hz = double(rate.fps.num) / rate.fps.den;
         // Playback speed changes the inference deadline, not the timeline of the file.
         // Compare both rates in media seconds or a 24 FPS movie at 0.25x can drop to 12.
@@ -73,7 +78,7 @@ struct SPFileDisplayBudget {
         // At 30 to 60 doubling is no less work.
         else divisor = divisor != doubled && hz > 2.02 * sourceFPS * divisor ? doubled : original;
         heldUs = 0;
-        deficitUs = earnedUs = 0;
+        deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;
         wait.reset();
     }
@@ -85,7 +90,7 @@ struct SPFileDisplayBudget {
         if (divisor == 1 || heldUs < retryUs) return false;
         divisor = 1;
         heldUs = 0;
-        deficitUs = earnedUs = 0;
+        deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;
         wait.reset();
         return true;
