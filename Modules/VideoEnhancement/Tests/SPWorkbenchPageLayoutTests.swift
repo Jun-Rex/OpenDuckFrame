@@ -167,7 +167,7 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
       func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
       let groups = descendants(host).compactMap { $0 as? WorkbenchPages.FormGroup }
       let input = host === pages.sourceHost
-      let counts = airBeta ? [1, 1] : (input ? [4, 2] : [3, 3])
+      let counts = airBeta ? [1, 1] : (input ? [4, 2] : [3, 5])
       precondition(groups.count == counts.count, "\(context): expected two groups")
       for (index, group) in groups.enumerated() {
        let box = group.convert(group.bounds, to: root)
@@ -213,6 +213,8 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
        precondition(scalers[0].isEnabled == supported && scalers[1].isEnabled == supported && scalers[2].isEnabled)
        precondition(scalers[0] === pages.srLibraryButtons["apple.low-sr"] && scalers[1] === pages.srLibraryButtons["apple.video-sr"] &&
                     scalers[2] === pages.srLibraryButtons["artcnn.c4f16"])
+       precondition(scalers[3] === pages.srLibraryButtons["metalfx.spatial"] && scalers[4] === pages.srLibraryButtons["lanczos"])
+       precondition(scalers[3].isEnabled == ScalerSelection.supportsMetalFX && scalers[4].isEnabled)
       }
       checked += 1
      }

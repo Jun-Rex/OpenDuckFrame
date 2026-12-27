@@ -797,13 +797,18 @@ NSError *writingError(AVAssetWriter *writer) {
     sp::SPFileSceneTracker scenes;
     const bool direct = !info.crop && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
         CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output);
+    const bool interpolate = _request.rate != SPOfflineRateOriginal || _grid.slow > 1;
     // Animation only: the later pictures showing the same drawing as `previous`, and the last of them.
-    const bool animation = _request.animation && (_request.rate != SPOfflineRateOriginal || _grid.slow > 1);
+    const bool animation = _request.animation && interpolate;
     std::vector<CMTime> repeats;
     Frame drawing, repeat;
     bool resting = false;
     auto sendPair = [&](Frame next, Frame raw, bool cut, bool tail) {
-        auto steps = repeats.empty() ? _grid.interval(previous.pts, next.pts, cut, tail, _resume)
+        // Compare converted inputs from this movie's RGBA-half pool. Leave held drawings
+        // on their own grid so motion still spans every repeat.
+        const bool still = interpolate && !cut && !tail && repeats.empty() &&
+            identicalInputs(previous.buffer(), next.buffer());
+        auto steps = repeats.empty() ? _grid.interval(previous.pts, next.pts, cut, tail, _resume, still)
                                      : _grid.held(previous.pts, repeats, next.pts);
         repeats.clear();
         for (size_t i = 0; i < steps.size();) {
@@ -924,7 +929,7 @@ NSError *writingError(AVAssetWriter *writer) {
         // A drawing held up to a cut, a gap or the end of the movie doesn't move on to the next one.
         const bool ends = !repeats.empty() && (cut || !raw.pixels || !withinHold(repeat.pts, raw.pts));
         Frame last = ends ? [_frames original:repeat] : Frame{};
-        Frame frame = !raw.pixels ? Frame{} : direct && _request.rate == SPOfflineRateOriginal && _grid.slow == 1 ? raw : [_frames original:raw];
+        Frame frame = !raw.pixels ? Frame{} : direct && !interpolate ? raw : [_frames original:raw];
         _throttle->end();
         if (error) return error;
         if ((raw.pixels && !frame.pixels) || (ends && !last.pixels))

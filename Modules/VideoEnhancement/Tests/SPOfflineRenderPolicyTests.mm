@@ -205,6 +205,59 @@ static void testHeldDrawings() {
     for (auto p : {drawn, again, moved}) CVPixelBufferRelease(p);
 }
 
+static void testStillPairs() {
+    // A one-bit change to a subtitle or a highlight must still reach FRC. Ignore only row padding.
+    auto picture = [](uint8_t pad) {
+        CVPixelBufferRef p = nullptr;
+        assert(!CVPixelBufferCreate(nullptr, 18, 70, kCVPixelFormatType_64RGBAHalf, nullptr, &p));
+        assert(!CVPixelBufferLockBaseAddress(p, 0));
+        auto base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(p));
+        const auto stride = CVPixelBufferGetBytesPerRow(p);
+        std::memset(base, pad, stride * 70);
+        for (size_t y = 0; y < 70; ++y) std::memset(base + y * stride, 0, 18 * 8);
+        CVPixelBufferUnlockBaseAddress(p, 0);
+        return p;
+    };
+    auto a = picture(0), b = picture(255);
+    assert(identicalInputs(a, b));
+    for (size_t y : {0, 32, 47, 69}) {
+        for (int i = 0; i < 2; ++i) {
+            assert(!CVPixelBufferLockBaseAddress(b, 0));
+            auto base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(b));
+            base[y * CVPixelBufferGetBytesPerRow(b) + 17 * 8 + 4] ^= 1;
+            CVPixelBufferUnlockBaseAddress(b, 0);
+            assert(identicalInputs(a, b) == (i == 1));
+        }
+    }
+    CVPixelBufferRelease(a);
+    CVPixelBufferRelease(b);
+
+    // A fixed-rate hold uses copies. Other rates keep each timestamp, including slow motion.
+    for (auto rate : {SPOfflineRateOriginal, SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120})
+        for (int slow : {1, 2, 4}) {
+            Grid grid{24000./1001, rate, slow, CMTimeMake(7,10)};
+            const auto at = [&](int i) { return CMTimeAdd(grid.start, CMTimeMake(i * 1001, 24000)); };
+            for (int i : {0, 1}) {
+                auto moving = grid.interval(at(i), at(i+1), false);
+                for (size_t first = 0; first < moving.size(); ++first) {
+                    const auto resume = moving[first].pts;
+                    auto held = grid.interval(at(i), at(i+1), false, false, resume, true);
+                    size_t count = 0;
+                    for (auto step : held) {
+                        assert(step.mode == Mode::none && !step.next);
+                        for (int64_t j = 0; j < step.copies; ++j) {
+                            auto pts = j ? grid.fixedTick(step.pts, j) : step.pts;
+                            if (CMTimeCompare(pts, resume) < 0) continue;
+                            assert(first + count < moving.size() && CMTimeCompare(pts, moving[first + count].pts) == 0);
+                            ++count;
+                        }
+                    }
+                    assert(count == moving.size() - first);
+                }
+            }
+        }
+}
+
 static void testGrid() {
     for (int fps : {24, 25, 30, 50, 60}) for (int slow : {1, 2, 4}) {
         for (auto rate : {SPOfflineRateOriginal, SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120}) {
@@ -379,6 +432,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
         testHDRColor();
+        testStillPairs();
         testGrid();
         testHeldDrawings();
         testResume(root);

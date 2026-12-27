@@ -14,9 +14,10 @@ cp "$PRODUCTS/OpenDuckFrame.app/Contents/Resources/default.metallib" "$TEST_DIR/
 printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.openduckframe.headless</string><key>CFBundleExecutable</key><string>test</string></dict></plist>' > "$TEST_DIR/Probe.app/Contents/Info.plist"
 xcrun clang++ -std=c++17 -fobjc-arc -I "$ROOT/Apps/Mac/Capture" -I "$ROOT/Modules/VideoEnhancement" \
   "$ROOT/Modules/VideoEnhancement/Tests/SPAppleLiveSizeTests.mm" \
-  -framework AppKit -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
+  -framework AppKit -framework Metal -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
   -Wl,-rpath,"$PRODUCTS" -o "$TEST"
-case "${1:-}" in ""|size|upscale|game) ;; *) echo "expected size, upscale or game" >&2; exit 2;; esac
+case "${1:-}" in ""|size|upscale|game|teardown) ;; *) echo "expected size, upscale, game or teardown" >&2; exit 2;; esac
 if [[ -z "${1:-}" || "$1" == size ]]; then "$TEST" "$DYLIB"; fi
 if [[ -z "${1:-}" || "$1" == upscale ]]; then "$TEST" "$DYLIB" upscale; fi
 if [[ -z "${1:-}" || "$1" == game ]]; then "$TEST" "$DYLIB" game; fi
+if [[ "${1:-}" == teardown ]]; then "$TEST" "$DYLIB" teardown; fi

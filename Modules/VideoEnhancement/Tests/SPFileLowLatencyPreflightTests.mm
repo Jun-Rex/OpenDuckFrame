@@ -6,7 +6,11 @@
 // Only this test binary links this stand-in. Exercise the real provider and
 // NV12 conversion, including a session refusal at the first pair after commit.
 static int attempts;
-static bool reject;
+enum class Smaller { normal, refused, slower, timeout };
+static Smaller smaller;
+static bool reject, slowNative;
+static dispatch_semaphore_t delayed;
+static int measuredGroups;
 
 static CVPixelBufferRef frame(int width, int height) {
     CVPixelBufferRef b = nullptr;
@@ -31,7 +35,7 @@ static CVPixelBufferRef frame(int width, int height) {
 }
 - (BOOL)prepareWidth:(int)w height:(int)h frames:(NSInteger)n error:(NSError **)error {
     ++attempts;
-    if (reject) return NO;
+    if (reject || (smaller == Smaller::refused && w < 1920)) return NO;
     _width = w; _height = h; _frames = n;
     return YES;
 }
@@ -39,6 +43,19 @@ static CVPixelBufferRef frame(int width, int height) {
 - (void)invalidate {}
 - (BOOL)submitPrevious:(CVPixelBufferRef)a current:(CVPixelBufferRef)b previousPTS:(CMTime)pa currentPTS:(CMTime)pb
                phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)done {
+    if (token == 0 && phases.count == 2) {
+        ++measuredGroups;
+        if (slowNative && _width == 1920) usleep(45000);
+        if (smaller == Smaller::slower && _width < 1920) usleep(80000);
+        if (smaller == Smaller::timeout && _width < 1920) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1100 * NSEC_PER_MSEC),
+                           dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                done(token, nil, 0, nil);
+                dispatch_semaphore_signal(delayed);
+            });
+            return YES;
+        }
+    }
     NSMutableArray *outputs = [NSMutableArray array];
     for (NSNumber *phase in phases) {
         if (_frames != 3 && phase.doubleValue != 0.5) return NO;
@@ -117,7 +134,60 @@ static bool nativeSize(BOOL onlyMidpoint) {
     return valid && attempts == (onlyMidpoint ? 1 : 0);
 }
 
+// Only the generated pictures may run smaller. A refused smaller session
+// must leave the working native one in place, including at first submission.
+static bool fitted(Smaller choice) {
+    auto *provider = [[SPFileLowLatencyEngine alloc] initWithSourceFPS:24 pictures:2.5];
+    auto sample = frame(1920, 1080);
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    // A thin caption and its chroma would disappear if we kept the smaller
+    // synthetic stand-in (flat Y=48, UV=128) instead of restoring the source.
+    CVPixelBufferLockBaseAddress(sample, 0);
+    static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(sample, 0))[900 * CVPixelBufferGetBytesPerRowOfPlane(sample, 0) + 600] = 214;
+    static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(sample, 1))[450 * CVPixelBufferGetBytesPerRowOfPlane(sample, 1) + 600] = 90;
+    CVPixelBufferUnlockBaseAddress(sample, 0);
+    reject = false; slowNative = true; smaller = choice; measuredGroups = 0;
+    delayed = dispatch_semaphore_create(0);
+    [provider prepareWithSample:sample completion:^(BOOL ok, NSString *) {
+        if (!ok) abort();
+        dispatch_semaphore_signal(ready);
+    }];
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    const auto size = provider.fileInferenceSize;
+    reject = true; attempts = 0;
+    __block BOOL valid = NO;
+    if (![provider submitPrevious:sample current:sample previousPTSUs:0 currentPTSUs:41667
+                           phases:@[@0.375, @0.75] token:9 completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *outputs,
+                                                                  double, NSError *error) {
+        valid = !error && outputs.count == 2;
+        for (SPOwnedPixelBuffer *output in outputs) {
+            auto out = output.buffer;
+            valid &= CVPixelBufferGetWidth(out) == 1920 && CVPixelBufferGetHeight(out) == 1080 &&
+                     CVPixelBufferGetPixelFormatType(out) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            if (choice == Smaller::normal && valid) {
+                CVPixelBufferLockBaseAddress(out, kCVPixelBufferLock_ReadOnly);
+                valid &= static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(out, 0))[900 * CVPixelBufferGetBytesPerRowOfPlane(out, 0) + 600] == 214;
+                valid &= static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(out, 1))[450 * CVPixelBufferGetBytesPerRowOfPlane(out, 1) + 600] == 90;
+                CVPixelBufferUnlockBaseAddress(out, kCVPixelBufferLock_ReadOnly);
+            }
+        }
+        dispatch_semaphore_signal(ready);
+    }]) abort();
+    dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    bool pass = valid && measuredGroups >= 4 && attempts == 0 && CGSizeEqualToSize(size, provider.fileInferenceSize) &&
+        (choice != Smaller::normal ? size.width == 1920 : (size.width <= 1280 && size.width > 0 && size.width * 9 == size.height * 16));
+    if (choice == Smaller::timeout) {
+        pass &= measuredGroups == 5;
+        pass &= !dispatch_semaphore_wait(delayed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }
+    printf("slow native, smaller case=%d width=%.0f groups=%d valid=%d\n", int(choice), size.width, measuredGroups, pass);
+    CVPixelBufferRelease(sample);
+    [provider invalidate];
+    return pass;
+}
+
 int main() { @autoreleasepool {
     alarm(15);
-    return check(false) && check(true) && nativeSize(NO) && nativeSize(YES) ? 0 : 1;
+    return check(false) && check(true) && nativeSize(NO) && nativeSize(YES) &&
+        fitted(Smaller::normal) && fitted(Smaller::refused) && fitted(Smaller::slower) && fitted(Smaller::timeout) ? 0 : 1;
 } }

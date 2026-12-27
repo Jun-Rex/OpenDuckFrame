@@ -8,7 +8,7 @@
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 <p align="center">Apple silicon · macOS 14+ · <a href="LICENSE">Source available, commercial use by permission</a></p>
 
-First use and resetting the default preset select **Apple low latency** on supported macOS 26+ devices, at X2 or, on [high-tier Macs](docs/features.md#performance-tiers), X4, with ODF-VFI fast X2 as the fallback on other supported Macs. Saved engine choices are preserved. ODF-VFI remains selectable: it is a four-stage structural reduction of RIFE 4.25 using the upstream weights without retraining. Existing RIFE 4.25 profiles remain compatible and run ODF-VFI; the app validates the actual four-stage weights when loading. Visual results remain content-dependent.
+First use and resetting the default preset select **Apple low latency** on supported macOS 26+ devices, with the frame rate matched to the display. Other supported Macs start with ODF-VFI fast X2. Saved engine choices are preserved. ODF-VFI remains selectable: it is a four-stage structural reduction of RIFE 4.25 using the upstream weights without retraining. Existing RIFE 4.25 profiles remain compatible and run ODF-VFI; the app validates the actual four-stage weights when loading. Visual results remain content-dependent.
 
 ## About
 
@@ -18,11 +18,11 @@ control frame generation and upscaling from one workbench. Processing happens on
 your Mac, without an account or uploading your picture.
 
 - **Frame generation.** Choose Apple low latency (default where supported), ODF-VFI, or Apple FRC.
-  Matched to your display, a 24 FPS movie becomes an even 60 or 120.
+  With **Match display**, a 24 FPS movie can target 60 or 120 FPS.
   Available frame-rate and quality settings follow the selected engine and source;
   Apple options require runtime hardware/system support. Watch the actual output rate.
   Achieved performance depends on the source, settings and Mac.
-- **Upscaling.** Choose Apple real-time or Apple video super resolution on supported macOS 26+ systems. Larger inputs may be reduced before processing. Live Apple video SR currently requires frame generation to be off.
+- **Upscaling.** Choose Apple real-time or Apple video super resolution on supported macOS 26+ systems. Larger inputs may be reduced before processing. Live Apple video SR requires frame generation to be off. For a window or display, you can also use Lanczos or, on supported Macs, MetalFX Spatial.
 - **See what it does.** Drag a line between the original and the enhanced picture, and watch the delay and missed pictures.
 - **A workbench for everyday use.** Save profiles for games, films and animation, or enhance part of a window. Remembered apps can start enhancement automatically and stop it when you switch apps.
   Window and display output follow the
@@ -32,7 +32,7 @@ your Mac, without an account or uploading your picture.
   control, and Finder Quick Look previews.
 - **Export an enhanced copy.** Save an MP4, MOV, M4V, MKV or WebM at 1440p or 4K, at 60 or 120 FPS,
   in slow motion or with noise or compression blocks removed. HDR10 and HLG movies stay HDR.
-  Try ten seconds first. Exports queue in the background. The original stays as it is.
+  Try ten seconds first. [Export](docs/features.md#exporting-an-enhanced-copy) uses Apple frame-rate conversion and ArtCNN independently of playback settings. Jobs queue in the background. The original stays as it is.
 - **On-device subtitles.** Generate, translate and export text subtitles on
   supported macOS versions. macOS may download its language models first.
 - **Private by design.** No account or ads. Community packages with usage statistics default to sharing installation-level activity. You can switch it off in Settings → Privacy Settings. Each error or frame rate report requires your approval. See [PRIVACY.md](PRIVACY.md).
@@ -123,20 +123,26 @@ create, rename or delete a profile.
 
 | Profile | Starting settings |
 |---|---|
-| **Default** or **Film** | Frame generation matched to the display, with scaling off. [High-tier Macs](docs/features.md#performance-tiers) reach 120 FPS on a 120 Hz display. For 1080p or higher, try Film and compare with the original picture first. |
-| **Frames + Upscale** | 2× frame generation and Apple real-time super resolution with automatic output sizing. |
-| **Efficient Duo** | The same combination with upscaling input capped at 480p and the smallest supported scale factor. For windows and displays, Apple low-latency interpolation also has a separate 720p processing limit. |
+| **Default** or **Film** | Frame generation matched to the display, with scaling off. [High-tier Macs](docs/features.md#performance-tiers) can target 120 FPS on a 120 Hz display. For 1080p or higher, try Film and compare with the original picture first. |
+| **Frames + Upscale** | For windows and displays, use MetalFX Spatial where available. Local file playback uses Apple real-time super resolution. |
+| **Efficient Duo** | Apple real-time super resolution with input capped at 480p and the smallest supported scale factor. For windows and displays, Apple low-latency interpolation also has a separate 720p processing limit. |
 
-The two upscaling profiles require Apple real-time super resolution on
-macOS 26 or later. Both use Apple low latency for frame generation where
-supported.
+With a new or reset default profile, turning on **Scale** for a window or
+display selects MetalFX Spatial where supported. When matching the display,
+the low tier can limit frame generation to 2× to keep the full output
+within its processing budget. MetalFX enlarges the captured
+picture directly, up to 2× within 3840 × 2160. **Frames + Upscale** pairs it
+with **Apple low latency** and **Match display** where available. Other
+supported Macs use ODF-VFI fast X2 for frame generation.
 
-With **Frames + Upscale** at its initial settings, the app skips upscaling
-if neither target dimension exceeds the source. Output stays at the original
-size and frame generation can continue. For a 1080p video that fills a larger
-window, set **SR input size** to **1080p** to [enlarge it anyway](docs/features.md#1080p-input).
-If upscaling can't run, frame generation goes on and the status line says why. **Efficient Duo** still uses its
-smaller input, so the result can lose detail or be smaller than the source.
+Apple real-time super resolution requires a supported Mac with macOS 26 or
+later. On a Mac without MetalFX, **Frames + Upscale** for windows and
+displays starts with that upscaler, [automatic 720p or 1080p input](docs/features.md#1080p-input)
+and fixed 2× frame generation. Check the status line for the active scaler.
+Frame generation can continue at the original size when scaling is skipped.
+
+**Efficient Duo** uses a smaller input. The result can lose detail or be
+smaller than the source.
 For a custom output, use even dimensions up to 3840×2160 or choose **Automatic**.
 
 To lift the 480p cap, choose **Scale → Output size → Automatic (supported factor)**.
@@ -175,9 +181,14 @@ times, queued work and the Mac's thermal state. A burst of work can add a
 little delay. The buffer shrinks again when processing settles.
 
 **Content** is available with Apple low latency on window and display inputs. For a game,
-choose **Game**: the buffer follows this Mac's measured processing time, so controls feel closer.
+choose **Game** to adjust the buffer to this Mac's measured processing time.
 If reducing detail is not enough, a game set to 4× can temporarily run at 2×.
 If 2× also falls behind, the game's own frames play without added delay and the app tries again later.
+
+To try **Content → Game prediction (Beta)**, use an automatic tier or 2× and turn off **Scale**.
+The app uses the two most recent captures to predict motion half a frame
+ahead. If quick turns distort the picture, switch back to **Game**.
+
 **Video** suits web video. It tracks the movie when the capture speed varies.
 It estimates 24, 25 or 30 FPS. **Match display** can also estimate a target for
 48, 50 or 60 FPS video. For example, once the app recognizes 60 FPS video on a
@@ -201,7 +212,8 @@ playback continues at the original rate while waiting for a keyframe.
 
 For local movies, Apple low latency requires uncropped 8-bit SDR BT.709 NV12
 frames. If the Mac reports that the source exceeds its dimension or pixel
-limit, the app tests a smaller processing size. Only the generated frames
+limit, the app tests a smaller processing size. It can also do this when
+generating several frames per pair takes too long. Only the generated frames
 are resized back to the source dimensions. Moving edges can look softer.
 Original frames keep their resolution unless you separately enable scaling.
 
