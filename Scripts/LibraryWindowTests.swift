@@ -120,6 +120,14 @@ enum LibraryWindowTests {
             NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: search)
         }
         func select(_ index: Int) { table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
+        func key(_ text: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = [],
+                 repeating: Bool = false, direct: Bool = false) {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, characters: text,
+                                         charactersIgnoringModifiers: text, isARepeat: repeating, keyCode: code)!
+            if direct { window.sendEvent(event) }
+            else { precondition(window.performKeyEquivalent(with: event)) }
+        }
         func show(_ index: Int) {
             filter.selectItem(at: index)
             precondition(filter.sendAction(filter.action, to: filter.target))
@@ -151,6 +159,9 @@ enum LibraryWindowTests {
                          filter.item(at: 3)?.title == L("library.done") + " (1)")
             query("01.MP4")
             precondition(table.numberOfRows == 2)
+            key("f", 3, .command)
+            key("\u{f701}", 125, [.numericPad, .function], direct: true)
+            precondition(window.firstResponder === table && table.selectedRow == 0)
             select(1)
             precondition(play.isEnabled)
             show(3)
@@ -170,14 +181,44 @@ enum LibraryWindowTests {
             await waitUntil { !played.isEmpty }
             precondition(played == [output])
             try! fm.moveItem(at: away, to: inbox)
+            // Clearing a filter must reveal the selected video, even at the
+            // end of a long queue. The first Return only focuses the result.
+            query("")
+            window.contentView!.layoutSubtreeIfNeeded()
+            precondition(table.selectedRow == 204 && table.visibleRect.intersects(table.rect(ofRow: 204)))
+            window.makeFirstResponder(table)
+            key("f", 3, .command)
+            precondition(search.currentEditor() != nil)
+            key("\r", 36, direct: true)
+            precondition(window.firstResponder === table && table.selectedRow == 204)
+            key("\r", 36, repeating: true)
+            precondition(play.isEnabled && played == [output])
+            key("\r", 36)
+            await waitUntil { played.count > 1 }
+            precondition(played == [output, output])
             query("Other-9.mov")
             precondition(table.numberOfRows == 1)
             select(0)
             precondition(!play.isEnabled && !button("library.reveal").isEnabled)
             query("No matches here")
             precondition(table.numberOfRows == 0 && !play.isEnabled)
+            key("f", 3, .command)
+            key("\r", 36)
+            precondition(search.currentEditor() != nil && table.selectedRow == -1)
+            window.makeFirstResponder(table)
             query("")
             precondition(table.numberOfRows == 205)
+            // Follow the same visible movie during a background refresh
+            // without jumping back to the selected row below the viewport.
+            select(204)
+            table.scroll(NSPoint(x: 0, y: table.rect(ofRow: 40).minY + 7))
+            let offset = table.visibleRect.minY - table.rect(ofRow: 40).minY
+            for n in 0..<10 { add("New-\(n).mov", "waiting") }
+            try! JSONEncoder().encode(state).write(to: LibraryService.queue(config), options: .atomic)
+            await waitUntil { table.numberOfRows == 215 }
+            precondition(table.selectedRow == 214 && abs(table.visibleRect.minY - table.rect(ofRow: 50).minY - offset) < 1)
+            key("\r", 36)
+            precondition(table.visibleRect.intersects(table.rect(ofRow: 214)) && play.isEnabled && played.count == 2)
             // A completed job acquires a searchable destination even when
             // the user leaves a query active during the background export.
             query("Completed-episode.mp4")
@@ -191,8 +232,21 @@ enum LibraryWindowTests {
             select(0)
             query("Queued.mkv")
             precondition(table.selectedRow == 0 && play.isEnabled)
+            // Editing a setting enables the default Save button. Pressing
+            // Return in the queue must never invoke it or open a stale file.
+            let save = button("library.save")
+            let enabled = button("library.enabled")
+            save.target = table
+            save.action = #selector(NSTableView.deselectAll(_:))
+            enabled.performClick(nil)
+            precondition(save.isEnabled && !play.isEnabled)
+            key("f", 3, .command)
+            key("\r", 36)
+            precondition(window.firstResponder === table && table.selectedRow == 0)
+            key("\r", 36)
+            precondition(window.isDocumentEdited && table.selectedRow == 0 && played.count == 2)
             window.close()
-            print("Library window checks passed (volume identity, offline folders, history, filters, selection and playback).")
+            print("Library window checks passed (volume identity, offline folders, history, filters, viewport, shortcuts and playback).")
             exit(0)
         }
         app.run()

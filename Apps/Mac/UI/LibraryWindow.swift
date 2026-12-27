@@ -5,14 +5,21 @@ import AppKit
 @MainActor final class LibraryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private static var current: LibraryWindow?
 
+    private final class QueueWindow: NSWindow {
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if (delegate as? LibraryWindow)?.handleShortcut(event) == true { return true }
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
     static func show(play: ((URL) -> Void)? = nil) {
         if current == nil { current = LibraryWindow(play: play) }
         current?.window.makeKeyAndOrderFront(nil)
     }
 
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 600),
-                                  styleMask: [.titled, .resizable, .closable, .miniaturizable],
-                                  backing: .buffered, defer: false)
+    private let window = QueueWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 600),
+                                     styleMask: [.titled, .resizable, .closable, .miniaturizable],
+                                     backing: .buffered, defer: false)
     private let inbox = NSTextField(labelWithString: "")
     private let root = NSTextField(labelWithString: "")
     private let openInbox = NSButton(title: "", target: nil, action: nil)
@@ -141,6 +148,7 @@ import AppKit
         let header = NSStackView(views: [title, NSView(), scanStatus, scan])
         search.placeholderString = L("library.search")
         search.setAccessibilityLabel(L("library.search"))
+        search.toolTip = L("library.search") + " (⌘F)"
         search.delegate = self
         search.setContentHuggingPriority(.defaultLow, for: .horizontal)
         search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -317,7 +325,7 @@ import AppKit
         snapshot = latest
         searchKeys = keys
         if previous != latest?.rows {
-            filterChanged()
+            updateRows(refreshing: true)
         } else {
             updateActions()
         }
@@ -327,7 +335,9 @@ import AppKit
 
     func controlTextDidChange(_ notification: Notification) { filterChanged() }
 
-    @objc private func filterChanged() {
+    @objc private func filterChanged() { updateRows(refreshing: false) }
+
+    private func updateRows(refreshing: Bool) {
         let selectedID = selected?.id
         let previous = rows
         let query = Self.searchKey(search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -357,12 +367,62 @@ import AppKit
             table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
             return
         }
+        // A new download can push every row down while someone is browsing
+        // history. Keep the same movie at the same offset after a refresh.
+        let visible = table.visibleRect
+        let range = table.rows(in: visible)
+        let first = range.location
+        let followSelection = !refreshing || NSLocationInRange(table.selectedRow, range)
+        let offset = previous.indices.contains(first) ? visible.minY - table.rect(ofRow: first).minY : 0
         table.reloadData()
+        if refreshing, first > 0, previous.indices.contains(first), let id = previous[first].id,
+           let index = rows.firstIndex(where: { $0.id == id }) {
+            table.scroll(NSPoint(x: visible.minX, y: table.rect(ofRow: index).minY + offset))
+        }
         if let selectedID, let index = rows.firstIndex(where: { $0.id == selectedID }) {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            if followSelection { table.scrollRowToVisible(index) }
         } else {
             table.deselectAll(nil)
+            if !refreshing { table.scroll(.zero) }
         }
+    }
+
+    private func focusResults() {
+        guard !rows.isEmpty, window.makeFirstResponder(table) else { return }
+        let index = max(0, table.selectedRow)
+        table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        table.scrollRowToVisible(index)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard control === search, !textView.hasMarkedText(),
+              selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.insertNewline(_:))
+        else { return false }
+        focusResults()
+        return true
+    }
+
+    // Handle Return before the window's default Save button. Searching
+    // selects a result for inspection. Only a second Return opens it.
+    private func handleShortcut(_ event: NSEvent) -> Bool {
+        guard window.attachedSheet == nil, event.type == .keyDown else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if modifiers == .command, event.charactersIgnoringModifiers == "f", window.makeFirstResponder(search) {
+            search.selectText(nil)
+            return true
+        }
+        guard modifiers.isEmpty, event.keyCode == 36 || event.keyCode == 76 else { return false }
+        if let editor = search.currentEditor() as? NSTextView, window.firstResponder === editor {
+            if editor.hasMarkedText() { editor.keyDown(with: event) }
+            else if !event.isARepeat { focusResults() }
+            return true
+        }
+        guard window.firstResponder === table else { return false }
+        guard !event.isARepeat else { return true }
+        if NSLocationInRange(table.selectedRow, table.rows(in: table.visibleRect)) { openRow() }
+        else { focusResults() }
+        return true
     }
 
     private var selected: LibraryRow? {
@@ -433,6 +493,10 @@ import AppKit
 
     @objc private func openClickedRow() {
         guard table.clickedRow >= 0, table.clickedRow == table.selectedRow else { return }
+        openRow()
+    }
+
+    private func openRow() {
         if playButton.isEnabled { playSelected() } else { revealSelected() }
     }
 
