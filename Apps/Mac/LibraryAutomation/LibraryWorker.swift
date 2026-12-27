@@ -11,8 +11,12 @@ enum LibraryWorker {
 
     private static var work: URL { LibraryService.directory.appendingPathComponent("Work") }
 
-    private static func discard(_ id: String?) {
-        guard let id, id.count == 64, id.allSatisfy(\.isHexDigit) else { return }
+    private static func discard(_ record: LibraryRecord?, for key: String) {
+        // Only remove the private workspace belonging to this exact record.
+        // Older queues computed its name from the full group stamp.
+        guard let record, let id = record.workID, ["auto", "frames", "original"].contains(where: {
+            LibraryService.key([key, record.legacyWorkGroup ?? record.workSource ?? record.stamp, $0]) == id
+        }) else { return }
         try? FileManager.default.removeItem(at: work.appendingPathComponent(id))
     }
 
@@ -20,6 +24,7 @@ enum LibraryWorker {
         let item: LibraryInput
         let key: String
         let id: String
+        let workID: String
     }
 
     /// launchd won't start another tick while this one is running. Keep discovering
@@ -29,6 +34,17 @@ enum LibraryWorker {
         let store = JobStore(root: LibraryService.directory)
         guard let lock = try store.workerLock() else { return }
         defer { try? lock.close() }
+        // The agent stays loaded when its folders change. Drain the replacement
+        // queue under the same single-writer lock after suspending the old job.
+        var current = settings
+        while true {
+            try drain(current, now: fixedTime, poll: poll)
+            guard let next = try LibraryService.settings(), next.config.enabled, next != current else { return }
+            current = next
+        }
+    }
+
+    private static func drain(_ settings: LibraryService.Settings, now fixedTime: Date?, poll: DispatchTimeInterval) throws {
         let config = settings.config
         var state = try LibraryService.state(config)
         var stored = state
@@ -55,9 +71,18 @@ enum LibraryWorker {
             }
             state.checked = fixedTime ?? .now
             do {
-                guard try config.check() == settings.volumes else { throw LibraryIssue.offline }
+                try LibraryService.checkVolumes(settings)
                 let inbox = URL(fileURLWithPath: config.inbox, isDirectory: true)
-                let input = try LibraryIntake.scan(inbox)
+                let input = try LibraryIntake.scan(inbox) { video, stamp in
+                    let key = LibraryService.key([config.scope, video.path])
+                    guard let receipt = state.records[key]?.receipt,
+                          receipt.sourceStamp == LibraryService.key([stamp]),
+                          receipt.folders.first == "Movies" || receipt.folders.first == "TV",
+                          receipt.folders.allSatisfy(LibraryPublisher.valid), LibraryPublisher.valid(receipt.movie),
+                          [receipt.sourceHash, receipt.movieHash].allSatisfy({ $0.count == 64 && $0.allSatisfy(\.isHexDigit) })
+                    else { return nil }
+                    return (receipt.folders, (receipt.movie as NSString).deletingPathExtension)
+                }
                 state.offline = false
                 let jobs = discover(input, in: &state, for: config, now: fixedTime ?? .now, active: active)
                 try save()
@@ -78,8 +103,8 @@ enum LibraryWorker {
                 deadline = DispatchTime.now() + poll
             }
             guard let job = pending.popLast(), var record = state.records[job.key] else { break }
-            if record.workID != job.id { discard(record.workID) }
-            record.workID = job.id
+            record.workID = job.workID
+            record.workSource = LibraryService.key([job.item.videoStamp])
             record.phase = "running"
             record.detail = job.item.folders.joined(separator: "/")
             record.updated = fixedTime ?? .now
@@ -89,14 +114,20 @@ enum LibraryWorker {
 
             let finished = DispatchSemaphore(value: 0)
             let result = OSAllocatedUnfairLock<LibraryRecord?>(initialState: nil)
-            DispatchQueue.global(qos: .utility).async { [record] in
+            let task = Task.detached(priority: .utility) { [record] in
+                defer { finished.signal() }
                 let completed = process(job, record: record, settings: settings)
                 result.withLock { $0 = completed }
-                finished.signal()
             }
             while finished.wait(timeout: deadline) == .timedOut {
                 deadline = DispatchTime.now() + poll
-                guard (try? LibraryService.settings()) == settings else { continue }
+                guard (try? LibraryService.settings()) == settings else {
+                    // Copying and hashing check cancellation between chunks.
+                    // Keep the lock until the old job has closed its files.
+                    task.cancel()
+                    pending = []
+                    continue
+                }
                 // An offline or partial scan must not interrupt the renderer or
                 // run a stale batch. launchd will retry on the next tick.
                 pending = (try? scan(whileRunning: job.key)) ?? []
@@ -105,8 +136,16 @@ enum LibraryWorker {
             guard let completed = result.withLock({ $0 }) else { throw LibraryIssue.agent }
             state.records[job.key] = completed
             try save()
-            if completed.workID == nil { discard(job.id) }
+            if completed.workID == nil { discard(record, for: job.key) }
         }
+    }
+
+    private static func interrupted(_ prior: LibraryRecord) -> LibraryRecord {
+        var record = prior
+        record.failures += 1
+        record.phase = record.failures >= 3 ? "review" : "retry"
+        record.detail = "interrupted"
+        return record
     }
 
     private static func discover(_ input: [LibraryInput], in state: inout LibraryState,
@@ -126,6 +165,27 @@ enum LibraryWorker {
                 continue
             }
             let stamp = LibraryService.key([item.stamp])
+            // Learn the source of an old grouped checkpoint as soon as it
+            // matches, even before retry is due. A changed group alone cannot
+            // prove the old source unless the old stamp was the video alone.
+            if var saved = state.records[key], let id = saved.workID {
+                let video = LibraryService.key([item.videoStamp])
+                let basis = saved.legacyWorkGroup ?? saved.workSource ?? saved.stamp
+                let sameSource = saved.workSource.map { $0 == video } ?? (saved.stamp == stamp || saved.stamp == video)
+                if sameSource && id == LibraryService.key([key, basis, config.mode]) {
+                    if saved.workSource == nil {
+                        saved.workSource = video
+                        saved.legacyWorkGroup = basis == video ? nil : basis
+                        state.records[key] = saved
+                    }
+                } else {
+                    discard(saved, for: key)
+                    saved.workID = nil
+                    saved.workSource = nil
+                    saved.legacyWorkGroup = nil
+                    state.records[key] = saved
+                }
+            }
             let prior = state.records[key]
             if var record = prior, record.stamp == stamp {
                 if record.relativeSource == nil {
@@ -139,17 +199,21 @@ enum LibraryWorker {
                     continue
                 }
                 if record.phase == "running" {
-                    record.failures += 1
-                    record.phase = record.failures >= 3 ? "review" : "retry"
-                    record.detail = "interrupted"
+                    record = interrupted(record)
                     state.records[key] = record
                 }
                 guard let ready = record.readyAt, ready <= now else { continue }
-                pending.append(Job(item: item, key: key, id: LibraryService.key([key, stamp, config.mode])))
+                // Publication includes every companion. Rendering only depends
+                // on the movie and mode. Reuse an older matching workspace in place.
+                let id = LibraryService.key([key, stamp, config.mode])
+                let render = record.workID ?? LibraryService.key([key, LibraryService.key([item.videoStamp]), config.mode])
+                pending.append(Job(item: item, key: key, id: id, workID: render))
             } else {
-                discard(prior?.workID)
                 var record = LibraryRecord(name: item.video.lastPathComponent, stamp: stamp, updated: now)
                 record.relativeSource = item.video.pathComponents.dropFirst(depth).joined(separator: "/")
+                record.workID = prior?.workID
+                record.workSource = prior?.workSource
+                record.legacyWorkGroup = prior?.legacyWorkGroup
                 if let receipt = prior?.receipt, receipt.sourceStamp == LibraryService.key([item.videoStamp]) {
                     record.receipt = receipt
                 } else if let prior, prior.receipt == nil {
@@ -166,7 +230,34 @@ enum LibraryWorker {
         state.inaccessible = inaccessible.isEmpty ? nil : inaccessible
         if inaccessible.isEmpty {
             for (key, missing) in state.records where key != active && !present.contains(key) && missing.phase != "done" {
-                discard(missing.workID)
+                // A partial subtitle temporarily hides its video from intake.
+                // Keep the checkpoint until the file reappears or actually leaves.
+                if missing.workID != nil, missing.receipt == nil, missing.legacy == nil {
+                    let input = URL(fileURLWithPath: config.inbox, isDirectory: true)
+                        .appendingPathComponent(missing.relativeSource ?? missing.name)
+                    // Old records only stored a basename. A different key means
+                    // the original was nested and we cannot tell if it left.
+                    let matches = LibraryService.key([scope, input.path]) == key
+                    if matches ? FileManager.default.fileExists(atPath: input.path) : missing.relativeSource == nil {
+                        if missing.phase == "running" {
+                            state.records[key] = interrupted(missing)
+                            continue
+                        }
+                        // A temporary marker cannot lift a manual hold or
+                        // shorten a scheduled retry for the same group.
+                        if missing.phase == "review" || missing.phase == "retry" { continue }
+                        if missing.phase != "waiting" || missing.detail != "settling" {
+                            var waiting = missing
+                            waiting.phase = "waiting"
+                            waiting.detail = "settling"
+                            waiting.updated = now
+                            waiting.next = nil
+                            state.records[key] = waiting
+                        }
+                        continue
+                    }
+                }
+                discard(missing, for: key)
                 if let receipt = missing.receipt {
                     // The inbox copy was moved away while new companions were pending.
                     // The last successful import still belongs to this video.
@@ -198,6 +289,7 @@ enum LibraryWorker {
         let root = URL(fileURLWithPath: config.root, isDirectory: true)
         var record = record
         func unchanged(allowingAdditions: Bool = false) throws {
+            try Task.checkCancellation()
             guard try LibraryService.settings() == settings, try config.check() == settings.volumes,
                   try LibraryIntake.current(item, allowingAdditions: allowingAdditions) else { throw CancellationError() }
         }
@@ -210,7 +302,10 @@ enum LibraryWorker {
                 // destination bytes before writing any missing tracks.
                 let receipt: LibraryReceipt
                 if let saved = record.receipt {
-                    guard saved.folders == item.folders,
+                    // A newer classifier may give this episode a different name.
+                    // Follow the verified import, never a new destination guess.
+                    guard saved.folders.first == "Movies" || saved.folders.first == "TV",
+                          saved.sourceStamp == LibraryService.key([item.videoStamp]),
                           try LibraryPublisher.fingerprint(item.video) == saved.sourceHash else {
                         throw LibraryPublishError.conflict
                     }
@@ -224,8 +319,8 @@ enum LibraryWorker {
                     receipt = LibraryReceipt(sourceStamp: LibraryService.key([item.videoStamp]), sourceHash: digest,
                                              folders: item.folders, movie: movie, movieHash: digest, generated: [])
                 }
-                let files = companions(item, reserving: [receipt.movie] + receipt.generated)
-                try LibraryPublisher.supplement(files, root: root, folders: item.folders, id: job.id,
+                let files = assets(item.sidecars, for: item.video, movie: receipt.movie, reserving: receipt.generated)
+                try LibraryPublisher.supplement(files, root: root, folders: receipt.folders, id: job.id,
                                                 videoName: receipt.movie, videoSHA256: receipt.movieHash,
                                                 beforeCommit: beforeCommit)
                 record.receipt = receipt
@@ -234,16 +329,17 @@ enum LibraryWorker {
             } else {
                 let started = record.updated
                 defer { try? FileManager.default.removeItem(at: LibraryProgress.url) }
-                let output = try LibraryRender.prepare(video: item.video, scratch: work.appendingPathComponent(job.id),
+                let output = try LibraryRender.prepare(video: item.video, scratch: work.appendingPathComponent(job.workID),
                                                        odf: LibraryService.executable, mode: config.mode, load: load,
+                                                       isCurrent: { (try? LibraryService.settings()) == settings },
                                                        shouldYield: LibraryPlayback.busy) { fraction, remaining in
-                    LibraryProgress(workID: job.id, started: started, fraction: fraction, remaining: remaining).save()
+                    LibraryProgress(workID: job.workID, started: started, fraction: fraction, remaining: remaining).save()
                 }
                 try beforeCommit()
                 let movie = LibraryAsset(source: output.video, name: item.title + "." + output.video.pathExtension)
-                let external = companions(item, reserving: [movie.name])
-                let generated = assets(output.sidecars, for: output.video, title: item.title,
-                                       reserving: [movie.name] + external.map(\.name))
+                let external = assets(item.sidecars, for: item.video, movie: movie.name)
+                let generated = assets(output.sidecars, for: output.video, movie: movie.name,
+                                       reserving: external.map(\.name))
                 // A fresh encode can have different bytes even for the same source.
                 var stageID = job.id
                 var sourceHash = output.sourceSHA256
@@ -270,7 +366,7 @@ enum LibraryWorker {
             record.failures = 0
         } catch is LibraryRender.Yielded {
             record.phase = "waiting"
-            record.detail = "playback"
+            record.detail = (try? LibraryService.settings()) == settings ? "playback" : "settling"
         } catch is CancellationError {
             record.phase = "waiting"
             record.detail = "settling"
@@ -288,23 +384,31 @@ enum LibraryWorker {
             record.next = max(record.updated, .now).addingTimeInterval(60 * pow(2, Double(min(record.failures - 1, 6))))
         }
         record.updated = max(.now, record.updated)
-        if record.phase == "done" || record.phase == "review" { record.workID = nil }
+        if record.phase == "done" || record.phase == "review" {
+            record.workID = nil
+            record.workSource = nil
+            record.legacyWorkGroup = nil
+        }
         return record
     }
 
-    private static func companions(_ input: LibraryInput, reserving names: [String]) -> [LibraryAsset] {
-        assets(input.sidecars, for: input.video, title: input.title, reserving: names)
-    }
-
-    private static func assets(_ files: [URL], for source: URL, title: String, reserving names: [String]) -> [LibraryAsset] {
-        var reserved = Set(names.map { $0.lowercased() })
+    private static func assets(_ files: [URL], for source: URL, movie: String,
+                               reserving names: [String] = []) -> [LibraryAsset] {
+        var reserved = Set(([movie] + names).map { $0.lowercased() })
+        let title = (movie as NSString).deletingPathExtension
         let stem = source.deletingPathExtension().lastPathComponent
+        let captionPrefix = source.lastPathComponent.lowercased() + ".ai."
         return files.map { file in
-            let suffix = file.lastPathComponent.dropFirst(stem.count)
-            var name = title + suffix
+            // Generated SRTs bind to the full video name, including its
+            // extension. Keep language tags intact when MKV becomes MP4.
+            let caption = file.pathExtension.lowercased() == "srt" &&
+                file.lastPathComponent.lowercased().hasPrefix(captionPrefix)
+            let suffix = file.lastPathComponent.dropFirst(caption ? source.lastPathComponent.count : stem.count)
+            let base = caption ? movie : title
+            var name = base + suffix
             var number = 2
             while !reserved.insert(name.lowercased()).inserted {
-                name = "\(title).\(number)\(suffix)"
+                name = "\(base).\(number)\(suffix)"
                 number += 1
             }
             return LibraryAsset(source: file, name: name)

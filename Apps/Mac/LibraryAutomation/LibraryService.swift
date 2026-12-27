@@ -40,38 +40,38 @@ struct LibraryConfiguration: Codable, Equatable, Sendable {
 
     var scope: String { LibraryService.key([inbox, root]) }
 
-    /// Only the selected inbox may feed the library. Never scan our own staging or output.
-    func check() throws -> String {
-        let input = URL(fileURLWithPath: inbox).resolvingSymlinksInPath().standardizedFileURL
-        let target = URL(fileURLWithPath: root).resolvingSymlinksInPath().standardizedFileURL
-        let a = input.path.lowercased() + "/", b = target.path.lowercased() + "/"
-        guard ["auto", "frames", "original"].contains(mode), inbox.hasPrefix("/"), root.hasPrefix("/"),
-              input.path != "/", target.path != "/", !b.hasPrefix(a),
+    fileprivate static func identity(_ path: String) throws -> [String] {
+        let url = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        guard path.hasPrefix("/"), url.path != "/",
+              try FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeDirectory
+        else { throw LibraryIssue.path }
+        var fs = statfs()
+        guard statfs(url.path, &fs) == 0 else { throw LibraryIssue.offline }
+        let mount = withUnsafeBytes(of: fs.f_mntonname) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        if url.path.hasPrefix("/Volumes/") && !mount.hasPrefix("/Volumes/") { throw LibraryIssue.offline }
+        guard fs.f_flags & UInt32(MNT_LOCAL) == 0 else { return [url.path] }
+        // A different share may mount under the same name.
+        let source = withUnsafeBytes(of: fs.f_mntfromname) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return [url.path, source]
+    }
+
+    /// Keep the original combined digest for existing queues and workers.
+    func check() throws -> String { try checkedSettings().volumes }
+
+    fileprivate func checkedSettings() throws -> LibraryService.Settings {
+        let input = try Self.identity(inbox), target = try Self.identity(root)
+        let a = input[0].lowercased() + "/", b = target[0].lowercased() + "/"
+        guard ["auto", "frames", "original"].contains(mode), !b.hasPrefix(a),
               !a.hasPrefix(b + "movies/"), !a.hasPrefix(b + "tv/"),
               a != b + ".downloads/", !a.hasPrefix(b + ".downloads/.odf-") else {
             throw LibraryIssue.path
         }
-        var sources: [String] = []
-        for url in [input, target] {
-            var fs = statfs()
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey])
-            guard values.isDirectory == true, statfs(url.path, &fs) == 0 else { throw LibraryIssue.offline }
-            let mount = withUnsafeBytes(of: fs.f_mntonname) {
-                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
-            }
-            if url.path.hasPrefix("/Volumes/") && !mount.hasPrefix("/Volumes/") { throw LibraryIssue.offline }
-            // Bind a network path to the configured share, even if another share mounts under the same name.
-            let source = withUnsafeBytes(of: fs.f_mntfromname) {
-                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
-            }
-            sources.append(url.path)
-            if fs.f_flags & UInt32(MNT_LOCAL) == 0 { sources.append(source) }
-        }
-        for path in [inbox, root] {
-            guard try FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeDirectory
-            else { throw LibraryIssue.path }
-        }
-        return LibraryService.key(sources)
+        return LibraryService.Settings(config: self, volumes: LibraryService.key(input + target),
+                                       inboxVolume: LibraryService.key(input), rootVolume: LibraryService.key(target))
     }
 }
 
@@ -144,6 +144,9 @@ struct LibraryRecord: Codable, Equatable {
     var failures = 0
     var next: Date?
     var workID: String?
+    var workSource: String?
+    // A migrated checkpoint stays in its original group-named folder.
+    var legacyWorkGroup: String?
     var receipt: LibraryReceipt?
     var relativeSource: String?
     // An older queue recorded only a relative destination. Keep this until
@@ -191,6 +194,14 @@ enum LibraryService {
     struct Settings: Codable, Equatable {
         let config: LibraryConfiguration
         let volumes: String
+        var inboxVolume: String?
+        var rootVolume: String?
+
+        // Adding independently verified bindings to old settings does not
+        // switch the active worker to another library.
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.config == rhs.config && lhs.volumes == rhs.volumes
+        }
     }
     static let label = "app.openduckframe.library"
     static let home = FileManager.default.homeDirectoryForCurrentUser
@@ -214,14 +225,37 @@ enum LibraryService {
     static func settings() throws -> Settings? { try read(Settings.self, at: preferences) }
     static func configuration() throws -> LibraryConfiguration? { try settings()?.config }
 
-    /// A reconnected share may reuse the path of a different volume. Only
-    /// probe the mount when the user opens a file, never on a UI refresh.
-    static func checkLocation(for config: LibraryConfiguration) throws {
-        guard let current = try settings(), current.config == config else { throw LibraryIssue.offline }
-        if config.enabled || !current.volumes.isEmpty {
-            guard (try? config.check()) == current.volumes else { throw LibraryIssue.offline }
+    /// Only upgrade an old binding after both endpoints match its original digest.
+    static func checkVolumes(_ expected: Settings) throws {
+        let verified = try expected.config.checkedSettings()
+        guard verified == expected else { throw LibraryIssue.offline }
+        if expected.inboxVolume == nil || expected.rootVolume == nil {
+            try JobStore(root: directory).transaction {
+                guard let current = try settings(), current == expected else { throw LibraryIssue.offline }
+                if current.inboxVolume == nil || current.rootVolume == nil {
+                    try JSONEncoder().encode(verified).write(to: preferences, options: .atomic)
+                }
+            }
         }
     }
+
+    enum Location { case inbox, root }
+
+    /// Read actions check only the selected endpoint, off the UI thread.
+    static func checkLocation(_ location: Location, for config: LibraryConfiguration) throws {
+        guard let current = try settings(), current.config == config else { throw LibraryIssue.offline }
+        let path = location == .inbox ? config.inbox : config.root
+        guard let actual = try? LibraryConfiguration.identity(path) else { throw LibraryIssue.offline }
+        if let expected = location == .inbox ? current.inboxVolume : current.rootVolume {
+            guard key(actual) == expected else { throw LibraryIssue.offline }
+        } else if config.enabled || !current.volumes.isEmpty {
+            // Two unchanged local paths have a known legacy binding even
+            // before the first scan. Otherwise require a full check once.
+            if current.volumes == config.scope && actual == [path] { return }
+            do { try checkVolumes(current) } catch { throw LibraryIssue.offline }
+        }
+    }
+
     static func queue(_ config: LibraryConfiguration) -> URL {
         directory.appendingPathComponent(config.scope + ".json")
     }
@@ -335,9 +369,10 @@ enum LibraryService {
             let domain = "gui/\(getuid())"
             let service = "\(domain)/\(label)"
             let previous = try settings()
-            let previousVolumes = previous?.config.scope == config.scope ? previous?.volumes : nil
-            let volumes = config.enabled ? try config.check() : (previousVolumes ?? "")
-            let updated = Settings(config: config, volumes: volumes)
+            let retained = previous?.config.scope == config.scope ? previous : nil
+            let updated = config.enabled ? try config.checkedSettings()
+                : Settings(config: config, volumes: retained?.volumes ?? "",
+                           inboxVolume: retained?.inboxVolume, rootVolume: retained?.rootVolume)
             let oldPlist = try? Data(contentsOf: agent)
             let loaded = try control(["print", service])
             let plist: [String: Any] = [

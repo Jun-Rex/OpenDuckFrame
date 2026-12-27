@@ -5,8 +5,43 @@ import Foundation
 @main
 struct LibraryWorkerTests {
     static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "export" {
+            let input = URL(fileURLWithPath: CommandLine.arguments[2])
+            let scratch = LibraryService.home
+            let checkpoint = scratch.appendingPathComponent(".odf-test.progress/0.mov")
+            let fm = FileManager.default
+            if input.lastPathComponent == "Switch.mp4" {
+                // Simulate a suspended renderer committing one segment on SIGTERM.
+                signal(SIGTERM, SIG_IGN)
+                let stopped = DispatchSemaphore(value: 0)
+                let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                signalSource.setEventHandler { @Sendable in stopped.signal() }
+                signalSource.resume()
+                try Data().write(to: input.appendingPathExtension("started"))
+                let result = stopped.wait(timeout: .now() + 8)
+                signalSource.cancel()
+                guard result == .success else { exit(1) }
+                try fm.createDirectory(at: checkpoint.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("saved".utf8).write(to: checkpoint)
+                print(#"{"event":"failed","error":"stopped"}"#)
+                exit(130)
+            }
+            precondition(input.lastPathComponent == "Checkpoint.mp4")
+            if fm.fileExists(atPath: checkpoint.path) {
+                print(#"{"event":"failed","error":"resumed"}"#)
+            } else {
+                try fm.createDirectory(at: checkpoint.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("saved".utf8).write(to: checkpoint)
+                print(#"{"event":"failed","error":"writing"}"#)
+            }
+            exit(1)
+        }
         if CommandLine.arguments.dropFirst().first == "info" {
             let video = URL(fileURLWithPath: CommandLine.arguments[2])
+            if ["Checkpoint.mp4", "Switch.mp4"].contains(video.lastPathComponent) {
+                print(#"{"event":"info","fps":24,"size":[1280,720],"duration":1,"upscaled_sizes":{},"available_fps":["2x"],"drops_dynamic_metadata":false,"dynamic_range":"sdr","tracks":[]}"#)
+                return
+            }
             if video.lastPathComponent == "DuringExport.mp4" {
                 let subtitle = video.deletingPathExtension().appendingPathExtension("zh.srt")
                 try Data("new".utf8).write(to: subtitle, options: .withoutOverwriting)
@@ -224,6 +259,145 @@ struct LibraryWorkerTests {
         LibraryProgress(workID: "sample", started: start, fraction: 0.75, remaining: 4).save()
         let stale = try LibraryService.snapshot().rows.first { $0.id == id }
         precondition(stale?.fraction == nil && stale?.remaining == nil)
+        try checkpointAndHandoff(root: root, bytes: bytes)
         print("Library worker checks passed.")
+    }
+
+    static func checkpointAndHandoff(root: URL, bytes: Data) throws {
+        let fm = FileManager.default
+        let inbox = root.appendingPathComponent(".downloads/long")
+        let next = root.appendingPathComponent(".downloads/other")
+        for path in [inbox, next] { try fm.createDirectory(at: path, withIntermediateDirectories: true) }
+        let old = LibraryConfiguration(inbox: inbox.path, root: root.path, mode: "auto", enabled: true)
+        let new = LibraryConfiguration(inbox: next.path, root: root.path, mode: "auto", enabled: true)
+        func preferences(_ config: LibraryConfiguration) throws -> Data {
+            try JSONEncoder().encode(LibraryService.Settings(config: config, volumes: config.check()))
+        }
+        try preferences(old).write(to: LibraryService.preferences, options: .atomic)
+        let start = Date()
+        func run(_ seconds: Double) throws -> LibraryRecord {
+            try LibraryWorker.run(now: start.addingTimeInterval(seconds), poll: .milliseconds(100))
+            return try LibraryService.state(old).records.values.first!
+        }
+        func saved(_ id: String) -> Bool {
+            fm.fileExists(atPath: LibraryService.directory.appendingPathComponent("Work/\(id)/.odf-test.progress/0.mov").path)
+        }
+        let nested = inbox.appendingPathComponent("Show")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: false)
+        let video = nested.appendingPathComponent("Checkpoint.mp4")
+        try bytes.write(to: video)
+        try Data("original".utf8).write(to: nested.appendingPathComponent("Checkpoint.en.srt"))
+        _ = try run(0)
+        let failed = try run(61)
+        let work = failed.workID!
+        precondition(failed.phase == "retry" && saved(work))
+        let partial = nested.appendingPathComponent("Checkpoint.zh.srt.part")
+        try Data("late".utf8).write(to: partial)
+        try LibraryWorker.run(now: start.addingTimeInterval(64))
+        precondition(saved(work), "A partial track must not discard the movie checkpoint")
+        try fm.moveItem(at: partial, to: partial.deletingPathExtension())
+        let settling = try run(66)
+        precondition(settling.phase == "waiting" && settling.workID == work && saved(work))
+        let resumed = try run(127)
+        precondition(resumed.workID == work && resumed.detail == "resumed")
+        try bytes.write(to: video, options: .atomic)
+        let replacement = try run(129)
+        precondition(replacement.workID == nil && !saved(work))
+
+        // Before the worker separated rendering from publication, a workspace
+        // was named after the video and every accompanying track.
+        let key = LibraryService.key([old.scope, video.path])
+        func oldWorkspace() throws -> String {
+            let stamp = LibraryService.key([try LibraryIntake.scan(inbox).first!.stamp])
+            let id = LibraryService.key([key, stamp, old.mode])
+            var previous = LibraryRecord(name: video.lastPathComponent, stamp: stamp, updated: start)
+            previous.phase = "retry"
+            previous.workID = id
+            let queue = LibraryState(records: [key: previous])
+            try JSONEncoder().encode(queue).write(to: LibraryService.queue(old), options: .atomic)
+            let segment = LibraryService.directory.appendingPathComponent("Work/\(id)/.odf-test.progress/0.mov")
+            try fm.createDirectory(at: segment.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: segment, options: .withoutOverwriting)
+            return id
+        }
+        let upgraded = try oldWorkspace()
+        // The first scan after upgrading cannot recover a nested path from
+        // an old record's basename while an unfinished track hides the video.
+        let late = nested.appendingPathComponent("Checkpoint.fr.srt")
+        let blocked = late.appendingPathExtension("part")
+        try Data("another track".utf8).write(to: blocked)
+        try LibraryWorker.run(now: start.addingTimeInterval(130))
+        precondition(saved(upgraded), "Missing path evidence must not erase a nested checkpoint")
+        try fm.removeItem(at: blocked)
+        let continuing = try run(191)
+        precondition(continuing.workID == upgraded && continuing.detail == "resumed")
+        try Data("another track".utf8).write(to: late)
+        let tracksChanged = try run(192)
+        precondition(tracksChanged.workID == upgraded && saved(upgraded),
+                     "Upgrading a grouped checkpoint must retain the original workspace across later additions")
+        let resumedAgain = try run(253)
+        precondition(resumedAgain.workID == upgraded && resumedAgain.detail == "resumed")
+        // A temporary track that disappears without changing the group must
+        // not count as a manual retry, even after a full settling interval.
+        let backedOff = try run(314)
+        precondition(backedOff.phase == "retry" && backedOff.failures == 2 && backedOff.next! > start.addingTimeInterval(376))
+        try Data().write(to: blocked)
+        let hiddenRetry = try run(315)
+        try fm.removeItem(at: blocked)
+        let stillBackedOff = try run(376)
+        precondition(hiddenRetry == backedOff && stillBackedOff == backedOff,
+                     "A temporary track must not shorten retry backoff")
+
+        var crashed = backedOff
+        crashed.phase = "running"
+        crashed.next = nil
+        try JSONEncoder().encode(LibraryState(records: [key: crashed])).write(to: LibraryService.queue(old), options: .atomic)
+        // The temporary track may already exist when the worker first
+        // recovers the interrupted job. Count that interruption exactly once.
+        try Data().write(to: blocked)
+        let recovered = try run(377)
+        precondition(recovered.phase == "review" && recovered.failures == 3 && recovered.workID == upgraded)
+        try fm.removeItem(at: blocked)
+        let review = try run(377)
+        precondition(review.phase == "review" && review.failures == 3 && review.workID == upgraded)
+        try Data().write(to: blocked)
+        let hiddenReview = try run(378)
+        try fm.removeItem(at: blocked)
+        let stillHeld = try run(439)
+        precondition(hiddenReview == review && stillHeld == review && saved(upgraded),
+                     "A temporary track must not restart a job awaiting review")
+        try LibraryService.requestScan(retrying: key) {}
+        let alternate = LibraryConfiguration(inbox: inbox.path, root: root.path, mode: "frames", enabled: true)
+        try preferences(alternate).write(to: LibraryService.preferences, options: .atomic)
+        let modeChanged = try run(440)
+        precondition(modeChanged.workID != upgraded && modeChanged.detail == "writing" && !saved(upgraded))
+        try bytes.write(to: video, options: .atomic)
+        _ = try run(441)
+        try preferences(old).write(to: LibraryService.preferences, options: .atomic)
+        let unverified = try oldWorkspace()
+        try bytes.write(to: video, options: .atomic)
+        let changedBeforeUpgrade = try run(442)
+        precondition(changedBeforeUpgrade.workID == nil && !saved(unverified))
+        try fm.removeItem(at: video)
+
+        let slow = inbox.appendingPathComponent("Switch.mp4")
+        try bytes.write(to: slow)
+        try bytes.write(to: next.appendingPathComponent("New.mp4"))
+        _ = try run(443)
+        let change = try preferences(new)
+        DispatchQueue.global().async {
+            for _ in 0..<400 {
+                if FileManager.default.fileExists(atPath: slow.appendingPathExtension("started").path) {
+                    try! change.write(to: LibraryService.preferences, options: .atomic)
+                    return
+                }
+                usleep(20_000)
+            }
+        }
+        let suspended = try run(504)
+        let discovered = try LibraryService.state(new).records.values.first
+        precondition(suspended.phase == "waiting" && suspended.failures == 0 && saved(suspended.workID!))
+        precondition(discovered?.name == "New.mp4" && discovered?.phase == "waiting")
+        precondition(!fm.fileExists(atPath: root.appendingPathComponent("Movies/Switch").path))
     }
 }

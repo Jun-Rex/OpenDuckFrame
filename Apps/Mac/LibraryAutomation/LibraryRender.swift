@@ -43,6 +43,7 @@ enum LibraryRender {
     }
 
     static func prepare(video: URL, scratch: URL, odf: URL, mode: String, load: String,
+                        isCurrent: () -> Bool = { true },
                         shouldYield: () -> Bool = { false }, progress: (Double?, Int?) -> Void = { _, _ in }) throws
         -> (video: URL, sidecars: [URL], reason: String, sourceSHA256: String?) {
         let decoder = JSONDecoder()
@@ -53,7 +54,7 @@ enum LibraryRender {
         }
         func inspect(_ file: URL) throws -> Info {
             try checkContainer(file)
-            let data = try run(odf, ["info", file.path], scratch)
+            let data = try run(odf, ["info", file.path], scratch, shouldYield: { !isCurrent() })
             guard try decoder.decode(Event.self, from: data).event == "info",
                   let info = try? decoder.decode(Info.self, from: data),
                   info.duration > 0, info.size.count == 2, info.size.allSatisfy({ $0 > 0 }) else {
@@ -103,7 +104,8 @@ enum LibraryRender {
                     return try run(odf, ["export", video.path, "--out", target.path,
                                          "--size", size, "--fps", rate, "--load", load,
                                          "--work-dir", folder.path, "--wait-for-destination", "0",
-                                         "--pause-when-hot", "--pause-on-battery"], folder, shouldYield: shouldYield) { fraction, left in
+                                         "--pause-when-hot", "--pause-on-battery"], folder,
+                                   shouldYield: { !isCurrent() || shouldYield() }) { fraction, left in
                         guard fraction >= reported, fraction <= 1 else { return }
                         reported = fraction
                         progress(fraction, left)
@@ -299,7 +301,8 @@ enum LibraryRender {
         }
         let length = try stream.seekToEnd()
         try stream.seek(toOffset: length - min(length, 1_048_576))
-        let interrupted = yielding && process.terminationStatus == 130
+        let interrupted = yielding && (process.terminationStatus == 130 ||
+            (process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGTERM))
         guard let line = try stream.readToEnd()?.split(separator: 10).last,
               let event = try? JSONDecoder().decode(Event.self, from: line) else {
             if interrupted { throw Yielded() }

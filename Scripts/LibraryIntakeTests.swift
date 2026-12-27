@@ -28,6 +28,7 @@ struct LibraryIntakeTests {
         try put("Empty.mp4", "")
         for name in ["Browser.download/partial.mov", "Zero.mp4", "Partial.mp4.aria2", "Partial.mp4",
                      "Zero.srt", "Growing.mp4", "Growing.en.srt.part", "Torrent.mkv.!qB", "yt.f137.mp4",
+                     "片段.f100050.mp4", "分片.f137-1.mp4", "节目.F100026-2.webm",
                      "Web.tmp.mp4", ".hidden/secret.mp4", "@Recycle/deleted.mkv", "piece.mov.crdownload"] {
             try put(name)
         }
@@ -138,8 +139,32 @@ struct LibraryIntakeTests {
         precondition(matches("Film.mkv").contains("Film.mkv.ai.zh.srt"))
         precondition(!matches("Film.mkv").contains("Film.mp4.ai.zh.srt"))
         precondition(matches("A.mkv") == ["A.srt"] && matches("剧.mp4") == ["剧 (简体).ass"])
+
+        // Generated captions name the entire owner, even if its filename
+        // happens to be the stem of a different movie.
+        let bound = ["en", "he", "el", "cs", "ro", "hu"].map { "Film.mkv.ai.zh-Hans." + $0 + ".srt" }
+        for name in bound + ["Film.mkv", "Film.mkv.ai.zh.srt", "Film.mkv.mp4", "Film.mkv.mp4.ai.cs.srt", "Film.mkv.en.srt",
+                             "Film.mov.mp4", "Film.mov.ai.en.srt", "Film.mkv.ai.fake.srt",
+                             "Film.ai.en.mkv", "Film.ai.en.srt"] {
+            try put("Late/Generated/" + name)
+        }
+        let captionFolder = inbox.appendingPathComponent("Late/Generated")
+        let captions = try LibraryIntake.scan(captionFolder)
+        precondition(captions.count == 4 && captions.allSatisfy { $0.issue == nil })
+        func tracks(_ name: String) -> [String] {
+            captions.first { $0.video.lastPathComponent == name }!.sidecars.map(\.lastPathComponent)
+        }
+        precondition(tracks("Film.mkv") == (bound + ["Film.mkv.ai.zh.srt"]).sorted(), "Wrong generated caption owner")
+        precondition(tracks("Film.mkv.mp4") == ["Film.mkv.en.srt", "Film.mkv.mp4.ai.cs.srt"])
+        precondition(tracks("Film.mov.mp4").isEmpty && tracks("Film.ai.en.mkv") == ["Film.ai.en.srt"])
+        try put("Late/Generated/Film.mkv.ai.zh-Hans.he.srt.part")
+        let blocked = try LibraryIntake.scan(captionFolder)
+        precondition(!blocked.contains { $0.video.lastPathComponent == "Film.mkv" })
+        precondition(blocked.contains { $0.video.lastPathComponent == "Film.mkv.mp4" })
+
         let chinese = [".简体中文.srt", ".繁體中文.srt", ".普通话.mka", ".yue.mka", ".简英双语.ass",
-                       ".中文字幕.srt", "（简体）.srt", "【简中】.srt"].map { "边城第01集" + $0 }
+                       ".中文字幕.srt", "（简体）.srt", "【简中】.srt", "【簡中】.srt", "【普通话】.srt",
+                       "【国语】.srt", "【粵語】.srt", "【雙語】.srt"].map { "边城第01集" + $0 }
         try put("Late/边城第01集.mp4")
         for name in chinese + ["边城第01集【第二季】.简体中文.srt", "边城第01集（2026）.普通话.mka",
                                "边城第01集【花絮】.繁體中文.srt", "边城第02集.简体中文.srt"] {
@@ -180,6 +205,16 @@ struct LibraryIntakeTests {
             "节目第二季/节目.S02E06.mp4": ["TV", "节目", "Season 02", "节目 S02E06"],
             "节目第二季/Season 02/第7集.mp4": ["TV", "节目", "Season 02", "节目 S02E07"],
             "剧集/节目/第二季/03.1080p.mp4": ["TV", "节目", "Season 02", "节目 S02E03"],
+            "桥第二季.1080p.WEB-DL/03.mp4": ["TV", "桥", "Season 02", "桥 S02E03"],
+            "桥第二季 [1080P]/第03集.mp4": ["TV", "桥", "Season 02", "桥 S02E03"],
+            "剧集/桥/第二季.2160p.BluRay/04.mp4": ["TV", "桥", "Season 02", "桥 S02E04"],
+            "桥第二季.1080p.WEB-DL/桥第05集.mp4": ["TV", "桥", "Season 02", "桥 S02E05"],
+            "桥.S01E01+E02.mkv": ["TV", "桥", "Season 01", "桥 S01E01-E02"],
+            "桥.S01E01~E03.mp4": ["TV", "桥", "Season 01", "桥 S01E01-E03"],
+            "桥第二季/E01+E02.mp4": ["TV", "桥", "Season 02", "桥 S02E01-E02"],
+            "桥第二季/E03~05.mp4": ["TV", "桥", "Season 02", "桥 S02E03-E05"],
+            "桥第二季第01＋02集.mp4": ["TV", "桥", "Season 02", "桥 S02E01-E02"],
+            "桥第1集～第3集.mp4": ["TV", "桥", "Season 01", "桥 S01E01-E03"],
             "山顶第三季/E01-02.mp4": ["TV", "山顶", "Season 03", "山顶 S03E01-E02"],
             "剧集/日落/E01-E02.mkv": ["TV", "日落", "Season 01", "日落 S01E01-E02"],
             "节目 Season 02/E05.WEB-DL.mkv": ["TV", "节目", "Season 02", "节目 S02E05"],
@@ -222,6 +257,9 @@ struct LibraryIntakeTests {
         let ambiguous = ["TV/Show/Unknown.mp4", "Gap.S01E01E03.mkv", "Cross.S01E01-S02E01.mkv",
                          "节目第二季/节目.S01E08.mp4", "剧集/节目/S02/节目第一季第8集.mkv",
                          "节目第二季/Season 03/第9集.mp4", "剧集 第二季/03.mp4",
+                         "桥第二季.1080p.WEB-DL/桥.S01E03.mp4", "桥第二季 [1080P]/Season 03/03.mp4",
+                         "桥.S01E01+E03.mp4", "桥.S01E03~E01.mp4", "桥.S01E01+S02E02.mp4",
+                         "桥第1集+第3集.mp4", "桥第二季/E03+05.mp4",
                          "TV/节目/2024.1080p.mp4", "节目第二季/1917.mp4", "节目第二季/1080.mp4",
                          "节目第二季/E03-01.mkv", "节目第二季/E01-E02-E03.mp4", "节目第二季/E01-2025.mp4",
                          "节目第二季/03.04.mp4", "节目第二季/01 - 起点.mp4", "剧集/03.WEB-DL.mkv",

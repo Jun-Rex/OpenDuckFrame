@@ -11,7 +11,17 @@ enum LibraryPublisherTests {
         } catch let error as LibraryPublishError where error == expected {}
     }
 
-    static func main() throws {
+    static func cancelled(_ operation: @escaping @Sendable () throws -> Void) async throws {
+        do {
+            try await Task.detached {
+                withUnsafeCurrentTask { $0?.cancel() }
+                try operation()
+            }.value
+            throw Failure.unexpectedSuccess
+        } catch is CancellationError {}
+    }
+
+    static func main() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
@@ -100,6 +110,16 @@ enum LibraryPublisherTests {
         let fd = open(root.path, O_RDONLY | O_DIRECTORY)
         guard fd >= 0 else { throw Failure.mismatch }
         defer { close(fd) }
+        // Cancellation immediately before a fallback rename must preserve
+        // the source and leave no reservation in the destination.
+        let to = open(destination.path, O_RDONLY | O_DIRECTORY)
+        guard to >= 0 else { throw Failure.mismatch }
+        defer { close(to) }
+        try await cancelled { try LibraryPublisher.reserveAndRename(fd, "Outside", fd, "Reserved") }
+        try await cancelled { try LibraryPublisher.reserveCompanion(fd, to, "input.mp4") }
+        guard fm.fileExists(atPath: outside.path), !fm.fileExists(atPath: root.appendingPathComponent("Reserved").path),
+              !fm.fileExists(atPath: destination.appendingPathComponent("input.mp4").path),
+              try Data(contentsOf: source) == movie else { throw Failure.mismatch }
         try LibraryPublisher.reserveAndRename(fd, "Outside", fd, "Reserved")
         try rejects(.conflict) { try LibraryPublisher.reserveAndRename(fd, "Movies", fd, "Reserved") }
         do {

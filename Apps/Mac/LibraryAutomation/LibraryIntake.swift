@@ -33,7 +33,7 @@ enum LibraryIntake {
         "zh", "zho", "chi", "chs", "cht", "sc", "tc", "cn", "gb", "big5", "中文", "国语", "粤语",
         "cmn", "yue", "普通话", "普通話", "國語", "粵語", "简体中文", "簡體中文", "繁体中文", "繁體中文",
         "中文字幕", "简英双语", "繁英双语", "簡英雙語", "繁英雙語", "中英雙語",
-        "简", "簡", "繁", "简体", "簡體", "繁体", "繁體", "简中", "繁中", "双语", "中英", "中英双语",
+        "简", "簡", "繁", "简体", "簡體", "繁体", "繁體", "简中", "簡中", "繁中", "双语", "雙語", "中英", "中英双语",
         "en", "eng", "english", "英文", "ja", "jpn", "jp", "日语", "日文", "ko", "kor", "韩语",
         "fr", "fra", "fre", "de", "deu", "ger", "es", "spa", "pt", "por", "it", "ita", "ru", "rus",
         "nl", "nld", "dut", "pl", "pol", "uk", "ukr", "tr", "tur", "th", "tha", "vi", "vie", "id", "ind",
@@ -41,6 +41,11 @@ enum LibraryIntake {
         "forced", "default", "sdh", "cc", "ai", "commentary", "audio", "dub", "dubbed", "track",
         "aac", "ac3", "eac3", "dts", "flac", "truehd", "atmos", "stereo", "mono"
     ]
+
+    // Match CaptionOutputName's language grammar without restricting generated
+    // subtitles to the smaller vocabulary used for ordinary loose tracks.
+    private static let captionLanguages = Set(Locale.LanguageCode.isoLanguageCodes.map(\.identifier))
+        .union(["zh-hans", "zh-hant"])
 
     private static func isTrackSuffix(_ suffix: Substring) -> Bool {
         if suffix.isEmpty { return true }
@@ -56,7 +61,8 @@ enum LibraryIntake {
         return !tags.isEmpty
     }
 
-    static func scan(_ inbox: URL) throws -> [LibraryInput] {
+    static func scan(_ inbox: URL,
+                     priorImport: (URL, String) -> ([String], String)? = { _, _ in nil }) throws -> [LibraryInput] {
         var pending: [(URL, [URL])] = [(inbox, [])]
         var result: [LibraryInput] = []
         func unreadable(_ url: URL) {
@@ -72,7 +78,12 @@ enum LibraryIntake {
                 let files = [video] + sidecars
                 guard let stamp = try mark(files) else { return }
                 let stem = video.deletingPathExtension().lastPathComponent
-                let (folders, title) = classify(stem, parents)
+                var (folders, title) = classify(stem, parents)
+                // New season rules can make old imports ambiguous. Only recover
+                // their classification; still apply all name and ownership checks.
+                if folders.isEmpty, let saved = priorImport(video, stamp.video) {
+                    (folders, title) = saved
+                }
                 var issue: String?
                 if !supportedTypes.contains(video.pathExtension.lowercased()) {
                     issue = "unsupported_format"
@@ -164,7 +175,7 @@ enum LibraryIntake {
                 } else if videoTypes.contains(ext) {
                     let marker = child.deletingPathExtension().pathExtension.lowercased()
                     // yt-dlp can leave intermediate streams with a playable extension.
-                    if !temporary.contains(marker), marker.range(of: #"^f\d{2,4}$"#, options: .regularExpression) == nil {
+                    if !temporary.contains(marker), marker.range(of: #"^f\d{2,6}(?:-\d+)?$"#, options: .regularExpression) == nil {
                         videos.append(child)
                     }
                 } else if companionTypes.contains(ext) {
@@ -179,6 +190,18 @@ enum LibraryIntake {
         // Prefer Film.Part.2 over Film for Film.Part.2.en.srt.
         func ownersOf(_ name: String) -> [URL] {
             let base = (name as NSString).deletingPathExtension
+            // Film.mkv.ai.en.srt belongs to Film.mkv, never Film.mkv.mp4.
+            // If the exact video hasn't arrived yet, leave the caption alone.
+            if name.lowercased().hasSuffix(".srt"),
+               let marker = base.range(of: ".ai.", options: [.backwards, .caseInsensitive]) {
+                let media = base[..<marker.lowerBound].lowercased()
+                let tags = base[marker.upperBound...].split(separator: ".", omittingEmptySubsequences: false)
+                if videoTypes.contains((media as NSString).pathExtension), (1...2).contains(tags.count),
+                   tags.allSatisfy({ captionLanguages.contains($0.lowercased()) }) {
+                    let stem = (media as NSString).deletingPathExtension
+                    return owners[stem]?.filter { $0.lastPathComponent.lowercased() == media } ?? []
+                }
+            }
             for i in name.indices.reversed() where ".-_ ([（【".contains(name[i]) {
                 guard let candidates = owners[name[..<i].lowercased()] else { continue }
                 let exact = candidates.filter { name.lowercased().hasPrefix($0.lastPathComponent.lowercased() + ".") }
@@ -248,17 +271,17 @@ enum LibraryIntake {
             s(?:eason)?[\s._-]*(\d{1,2})[\s._-]*e(?:p(?:isode)?)?[\s._-]*
           | (?<!\d)(\d{1,2})x(?=\d{2,4}(?:$|[\s._()\[\]集话話-]))
           | (?:第\s*([零〇一二三四五六七八九十两\d]{1,3})\s*季[\s._-]*(?:第\s*)?|第\s*)
-            (?=[零〇一二三四五六七八九十百两\d]{1,4}\s*(?:[-–至]\s*第?\s*[零〇一二三四五六七八九十百两\d]{1,4}\s*)?[集话話])
+            (?=[零〇一二三四五六七八九十百两\d]{1,4}\s*(?:[-–至~～+＋]\s*第?\s*[零〇一二三四五六七八九十百两\d]{1,4}\s*)?[集话話])
           | (?:^|[\s._-]|(?<=\p{Han}))ep(?:isode)?[\s._-]*
         )
         ([零〇一二三四五六七八九十百两\d]{1,4})(?!\d)(?:\s*[集话話])?
         """#)
     private static let continuation = try! NSRegularExpression(pattern: #"""
-        (?ix) ^[\s._]*
+        (?ix) ^[\s._]*(?:([-–至~～+＋])[\s._]*|(?=[se]))
         (?:
-            ([-–])?[\s._]*(?:s(\d{1,2})[\s._-]*)?ep?(\d+)
-          | [-–至]\s*第?\s*([零〇一二三四五六七八九十百两\d]{1,4})\s*[集话話]
-          | [-–][\s._]*(\d{1,3})(?=$|[\s._()\[\]-])
+            (?:s(\d{1,2})[\s._-]*)?ep?(\d+)
+          | 第?\s*([零〇一二三四五六七八九十百两\d]{1,4})\s*[集话話]
+          | (\d{1,3})(?=$|[\s._()\[\]–至~～+＋-])
         )
         """#)
     private static let season = try! NSRegularExpression(
@@ -266,7 +289,7 @@ enum LibraryIntake {
     // Only in a show folder. Bare four-digit numbers can be years or resolutions.
     // Require an E on ranges to distinguish them from dates.
     private static let shortEpisode = try! NSRegularExpression(
-        pattern: #"(?i)^(?:e(\d{1,4})(?:[-–](?:e\d{1,4}|\d{1,3}))?|(\d{1,3}))$"#)
+        pattern: #"(?i)^(?:e(\d{1,4})(?:[-–~～+＋](?:e\d{1,4}|\d{1,3}))?|(\d{1,3}))$"#)
 
     private static func number(_ text: String) -> Int? {
         if let value = Int(text) { return value }
@@ -276,14 +299,15 @@ enum LibraryIntake {
         return formatter.number(from: text)?.intValue
     }
 
-    // E01E02E03 lists each episode; E01-E03 gives an inclusive range. Never
+    // E01E02 and E01+E02 list each episode; E01-E03 and E01~E03 give inclusive ranges. Never
     // invent missing episodes from a list, or collapse a cross-season bundle.
     private static func episodeRange(_ rest: String, season: Int, first: Int) -> String? {
         var last = first
         var remaining = NSRange(rest.startIndex..., in: rest)
         var rangeSeen = false
         while let match = continuation.firstMatch(in: rest, range: remaining) {
-            let explicit = match.range(at: 3).location == NSNotFound || match.range(at: 1).location != NSNotFound
+            let separator = match.range(at: 1)
+            let explicit = separator.location != NSNotFound && !["+", "＋"].contains((rest as NSString).substring(with: separator))
             if match.range(at: 2).location != NSNotFound,
                Int((rest as NSString).substring(with: match.range(at: 2))) != season { return nil }
             guard !rangeSeen, let index = (3...5).first(where: { match.range(at: $0).location != NSNotFound }),
@@ -308,10 +332,14 @@ enum LibraryIntake {
         // A season may stand alone or follow a show name, in either a
         // directory or the prefix of a filename such as "节目.第二季.EP03".
         func withoutSeason(_ text: String) -> String? {
-            guard let found = season.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return text }
-            let range = found.range(at: found.range(at: 1).location == NSNotFound ? 2 : 1)
-            guard acceptSeason(number((text as NSString).substring(with: range))) else { return nil }
-            return (text as NSString).substring(to: found.range.location)
+            // A download may put its release tags before or after the season.
+            for candidate in [text, withoutRelease(text)] {
+                guard let found = season.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) else { continue }
+                let range = found.range(at: found.range(at: 1).location == NSNotFound ? 2 : 1)
+                guard acceptSeason(number((candidate as NSString).substring(with: range))) else { return nil }
+                return (candidate as NSString).substring(to: found.range.location)
+            }
+            return text
         }
         var label: String?
         for folder in parents.reversed() {

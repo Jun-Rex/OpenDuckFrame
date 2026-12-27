@@ -35,6 +35,7 @@ import AppKit
     private let playButton = NSButton(title: L("library.play"), target: nil, action: nil)
     private let play: ((URL) -> Void)?
     private var snapshot: LibrarySnapshot?
+    private var searchKeys: [Data] = []
     private var rows: [LibraryRow] = []
     private var scanning = false
     private var opening = false
@@ -259,6 +260,14 @@ import AppKit
         alert.beginSheetModal(for: window)
     }
 
+    // Fold each path once on the queue reader. Searching UTF-8 avoids a
+    // locale-aware comparison for every filename and destination on every key.
+    nonisolated private static func searchKey(_ text: String) -> Data {
+        let normalized = text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                                      locale: .current).precomposedStringWithCanonicalMapping
+        return Data(normalized.utf8)
+    }
+
     private func refresh() {
         guard !reading else { return }
         reading = true
@@ -269,7 +278,20 @@ import AppKit
                 if config != saved { refresh() }
             }
             do {
-                let latest = try await Task.detached { try LibraryService.snapshot() }.value
+                let prior = snapshot?.rows ?? [], keys = searchKeys
+                let (latest, index) = try await Task.detached {
+                    let latest = try LibraryService.snapshot()
+                    // Progress and heartbeat updates usually leave the searchable paths unchanged.
+                    if prior.elementsEqual(latest.rows, by: {
+                        ($0.relativeSource ?? $0.name) == ($1.relativeSource ?? $1.name) && $0.destination == $1.destination
+                    }) {
+                        return (latest, keys)
+                    }
+                    return (latest, latest.rows.map { row in
+                        // The separator cannot occur in a path. Avoid matching across two paths.
+                        Self.searchKey((row.relativeSource ?? row.name) + "\0" + (row.destination ?? ""))
+                    })
+                }.value
                 guard config == saved else { return }
                 if saved != latest.config {
                     let editing = window.isDocumentEdited
@@ -282,7 +304,7 @@ import AppKit
                     }
                     changed()
                 }
-                display(latest)
+                display(latest, keys: index)
             } catch {
                 display(nil)
                 empty.stringValue = error.localizedDescription
@@ -290,9 +312,10 @@ import AppKit
         }
     }
 
-    private func display(_ latest: LibrarySnapshot?) {
+    private func display(_ latest: LibrarySnapshot?, keys: [Data] = []) {
         let previous = snapshot?.rows
         snapshot = latest
+        searchKeys = keys
         if previous != latest?.rows {
             filterChanged()
         } else {
@@ -307,12 +330,11 @@ import AppKit
     @objc private func filterChanged() {
         let selectedID = selected?.id
         let previous = rows
-        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = Self.searchKey(search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
         var counts = [Int](repeating: 0, count: filters.count)
         let group = filter.indexOfSelectedItem
-        rows = (snapshot?.rows ?? []).filter { row in
-            if !query.isEmpty && !(row.relativeSource ?? row.name).localizedStandardContains(query)
-                && row.destination?.localizedStandardContains(query) != true { return false }
+        rows = zip(snapshot?.rows ?? [], searchKeys).compactMap { row, key in
+            if !query.isEmpty && key.range(of: query) == nil { return nil }
             let kind: Int
             switch row.phase {
             case "waiting", "running": kind = 1
@@ -321,7 +343,7 @@ import AppKit
             }
             counts[0] += 1
             counts[kind] += 1
-            return group == 0 || group == kind
+            return group == 0 || group == kind ? row : nil
         }
         for index in filters.indices {
             filter.item(at: index)?.title = "\(filters[index]) (\(counts[index]))"
@@ -390,9 +412,7 @@ import AppKit
             do {
                 // Check the network path only on request, off the UI thread.
                 let directory = try await Task.detached {
-                    try LibraryService.checkLocation(for: config)
-                    let attributes = try FileManager.default.attributesOfItem(atPath: config.inbox)
-                    guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw LibraryIssue.path }
+                    try LibraryService.checkLocation(.inbox, for: config)
                     return URL(fileURLWithPath: config.inbox, isDirectory: true)
                 }.value
                 guard Self.current === self, saved == config, selection == config else { return }
@@ -427,7 +447,7 @@ import AppKit
             defer { opening = false; updateActions() }
             do {
                 let file = try await Task.detached {
-                    try LibraryService.checkLocation(for: config)
+                    try LibraryService.checkLocation(useOutput ? .root : .inbox, for: config)
                     let url = URL(fileURLWithPath: path, isDirectory: false)
                     let base = URL(fileURLWithPath: directory, isDirectory: true)
                     guard url.resolvingSymlinksInPath().path.hasPrefix(base.resolvingSymlinksInPath().path + "/"),

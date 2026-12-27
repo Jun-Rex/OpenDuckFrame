@@ -15,3 +15,9 @@ done
 mkdir "$work/home"
 home="$(cd "$work/home" && pwd -P)"
 HOME="$home" CFFIXED_USER_HOME="$home" ODF_LIBRARY_TEST_HOME="$home" "$work/odf"
+
+mkdir "$work/tracks" "$work/tracks/home"
+"${compile[@]}" Apps/Mac/CLI/JobStore.swift "$src"/*.swift Apps/Mac/UI/SubtitleAutoload.swift \
+    Modules/Captions/CaptionSRT.swift Scripts/LibraryTrackTests.swift -o "$work/tracks/odf"
+home="$(cd "$work/tracks/home" && pwd -P)"
+HOME="$home" CFFIXED_USER_HOME="$home" ODF_LIBRARY_TEST_HOME="$home" "$work/tracks/odf"

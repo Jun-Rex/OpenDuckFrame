@@ -23,11 +23,52 @@ enum LibraryWindowTests {
         let other = LibraryService.Settings(config: config, volumes: "a different share")
         try JSONEncoder().encode(other).write(to: LibraryService.preferences)
         do {
-            try LibraryService.checkLocation(for: config)
+            try LibraryService.checkLocation(.inbox, for: config)
             fatalError("Accepted a different share mounted at the same path")
         } catch LibraryIssue.offline {}
+        // An old worker must not write verified bindings over a newer save.
+        do {
+            try LibraryService.checkVolumes(settings)
+            fatalError("Replaced settings from another save")
+        } catch LibraryIssue.offline {}
+        let preserved = try LibraryService.settings()
+        precondition(preserved == other)
         try JSONEncoder().encode(settings).write(to: LibraryService.preferences)
-        try LibraryService.checkLocation(for: config)
+        try LibraryService.checkLocation(.inbox, for: config)
+        let away = home.appendingPathComponent("Disconnected")
+        func expectUnavailable(_ side: LibraryService.Location) throws {
+            do {
+                try LibraryService.checkLocation(side, for: config)
+                fatalError("Accepted a missing or replaced volume")
+            } catch LibraryIssue.offline {}
+        }
+        // An old local-only configuration can still open its accessible
+        // side on the first launch. Neither side is trusted for import yet.
+        try fm.moveItem(at: inbox, to: away)
+        try LibraryService.checkLocation(.root, for: config)
+        try expectUnavailable(.inbox)
+        try fm.moveItem(at: away, to: inbox)
+        try LibraryService.checkVolumes(settings)
+        let upgraded = try LibraryService.settings()!
+        precondition(upgraded == settings && upgraded.rootVolume != nil && upgraded.inboxVolume != nil)
+        for side: LibraryService.Location in [.inbox, .root] {
+            let folder = side == .inbox ? inbox : root
+            let otherSide: LibraryService.Location = side == .inbox ? .root : .inbox
+            try fm.moveItem(at: folder, to: away)
+            try LibraryService.checkLocation(otherSide, for: config)
+            try expectUnavailable(side)
+            let full: Void? = try? LibraryService.checkVolumes(upgraded)
+            precondition(full == nil, "An import still needs both volumes")
+            try fm.moveItem(at: away, to: folder)
+
+            var different = upgraded
+            if side == .inbox { different.inboxVolume = "other inbox" }
+            else { different.rootVolume = "other library" }
+            try JSONEncoder().encode(different).write(to: LibraryService.preferences)
+            try expectUnavailable(side)
+            try LibraryService.checkLocation(otherSide, for: config)
+            try JSONEncoder().encode(upgraded).write(to: LibraryService.preferences)
+        }
         let stale = LibraryConfiguration(inbox: home.path, root: root.path, mode: "auto", enabled: true)
         do {
             try LibraryService.requestScan(retrying: nil, expected: stale) { fatalError("Started an unrelated queue") }
@@ -50,7 +91,8 @@ enum LibraryWindowTests {
         add("Season One/01.mp4", "done",
             receipt: LibraryReceipt(sourceStamp: "", sourceHash: "", folders: ["Movies", "Archive"],
                                     movie: output.lastPathComponent, movieHash: "", generated: []))
-        for i in 1...200 { add("Other-\(i).mov", "done") }
+        for i in 1...199 { add("Other-\(i).mov", "done") }
+        add("剧集/Cafe\u{301}/Résumé.mov", "done")
         add("Season Two/01.mp4", "review")
         add("Processing.mkv", "running")
         add("Queued.mkv", "waiting")
@@ -100,6 +142,13 @@ enum LibraryWindowTests {
             show(2)
             precondition(table.numberOfRows == 2)
             show(0)
+            query("剧集/cafe")
+            precondition(table.numberOfRows == 1)
+            select(0)
+            query("CAFÉ/RESUME.MOV")
+            precondition(table.numberOfRows == 1 && table.selectedRow == 0)
+            precondition(filter.item(at: 0)?.title == L("library.all") + " (1)" &&
+                         filter.item(at: 3)?.title == L("library.done") + " (1)")
             query("01.MP4")
             precondition(table.numberOfRows == 2)
             select(1)
@@ -116,9 +165,11 @@ enum LibraryWindowTests {
             select(0)
             query(" Archive.mp4 ")
             precondition(table.numberOfRows == 1 && table.selectedRow == 0 && play.isEnabled)
+            try! fm.moveItem(at: inbox, to: away)
             play.performClick(nil)
             await waitUntil { !played.isEmpty }
             precondition(played == [output])
+            try! fm.moveItem(at: away, to: inbox)
             query("Other-9.mov")
             precondition(table.numberOfRows == 1)
             select(0)
@@ -127,8 +178,21 @@ enum LibraryWindowTests {
             precondition(table.numberOfRows == 0 && !play.isEnabled)
             query("")
             precondition(table.numberOfRows == 205)
+            // A completed job acquires a searchable destination even when
+            // the user leaves a query active during the background export.
+            query("Completed-episode.mp4")
+            precondition(table.numberOfRows == 0)
+            let queued = state.records.first { $0.value.name == "Queued.mkv" }!.key
+            state.records[queued]?.phase = "done"
+            state.records[queued]?.receipt = LibraryReceipt(sourceStamp: "", sourceHash: "",
+                folders: ["Movies", "Finished"], movie: "Completed-episode.mp4", movieHash: "", generated: [])
+            try! JSONEncoder().encode(state).write(to: LibraryService.queue(config), options: .atomic)
+            await waitUntil { table.numberOfRows == 1 }
+            select(0)
+            query("Queued.mkv")
+            precondition(table.selectedRow == 0 && play.isEnabled)
             window.close()
-            print("Library window checks passed (history, filters, selection, original and playback).")
+            print("Library window checks passed (volume identity, offline folders, history, filters, selection and playback).")
             exit(0)
         }
         app.run()

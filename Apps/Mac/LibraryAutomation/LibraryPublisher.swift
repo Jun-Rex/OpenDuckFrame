@@ -24,7 +24,7 @@ enum LibraryPublisher {
         return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 
-    private static func valid(_ name: String) -> Bool {
+    static func valid(_ name: String) -> Bool {
         !name.isEmpty && !name.hasPrefix(".") && !name.hasSuffix(".") &&
         name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
         name.rangeOfCharacter(from: .controlCharacters) == nil &&
@@ -135,8 +135,10 @@ enum LibraryPublisher {
         var reserved = stat()
         guard fstatat(to, name, &reserved, AT_SYMLINK_NOFOLLOW) == 0 else { throw failure() }
         guard reserved.st_mode & S_IFMT == S_IFDIR else { throw LibraryPublishError.conflict }
-        if renameat(from, staged, to, name) != 0 {
-            let error = failure()
+        do {
+            try Task.checkCancellation()
+            guard renameat(from, staged, to, name) == 0 else { throw failure() }
+        } catch {
             var now = stat()
             if fstatat(to, name, &now, AT_SYMLINK_NOFOLLOW) == 0,
                now.st_ino == reserved.st_ino, now.st_dev == reserved.st_dev {
@@ -254,8 +256,11 @@ enum LibraryPublisher {
         }
         let closed = close(fd) == 0
         guard try owned() else { throw LibraryPublishError.conflict }
-        if !closed || renameat(from, name, to, name) != 0 {
-            let error = closed ? failure() : POSIXError(.EIO)
+        do {
+            guard closed else { throw POSIXError(.EIO) }
+            try Task.checkCancellation()
+            guard renameat(from, name, to, name) == 0 else { throw failure() }
+        } catch {
             if (try? owned()) == true { unlinkat(to, name, 0) }
             throw error
         }
@@ -295,7 +300,8 @@ enum LibraryPublisher {
 
         guard !pending.isEmpty else {
             try beforeCommit()
-            return try recheck(target, root: root, path: folders[...], existing: existing)
+            try recheck(target, root: root, path: folders[...], existing: existing)
+            return try Task.checkCancellation()
         }
 
         let downloads = try directory(base, ".downloads", create: true)
@@ -308,6 +314,7 @@ enum LibraryPublisher {
             try recheck(target, root: root, path: folders[...], existing: existing, pending: pending)
             for file in pending {
                 guard try Mark(target, videoName) == existing[videoName] else { throw LibraryPublishError.conflict }
+                try Task.checkCancellation()
                 if renameatx_np(folder, file.name, target, file.name, UInt32(RENAME_EXCL)) != 0 {
                     switch errno {
                     case ENOTSUP, EINVAL: try reserveCompanion(folder, target, file.name)
@@ -348,6 +355,7 @@ enum LibraryPublisher {
             }
             try beforeCommit()
             try recheck(existing, root: root, path: folders[...], existing: marks)
+            try Task.checkCancellation()
             if let first { videoDigest?(hex(first)) }
             return destination
         }
@@ -367,6 +375,9 @@ enum LibraryPublisher {
         }
 
         try recheck(parent, root: root, path: folders.dropLast())
+        // A slow directory lookup may have outlived the active settings.
+        // Once renamed, always return the receipt for the committed files.
+        try Task.checkCancellation()
         if renameatx_np(downloads, staged, parent, name, UInt32(RENAME_EXCL)) != 0 {
             switch errno {
             case ENOTSUP, EINVAL: try reserveAndRename(downloads, staged, parent, name)
