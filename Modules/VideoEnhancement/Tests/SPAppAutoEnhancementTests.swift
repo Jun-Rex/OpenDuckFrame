@@ -72,7 +72,8 @@ private struct DelayedSelection {
     func clearAutomaticSource() { selectedAppWindow = nil }
     func finishAutomaticSource() { stopImmediately(); clearAutomaticSource() }
     func stopImmediately(suppressAuto: Bool = false) {
-        appWatch.cancel(stopping: suppressAuto ? selectedAppWindow : nil)
+        let target = suppressAuto ? selectedAppWindow : nil
+        appWatch.cancel(stopping: target, browser: target?.bundle == "com.apple.Safari")
         if autoPrevious != nil { clearAutomaticSource() }
         capture.running = false
         autoPrevious = nil
@@ -188,6 +189,36 @@ private struct DelayedSelection {
         background.poll(1)
         precondition(!background.capture.running, "An onscreen but background window is still being captured")
         let newPage = window("Any page", id: 2)
+        // Stop a manually chosen browser video before the first automatic
+        // session. Minimizing it does not transfer its display assertion.
+        let manualBrowser = AppPoll(page)
+        manualBrowser.autoPrevious = nil
+        manualBrowser.appWatch = AppWatch()
+        manualBrowser.stopImmediately(suppressAuto: true)
+        manualBrowser.windows = [hidden, newPage]
+        manualBrowser.poll(3)
+        precondition(manualBrowser.requested == nil && manualBrowser.appWatch.needsChoice(20),
+                     "A second browser window inherited playback after a manual stop")
+        manualBrowser.playing = false
+        manualBrowser.poll(6)
+        manualBrowser.playing = true
+        manualBrowser.poll(2)
+        precondition(manualBrowser.requested?.id == 2, "A new play did not release the stopped browser")
+
+        // Looking at another remembered app must not pick an IINA movie.
+        var independent = AppWatch()
+        let otherPID: pid_t = 32
+        _ = independent.observe(.ambiguous, frontPID: target.pid, bundle: target.bundle, now: 1)
+        _ = independent.observe(.ambiguous, frontPID: otherPID, bundle: browser, now: 2)
+        _ = independent.observe(.idle, frontPID: otherPID, bundle: browser, now: 3)
+        let remaining = AppWindow(id: 2, pid: target.pid, bundle: target.bundle)
+        for time in [4.0, 4.7] {
+            let picked = independent.observe(.single(remaining), frontPID: remaining.pid, bundle: remaining.bundle, now: time)
+            precondition(picked == nil, "Another browser cleared the explicit movie choice")
+        }
+        precondition(independent.needsChoice(target.pid) && !independent.needsChoice(otherPID))
+        independent.processEnded(target.pid)
+        precondition(!independent.needsChoice(target.pid))
         let competing = AppPoll(page)
         let browserOnly = competing.appRules
         competing.appRules.set(AppRule(bundle: AppWindow.iina, name: "IINA", profile: EnhancementProfile()))
@@ -273,6 +304,12 @@ private struct DelayedSelection {
             }
         }
         let secondPage = AppWindow(id: 2, pid: page.pid, bundle: page.bundle)
+        var shortcutStop = AppWatch()
+        shortcutStop.bindBrowser(page)
+        shortcutStop.cancel(stopping: secondPage, browser: true)
+        _ = shortcutStop.observe(.single(page), frontPID: page.pid, bundle: browser, now: 1)
+        precondition(shortcutStop.observe(.single(page), frontPID: page.pid, bundle: browser, now: 2) == page,
+                     "Cancelling a shortcut in another window displaced the original video")
         twoStops.cancel(stopping: secondPage)
         precondition(twoStops.stopped == [page, secondPage, secondBrowser])
         for time in [35.0, 37.9] {

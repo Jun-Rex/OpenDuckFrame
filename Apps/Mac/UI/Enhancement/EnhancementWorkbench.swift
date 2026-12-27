@@ -6118,7 +6118,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         quickWindow = nil
         quickNotice?.orderOut(nil)
         let previous = autoPrevious
-        appWatch.cancel(stopping: suppressAuto ? selectedAppWindow : nil)
+        cancelAppWatch(stopping: suppressAuto ? selectedAppWindow : nil)
         autoPrevious = nil
         competingWindow = nil
         autoStarting = nil
@@ -8501,7 +8501,16 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
 
     private var selectedAppName: String {
         NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == activeSourceBundle }?.localizedName
-            ?? appRules.rule(for: activeSourceBundle)?.name ?? activeSourceTitle
+            ?? appRules.rule(for: activeSourceBundle)?.name ?? activeSourceBundle
+    }
+
+    private func cancelAppWatch(stopping target: AppWindow?) {
+        guard let target, appRules.rule(for: target.bundle) != nil,
+              let app = NSRunningApplication(processIdentifier: target.pid) else {
+            appWatch.cancel(stopping: target)
+            return
+        }
+        appWatch.cancel(stopping: target, browser: AppActivity.isBrowser(app))
     }
 
     private func updateRememberCommand() {
@@ -8816,7 +8825,7 @@ extension EnhancementWorkbenchController {
     private func toggleQuickWindow() {
         if let session = quickWindow {
             if session.restore == nil, let bundle = NSRunningApplication(processIdentifier: session.owner)?.bundleIdentifier {
-                appWatch.cancel(stopping: AppWindow(id: session.id, pid: session.owner, bundle: bundle))
+                cancelAppWatch(stopping: AppWindow(id: session.id, pid: session.owner, bundle: bundle))
             }
             stopQuickWindow(session.visible ? EnhancementText.t("Frame generation off", "窗口补帧已停止")
                                            : EnhancementText.t("Cancelled", "已取消补帧"))

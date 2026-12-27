@@ -246,12 +246,12 @@ struct AppWatch {
     private(set) var ticket: UUID?
     private(set) var stopped = Set<AppWindow>()
     private var candidate: AppWindow?
-    private var choicePID: pid_t?
+    private var choices: [String: pid_t] = [:]
     private var quietSince: (pid: pid_t?, start: TimeInterval)?
     private var competingID: CGWindowID?
     private var browserChoices: [String: AppWindow] = [:]
 
-    /// Keep the first automatic selection through minimization and app switches.
+    /// Keep the selected browser window through minimization and app switches.
     /// The process can keep its display assertion even with no visible window.
     mutating func bindBrowser(_ target: AppWindow) {
         browserChoices[target.bundle] = target
@@ -263,7 +263,7 @@ struct AppWatch {
         cancel()
         browserChoices = browserChoices.filter { rules.rule(for: $0.key) != nil }
         stopped = stopped.filter { rules.rule(for: $0.bundle) != nil }
-        if rules.rule(for: AppWindow.iina) == nil { choicePID = nil }
+        choices = choices.filter { rules.rule(for: $0.key) != nil }
     }
 
     /// A later launch of the same app may reuse both process and window IDs.
@@ -271,7 +271,7 @@ struct AppWatch {
         stopped = stopped.filter { $0.pid != pid }
         browserChoices = browserChoices.filter { $0.value.pid != pid }
         if quietSince?.pid == pid { quietSince = nil }
-        if choicePID == pid { choicePID = nil }
+        choices = choices.filter { $0.value != pid }
         if candidate?.pid == pid {
             candidate = nil
             ticket = nil
@@ -283,7 +283,7 @@ struct AppWatch {
     mutating func track(_ target: AppWindow, in windows: [TargetOverlayPolicy.WindowMetadata],
                         competing: CGWindowID? = nil) -> TargetOverlayPolicy.WindowMetadata? {
         if target.namesMovies, AppWindow.movies(windows, pid: target.pid).contains(where: { $0.id != target.id }) {
-            choicePID = target.pid
+            choices[target.bundle] = target.pid
         }
         let current = windows.first { $0.id == target.id && $0.owner == target.pid }
         guard browserChoices[target.bundle] == target else { return current }
@@ -298,7 +298,7 @@ struct AppWatch {
             return current
         }
         guard competingID == competing else { competingID = competing; return current }
-        choicePID = target.pid
+        choices[target.bundle] = target.pid
         return nil
     }
 
@@ -311,7 +311,7 @@ struct AppWatch {
         guard ticket == nil else { return nil }
         // Ambiguity before a browser starts is temporary. After a confirmed
         // displacement its old playback assertion must not transfer to another window.
-        if bundle != AppWindow.iina { choicePID = nil }
+        if bundle != AppWindow.iina { choices[bundle] = nil }
         // A missing window or a short seek does not undo a manual stop. Wait for the
         // same sustained pause as an active session before accepting another play.
         if match == .idle, let previous = pausedWindow(bundle, pid: frontPID) {
@@ -324,16 +324,16 @@ struct AppWatch {
             candidate = nil
         case .ambiguous:
             candidate = nil
-            choicePID = frontPID
+            choices[bundle] = frontPID
         case .single(let window):
             // A single match also confirms just one running instance of this bundle.
             if browserChoices[bundle]?.pid != window.pid { browserChoices[bundle] = nil }
             if let original = browserChoices[bundle], window != original {
                 candidate = nil
-                choicePID = frontPID
+                choices[bundle] = frontPID
                 return nil
             }
-            guard !stopped.contains(window), choicePID != window.pid else {
+            guard !stopped.contains(window), choices[bundle] != window.pid else {
                 candidate = nil
                 return nil
             }
@@ -345,7 +345,10 @@ struct AppWatch {
         return nil
     }
 
-    func needsChoice(_ pid: pid_t?) -> Bool { choicePID != nil && choicePID == pid }
+    func needsChoice(_ pid: pid_t?) -> Bool {
+        guard let pid else { return false }
+        return choices.values.contains(pid)
+    }
 
     /// Seeking and changing quality drop the signal for a moment, so wait before stopping.
     mutating func ended(playing: Bool?, now: TimeInterval, target: AppWindow? = nil) -> Bool {
@@ -362,11 +365,16 @@ struct AppWatch {
         return true
     }
 
-    mutating func cancel(stopping window: AppWindow? = nil) {
+    mutating func cancel(stopping window: AppWindow? = nil, browser: Bool = false) {
         ticket = nil
         candidate = nil
         competingID = nil
         quietSince = nil
-        if let window { stopped.insert(window) }
+        if let window {
+            stopped.insert(window)
+            // Manual and shortcut sessions may never have started automatically.
+            // The browser may still be playing this video in the background.
+            if browser, browserChoices[window.bundle]?.pid != window.pid { bindBrowser(window) }
+        }
     }
 }
