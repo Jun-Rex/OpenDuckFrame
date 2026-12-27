@@ -140,6 +140,52 @@ struct LibraryIntakeTests {
         precondition(!matches("Film.mkv").contains("Film.mp4.ai.zh.srt"))
         precondition(matches("A.mkv") == ["A.srt"] && matches("剧.mp4") == ["剧 (简体).ass"])
 
+        // "en" could be a language tag or part of a longer movie name.
+        // A download can reserve its tracks before it becomes playable.
+        let pendingFolder = inbox.appendingPathComponent("Late/Pending")
+        let shared = ["Film.en.fr.mka", "Film.en.zh.srt"]
+        let kept = ["Film.de.srt", "Film.mp4.ai.zh.srt"]
+        for name in ["Film.mp4", "Other.mp4"] + shared + kept { try put("Late/Pending/" + name) }
+        let beforeDownload = try LibraryIntake.scan(pendingFolder).first!
+        precondition(beforeDownload.sidecars.map(\.lastPathComponent) == (kept + shared).sorted())
+        for name in ["Film.en.f140.m4a.part", "Film.en.f140.m4a", "Film.en.f140-2.m4a",
+                     "Film.en.mp4.part", "Film.EN.MKV.!qB", "Film.en.mp4.crdownload", "Film.en.mov.aria2",
+                     "Film.en.mp4.download", "Film.en.tmp.mp4", "Film.en.f137.webm", "Film.en.f137.webm.part"] {
+            let marker = pendingFolder.appendingPathComponent(name)
+            if name.hasSuffix(".download") {
+                try manager.createDirectory(at: marker, withIntermediateDirectories: false)
+            } else {
+                try put("Late/Pending/" + name)
+            }
+            let ready = try LibraryIntake.scan(pendingFolder)
+            precondition(ready.map { $0.video.lastPathComponent } == ["Film.mp4", "Other.mp4"])
+            precondition(ready[0].sidecars.map(\.lastPathComponent) == kept, "Misassigned tracks for \(name)")
+            precondition(ready[0].deferredTracks && !ready[1].deferredTracks, "Lost pending ownership for \(name)")
+            let current = try LibraryIntake.current(beforeDownload, allowingAdditions: true)
+            precondition(!current, "A new download took ownership before publication")
+            try put("Late/Pending/Film.en.ja.srt.part")
+            let unrelated = try LibraryIntake.current(ready[0])
+            precondition(unrelated, "A partial subtitle for the longer movie blocked Film.mp4")
+            try manager.removeItem(at: pendingFolder.appendingPathComponent("Film.en.ja.srt.part"))
+            try manager.removeItem(at: marker)
+        }
+        try put("Late/Pending/Film.en.mp4")
+        let finished = try LibraryIntake.scan(pendingFolder)
+        precondition(finished.first { $0.video.lastPathComponent == "Film.en.mp4" }?.sidecars.map(\.lastPathComponent) == shared)
+        precondition(finished.first { $0.video.lastPathComponent == "Film.mp4" }?.sidecars.map(\.lastPathComponent) == kept)
+        try put("Late/Pending/Film.en.mkv.part")
+        try put("Late/Pending/Film.en.mp4.fr.srt")
+        let explicit = try LibraryIntake.scan(pendingFolder).first { $0.video.lastPathComponent == "Film.en.mp4" }!
+        precondition(explicit.deferredTracks && explicit.sidecars.map(\.lastPathComponent) == ["Film.en.mp4.fr.srt"])
+        for name in ["Other.zh.m4a", "Other.en.mp4.part", "Other.en.Bonus.srt"] {
+            try put("Late/Pending/" + name)
+        }
+        let other = try LibraryIntake.scan(pendingFolder).first { $0.video.lastPathComponent == "Other.mp4" }!
+        precondition(!other.deferredTracks && other.sidecars.map(\.lastPathComponent) == ["Other.zh.m4a"])
+        try put("Late/Pending/Other.en.fr.srt.part")
+        let overlapping = try LibraryIntake.scan(pendingFolder).first { $0.video == other.video }!
+        precondition(overlapping.deferredTracks && overlapping.sidecars == other.sidecars && overlapping.stamp == other.stamp)
+
         // Generated captions name the entire owner, even if its filename
         // happens to be the stem of a different movie.
         let bound = ["en", "he", "el", "cs", "ro", "hu"].map { "Film.mkv.ai.zh-Hans." + $0 + ".srt" }

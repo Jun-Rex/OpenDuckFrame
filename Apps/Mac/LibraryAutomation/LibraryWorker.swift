@@ -165,6 +165,17 @@ enum LibraryWorker {
                 continue
             }
             let stamp = LibraryService.key([item.stamp])
+            // A competing download can hide a track without removing it.
+            // Don't replace a hold or discard a grouped checkpoint on that
+            // evidence alone. Unchanged groups still use their normal deadlines.
+            if item.deferredTracks, let prior = state.records[key], prior.stamp != stamp,
+               prior.phase == "review" || prior.phase == "retry" || prior.workID != nil {
+                let source = prior.receipt?.sourceStamp ?? prior.workSource
+                if source == nil || source == LibraryService.key([item.videoStamp]) {
+                    if prior.phase == "running" { state.records[key] = interrupted(prior) }
+                    continue
+                }
+            }
             // Learn the source of an old grouped checkpoint as soon as it
             // matches, even before retry is due. A changed group alone cannot
             // prove the old source unless the old stamp was the video alone.
@@ -231,8 +242,10 @@ enum LibraryWorker {
         if inaccessible.isEmpty {
             for (key, missing) in state.records where key != active && !present.contains(key) && missing.phase != "done" {
                 // A partial subtitle temporarily hides its video from intake.
-                // Keep the checkpoint until the file reappears or actually leaves.
-                if missing.workID != nil, missing.receipt == nil, missing.legacy == nil {
+                // Keep checkpoints and pending supplements, including their
+                // review or retry state, until the original actually leaves.
+                let onHold = missing.phase == "review" || missing.phase == "retry"
+                if onHold || missing.workID != nil || missing.receipt != nil || missing.legacy != nil {
                     let input = URL(fileURLWithPath: config.inbox, isDirectory: true)
                         .appendingPathComponent(missing.relativeSource ?? missing.name)
                     // Old records only stored a basename. A different key means
@@ -245,7 +258,7 @@ enum LibraryWorker {
                         }
                         // A temporary marker cannot lift a manual hold or
                         // shorten a scheduled retry for the same group.
-                        if missing.phase == "review" || missing.phase == "retry" { continue }
+                        if onHold { continue }
                         if missing.phase != "waiting" || missing.detail != "settling" {
                             var waiting = missing
                             waiting.phase = "waiting"

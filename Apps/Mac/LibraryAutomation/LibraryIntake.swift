@@ -9,6 +9,8 @@ struct LibraryInput {
     let title: String
     let issue: String?
     fileprivate let downloadMarkers: [URL]
+    // A matching track or its download marker has an unresolved owner.
+    var deferredTracks = false
 }
 
 enum LibraryIntake {
@@ -18,10 +20,12 @@ enum LibraryIntake {
         "avi", "mpg", "mpeg", "ts", "m2ts", "mts", "flv", "wmv", "3gp", "rmvb", "rm",
         "mxf", "dv", "av1", "obu", "vvc", "h266", "cavs", "dnxhd", "dnxhr"
     ])
-    private static let companionTypes: Set<String> = [
-        "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "mks", "scc", "ttml",
+    private static let audioTypes: Set<String> = [
         "mka", "aac", "m4a", "ac3", "eac3", "dts", "flac", "mp3", "ogg", "opus", "wav"
     ]
+    private static let companionTypes = audioTypes.union([
+        "srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "mks", "scc", "ttml"
+    ])
     private static let temporary: Set<String> = [
         "part", "partial", "filepart", "crdownload", "download", "aria2", "!qb", "!ut",
         "bc!", "tmp", "temp", "td", "ytdl"
@@ -74,7 +78,7 @@ enum LibraryIntake {
             try visit(directory, inbox: directory == inbox, descend: { child in
                 // aria2 uses a single control file beside a multi-file torrent's top directory.
                 pending.append((child, markers + [child.appendingPathExtension("aria2")]))
-            }, unreadable: unreadable) { video, sidecars, ambiguous in
+            }, unreadable: unreadable) { video, sidecars, ambiguous, deferred in
                 let files = [video] + sidecars
                 guard let stamp = try mark(files) else { return }
                 let stem = video.deletingPathExtension().lastPathComponent
@@ -100,7 +104,8 @@ enum LibraryIntake {
                 // without changing the shared subtitle itself.
                 let identity = issue.map { stamp.group + "|" + $0 } ?? stamp.group
                 result.append(LibraryInput(video: video, sidecars: sidecars, videoStamp: stamp.video, stamp: identity,
-                                           folders: folders, title: title, issue: issue, downloadMarkers: markers))
+                                           folders: folders, title: title, issue: issue, downloadMarkers: markers,
+                                           deferredTracks: deferred))
             }
         }
         return result.sorted { $0.video.path < $1.video.path }
@@ -117,7 +122,7 @@ enum LibraryIntake {
         // wait for its own settling period. Still check every original input.
         let tracks = allowingAdditions ? Set(input.sidecars.map { $0.lastPathComponent.lowercased() }) : nil
         try visit(input.video.deletingLastPathComponent(), inbox: false, tracks: tracks, descend: { _ in },
-                  unreadable: { _ in }) { video, sidecars, ambiguous in
+                  unreadable: { _ in }) { video, sidecars, ambiguous, _ in
             guard video.path == input.video.path, !ambiguous else { return }
             valid = try mark([video] + sidecars)?.group == input.stamp
         }
@@ -132,9 +137,19 @@ enum LibraryIntake {
             [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(failure.code)
     }
 
+    // Downloaders can leave a playable extension on a temporary stream.
+    // Film.en.f137.mp4 and Film.en.f140.m4a both reserve the Film.en stem.
+    // Ordinary audio tracks need a format ID to count as downloader streams.
+    private static func intermediateStem(_ stem: String, audio: Bool = false) -> String? {
+        let marker = (stem as NSString).pathExtension
+        guard (!audio && temporary.contains(marker)) || marker.range(of: #"^f\d{2,6}(?:-\d+)?$"#, options: .regularExpression) != nil
+        else { return nil }
+        return (stem as NSString).deletingPathExtension
+    }
+
     private static func visit(_ directory: URL, inbox: Bool, tracks: Set<String>? = nil, descend: (URL) -> Void,
                               unreadable: (URL) -> Void,
-                              group: (URL, [URL], Bool) throws -> Void) throws {
+                              group: (URL, [URL], Bool, Bool) throws -> Void) throws {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
         let children: [URL]
@@ -150,6 +165,7 @@ enum LibraryIntake {
         }
         var videos: [URL] = [], companions: [URL] = []
         var unfinished = Set<String>()
+        var pendingStems = Set<String>()
         var inaccessible = Set<URL>()
         let activeFolders = Set(children.lazy.filter { $0.pathExtension.lowercased() == "aria2" }
             .map { $0.deletingPathExtension().lastPathComponent.lowercased() })
@@ -161,8 +177,19 @@ enum LibraryIntake {
             guard values?.isSymbolicLink != true else { continue }
             let ext = child.pathExtension.lowercased()
             let name = child.lastPathComponent.lowercased()
-            if values?.isDirectory == true {
-                if !temporary.contains(ext), !activeFolders.contains(name),
+            if temporary.contains(ext) {
+                let target = (name as NSString).deletingPathExtension
+                // Safari can use a .download package instead of a regular file.
+                let targetType = (target as NSString).pathExtension
+                let stem = (target as NSString).deletingPathExtension
+                if videoTypes.contains(targetType) {
+                    pendingStems.insert(intermediateStem(stem) ?? stem)
+                } else if audioTypes.contains(targetType), let stream = intermediateStem(stem, audio: true) {
+                    pendingStems.insert(stream)
+                } else if values?.isRegularFile == false { continue }
+                unfinished.insert(target)
+            } else if values?.isDirectory == true {
+                if !activeFolders.contains(name),
                    !["@recycle", "#recycle", "@eadir", "__macosx"].contains(name) {
                     descend(child)
                 }
@@ -170,14 +197,11 @@ enum LibraryIntake {
                 // Still match companions by name when metadata is unavailable.
                 // Otherwise this video could be published without a subtitle.
                 if values?.isRegularFile == nil { inaccessible.insert(child) }
-                if temporary.contains(ext) {
-                    unfinished.insert(child.deletingPathExtension().lastPathComponent.lowercased())
-                } else if videoTypes.contains(ext) {
-                    let marker = child.deletingPathExtension().pathExtension.lowercased()
-                    // yt-dlp can leave intermediate streams with a playable extension.
-                    if !temporary.contains(marker), marker.range(of: #"^f\d{2,6}(?:-\d+)?$"#, options: .regularExpression) == nil {
-                        videos.append(child)
-                    }
+                if videoTypes.contains(ext) {
+                    if let stem = intermediateStem((name as NSString).deletingPathExtension) { pendingStems.insert(stem) }
+                    else { videos.append(child) }
+                } else if audioTypes.contains(ext), let stream = intermediateStem((name as NSString).deletingPathExtension, audio: true) {
+                    pendingStems.insert(stream)
                 } else if companionTypes.contains(ext) {
                     if tracks?.contains(name) != false { companions.append(child) }
                 } else if inaccessible.contains(child) {
@@ -188,7 +212,7 @@ enum LibraryIntake {
         guard !videos.isEmpty else { return }
         let owners = Dictionary(grouping: videos) { $0.deletingPathExtension().lastPathComponent.lowercased() }
         // Prefer Film.Part.2 over Film for Film.Part.2.en.srt.
-        func ownersOf(_ name: String) -> [URL] {
+        func ownersOf(_ name: String) -> (videos: [URL], deferred: Bool) {
             let base = (name as NSString).deletingPathExtension
             // Film.mkv.ai.en.srt belongs to Film.mkv, never Film.mkv.mp4.
             // If the exact video hasn't arrived yet, leave the caption alone.
@@ -199,29 +223,43 @@ enum LibraryIntake {
                 if videoTypes.contains((media as NSString).pathExtension), (1...2).contains(tags.count),
                    tags.allSatisfy({ captionLanguages.contains($0.lowercased()) }) {
                     let stem = (media as NSString).deletingPathExtension
-                    return owners[stem]?.filter { $0.lastPathComponent.lowercased() == media } ?? []
+                    return (owners[stem]?.filter { $0.lastPathComponent.lowercased() == media } ?? [], false)
                 }
             }
+            // Track the previous owner even if a longer download takes
+            // precedence. Temporary uncertainty must not clear a review.
+            var reserved = false
             for i in name.indices.reversed() where ".-_ ([（【".contains(name[i]) {
-                guard let candidates = owners[name[..<i].lowercased()] else { continue }
+                let stem = name[..<i].lowercased()
+                guard let candidates = owners[stem] else {
+                    if pendingStems.contains(stem) { reserved = true }
+                    continue
+                }
                 let exact = candidates.filter { name.lowercased().hasPrefix($0.lastPathComponent.lowercased() + ".") }
                 let ownerLength = exact.first?.lastPathComponent.count ?? name[..<i].count
-                guard isTrackSuffix(base.dropFirst(ownerLength)) else { return [] }
-                return exact.isEmpty ? candidates : exact
+                guard isTrackSuffix(base.dropFirst(ownerLength)) else { break }
+                return (exact.isEmpty ? candidates : exact, reserved || (exact.isEmpty && pendingStems.contains(stem)))
             }
-            return []
+            return ([], false)
         }
         var matches: [URL: [URL]] = [:]
         var ambiguous = Set<URL>()
+        var deferred = Set<URL>()
         for sidecar in companions.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let selected = ownersOf(sidecar.lastPathComponent)
+            let (selected, reserved) = ownersOf(sidecar.lastPathComponent)
+            if reserved {
+                deferred.formUnion(selected)
+                continue
+            }
             for video in selected { matches[video, default: []].append(sidecar) }
             if selected.count > 1 { ambiguous.formUnion(selected) }
         }
         var blocked = Set<URL>()
         for name in unfinished {
             if tracks?.contains(name) != false && companionTypes.contains((name as NSString).pathExtension) {
-                blocked.formUnion(ownersOf(name))
+                let (selected, reserved) = ownersOf(name)
+                if reserved { deferred.formUnion(selected) }
+                else { blocked.formUnion(selected) }
             }
         }
         for video in videos where !blocked.contains(video) {
@@ -233,7 +271,7 @@ enum LibraryIntake {
                 unreadable(video)
                 continue
             }
-            do { try group(video, sidecars, ambiguous.contains(video)) }
+            do { try group(video, sidecars, ambiguous.contains(video), deferred.contains(video)) }
             catch { unreadable(video) }
         }
     }

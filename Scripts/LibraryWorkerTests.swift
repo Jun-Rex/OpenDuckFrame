@@ -247,7 +247,88 @@ struct LibraryWorkerTests {
         precondition(migrated["Changed.mp4"] == "review" && migrated[range.lastPathComponent] == "review")
         precondition(!fm.fileExists(atPath: root.appendingPathComponent("Movies/Changed/Changed.fr.srt").path))
         precondition(!fm.fileExists(atPath: root.appendingPathComponent("TV/Past/Season 01/Past S01E01-E03").path))
+        // A temporary second track must not hide a conflict on the first
+        // track or restart a supplement when the download is cancelled.
+        let imported = LibraryService.key([config.scope, legacy.path])
+        let oldImport = LibraryService.key([config.scope, changed.path])
+        let firstImport = inbox.appendingPathComponent("Collision.mp4")
+        let firstKey = LibraryService.key([config.scope, firstImport.path])
+        let occupied = root.appendingPathComponent("Movies/Collision/Collision.mp4")
+        try fm.createDirectory(at: occupied.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("other movie".utf8).write(to: occupied)
+        try bytes.write(to: firstImport)
+        let otherCut = firstImport.deletingPathExtension().appendingPathExtension("mkv.part")
+        let otherTrack = firstImport.deletingPathExtension().appendingPathExtension("fr.srt")
+        try Data().write(to: otherCut)
+        try Data("other".utf8).write(to: otherTrack)
+        let revised = legacy.deletingPathExtension().appendingPathExtension("fr.srt")
+        try Data("different words".utf8).write(to: revised)
+        _ = try tick(930)
+        _ = try tick(991)
+        var held = try LibraryService.state(config)
+        precondition(held.records[imported]?.phase == "review" && held.records[imported]?.detail == "conflict")
+        precondition(held.records[imported]?.receipt != nil && held.records[oldImport]?.legacy != nil)
+        precondition(held.records[firstKey]?.phase == "review" && held.records[firstKey]?.detail == "conflict")
+        precondition(held.records[firstKey]?.receipt == nil && held.records[firstKey]?.workID == nil)
+        try fm.removeItem(at: otherTrack)
+        try fm.removeItem(at: otherCut)
+        let partial = [legacy, changed, firstImport].map { $0.deletingPathExtension().appendingPathExtension("zh.srt.part") }
+        for url in partial { try Data().write(to: url) }
+        _ = try tick(992)
+        let hiddenHolds = try LibraryService.state(config)
+        precondition(hiddenHolds.records[firstKey] == held.records[firstKey], "Temporary track cleared a first import conflict")
+        precondition(hiddenHolds.records[imported] == held.records[imported] &&
+                     hiddenHolds.records[oldImport] == held.records[oldImport], "Temporary track cleared a conflict")
+        for url in partial { try fm.removeItem(at: url) }
+        _ = try tick(1053)
+        let afterHold = try LibraryService.state(config)
+        precondition(afterHold.records[firstKey] == held.records[firstKey])
+        precondition(afterHold.records[imported] == held.records[imported] &&
+                     afterHold.records[oldImport] == held.records[oldImport])
+        // A second video being downloaded can temporarily claim a completed
+        // track. That smaller group must not replace the one awaiting review.
+        let competing = legacy.deletingPathExtension().appendingPathExtension("mkv.part")
+        try Data().write(to: competing)
+        _ = try tick(1054)
+        let obscured = try LibraryService.state(config)
+        precondition(obscured.records[imported] == held.records[imported], "Competing download cleared a conflict")
+        let inProgress = revised.appendingPathExtension("part")
+        try fm.moveItem(at: revised, to: inProgress)
+        _ = try tick(1055)
+        let overlap = try LibraryService.state(config)
+        precondition(overlap.records[imported] == held.records[imported], "Two temporary files cleared a conflict")
+        try fm.moveItem(at: inProgress, to: revised)
+        try fm.removeItem(at: competing)
+        _ = try tick(1115)
+        let retained = try LibraryService.state(config)
+        precondition(retained.records[imported] == held.records[imported])
+        held.records[imported]?.phase = "retry"
+        held.records[imported]?.next = start.addingTimeInterval(1300)
+        // A deferred track that was never in a job must not block its retry.
+        try Data().write(to: otherCut)
+        try Data("other".utf8).write(to: otherTrack)
+        held.records[firstKey]?.phase = "retry"
+        held.records[firstKey]?.next = start.addingTimeInterval(1178)
+        try JSONEncoder().encode(held).write(to: queue, options: .atomic)
+        try Data().write(to: partial[0])
+        _ = try tick(1116)
+        try fm.removeItem(at: partial[0])
+        try Data().write(to: competing)
+        _ = try tick(1117)
+        try fm.moveItem(at: revised, to: inProgress)
+        _ = try tick(1118)
+        try fm.moveItem(at: inProgress, to: revised)
+        try fm.removeItem(at: competing)
+        _ = try tick(1178)
+        let delayed = try LibraryService.state(config)
+        precondition(delayed.records[imported] == held.records[imported], "Temporary track shortened a supplement retry")
+        precondition(delayed.records[firstKey]?.phase == "review" && delayed.records[firstKey]?.updated == start.addingTimeInterval(1178))
+        for source in [legacy, changed, firstImport] { try fm.removeItem(at: source) }
+        _ = try tick(1179)
         var current = try LibraryService.state(config)
+        precondition(current.records[firstKey] == nil)
+        precondition(current.records[imported]?.phase == "done" && current.records[imported]?.detail == previous["Old.mp4"])
+        precondition(current.records[oldImport]?.phase == "done" && current.records[oldImport]?.detail == previous["Changed.mp4"])
         var preview = current.records[id]!
         preview.workID = "sample"
         preview.phase = "running"
@@ -300,9 +381,12 @@ struct LibraryWorkerTests {
         precondition(settling.phase == "waiting" && settling.workID == work && saved(work))
         let resumed = try run(127)
         precondition(resumed.workID == work && resumed.detail == "resumed")
+        let downloading = video.deletingPathExtension().appendingPathExtension("mkv.part")
+        try Data().write(to: downloading)
         try bytes.write(to: video, options: .atomic)
         let replacement = try run(129)
         precondition(replacement.workID == nil && !saved(work))
+        try fm.removeItem(at: downloading)
 
         // Before the worker separated rendering from publication, a workspace
         // was named after the video and every accompanying track.
@@ -321,6 +405,11 @@ struct LibraryWorkerTests {
             return id
         }
         let upgraded = try oldWorkspace()
+        try Data().write(to: downloading)
+        let deferred = try run(129)
+        precondition(deferred.workID == upgraded && saved(upgraded),
+                     "A temporarily unassigned track erased a grouped checkpoint")
+        try fm.removeItem(at: downloading)
         // The first scan after upgrading cannot recover a nested path from
         // an old record's basename while an unfinished track hides the video.
         let late = nested.appendingPathComponent("Checkpoint.fr.srt")
