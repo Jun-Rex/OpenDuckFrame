@@ -492,7 +492,21 @@ func describe(_ error: Error) -> (code: String, message: String) {
                 return
             }
         }
+        if published == nil, let alternate = try await atDestination(folder, movie, { _ in
+            try await Origin.numberedTarget(for: target, recipe: stage == nil && !options.overwrite ? origin : nil)
+        }) {
+            let file = alternate.file
+            guard try !JobStore.standard.reservesCheckpoint(at: file, except: options.jobID) else { throw refuse(pausedTarget) }
+            guard !used.contains(file.path.lowercased()) else { throw refuse(nameTaken) }
+            if alternate.verified {
+                used.insert(file.path.lowercased())
+                try await keepDownload(movie, in: folder)
+                report("skipped", movie, ["reason": "exists", "output": file.path], text: "Skipped: \(file.path) already exists.")
+                return
+            }
+        }
         request.destinationURL = target
+        request.reservedSibling = Self.reservationCheck(except: options.jobID)
         let placement: SPOfflinePlacement?
         let required = info.estimatedBytes(for: request)
         var originalSize: Int64 = 0
@@ -533,6 +547,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
             }
             let local = transfer.movie
             kept = local
+            let prefixLength = local.deletingPathExtension().lastPathComponent.count + 1
+            let suffixes = transfer.subtitles.map { String($0.lastPathComponent.dropFirst(prefixLength)) }
             (saved, companions) = try await deliverMovie(local, subtitles: transfer.subtitles, target: target) { source, proposed in
                 if let previous = transfer.delivered[source] { return previous }
                 guard transfer.fits(source) else { throw refuse(11) }
@@ -545,7 +561,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
                     copy.replaceableFile = 0
                     publication = try SPOfflinePlacement(request: copy)
                 }
-                let result = try await deliver(source, to: folder, placement: publication, network: true, fingerprint: transfer.hashes[source])
+                let result = try await deliver(source, to: folder, placement: publication, network: true,
+                                               fingerprint: transfer.hashes[source], subtitleSuffixes: source == local ? suffixes : [])
                 transfer.deliver(source, as: result)
                 if source == local {
                     self.saved = result
@@ -566,7 +583,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
             try await stage?.verify()
         }) { volume in
             guard volume.network == destination.network else { throw TransferError.unavailable }
-            try await Origin.finish(saved, subtitles: companions, recipe: origin, staged: stage)
+            try await Origin.finish(saved, subtitles: companions, recipe: origin, staged: stage, requested: target)
         }
         try await keepDownload(movie, in: folder)
         if let path {
@@ -585,6 +602,13 @@ func describe(_ error: Error) -> (code: String, message: String) {
 
     private static func attributes(_ url: URL) -> [FileAttributeKey: Any] {
         (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)) ?? [:]
+    }
+
+    private nonisolated static func reservationCheck(except jobID: String?) -> @Sendable (URL) -> NSNumber? {
+        { candidate in
+            guard let held = try? JobStore.standard.reservesCheckpoint(at: candidate, except: jobID) else { return nil }
+            return NSNumber(value: held)
+        }
     }
 
     private static func same(_ a: URL, _ b: URL) -> Bool {
@@ -621,13 +645,17 @@ func describe(_ error: Error) -> (code: String, message: String) {
     }
 
     private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool,
-                         fingerprint: String? = nil) async throws -> URL {
+                         fingerprint: String? = nil, subtitleSuffixes: [String] = []) async throws -> URL {
         defer { PartialCopy.sweep(options.work) }
         return try await atDestination(folder, source) { volume in
             guard volume.network == network else { throw TransferError.unavailable }
             let partial = try PartialCopy(in: folder, work: options.work)
             defer { partial.close() }
-            do { return try await volume.copy(source, through: partial.url, fingerprint: fingerprint) { placement.publishTemporaryFile($0) } }
+            do {
+                return try await volume.copy(source, through: partial.url, fingerprint: fingerprint) {
+                    placement.publishTemporaryFile($0, subtitleSuffixes: subtitleSuffixes)
+                }
+            }
             catch is CancellationError { throw CancellationError() }
             catch let error as TransferError where [.space, .writing, .resultChanged].contains(error) { throw error }
             catch CocoaError.fileWriteOutOfSpace { throw TransferError.space }
@@ -668,6 +696,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let request = SPOfflineRequest()
         request.sourceURL = movie
         request.destinationURL = folder.appendingPathComponent(movie.lastPathComponent)
+        request.reservedSibling = Self.reservationCheck(except: options.jobID)
         guard try !JobStore.standard.reservesCheckpoint(at: request.destinationURL, except: options.jobID) else {
             throw NSError(domain: SPOfflineErrorDomain, code: pausedTarget)
         }

@@ -17,6 +17,7 @@ NSError *OutputFiles::snapshot(SPOfflineRequest *request) {
     auto original = src.isFileURL ? identity(src, true) : std::nullopt;
     if (!original) return failure(SPOfflineErrorUnreadable, @"Cannot identify source movie");
     source = *original;
+    reservedSibling = request.reservedSibling;
     if (!dst.isFileURL) return failure(SPOfflineErrorWriting, @"Choose a local destination");
     initial = identity(dst);
     if (!initial && errno != ENOENT) return failure(SPOfflineErrorWriting, @"Cannot inspect destination");
@@ -71,6 +72,11 @@ NSError *OutputFiles::prepare(SPOfflineRequest *request) {
 }
 
 - (NSURL *)publishTemporaryFile:(NSURL *)file {
+    return [self publishTemporaryFile:file subtitleSuffixes:@[]];
+}
+
+- (NSURL *)publishTemporaryFile:(NSURL *)file subtitleSuffixes:(NSArray<NSString *> *)suffixes {
+    _files.subtitleSuffixes = suffixes;
     _files.movie = file;
     return _files.publish(_source, _destination);
 }

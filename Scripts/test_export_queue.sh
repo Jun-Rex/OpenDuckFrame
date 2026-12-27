@@ -143,6 +143,25 @@ for extra in ([], ["--overwrite"]):
     conflict = run("export", movie, "--fps", "original", "--out", target,
                    "--wait-for-destination", "0", *extra, status=1)[0]
     assert conflict["error"] == "name_taken" and "paused" in conflict["message"], conflict
+# An old subtitle also must not divert a new export onto a held output.
+with (jobs / ".worker").open("r+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    held = root.resolve() / "protected 2.mp4"
+    held_path.write_text(json.dumps(json.loads(held_path.read_text()) | {"checkpointTarget": str(held)}))
+    (root / "protected.zh.srt").write_text("original subtitle")
+    for extra in ([], ["--overwrite"]):
+        conflict = run("export", movie, *opts, "--duration", "0.2", "--out", held.with_name("protected.mp4"),
+                       *extra, status=1)[0]
+        assert conflict["error"] == "name_taken" and "paused" in conflict["message"], conflict
+        assert not held.exists()
+    mixed_case = root / "PROTECTED 2.mp4"
+    mixed_case.write_text("existing movie")
+    if held.exists():  # Case-insensitive volume
+        third = held.with_name("protected 3.mp4")
+        held_path.write_text(json.dumps(json.loads(held_path.read_text()) | {"checkpointTarget": str(third)}))
+        conflict = run("export", movie, *opts, "--duration", "0.2", "--out", held.with_name("protected.mp4"), status=1)[0]
+        assert conflict["error"] == "name_taken" and "paused" in conflict["message"], conflict
+        assert mixed_case.read_text() == "existing movie" and not third.exists()
 run("cancel", first["id"])
 later = run("add", movie, "--fps", "original", "--out", target, "--wait-for-destination", "0")[0]
 assert run("jobs", later["id"], "--wait", status=1)[0]["error"] == "destination_unavailable"

@@ -209,6 +209,7 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         let old = try await Origin.check(target, recipe: result)
         precondition(old == .other)
         try await receiptFailures(root, recipe: result)
+        try await numberedReceipts(root, recipe: result)
         let captions = target.deletingPathExtension().appendingPathExtension("en.ass")
         let secondTrack = target.deletingPathExtension().appendingPathExtension("zh.mks")
         try Data("caption".utf8).write(to: captions)
@@ -345,6 +346,56 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         stage.remove(path)
         precondition(StagedMovie.load(path) == nil && !FileManager.default.fileExists(atPath: path.path))
         print("Export command logic passed.")
+    }
+
+    private static func numberedReceipts(_ root: URL, recipe: String) async throws {
+        let folder = root.appendingPathComponent("Numbered", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        let target = file("Trip.mp4"), requested = file("Trip 2.mp4")
+        let movie = file("Trip 3.mp4"), sub = file("Trip 3.en.ass")
+        for name in ["Trip.zh.srt", "Trip 2.mp4", "Trip 3.mp4", "Trip 3.en.ass",
+                     "Trip 3 Extended.mkv", "Trip 3 Extended.fr.vtt"] {
+            try Data(name.utf8).write(to: file(name))
+        }
+        // Same source and options are insufficient: the numbered path can
+        // itself be a user's explicit request.
+        try await Origin.finish(requested, subtitles: [], recipe: recipe, requested: requested)
+        let absent = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(absent?.verified == false && absent?.file == file("Trip 4.mp4"))
+        try await Origin.finish(movie, subtitles: [sub], recipe: recipe, requested: target)
+        let match = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(match?.file == movie && match?.verified == true)
+        try FileManager.default.removeItem(at: file("Trip.zh.srt"))
+        try Data("other".utf8).write(to: file("Trip.en.mkv"))
+        let shadow = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(shadow?.file == movie && shadow?.verified == true)
+        try FileManager.default.removeItem(at: file("Trip.en.mkv"))
+        try Data("old".utf8).write(to: file("Trip.zh.srt"))
+        try Data("other".utf8).write(to: file("Trip 3.en.mkv"))
+        let stolen = try await Origin.check(movie, recipe: recipe)
+        precondition(stolen == .changed)
+        try FileManager.default.removeItem(at: file("Trip 3.en.mkv"))
+        try Data("other".utf8).write(to: file("Trip 3.mkv"))
+        let shared = try await Origin.check(movie, recipe: recipe)
+        precondition(shared == .changed)
+        try FileManager.default.removeItem(at: file("Trip 3.mkv"))
+        let different = try await Origin.numberedTarget(for: target, recipe: recipe + " other")
+        precondition(different?.verified == false)
+        for name in ["Trip 3.srt", "Trip 3【粤语】.ssa", "Trip 3.zh.forced.ass", "Trip 3.fr.vtt", "Trip 3.zh.mks"] {
+            try Data("stray".utf8).write(to: file(name))
+            let result = try await Origin.check(movie, recipe: recipe)
+            precondition(result == .changed, name)
+            try FileManager.default.removeItem(at: file(name))
+        }
+        try Data("changed".utf8).write(to: sub)
+        do {
+            _ = try await Origin.numberedTarget(for: target, recipe: recipe)
+            preconditionFailure("A numbered result needs all of its original tracks")
+        } catch TransferError.resultChanged {}
+        try FileManager.default.removeItem(at: file("Trip.zh.srt"))
+        let available = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(available == nil, "A free explicit target should be used")
     }
 
     private static func receiptFailures(_ root: URL, recipe: String) async throws {

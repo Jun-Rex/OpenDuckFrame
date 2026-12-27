@@ -308,9 +308,13 @@ enum Origin {
         let recipe: String
         let movie: String
         let subtitles: [String: String]
+        // Only a numbered result can stand in for its original requested name.
+        // An explicit export to "Trip 2.mp4" must never satisfy "Trip.mp4".
+        var requestedName: String?
     }
 
-    static func finish(_ file: URL, subtitles: [URL], recipe: String, staged: StagedMovie? = nil) async throws {
+    static func finish(_ file: URL, subtitles: [URL], recipe: String, staged: StagedMovie? = nil,
+                       requested: URL? = nil) async throws {
         let stem = file.deletingPathExtension().lastPathComponent
         if let staged, staged.subtitles.count != subtitles.count { throw TransferError.resultChanged }
         var hashes = [String: String]()
@@ -326,30 +330,91 @@ enum Origin {
         // Keep both files, but don't certify a group a player could load incorrectly.
         guard hashes.count == subtitles.count, try hasOnlyKnownSubtitles(file, subtitles.map(\.lastPathComponent))
         else { throw TransferError.resultChanged }
-        let receipt = Receipt(recipe: recipe, movie: movie, subtitles: hashes)
+        let requestedName = requested?.lastPathComponent
+        let receipt = Receipt(recipe: recipe, movie: movie, subtitles: hashes,
+                              requestedName: requestedName != file.lastPathComponent ? requestedName : nil)
         try write(String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self), to: file)
     }
 
-    static func hasOnlyKnownSubtitles(_ file: URL, _ known: [String]) throws -> Bool {
+    // Match the player's track boundaries and respect a longer movie name in
+    // the same folder, as in OutputFiles.publishGroup.
+    private static let videos = Set("mkv mp4 m4v mov webm avi ts m2ts mts flv wmv mpg mpeg 3gp rm rmvb mxf dv av1 obu vvc h266 cavs dnxhd dnxhr".components(separatedBy: " "))
+    private static let tracks: Set<String> = ["ass", "ssa", "srt", "vtt", "mks"]
+    private static let languages = Set(Locale.LanguageCode.isoLanguageCodes.map(\.identifier)).union(["zh-hans", "zh-hant"])
+
+    private static func reservedStems(for file: URL, in names: [String], excluding known: [String] = [])
+        -> (taken: Set<String>, owners: Set<String>) {
         let stem = file.deletingPathExtension().lastPathComponent.lowercased()
+        let folder = file.deletingLastPathComponent()
+        func regular(_ name: String) -> Bool {
+            var st = stat()
+            return stat(folder.appendingPathComponent(name).path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG
+        }
+        var owners = Set<String>(), taken = Set<String>(), subtitles = [String]()
+        for name in names where !name.hasPrefix(".") && !known.contains(name) {
+            let lower = name.lowercased() as NSString
+            guard lower.hasPrefix(stem) else { continue }
+            if videos.contains(lower.pathExtension), lower as String != file.lastPathComponent.lowercased(),
+               regular(name) { owners.insert(lower.deletingPathExtension) }
+            guard tracks.contains(lower.pathExtension) else { continue }
+            // CaptionOutputName binds generated SRT files to the complete media name.
+            let base = (name as NSString).deletingPathExtension
+            if lower.pathExtension == "srt", let ai = base.range(of: ".ai.", options: [.backwards, .caseInsensitive]) {
+                let owner = String(base[..<ai.lowerBound])
+                let ext = (owner as NSString).pathExtension.lowercased()
+                let tags = base[ai.upperBound...].lowercased().components(separatedBy: ".")
+                if videos.contains(ext), tags.count <= 2, tags.allSatisfy(languages.contains) {
+                    if ext == file.pathExtension.lowercased() {
+                        taken.insert((owner as NSString).deletingPathExtension.lowercased())
+                    }
+                    continue
+                }
+            }
+            subtitles.append(lower.deletingPathExtension)
+        }
+        for subtitle in subtitles {
+            var base = subtitle[...]
+            while base.count >= stem.count {
+                taken.insert(String(base))
+                guard !owners.contains(String(base)), let cut = base.lastIndex(where: { ".-_ ([（【".contains($0) }) else { break }
+                base = base[..<cut]
+            }
+        }
+        return (taken, owners)
+    }
+
+    private static func shadowed(_ name: String, stem: String, owners: Set<String>) -> Bool {
+        var base = (name.lowercased() as NSString).deletingPathExtension[...]
+        while base.count > stem.count {
+            if owners.contains(String(base)) { return true }
+            guard let cut = base.lastIndex(where: { ".-_ ([（【".contains($0) }) else { break }
+            base = base[..<cut]
+        }
+        return owners.contains(stem)
+    }
+
+    static func hasOnlyKnownSubtitles(_ file: URL, _ known: [String]) throws -> Bool {
         let names = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
         guard known.allSatisfy(names.contains) else { return false }
-        for name in names where !known.contains(name) {
-            let lower = name.lowercased()
-            guard lower.hasSuffix(".ass") || lower.hasSuffix(".mks") else { continue }
-            let base = lower.dropLast(4)
-            if base == stem || (base.hasPrefix(stem + ".") && !base.dropFirst(stem.count + 1).contains(".")) { return false }
-        }
-        return true
+        let stem = file.deletingPathExtension().lastPathComponent.lowercased()
+        let (taken, owners) = reservedStems(for: file, in: names, excluding: known)
+        return !taken.contains(stem) && !known.contains { shadowed($0, stem: stem, owners: owners) }
     }
 
     enum Match { case intact, changed, other }
 
-    static func check(_ file: URL, recipe: String) async throws -> Match {
+    static func check(_ file: URL, recipe: String, requestedName: String? = nil,
+                      requiringShadowAt target: URL? = nil, owners: Set<String> = []) async throws -> Match {
         do {
             guard let record = try read(file),
                   let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(record.utf8)),
-                  receipt.recipe == recipe else { return .other }
+                  receipt.recipe == recipe,
+                  requestedName == nil || receipt.requestedName == requestedName else { return .other }
+            if let target {
+                let stem = target.deletingPathExtension().lastPathComponent.lowercased()
+                guard receipt.subtitles.keys.contains(where: { shadowed(stem + $0, stem: stem, owners: owners) })
+                else { return .other }
+            }
             guard try await fingerprint(file) == receipt.movie else { return .changed }
             let base = file.deletingPathExtension()
             guard try hasOnlyKnownSubtitles(file, receipt.subtitles.keys.map { base.lastPathComponent + $0 }) else { return .changed }
@@ -366,6 +431,53 @@ enum Origin {
             throw failure
         }
         return .intact
+    }
+
+    /// A subtitle can keep the requested path empty after a successful export.
+    /// Require a receipt binding a numbered sibling to that exact request.
+    static func numberedTarget(for target: URL, recipe: String?) async throws -> (file: URL, verified: Bool)? {
+        let folder = target.deletingLastPathComponent()
+        let stem = target.deletingPathExtension().lastPathComponent
+        let prefix = stem + " "
+        let suffix = "." + target.pathExtension
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        let (taken, owners) = reservedStems(for: target, in: names)
+        let reserved = taken.contains(stem.lowercased())
+        guard reserved || owners.contains(stem.lowercased()) ||
+              owners.contains(where: { $0.hasPrefix(stem.lowercased() + ".") }) else { return nil }
+        let candidates = names.compactMap { name -> Int? in
+            // Verify using the requested spelling below. On a case-sensitive
+            // volume lstat must still find that exact path.
+            guard name.lowercased().hasPrefix(prefix.lowercased()), name.lowercased().hasSuffix(suffix.lowercased()) else { return nil }
+            let digits = name.dropFirst(prefix.count).dropLast(suffix.count)
+            guard let n = Int(digits), n > 1, digits == String(n) else { return nil }
+            return n
+        }
+        for n in candidates.sorted(by: >) {
+            guard let recipe else { break }
+            try Task.checkCancellation()
+            let file = folder.appendingPathComponent(prefix + String(n) + suffix)
+            var st = stat()
+            guard lstat(file.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { continue }
+            switch try await check(file, recipe: recipe, requestedName: target.lastPathComponent,
+                                   requiringShadowAt: reserved ? nil : target, owners: owners) {
+            case .other: continue
+            case .changed: throw TransferError.resultChanged
+            case .intact: return (file, true)
+            }
+        }
+        guard reserved else { return nil }
+        // Check the first free name for a paused export before rendering.
+        // Publication still chooses its name exclusively against the live directory.
+        for n in 2...Int.max {
+            if taken.contains(prefix.lowercased() + String(n)) { continue }
+            let file = folder.appendingPathComponent(prefix + String(n) + suffix)
+            var st = stat()
+            if lstat(file.path, &st) == 0 { continue }
+            guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            return (file, false)
+        }
+        throw TransferError.writing
     }
 
     static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int, animation: Bool = false) -> String {

@@ -248,10 +248,11 @@ static void companions() {
     assert([updated writeToURL:files.movie atomically:NO]);
     SourceTracks plain;
     auto saved = plain.publish(files, request, &urls);
-    assert([saved.lastPathComponent isEqual:@"result 4.mp4"] && !urls.count);
+    assert([saved.lastPathComponent isEqual:@"result 5.mp4"] && !urls.count);
     assert([[NSData dataWithContentsOfURL:saved] isEqual:updated]);
     assert([[NSData dataWithContentsOfURL:request.destinationURL] isEqual:original]);
     assert([[NSData dataWithContentsOfURL:url(@"result 3.ja 2.MKS")] isEqual:original]);
+    assert([[NSData dataWithContentsOfURL:url(@"result 4.fr.srt")] isEqual:original]);
 }
 
 static void regressions() {
