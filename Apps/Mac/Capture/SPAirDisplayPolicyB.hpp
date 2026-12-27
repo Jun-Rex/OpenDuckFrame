@@ -103,4 +103,23 @@ struct RefreshHistory {
     }
 };
 
+// Called only after normal admission has validated the incoming frame and
+// found a full queue. While callbacks are suspended, keep moving the queue
+// only if even a display at "now" would already skip its head. Retain an
+// eligible replacement, even if every later target is still in the future.
+inline bool canRetireHead(const std::vector<sp::DisplayQueueFrame> &pending,
+                          sp::DisplayQueueFrame incoming, int64_t nowNs,
+                          const RefreshHistory &refresh) {
+    if (pending.size() != sp::displayQueueCapacity || !incoming.counts || incoming.redraw ||
+        sp::spCmp(incoming.pts, pending.back().pts) <= 0) return false;
+    int64_t last = 0;
+    for (const auto &frame : pending) {
+        if (!frame.counts || frame.redraw || frame.logicalTargetNs <= last) return false;
+        last = frame.logicalTargetNs;
+    }
+    if (incoming.logicalTargetNs <= last) return false;
+    const auto choice = decide(pending, nowNs, refresh.intervals, refresh.count, true);
+    return choice.refreshPeriodNs > 0 && choice.prefixCount >= 2 && choice.selected > 0;
+}
+
 } // namespace spAirDisplayPolicyB

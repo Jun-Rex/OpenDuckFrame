@@ -797,7 +797,51 @@ static void testLargeDisplay() {
     }
 }
 
+static void testDisplayInterruption() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    const int64_t tick = 8333333;
+    RefreshHistory history;
+    history.observe(tick);
+    history.observe(2 * tick);
+    auto picture = [](int n) {
+        return DisplayQueueFrame{{n,116}, n * 1000000000LL / 116, uint64_t(n), true, false, n % 2 == 1};
+    };
+    std::vector<DisplayQueueFrame> frames{picture(1), picture(2), picture(3), picture(4)};
+    auto next = picture(5);
+    const int64_t expiry = frames.front().logicalTargetNs + 2 * tick;
+    require(!canRetireHead(frames, next, expiry - 1, history), "expired a viable picture");
+    require(!canRetireHead(frames, next, expiry, {}), "guessed an unknown refresh period");
+    require(!canRetireHead(frames, picture(2), expiry, history), "made room for an old frame");
+    next.redraw = true;
+    require(!canRetireHead(frames, next, expiry, history), "redraw evicted a timed frame");
+    next.redraw = false;
+    auto sparse = frames;
+    for (size_t i=1; i<sparse.size(); ++i) sparse[i] = picture(int(i + 4));
+    require(!canRetireHead(sparse, picture(9), expiry, history), "lost the only eligible frame");
+    frames.front().redraw = true;
+    require(!canRetireHead(frames, next, expiry, history), "removed a pending redraw");
+    frames.front().redraw = false;
+
+    // Continue submitting 58 Hz pairs through a 550 ms display-link stall.
+    // The queue stays bounded and the first resumed slot uses recent input.
+    constexpr int64_t resume = 550000000, prepare = 20667000;
+    for (int i=5; picture(i).logicalTargetNs - prepare < resume; ++i) {
+        const auto item = picture(i);
+        const auto now = item.logicalTargetNs - prepare;
+        require(admitDisplayFrame(frames, item, false, {}) == DisplayAdmission::full, "capacity changed");
+        if (!canRetireHead(frames, item, now, history)) continue;
+        frames.erase(frames.begin());
+        frames.push_back(item);
+    }
+    const auto first = decide(frames, resume, history.intervals, history.count, true);
+    require(first.selected < frames.size(), "recovery has no eligible picture");
+    const auto age = resume - frames[first.selected].logicalTargetNs;
+    require(age >= 0 && age < 2*tick, "recovery displayed a stale backlog");
+}
+
 int main() {
+    testDisplayInterruption();
     testLargeDisplay();
     testGameOnBaseMac();
     testGameNative();

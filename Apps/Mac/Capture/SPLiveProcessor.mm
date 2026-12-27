@@ -261,6 +261,7 @@ using SPAirSlotConsumeRing = SPAirCausalRing<SPAirSlotConsumeEvent, 16384>;
 
 static SPAirFrameReason SPAirReason(NSString *value) {
     if ([value isEqualToString:@"display-slot-superseded"]) return SPAirFrameReason::superseded;
+    if ([value isEqualToString:@"display-queue-full"]) return SPAirFrameReason::queueFull;
     if ([value isEqualToString:@"configuration"]) return SPAirFrameReason::configuration;
     if ([value isEqualToString:@"display-stale-pts"]) return SPAirFrameReason::stalePTS;
     if ([value isEqualToString:@"generation"]) return SPAirFrameReason::generation;
@@ -2776,7 +2777,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         });
         return YES; // GPU surface preparation only; never a physical presentation success
     }
-    std::lock_guard<std::mutex> lock(_presentationMutex);
+    SPDisplayFrameRequest *displaced = nil;
+    std::unique_lock<std::mutex> lock(_presentationMutex);
     if (generation != _generation.load() || frame.config != _diagnosticConfig.load() || frame.epoch != _diagnosticEpoch.load() || frame.clockEpoch != _presentationClockEpoch.load()) {
         if (_airCadenceFrames) _airCadenceFrames->append(SPAirFrameRecord(frame, SPAirFrameKind::rejected,
             frame.config != _diagnosticConfig.load() ? SPAirFrameReason::configuration : SPAirFrameReason::other, SPAirFrameStage::admission));
@@ -2784,7 +2786,17 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     }
     std::vector<sp::DisplayQueueFrame> timings;
     for (SPDisplayFrameRequest *pending in _pendingPresentations) timings.push_back(SPDisplayFrameTiming(pending));
-    auto decision = sp::admitDisplayFrame(timings, SPDisplayFrameTiming(frame), _haveSubmittedPresentationPTS, _lastSubmittedPresentationPTS);
+    const auto incoming = SPDisplayFrameTiming(frame);
+    auto decision = sp::admitDisplayFrame(timings, incoming, _haveSubmittedPresentationPTS, _lastSubmittedPresentationPTS);
+    if (decision == sp::DisplayAdmission::full && _lowLatencyPresentationEnabled.load() &&
+        spAirDisplayPolicyB::canRetireHead(timings, incoming, SPHostToNs(frame.enqueueHost), _airDisplayRefreshHistory)) {
+        displaced = _pendingPresentations.firstObject;
+        if (_airCadenceFrames) _airCadenceFrames->append(SPAirFrameRecord(displaced, SPAirFrameKind::discarded,
+            SPAirFrameReason::queueFull, SPAirFrameStage::admission, nil, frame));
+        [_pendingPresentations removeObjectAtIndex:0];
+        timings.erase(timings.begin());
+        decision = sp::DisplayAdmission::accepted;
+    }
     if (decision != sp::DisplayAdmission::accepted) {
         if (_airCadenceFrames) _airCadenceFrames->append(SPAirFrameRecord(frame, SPAirFrameKind::rejected,
             decision == sp::DisplayAdmission::full ? SPAirFrameReason::queueFull : (decision == sp::DisplayAdmission::duplicatePTS ? SPAirFrameReason::duplicatePTS :
@@ -2796,12 +2808,16 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         return NO;
     }
     frame.missedSlot = presentationHost > 0 && SPHostToNs(presentationHost) <= _lastSlotDisplayNs;
-    [_pendingPresentations insertObject:frame atIndex:sp::displayFrameInsertionIndex(timings, SPDisplayFrameTiming(frame))];
+    [_pendingPresentations insertObject:frame atIndex:sp::displayFrameInsertionIndex(timings, incoming)];
     if (_airCadenceFrames) {
         SPAirFrameEvent event = SPAirFrameRecord(frame, SPAirFrameKind::admitted, SPAirFrameReason::none, SPAirFrameStage::admission);
         frame.causalEnqueueHostTicks = event.hostTicks; event.enqueueHostTicks = event.hostTicks; _airCadenceFrames->append(event);
     }
     if ((frame.airPerformanceEnabled || _airPreparedTextureDiagnostic) && _preparedTextures) [_preparedTextures prepareFrame:frame];
+    lock.unlock();
+    if (displaced) [self reportPendingPresentation:displaced reason:@"display-queue-full"
+        details:@{@"missedSlot": @(displaced.missedSlot), @"replacementFrameID": @(frame.frameID),
+                  @"replacementSynthetic": @(frame.synthetic)}];
     return YES; // admitted only; success is still counted exclusively by addPresentedHandler
 }
 
@@ -7479,9 +7495,14 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         dispatch_async(strong->_q, ^{ [strong notePresented:info]; });
     };
     void (^failure)(NSString *, NSDictionary *) = ^(NSString *endpoint, NSDictionary *info) {
-        dispatch_async(strong->_q, ^{ [strong recordPresentationFailure:info[@"reason"] endpoint:endpoint
-            generation:[info[@"generation"] unsignedLongLongValue] config:[info[@"configVersion"] unsignedLongLongValue]
-            epoch:[info[@"measurementEpoch"] unsignedLongLongValue] frame:[info[@"frameID"] unsignedLongLongValue] details:info]; });
+        dispatch_async(strong->_q, ^{
+            // Rejected incoming frames are counted by the caller. A displaced
+            // queued frame comes through the failure hook instead.
+            if ([info[@"reason"] isEqual:@"display-queue-full"]) ++strong->_renderDrops;
+            [strong recordPresentationFailure:info[@"reason"] endpoint:endpoint
+                generation:[info[@"generation"] unsignedLongLongValue] config:[info[@"configVersion"] unsignedLongLongValue]
+                epoch:[info[@"measurementEpoch"] unsignedLongLongValue] frame:[info[@"frameID"] unsignedLongLongValue] details:info];
+        });
     };
     self.preview.presentationFailure = ^(NSDictionary *info) { failure(@"preview", info); };
     self.outputPreview.presentationFailure = ^(NSDictionary *info) { failure(@"output", info); };
@@ -12017,10 +12038,13 @@ presentationHost:(int64_t)presentationHost
         p->_testCapturePlayout=YES; p->_lowLatency=[[SPLowLatencyEngine alloc] init];
         p->_haveInterval=YES; p->_intervalHost=SPRationalToHost(sp::spMake(1,30)); p->_frcEwmaSec=0.2;
         // Two pictures in one slot are normal. One that came after its own slot is a loss, and counts once.
-        auto superseded=[&](int64_t pts, BOOL missed) { [p recordPresentationFailure:@"display-slot-superseded" endpoint:@"output" generation:p->_sourceGeneration
+        auto superseded=[&](int64_t pts, BOOL missed, NSString *reason = @"display-slot-superseded") { [p recordPresentationFailure:reason endpoint:@"output" generation:p->_sourceGeneration
             config:p->_configVersion epoch:p->_measurementEpoch frame:0 details:@{ @"ptsNum":@(pts), @"ptsDen":@60, @"synthetic":@YES, @"missedSlot":@(missed) }]; return p->_epochDeadline; };
         const uint64_t none=superseded(1,NO), one=superseded(3,YES), same=superseded(3,YES);
-        p->_request.favorsLatency=NO; counted=none==0 && one==1 && same==1 && superseded(5,YES)==1; p->_request.favorsLatency=YES;
+        const uint64_t displaced=superseded(5,YES,@"display-queue-full"), repeated=superseded(5,YES);
+        p->_request.favorsLatency=NO;
+        counted=none==0 && one==1 && same==1 && displaced==2 && repeated==2 && superseded(7,YES)==2;
+        p->_request.favorsLatency=YES;
         const double nowMs=SPHostToNs(SPHostNow())/1e6;
         [p recomputeInteractiveDelayForSourceHost:SPHostNow() arrivalLagMs:0]; const double before=p->_livePacing.ceilingMs;
         [p easeGameAt:nowMs];
