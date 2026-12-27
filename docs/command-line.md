@@ -201,6 +201,10 @@ files without rendering again. To resolve a conflicting track name, give
 the new file a distinct suffix such as `.fr.commentary.mka`. Removing a
 source track leaves the library copy intact.
 
+The worker holds back tracks that could belong to a download in progress. For
+example, while `Harbor.en.mp4.part` is present, `Harbor.en.fr.srt` waits for
+`Harbor.en.mp4` instead of being attached to `Harbor.mp4`.
+
 If a new track arrives during an export, the movie can finish first. The
 worker adds the track once it has stopped changing. Adding a track also
 keeps an interrupted video export's checkpoint when the video and mode
@@ -226,6 +230,8 @@ matching tracks. A manual export runs independently.
 
 The folder button beside **Watch folder** opens the saved location in Finder.
 Search by filename or folder across the full import history and filter by status.
+In the queue window, **⌘F** focuses search. Use **Return** or **Down Arrow**
+to enter the results, then **Return** to open the selected item.
 **Needs attention** includes scheduled retries. Select a pending job and use
 **Show Original in Finder** to locate the source. For completed imports, double-click
 the row or click **Play** to watch the saved copy. If the same video is already
