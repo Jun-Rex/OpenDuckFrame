@@ -100,6 +100,17 @@ import UniformTypeIdentifiers
     private struct Movie {
         let url: URL
         let info: SPOfflineMediaInfo
+        let omitted: [SPOfflineCodec: [String]]
+
+        init(url: URL, info: SPOfflineMediaInfo) {
+            self.url = url
+            self.info = info
+            // MOV compatibility can require probing a writer. Do that once
+            // during inspection, not on every movement of the trial slider.
+            let tracks = info.tracks.filter { $0.type != "video" }
+            omitted = [.HEVC10: tracks.filter { !$0.isKept(in: .HEVC10) }.map(\.type),
+                       .proRes422HQ: tracks.filter { !$0.isKept(in: .proRes422HQ) }.map(\.type)]
+        }
     }
 
     private struct Trial {
@@ -273,6 +284,7 @@ import UniformTypeIdentifiers
         nameLabel.allowsExpansionToolTips = true
         detailLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingMiddle
         for label in [nameLabel, detailLabel] { label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         message.font = .systemFont(ofSize: 12)
         message.textColor = .secondaryLabelColor
@@ -479,18 +491,29 @@ import UniformTypeIdentifiers
     private var animation: Bool { contentPopup.selectedItem?.tag == 1 && interpolates }
     private var codec: SPOfflineCodec { SPOfflineCodec(rawValue: codecPopup.selectedItem?.tag ?? 0) ?? .HEVC10 }
     private var load: String { [30: "low", 60: "medium"][loadPopup.selectedItem?.tag ?? 100] ?? "high" }
-    private var hasWork: Bool { !movies.isEmpty && (upscale != .upscaleNone || interpolates || cleanup != .none) }
+    /// The export command skips a movie that already meets the size target
+    /// when no other change is requested. Preview the first movie it will process.
+    private func needsExport(_ movie: Movie) -> Bool {
+        interpolates || cleanup != .none || (upscale != .upscaleNone && !movie.info.reaches(upscale))
+    }
+
+    private var trialMovie: Movie? { movies.first { needsExport($0) } }
 
     // MARK: Window
 
     private func refresh() {
         window?.title = EnhancementText.t("Export Enhanced Video", "导出增强视频")
-        let info = movies.first?.info
+        let candidate = trialMovie
+        let info = (candidate ?? movies.first)?.info
         nameLabel.stringValue = movies.count > 1 ? EnhancementText.t("\(movies.count) videos", "\(movies.count) 个视频")
             : movies.first?.url.lastPathComponent ?? (inspecting ? EnhancementText.t("Checking the video…", "正在检查视频…")
                 : EnhancementText.t("Drop videos here", "把视频拖到这里"))
+        detailLabel.toolTip = nil
         if movies.count > 1 {
-            detailLabel.stringValue = movies.map(\.url.lastPathComponent).joined(separator: EnhancementText.t(", ", "、"))
+            let names = movies.map(\.url.lastPathComponent)
+            detailLabel.stringValue = if trial != nil, let candidate { candidate.url.lastPathComponent }
+                else { names.joined(separator: EnhancementText.t(", ", "、")) }
+            detailLabel.toolTip = names.joined(separator: "\n")
         } else if let info {
             detailLabel.stringValue = "\(Int(info.displaySize.width))×\(Int(info.displaySize.height))  ·  \(OfflineExportName.rate(info.nominalFrameRate)) FPS  ·  \(OfflineExportText.clock(info.duration))"
             if let range = Self.ranges[info.dynamicRange] { detailLabel.stringValue += "  ·  \(range)" }
@@ -510,25 +533,28 @@ import UniformTypeIdentifiers
         options.row(at: 4).isHidden = cleanPopup.numberOfItems < 2
         trialRow.isHidden = movies.isEmpty
         trialStart.maxValue = max(0, (info?.duration ?? 0) - Self.trialSeconds)
-        trialStart.isEnabled = trialStart.maxValue > 0
+        trialStart.isEnabled = candidate != nil && trialStart.maxValue > 0
         trialStart.setAccessibilityLabel(EnhancementText.t("Start of the trial", "试导出的起点"))
         trialTime.stringValue = EnhancementText.t("from \(OfflineExportText.clock(trialStart.doubleValue))", "从 \(OfflineExportText.clock(trialStart.doubleValue)) 开始")
         let trying = trial?.job != nil || trial?.original != nil
         trialButton.title = trying ? EnhancementText.t("Stop", "停止") : EnhancementText.t("Try 10 Seconds", "先试 10 秒")
-        trialButton.isEnabled = trying || hasWork
+        trialButton.toolTip = movies.count > 1 ? candidate?.url.lastPathComponent : nil
+        trialButton.isEnabled = trying || candidate != nil
         bar.isHidden = !trying
         preview.isHidden = trial?.comparable != true || trying
-        message.stringValue = if let problem { problem() }
-            else if !movies.isEmpty, !hasWork { EnhancementText.t("Choose something to change.", "请至少选一项要改的。") }
+        let status = if let problem { problem() }
+            else if !movies.isEmpty, candidate == nil { EnhancementText.t("Choose something to change.", "请至少选一项要改的。") }
             else if let reason = trial?.paused, trying { OfflineExportText.paused(reason) }
             else if trying { bar.doubleValue > 0.1 ? EnhancementText.t("Trying 10 seconds…", "正在试导出…") : EnhancementText.t("Preparing…", "正在准备…") }
             else if let verdict { verdict() }
-            else { notes.joined(separator: "\n") }
+            else { "" }
+        // Progress and the time estimate must leave warnings about lost tracks and HDR visible.
+        message.stringValue = ([status] + (candidate == nil ? [] : notes)).filter { !$0.isEmpty }.joined(separator: "\n")
         message.isHidden = message.stringValue.isEmpty
         choose.title = movies.isEmpty ? EnhancementText.t("Choose Videos…", "选择视频…") : EnhancementText.t("Change Videos…", "更换视频…")
         primary.title = EnhancementText.t("Export…", "导出…")
         primary.isHidden = movies.isEmpty
-        primary.isEnabled = hasWork
+        primary.isEnabled = candidate != nil
         fitWindow()
     }
 
@@ -537,14 +563,33 @@ import UniformTypeIdentifiers
     /// What the copy will not have, said before the export.
     private var notes: [String] {
         var notes: [String] = []
-        if let info = movies.first(where: { $0.info.dropsDynamicMetadata })?.info, let range = Self.ranges[info.dynamicRange] {
+        if let info = movies.first(where: { $0.info.dropsDynamicMetadata && needsExport($0) })?.info, let range = Self.ranges[info.dynamicRange] {
             notes.append(movies.count == 1
                 ? EnhancementText.t("The copy stays HDR (\(range)), without the Dolby Vision or HDR10+ scene adjustments.",
                                     "导出后仍是 HDR（\(range)），但不带杜比视界或 HDR10+ 的逐场景调节。")
                 : EnhancementText.t("The copies stay HDR, without the Dolby Vision or HDR10+ scene adjustments.",
                                     "导出后仍是 HDR，但不带杜比视界或 HDR10+ 的逐场景调节。"))
         }
-        if slowdown > 1 { notes.append(EnhancementText.t("Slow motion is saved without sound or subtitles.", "慢放的视频不带声音和字幕。")) }
+        if slowdown > 1 {
+            notes.append(EnhancementText.t("Slow motion is saved without sound or subtitles.", "慢放的视频不带声音和字幕。"))
+        } else {
+            let format = codec
+            var audio = 0, subtitles = 0
+            for movie in movies {
+                guard let omitted = movie.omitted[format], !omitted.isEmpty, needsExport(movie) else { continue }
+                for type in omitted {
+                    if type == "audio" { audio += 1 }
+                    if type == "subtitle" { subtitles += 1 }
+                }
+            }
+            var lost: [String] = []
+            if audio > 0 { lost.append(EnhancementText.t(audio == 1 ? "1 audio track" : "\(audio) audio tracks", "\(audio) 条音轨")) }
+            if subtitles > 0 { lost.append(EnhancementText.t(subtitles == 1 ? "1 subtitle track" : "\(subtitles) subtitle tracks", "\(subtitles) 条字幕")) }
+            if !lost.isEmpty {
+                let tracks = lost.joined(separator: EnhancementText.t(" and ", "和"))
+                notes.append(EnhancementText.t("This format omits \(tracks).", "所选格式不会保留 \(tracks)。"))
+            }
+        }
         return notes
     }
 
@@ -661,7 +706,7 @@ import UniformTypeIdentifiers
 
     @objc private func tryClip() {
         if trial?.job != nil || trial?.original != nil { endTrial(); refresh(); return }
-        guard let movie = movies.first, hasWork else { return }
+        guard let movie = trialMovie else { return }
         endTrial()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("OpenDuckFrame-Trial-\(UUID().uuidString)", isDirectory: true)
         guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else { return }
@@ -755,7 +800,7 @@ import UniformTypeIdentifiers
     // MARK: Export
 
     @objc private func exportPressed() {
-        guard let window, hasWork, let first = movies.first else { return }
+        guard let window, trialMovie != nil, let first = movies.first else { return }
         let chosen = movies.map(\.url)
         let selectedLoad = load
         var arguments = ["--size", upscale == .upscaleNone ? "original" : "\(upscale.rawValue)p",

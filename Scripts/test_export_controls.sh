@@ -38,15 +38,76 @@ enum EnhancementText {
     private var window: NSWindow?
     private let loadPopup = NSPopUpButton()
     private var popups: [NSPopUpButton] { [loadPopup] }
+    private enum Size: Int { case upscaleNone = 0, fourK = 2160 }
+    private enum Cleanup { case none, noise }
+    private enum SPOfflineCodec { case HEVC10, proRes422HQ }
+    private struct Track {
+        let type: String
+        let keep: Set<SPOfflineCodec>
+        func isKept(in codec: SPOfflineCodec) -> Bool { keep.contains(codec) }
+    }
+    private struct SPOfflineMediaInfo {
+        let height: Int
+        let dropsDynamicMetadata: Bool
+        let tracks: [Track]
+        let dynamicRange = "hdr10"
+        func reaches(_ size: Size) -> Bool { height >= size.rawValue }
+    }
+""" + part("    private struct Movie {", "    private struct Trial {") + """
+    private var movies: [Movie] = []
+    private var codec = SPOfflineCodec.HEVC10
+    private var upscale = Size.fourK
+    private var slowdown = 1
+    private var cleanup = Cleanup.none
+    private var interpolates: Bool { slowdown > 1 }
 """ + part("    var statusTitle:", "    /// The command is always") +
       part("    private func exportEnded(", "    /// Each state").replace("NSApp.requestUserAttention(.informationalRequest)", "") +
-      part("    private var load:", "    private var hasWork:") +
+      part("    private var load:", "    // MARK: Window") +
+      part("    private static let ranges =", "    private func refreshQueue()") +
+      """
+    private func checkTrial() {
+        let large = Movie(url: URL(fileURLWithPath: "/fixture/large.mkv"),
+            info: SPOfflineMediaInfo(height: 2160, dropsDynamicMetadata: true, tracks: [
+                Track(type: "audio", keep: [])]))
+        let small = Movie(url: URL(fileURLWithPath: "/fixture/small.mov"),
+            info: SPOfflineMediaInfo(height: 720, dropsDynamicMetadata: false, tracks: [
+                Track(type: "video", keep: []), Track(type: "subtitle", keep: [.HEVC10, .proRes422HQ]),
+                Track(type: "subtitle", keep: [.proRes422HQ])]))
+        movies = [large, small]
+        let subtitle = EnhancementText.t("1 subtitle track", "1 条字幕")
+        let audio = EnhancementText.t("1 audio track", "1 条音轨")
+        precondition(trialMovie?.info.height == 720 && notes.count == 1)
+        precondition(notes[0].contains(subtitle) && !notes[0].contains(audio))
+        codec = .proRes422HQ
+        precondition(notes.isEmpty)
+        codec = .HEVC10
+        upscale = .upscaleNone
+        precondition(trialMovie == nil && notes.isEmpty)
+        cleanup = .noise
+        precondition(trialMovie?.info.height == 2160)
+        precondition(notes.count == 2 && notes[1].contains(audio) && notes[1].contains(subtitle))
+        cleanup = .none
+        slowdown = 2
+        let candidate = trialMovie
+        precondition(candidate?.info.height == 2160)
+        let problem: (() -> String)? = nil
+        let trial: (paused: String?, comparable: Bool)? = (nil, true)
+        let verdict: (() -> String)? = { "Estimate" }
+        let bar = NSProgressIndicator(), message = NSTextField(wrappingLabelWithString: "")
+        for trying in [true, false] {
+""" + part("        let status = if let problem", "        message.isHidden =") + """
+            precondition(notes.count == 2 && notes.allSatisfy(message.stringValue.contains))
+            precondition(message.stringValue.contains("Estimate") == !trying)
+        }
+    }
+""" +
       "    func choices(keeping: Bool) {\n" +
       part("        let chosen = popups", "        func sized") +
       part("        fill(loadPopup,", "        fillRates(chosen:") + r"""
     }
 
     func run() {
+        checkTrial()
         let path = URL(fileURLWithPath: "/fixture/" + String(repeating: "Film-", count: 20) + ".mov")
         choices(keeping: false)
         precondition(load == "high")
@@ -159,7 +220,7 @@ enum EnhancementText {
         precondition(OfflineExportText.status(job) != OfflineExportText.error(nil))
         queue.set([])
         precondition(statusTitle == nil)
-        print("Export load, pause, resume, stop and menu status passed", CommandLine.arguments[1])
+        print("Batch trial, warnings, export load, pause, resume, stop and menu status passed", CommandLine.arguments[1])
     }
 }
 NSApplication.shared.setActivationPolicy(.prohibited)
