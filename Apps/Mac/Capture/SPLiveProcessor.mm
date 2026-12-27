@@ -897,6 +897,15 @@ static bool SPLiveUnscaledOutput(SPLivePlanRequest *request) {
     return !request.scaleEnabled || request.sourceDetailPreserved;
 }
 
+// Raw capture timing, one midpoint between two originals. The next original
+// bounds the useful lifetime of a midpoint just as it does for a game.
+static bool SPLiveRawPair(SPLivePlanRequest *request) {
+    return request.interpolationEnabled && !request.automaticVideoCadence && !request.favorsLatency &&
+        request.rateKind == SPLiveRateMultiplier && request.multiplier == 2 &&
+        request.viewMode != SPLiveViewOriginal && SPLiveUnscaledOutput(request) &&
+        (request.captureSourceKind == SPLiveCaptureSourceKindWindow || request.captureSourceKind == SPLiveCaptureSourceKindDisplay);
+}
+
 static bool SPLiveDisplayMatching(SPLivePlanRequest *request) {
     return request.matchesDisplayRate && request.automaticVideoCadence && request.interpolationEnabled &&
         request.rateKind == SPLiveRateMultiplier && [request.engineID isEqualToString:@"apple.lowlatency"] &&
@@ -7278,7 +7287,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 (CVPixelBufferGetHeight(source) & ~(size_t)1) == height) {
                 // An unscaled source in the output queue already holds the exact
                 // BGRA conversion. Borrow it only for this restore pass.
-                if (_lowLatency && ([self automaticVideoCadenceActive] || _request.favorsLatency) && SPLiveUnscaledOutput(_request) &&
+                if (_lowLatency && ([self automaticVideoCadenceActive] || _request.favorsLatency || SPLiveRawPair(_request)) && SPLiveUnscaledOutput(_request) &&
                     !_request.sharedInterpolationInput && _request.viewMode != SPLiveViewOriginal) {
                     const auto &input = found->second;
                     for (const auto &slot : _slots) {
@@ -8092,8 +8101,15 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     // The existing insert-then-evict path transiently has one extra slot.
     // Diagnostic budgets are exact and reserve it while preserving the regular path.
     const BOOL experiment = [self r8CanExperiment];
+    // The default 1/15 s allowance cannot cover an 80 ms raw pair or a
+    // game's longer recovery window. slotCap still follows the active delay.
+    double requested = 0;
+    if (_lowLatency && SPLiveUnscaledOutput(_request)) {
+        if (SPLiveRawPair(_request)) requested = SPInteractiveCapSec;
+        else if (_request.favorsLatency && _gameRelief.waitsLonger) requested = [self delayLimitSeconds];
+    }
     NSUInteger cap = (NSUInteger)sp::queueSlots(bytes, [self r8QueueByteBudget],
-        experiment ? 0 : NSProcessInfo.processInfo.physicalMemory, [self outputFramesPerSecond]);
+        experiment ? 0 : NSProcessInfo.processInfo.physicalMemory, [self outputFramesPerSecond], requested);
     if (experiment && cap > 3) cap -= 1;
     // Upscaled halves are large pictures that take longer. Hold as many as the delay may last.
     if (_appleSR.secondsPerFrame > 0 && !experiment)
@@ -8361,7 +8377,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     if (process < 0.008) process = 0.008;
     const BOOL matched = [self matchedTargetFPS] > 0;
     double renderMargin = matched ? std::min(0.016, 1.0 / _request.displayRefreshHz) : 0.016;
-    if (game || (matched && adaptiveVideo)) {
+    if (game || (matched && adaptiveVideo) || (paced && SPLiveRawPair(_request))) {
         SPLivePreviewView *view = self.outputPreview.windowVisibleSnapshot ? self.outputPreview : self.preview;
         const int64_t measured = [view presentationSelectionLeadNs];
         // The display can select a drawable more than one refresh period ahead.
@@ -8646,8 +8662,9 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (BOOL)waitForPendingBefore:(sp::SPRational)pts now:(int64_t)now earliest:(int64_t *)earliest {
     BOOL wait = NO;
-    // A game's queue has no spare time. Waiting to the end would cost the original its own turn.
-    const int64_t lead = _request.favorsLatency && !_slots.empty() ? [self displayLeadHost] : 0;
+    // Waiting past display selection would cost the next original its own turn.
+    const BOOL protectOriginal = _request.favorsLatency || (_lowLatency && SPLiveRawPair(_request));
+    const int64_t lead = protectOriginal && !_slots.empty() ? [self displayLeadHost] : 0;
     for (auto it = _pending.begin(); it != _pending.end();) {
         if (it->generation != _sourceGeneration || sp::spCmp(it->pts, pts) >= 0) {
             ++it;
@@ -9855,7 +9872,7 @@ presentationHost:(int64_t)presentationHost
         if (heldA != _held.end() && heldB != _held.end()) {
             const auto pa = heldA->second.pts, pb = heldB->second.pts;
             if (pa.den > 0 && pa.den <= INT32_MAX && pb.den > 0 && pb.den <= INT32_MAX) {
-                const bool reuseInput = (SPLiveVideoPaced(_request) || _request.favorsLatency) && SPLiveUnscaledOutput(_request);
+                const bool reuseInput = (SPLiveVideoPaced(_request) || _request.favorsLatency || SPLiveRawPair(_request)) && SPLiveUnscaledOutput(_request);
                 SPLowLatencyEngine *session = _lowLatency.frames == 3 && ![self matchedTargetFPS]
                     ? [_lowLatency engineForMultiplier:_displayRate.multiplier] : _lowLatency;
                 // The cheaper midpoint session is already warm on plans that allow 2x.
@@ -10107,9 +10124,9 @@ presentationHost:(int64_t)presentationHost
     // The fused window-optimization presentation is the budget-miss path; it
     // keeps its frame cost even when its processing size equals the capture.
     BOOL submittedPairTried = _rife && _rife.fusedRifePresentEnabled;
-    // A game keeps no spare time in its queue, so the way to the display decides there.
-    const BOOL game = _request.favorsLatency && ![self requestUsesLatestPresentation:_request];
-    const int64_t displayLead = game ? [self displayLeadHost] : 0;
+    const BOOL protectOriginal = (_request.favorsLatency || (_lowLatency && SPLiveRawPair(_request))) &&
+        ![self requestUsesLatestPresentation:_request];
+    const int64_t displayLead = protectOriginal ? [self displayLeadHost] : 0;
     BOOL skipped = NO;
     NSUInteger index = 0;
     for (SPOwnedPixelBuffer *box in outputs) {
@@ -10119,12 +10136,12 @@ presentationHost:(int64_t)presentationHost
         index += 1;
         // A retired midpoint cannot be presented. Avoid two conversions
         // and a synchronous GPU restore on the same queue as future frames.
-        if (_lowLatency && phaseDeadline > 0 && (game || (SPLiveVideoPaced(_request) &&
+        if (_lowLatency && phaseDeadline > 0 && (protectOriginal || (SPLiveVideoPaced(_request) &&
             (SPLiveUnscaledOutput(_request) || ([self hasPacedScaler] && !_srFailed && ![self requestUsesLatestPresentation:_request]))))) {
             const int64_t observed = SPHostNow();
-            const int64_t next = game ? job->targetHost[phaseIndex + 1] : phaseDeadline + SPRationalToHost(sp::spMake(2, 1000));
-            if (!sp::reachesScreen(observed, displayLead, next)) {
-                skipped = game;
+            const int64_t next = protectOriginal ? job->targetHost[phaseIndex + 1] : phaseDeadline + SPRationalToHost(sp::spMake(2, 1000));
+            if (next > 0 && !sp::reachesScreen(observed, displayLead, next)) {
+                skipped = protectOriginal;
                 [self erasePending:pts];
                 [self recordLatePhase:pts job:job->diagnosticID generation:job->generation target:phaseDeadline observed:observed];
                 // Feed a lower bound to pacing only. No converted output was

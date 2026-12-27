@@ -786,6 +786,15 @@ static void testLargeDisplay() {
         require(queueSlots(bytes, budget, 0, 60) == std::max<uint64_t>(budget / bytes, 3), "bytes alone changed");
     }
     require(queueSlots(1920 * 1080 * 4, budget, 16ull << 30, 60) == 20, "ordinary windows changed");
+    constexpr uint64_t bytes = 3840ull * 2160 * 4;
+    for (double fps : {116., 120.}) {
+        const auto direct = queueSlots(bytes, budget, 16ull << 30, fps, .090);
+        require((direct - 2) / fps >= .090, "raw pair queue clamps below its delay budget");
+        const auto recovery = queueSlots(bytes, budget, 16ull << 30, fps, .120);
+        require(videoQueueSeconds(recovery, fps) >= .120, "game recovery exceeds its queue");
+        require(queueSlots(bytes * 2, budget, 8ull << 30, fps, .120) * bytes * 2 <= (8ull << 30) / 16,
+                "recovery exceeded memory limit");
+    }
 }
 
 int main() {
@@ -851,6 +860,10 @@ int main() {
     DisplaySlotContext context{7, 5, 4, 11};
     DisplaySlotWindow slot{42, context, absolute + 8000000, absolute + 25000000};
     require(displayPreparationLeadNs(slot) == 19000000, "prepare lead used callback-to-display horizon");
+    auto lowLatency = slot;
+    lowLatency.selectionGuardNs = presentationSelectionGuardNs(true, 1000000);
+    require(displayPreparationLeadNs(lowLatency) >= 17000000 + lowLatency.selectionGuardNs + 1000000,
+            "low latency handoff arrives after the display selects its frame");
     require(displaySlotDecision(slot,42,context,absolute) == DisplaySlotDecision::waiting, "selected at callback instead of near deadline");
     std::vector<DisplayQueueFrame> arriving;
     arriving.push_back({{10,120},absolute+17000000,1,true});
