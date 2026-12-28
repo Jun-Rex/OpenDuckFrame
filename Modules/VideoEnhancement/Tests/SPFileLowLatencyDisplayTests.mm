@@ -15,6 +15,7 @@ using namespace sp;
 
 @interface TimedLowLatency : SPFileLowLatencyEngine
 @property int hz;
+@property unsigned multiPhaseJobs;
 @property dispatch_group_t jobs;
 @end
 
@@ -22,6 +23,7 @@ using namespace sp;
 - (BOOL)submitPrevious:(CVPixelBufferRef)a current:(CVPixelBufferRef)b
          previousPTSUs:(int64_t)pa currentPTSUs:(int64_t)pb phases:(NSArray<NSNumber *> *)phases
                  token:(uint64_t)token completion:(SPFRCPhasesCompletion)done {
+    if (phases.count > 1) ++self.multiPhaseJobs;
     dispatch_group_enter(self.jobs);
     const int64_t start = spNowUs();
     BOOL accepted = [super submitPrevious:a current:b previousPTSUs:pa currentPTSUs:pb phases:phases token:token
@@ -41,6 +43,11 @@ using namespace sp;
 static bool enabled(const char *name) {
     const char *value = getenv(name);
     return value && !strcmp(value, "1");
+}
+
+// Longer retry runs reverse at the same edge instead of leaving the frame.
+static int offset(int i) {
+    return 8 * (120 - std::abs(i % 240 - 120));
 }
 
 static CVPixelBufferRef picture(int i, bool ten = false) {
@@ -69,7 +76,7 @@ static CVPixelBufferRef picture(int i, bool ten = false) {
         memset(CVPixelBufferGetBaseAddressOfPlane(b, 1), 128, CVPixelBufferGetBytesPerRowOfPlane(b, 1)*540);
     }
     for (int r = 200; r < 880; ++r) for (int x = 0; x < 640; ++x) {
-        const int column = 100 + i*8 + x;
+        const int column = 100 + offset(i) + x;
         const uint8_t code = ((x/12) ^ (r/12)) & 1 ? 212 : 74;
         if (ten) ((uint16_t *)(y + r*pitch))[column] = (code << 8) | ((column & 3) << 6);
         else y[r*pitch + column] = code;
@@ -104,7 +111,7 @@ static bool originalEdges(CVPixelBufferRef b, int index, bool ten) {
     for (int r : {199, 200, 203, 204, 878, 879, 880}) {
         const auto *row = base + r*pitch;
         for (int x = 0; x < 1920; ++x) {
-            const int local = x - 100 - index*8;
+            const int local = x - 100 - offset(index);
             const bool inside = r >= 200 && r < 880 && local >= 0 && local < 640;
             const int code = inside ? ((((local/12) ^ (r/12)) & 1) ? 212 : 74) : 32;
             if (ten) ok &= ((const uint16_t *)row)[x] == ((code << 8) | ((x & 3) << 6));
@@ -119,6 +126,7 @@ static void pace(int64_t target) {
     std::this_thread::sleep_for(std::chrono::microseconds(target - spNowUs()));
 }
 
+template <int pairs = 120>
 static bool probe(int requested, int hz) {
     TimedLowLatency *provider = [[TimedLowLatency alloc] initWithSourceFPS:24 pictures:requested/24.0];
     const bool ten = enabled("ODF_TEST_MAIN10_SDR");
@@ -150,7 +158,6 @@ static bool probe(int requested, int hz) {
     std::atomic<double> display{double(hz)}, speed{1};
     SPFrameGeneratorLiveState live{&generation, &seek, &mode, &epoch, &first, &running, &paused,
                                     &display, &speed, &active, &late};
-    constexpr int pairs = 120;
     const int target = pairs*hz/24 + 1;
     std::vector<bool> present(target);
     auto *seen = &present;
@@ -223,13 +230,15 @@ static bool probe(int requested, int hz) {
     const bool native = CGSizeEqualToSize(size, CGSizeMake(1920, 1080));
     const bool exactDouble = hz != 48 || (originalCount == pairs + 1 && generatedCount == pairs);
     const bool startOK = requested == hz || (startingRate == hz && reduced == hz);
-    return startOK && (smooth || native) && !rampErrors && !sourceErrors && exactDouble &&
+    const bool recoveryOK = pairs <= 120 || provider.multiPhaseJobs == 1;
+    return startOK && recoveryOK && (smooth || native) && !rampErrors && !sourceErrors && exactDouble &&
         CGSizeEqualToSize(preparedSize, size) && !missing && !held && !offGrid && !lateSlots;
 }
 
 int main() { @autoreleasepool {
     alarm(90);
     if (enabled("ODF_TEST_DETAIL_2X")) return probe(48,48) ? 0 : 1;
+    if (enabled("ODF_TEST_DETAIL_BUSY_RETRY")) return probe<360>(120,48) ? 0 : 1;
     if (enabled("ODF_TEST_DETAIL_BUSY_START")) return probe(120,48) ? 0 : 1;
     const bool sixty = probe(60,60);
     const bool high = probe(120,120);

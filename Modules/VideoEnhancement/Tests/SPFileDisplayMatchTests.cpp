@@ -66,7 +66,26 @@ static void checkBudget() {
         first.start(rate, 24, 1, 0.060);
         assert(first.reducedFPS(rate, 24) == 48);
         assert(!first.played(wait, 9999999));
-        assert(first.played(wait, 1) && first.divisor == 1);
+        assert(!first.needsProbe() && !first.finishProbe(wait, 30000, film));
+        assert(!first.played(wait, 1) && first.needsProbe() && first.recoveryPhases == 4);
+        assert(!first.finishProbe(wait, 74000, film));
+        assert(first.reducedFPS(rate, 24) == 48 && !wait.pressured());
+        assert(!first.played(wait, 19999999) && !first.needsProbe());
+        assert(!first.played(wait, 1) && first.needsProbe());
+        assert(first.finishProbe(wait, 30000, film) && first.divisor == 1);
+        assert(!first.needsProbe() && !first.finishProbe(wait, 30000, film));
+        // An actual memory limit supersedes a due or in-flight timing check.
+        for (int hz : {60, 90, 120}) {
+            SPFileDisplayBudget retry;
+            rate.fps = {hz, 1};
+            retry.start(rate, 25, 1, 0.065);
+            assert(!retry.played(wait, 10e6) && retry.needsProbe());
+            assert(retry.recoveryPhases == unsigned(hz/30));
+            retry.limitToDoubleForMemory(wait, true);
+            assert(!retry.played(wait, 60e6) && !retry.needsProbe());
+            assert(!retry.finishProbe(wait, 10000, 40000));
+            assert(retry.reducedFPS(rate, 25) == 50);
+        }
         rate.fps = {48, 1};
         first.start(rate, 24, 1, 0.080);
         assert(first.divisor == 1);

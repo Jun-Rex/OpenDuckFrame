@@ -405,7 +405,10 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
             }
         }
         const bool midpoint = phases.count == 1 && phases.firstObject.doubleValue == 0.5;
-        const NSInteger frames = midpoint && (checkPlan || self->_engine.frames == 1) ? 1 : 3;
+        // A slow native group starts on midpoints. Its existing session
+        // accepts those too, avoiding a model reload on the first retry.
+        const bool slowGroup = self->_preserveDetail && self->_groupSeconds * self->_sourceFPS > 1;
+        const NSInteger frames = midpoint && ((checkPlan && !slowGroup) || self->_engine.frames == 1) ? 1 : 3;
         const bool change = width != self->_engine.width || height != self->_engine.height || frames != self->_engine.frames;
         // The preflighted level-three session accepts every group of 1–4 eighths
         // validated above. A failed native resize need not retire the provider.

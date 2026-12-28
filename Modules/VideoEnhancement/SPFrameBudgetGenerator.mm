@@ -214,6 +214,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     bool _fileEighths, _fileTenBitSource;
     int64_t _fileJobStartUs;
     double _fileJobPeriodUs;
+    bool _fileJobProbing;
     int _engineState;
     uint64_t _engineEpoch;
     uint64_t _engineBuildSeq;
@@ -979,7 +980,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         }
         // The same provider may be reused with a different phase count.
         if (providerChanged || nextProvider) [self applyRingCapacityLocked];
-        if (providerChanged && [nextProvider respondsToSelector:@selector(fileGroupSeconds)])
+        if (providerChanged && _fileEighths && [nextProvider respondsToSelector:@selector(fileGroupSeconds)])
             _fileDisplay.start(_activeFileRate, _media.videoFps, _live.playbackRate->load(),
                                [nextProvider fileGroupSeconds]);
     }
@@ -1604,6 +1605,19 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             // The pair may have retired by the time the single-flight job
             // finishes. Keep its true PTS interval and rate as submitted.
             _fileJobPeriodUs = a.deltaUs / std::max(_live.playbackRate->load(), 0.01);
+            // Retry only with real queue credit. Sparse, hot or paused
+            // playback keeps using the ordinary midpoint and its deadline.
+            const bool probe = _fileDisplay.needsProbe() && _fileEighths && a.offGrid &&
+                phases.count == 1 && phases.firstObject.doubleValue == 0.5 &&
+                !_thermalCap && !_live.paused->load() && !_live.seekPending->load() &&
+                _queueDepth && _fileWait.waitUs(_queueDepth(), _fileJobPeriodUs,
+                                                 _fileJobPeriodUs / 2, false) >= _fileJobPeriodUs;
+            _fileJobProbing = probe;
+            if (probe) {
+                [phases insertObject:@0.375 atIndex:0];
+                if (_fileDisplay.recoveryPhases >= 3) [phases addObject:@0.75];
+                if (_fileDisplay.recoveryPhases >= 4) [phases addObject:@0.875];
+            }
             const NSUInteger limit = _fileEighths ? 4 : 3;
             const bool restorePrecision = _fileEighths && sp::FileSDRInput::is10Bit(fa);
             __weak SPFrameBudgetGenerator *weakSelf=self;
@@ -1654,6 +1668,9 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                         }
                         if (restored.count == outputs.count) ready = restored;
                     }
+                    // Only the scheduled midpoint belongs to the output
+                    // queue and the generated/presented counters.
+                    if (probe) ready = ready.count == phases.count ? @[ready[1]] : nil;
                     [strong fileProviderCompleted:provider token:returned generation:generation policy:policy outputs:ready error:error];
                 });
             };
@@ -1880,7 +1897,11 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         current=provider==_activeFileProvider;
         if(current && generation==_live.generation->load() && policy==_live.policyEpoch->load()) {
             if (!error) {
-                [self recordFileGroupLocked:spNowUs() - _fileJobStartUs period:_fileJobPeriodUs];
+                const int64_t elapsed = spNowUs() - _fileJobStartUs;
+                if (_fileJobProbing) {
+                    if (outputs.count == 1 && _fileDisplay.finishProbe(_fileWait, elapsed, _fileJobPeriodUs))
+                        [self clearCoverageLocked];
+                } else [self recordFileGroupLocked:elapsed period:_fileJobPeriodUs];
             }
             // A deadline can retire the pair before its callback. A current
             // provider's real failure must still be reported and stop retries.
