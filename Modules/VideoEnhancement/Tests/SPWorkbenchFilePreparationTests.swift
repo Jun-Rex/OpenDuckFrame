@@ -12,6 +12,7 @@ private let SPScaleNoteOutput = "output", SPScaleNoteFailed = "failed", SPScaleN
 
 private struct Profile: Equatable {
     let sourceKind = "file"
+    let usesSpatialScaler = false
     var interpolationEnabled = true, scaleEnabled = true, outputFullscreen = false
     var interpolationEngineID = "apple.lowlatency", scaleEngineID = "apple.low-sr"
     var fileScaleVariant = "variant", modelID = "model", interpolationQuality = "normal"

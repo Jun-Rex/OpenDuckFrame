@@ -142,6 +142,8 @@ NS_SWIFT_UI_ACTOR
 - (void)selectDefaultFileInterpolationEngine;
 /// Commit a completely prepared file plan as one generation-checked transaction.
 - (BOOL)commitFilePlanWithInterpolation:(BOOL)interpolation usePreparedProvider:(BOOL)useProvider cadence:(NSInteger)mode numerator:(int64_t)numerator denominator:(int64_t)denominator usePreparedScaler:(BOOL)useScaler;
+/// Optional file-profile hint after first presentation. Does not apply a plan.
+- (void)prewarmFileAppleSRWithPictures:(double)pictures NS_SWIFT_NAME(prewarmFileAppleSR(pictures:));
 - (void)prepareFileLanczosWidth:(int)width height:(int)height completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant completion:(void (^)(BOOL ready, NSString *message))completion;

@@ -306,8 +306,11 @@ static int SPSRHalfWidth(int width) {
         seconds = elapsed;
         dispatch_semaphore_signal(done);
     }];
-    if (!accepted || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)))
-        failure = SPSRError(7, @"低延迟超分模型准备失败。 ");
+    if (!accepted || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
+        // The callback can still arrive after timeout and owns its result.
+        if (error) *error = SPSRError(7, @"低延迟超分模型准备失败。 ");
+        return 0;
+    }
     if (failure && error) *error = failure;
     return failure ? 0 : seconds;
 }

@@ -55,6 +55,21 @@ int main(int argc,const char **argv) { @autoreleasepool {
         fprintf(stderr,"headless media did not reach a renderer admission; state=%ld error=%s\n",(long)core.state,error.localizedDescription.UTF8String?:"");
         [core stop];return 4;
     }
+    if (apple) {
+        // A hint is asynchronous and never installs an engine. Exercise the
+        // display-match path as well as cancellation before the actual plan.
+        const double start = CACurrentMediaTime();
+        [core prewarmFileAppleSRWithPictures:2.5];
+        [core prewarmFileAppleSRWithPictures:2];
+        const double elapsed = CACurrentMediaTime() - start;
+        if (elapsed > 0.1 || core.frameInterpolationMode != SPFrameInterpolationModeOff ||
+            core.fileLanczosActive || [core activatePreparedFileLanczos]) {
+            fprintf(stderr, "prewarm blocked or activated an unrequested plan (%.3fs)\n", elapsed);
+            [core stop]; return 10;
+        }
+        [core cancelPreparedFileFrameProvider];
+        [core cancelPreparedFileLanczos];
+    }
     __block BOOL prepared=NO,finished=NO;__block NSString *reason=@"";
     if(videoSRAuto) {
         // Apple video SR has to give way when it can't follow the movie.
@@ -151,8 +166,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     NSDictionary *videoDiagnostics=core.fileScalerDiagnostics;
     bool videoRandomOK=!videoSR || ([videoDiagnostics[@"random"] unsignedIntegerValue]>=1 && [videoDiagnostics[@"sequential"] unsignedIntegerValue]==0 && [videoDiagnostics[@"history"] unsignedIntegerValue]==0 && ![videoDiagnostics[@"temporal"] boolValue] && [videoDiagnostics[@"mode"] isEqualToString:@"Random"]);
     bool rejectedAndKept=!providerRequested || (![core commitFilePlanWithInterpolation:YES usePreparedProvider:YES cadence:((lowRequested||distilRequested)?2:3) numerator:0 denominator:1 usePreparedScaler:NO] && core.fileLanczosActive);
-    // avc3 must wait for scan evidence, then recover on the initial keyframe.
-    // The avc1 replay case must activate without any seek or second keyframe.
+    // avc3 and hev1 without repeated headers must wait for fresh scan evidence.
+    // AVC and HEVC replay must activate without a seek or a second keyframe.
     bool sawScanWait=!scanTest || (providerRequested && awaitCondition(^BOOL{return core.frameInterpolationAwaitingScan;},5));
     HeadlessFileProvider *probe=[provider isKindOfClass:HeadlessFileProvider.class] ? (HeadlessFileProvider *)provider : nil;
     if (scanTest) {

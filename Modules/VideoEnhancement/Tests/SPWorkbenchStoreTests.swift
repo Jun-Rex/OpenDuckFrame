@@ -287,6 +287,26 @@ private final class SourceSizeControls {
  }
 
  @MainActor static func main() throws {
+  var warm = EnhancementProfile()
+  warm.sourceKind = "file"; warm.scaleEnabled = true
+  warm.scaleEngineID = "apple.low-sr"; warm.interpolationEngineID = "apple.lowlatency"
+  precondition(warm.canPrewarmFileAppleSR)
+  warm.interpolationEnabled = false
+  precondition(warm.canPrewarmFileAppleSR)
+  warm.interpolationEnabled = true
+  for kind in ["display", "window"] {
+   var other = warm; other.sourceKind = kind; precondition(!other.canPrewarmFileAppleSR)
+  }
+  var manual = warm; manual.outputWidth = 1920; manual.outputHeight = 1080
+  precondition(!manual.canPrewarmFileAppleSR)
+  var efficient = warm; efficient.efficientScaling = true
+  precondition(!efficient.canPrewarmFileAppleSR)
+  var otherEngine = warm; otherEngine.interpolationEngineID = "rife.metal"
+  precondition(!otherEngine.canPrewarmFileAppleSR)
+  warm.scaleEnabled = false; precondition(!warm.canPrewarmFileAppleSR)
+  warm.scaleEnabled = true; warm.scaleEngineID = "apple.video-sr"
+  precondition(!warm.canPrewarmFileAppleSR)
+
   PerformanceTier.testTier = .medium
   if #available(macOS 26.0, *) {
    VTLowLatencyFrameInterpolationConfiguration.isSupported = true

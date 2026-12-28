@@ -2,6 +2,8 @@
 #import "SPFileColorTransfer.h"
 #import "SPAppleLowLatencySR.h"
 #import <VideoToolbox/VideoToolbox.h>
+#import <VideoToolbox/VTFrameProcessor_LowLatencyFrameInterpolation.h>
+#import <VideoToolbox/VTFrameProcessor_LowLatencySuperResolutionScaler.h>
 #import <cmath>
 #include <atomic>
 #import "SPFileOutputPool.hpp"
@@ -16,6 +18,48 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
     int _sourceWidth, _sourceHeight, _outputWidth, _outputHeight;
     SPFileOutputPool _fileOutputPool;
     std::atomic<bool> _busy;
+}
+
+// Select the same automatic sizes for a hint and for real preparation.
+// Only real preparation can measure and admit the full-size candidate.
+static NSSize SPFullFileOutput(int width, int height, NSSize full, NSSize capped) {
+    if (width > 1920 || height > 1080 || NSEqualSizes(full, capped)) return NSZeroSize;
+    return [SPAppleLowLatencySR automaticOutputForWidth:(int)full.width height:(int)full.height];
+}
+
+// Both startSession calls can spend seconds loading models for an unseen size.
+// Warm only one of two identical halves. Do not keep a session or pass video
+// to it, and never treat success as evidence of real-time capacity.
++ (void)warmAutomaticWidth:(int)width height:(int)height picturesPerSecond:(double)rate
+     besideFrameGeneration:(BOOL)generating current:(BOOL (^)(void))current {
+    if (@available(macOS 26.0, *)) {
+        if (!current() || !SPAppleLowLatencySR.isSupported) return;
+        NSSize input = [SPAppleLowLatencySR inputSizeForWidth:width height:height preset:720];
+        const NSSize full = [SPAppleLowLatencySR inputSizeForWidth:width height:height preset:0];
+        NSSize output = SPFullFileOutput(width, height, full, input);
+        if (std::isfinite(rate) && output.width > width) input = full;
+        else output = [SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
+        if (input.width > 0 && (output.width > width || output.height > height) && current()) {
+            const float factor = (float)(output.width / input.width);
+            const int session = [SPAppleLowLatencySR sessionWidthForWidth:(int)input.width height:(int)input.height scale:factor];
+            if (session > 0) {
+                VTLowLatencySuperResolutionScalerConfiguration *sr = [[VTLowLatencySuperResolutionScalerConfiguration alloc]
+                    initWithFrameWidth:session frameHeight:(int)input.height scaleFactor:factor];
+                VTFrameProcessor *scaler = [VTFrameProcessor new];
+                if (sr && [scaler startSessionWithConfiguration:sr error:nil]) [scaler endSession];
+            }
+        }
+        if (!generating || !current() || !VTLowLatencyFrameInterpolationConfiguration.isSupported) return;
+        if (@available(macOS 27.0, *)) {
+            const NSInteger side = [VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1];
+            const NSInteger pixels = [VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];
+            if ((side > 0 && MAX(width, height) > side) || (pixels > 0 && (int64_t)width * height > pixels)) return;
+        }
+        VTLowLatencyFrameInterpolationConfiguration *fg = [[VTLowLatencyFrameInterpolationConfiguration alloc]
+            initWithFrameWidth:width frameHeight:height numberOfInterpolatedFrames:1];
+        VTFrameProcessor *generator = [VTFrameProcessor new];
+        if (fg && [generator startSessionWithConfiguration:fg error:nil]) [generator endSession];
+    }
 }
 
 - (instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight outputWidth:(int)outputWidth outputHeight:(int)outputHeight error:(NSError **)error {
@@ -38,8 +82,8 @@ static NSError *SPFileSRError(NSInteger code, NSString *message) {
             : [SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
         // 720p would reduce this source first. The halves keep all of it when this Mac is fast enough.
         const NSSize full = [SPAppleLowLatencySR inputSizeForWidth:sourceWidth height:sourceHeight preset:0];
-        if (!efficient && rate > 0 && sourceWidth <= 1920 && sourceHeight <= 1080 && !NSEqualSizes(full, input)) {
-            const NSSize larger = [SPAppleLowLatencySR automaticOutputForWidth:(int)full.width height:(int)full.height];
+        if (!efficient && rate > 0) {
+            const NSSize larger = SPFullFileOutput(sourceWidth, sourceHeight, full, input);
             _tooSlow = larger.width > sourceWidth && !std::isfinite(rate);
             SPAppleLowLatencySR *engine = larger.width > sourceWidth && !_tooSlow ? [[SPAppleLowLatencySR alloc] init] : nil;
             engine.besideFrameGeneration = generating; engine.onTiming = onTiming;

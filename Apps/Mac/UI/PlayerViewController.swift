@@ -290,7 +290,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var warmerStreamingEngaged = false
 
-    private(set) var openMediaPath: String?
+    private var fileWarmupPending = false
+    private(set) var openMediaPath: String? {
+        didSet { fileWarmupPending = openMediaPath != nil }
+    }
 
     private var externalSubtitleCandidates: [URL] = []
     private var directoryAutoSubtitleCandidates: [URL] = []
@@ -2606,6 +2609,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     func playerCore(_ core: SPPlayerCore, didUpdatePosition position: Double, duration: Double) {
         captionsAttachIfNeeded()
         captionsAutomationHookIfNeeded()
+        if fileWarmupPending, core.hasEverPresentedThisSession || core.audioOnlySession {
+            fileWarmupPending = false
+            if SPFeatures.enhancements, hasVideoSession, core.hdrDescription == "SDR",
+               !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                EnhancementWorkbenchController.prewarmFileIfSelected(self)
+            }
+        }
         // First-frame presentation publishes a position edge. This makes the
         // catalogue event-driven in the normal path; exponential polling is
         // only a malformed-stream/lost-edge safety net.
@@ -3644,6 +3654,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             NotificationCenter.default.post(name: .odfMotionPlusChanged, object: self)
         }
         return committed
+    }
+
+    func prewarmFileAppleSR(pictures: Double) {
+        core?.prewarmFileAppleSR(pictures: pictures)
     }
 
     func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, completion: @escaping (Bool, String) -> Void) {

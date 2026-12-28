@@ -4068,6 +4068,47 @@ static BOOL spThumbsEnabled(void) {
 #endif
 }
 
+static double SPFileScalerRate(double sourceFPS, double pictures) {
+    // Two added frames in one pair take three times as long as one in the middle. For 24 FPS shown at 60 an
+    // M5 Max is then busy with them for most of the time, and a 1080p picture in halves would leave none.
+    return pictures > 2.05 ? INFINITY : sourceFPS * pictures;
+}
+
+- (void)prewarmFileAppleSRWithPictures:(double)pictures {
+    if (!_running.load() || !_lastFrameBuffer || _audioOnlySession.load() ||
+        ![_hdrDescription isEqualToString:@"SDR"] || _fileScalePreparationBusy.load() ||
+        _preparingFileProvider || _preparedFileProvider || _preparedFileLanczos ||
+        self.fileLanczosActive || self.frameInterpolationMode != SPFrameInterpolationModeOff ||
+        !(pictures >= 1 && std::isfinite(pictures))) return;
+    const OSType format = CVPixelBufferGetPixelFormatType(_lastFrameBuffer);
+    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+        !sp::FileSDRInput::accepts10Bit(_lastFrameBuffer)) return;
+    const int width = (int)CVPixelBufferGetWidth(_lastFrameBuffer);
+    const int height = (int)CVPixelBufferGetHeight(_lastFrameBuffer);
+    if (width < 4 || height < 4 || width > 1920 || height > 1080 || (width & 3) || (height & 3)) return;
+
+    const double rate = SPFileScalerRate(_videoFps > 0 ? _videoFps : 30, pictures);
+    // There is no queue of speculative work. Real preparation never waits on
+    // this gate; changing the source or starting a plan drops any later step.
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    const auto generation = _generation.load();
+    const auto revision = _fileScalePrepareRevision.load();
+    const auto providerRevision = _fileProviderPrepareRevision.load();
+    __weak SPPlayerCore *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [SPFileAppleSRScaler warmAutomaticWidth:width height:height picturesPerSecond:rate
+                       besideFrameGeneration:pictures > 1 current:^BOOL{
+            SPPlayerCore *player = weakSelf;
+            return player && player->_running.load() && player->_generation.load() == generation &&
+                   player->_fileScalePrepareRevision.load() == revision &&
+                   player->_fileProviderPrepareRevision.load() == providerRevision;
+        }];
+        busy.store(false);
+    });
+}
+
 - (void)prepareFileLanczosWidth:(int)width height:(int)height completion:(void (^)(BOOL, NSString *))completion {
     [self prepareFileScalerWidth:width height:height engine:@"lanczos" completion:completion];
 }
@@ -4115,9 +4156,7 @@ static BOOL spThumbsEnabled(void) {
     const int64_t samplePTS = _lastFramePTSUs;
     const double sourceFPS = _videoFps > 0 ? _videoFps : 30;
     const double pictures = MAX(1, _fileScalerPictures);
-    // Two added frames in one pair take three times as long as one in the middle. For 24 FPS shown at 60 an
-    // M5 Max is then busy with them for most of the time, and a 1080p picture in halves would leave none.
-    const double rate = pictures > 2.05 ? INFINITY : sourceFPS * pictures;
+    const double rate = SPFileScalerRate(sourceFPS, pictures);
 #ifdef SP_ENHANCE
     __weak SPFrameBudgetGenerator *generator = _generator;
     void (^timing)(BOOL) = ^(BOOL active) { generator.pausesFileFrames = active; };
