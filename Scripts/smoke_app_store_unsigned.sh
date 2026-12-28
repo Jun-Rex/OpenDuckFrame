@@ -161,7 +161,7 @@ APPEX_PRIVACY="$APPEX/Contents/Resources/PrivacyInfo.xcprivacy"
 [ ! -e "$SPARKLE" ] || die "App Store archive must not contain Sparkle: $SPARKLE"
 [ ! -e "$APP/Contents/MacOS/odf" ] || die "App Store archive must not contain the odf command"
 for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks \
-                  SUEnableSystemProfiling \
+                  SUScheduledCheckInterval SUAutomaticallyUpdate SUEnableSystemProfiling \
                   SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   if /usr/libexec/PlistBuddy -c "Print :$update_key" \
        "$APP/Contents/Info.plist" >/dev/null 2>&1; then

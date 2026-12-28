@@ -36,6 +36,21 @@ From 0.8.2, community updates keep the same signing certificate, so capture and
 Accessibility permission carry over. When updating from 0.8.1 or earlier, macOS
 may ask once more for any of them the app uses.
 
+## Check for updates
+
+In the community build, click the download arrow next to the workbench
+settings gear, or choose **OpenDuckFrame → Check for Updates…**. A red dot
+and **Update** mean the app found a newer version. Open **Settings** for
+the installed version, the latest known version and the time of the last
+check. If a check fails, the last verified version stays visible.
+
+Automatic checks are on by default. The app checks shortly after launch
+unless it checked in the last 15 minutes. While running, it normally checks
+every four hours. During playback or enhancement, the toolbar can show an
+update while the automatic prompt waits for the app to be active and idle.
+Turn off automatic checks in Settings or the app menu to check manually.
+Your automatic download preference is separate.
+
 ## Start with a simple setup
 
 On a fresh installation or when resetting the default preset, frame generation

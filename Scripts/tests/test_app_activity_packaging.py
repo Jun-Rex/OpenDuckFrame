@@ -38,6 +38,7 @@ class ActivityPackagingTests(unittest.TestCase):
                          ODFWebsiteURL="https://openduckframe.cn/",
                          ODFRepositoryURL="https://github.com/" + config["repository"],
                          SUFeedURL=config["feedUrl"], SUPublicEDKey=self.key,
+                         SUEnableAutomaticChecks=True, SUScheduledCheckInterval=14400,
                          SUEnableSystemProfiling=False, SUVerifyUpdateBeforeExtraction=True,
                          SURequireSignedFeed=True)
 
@@ -75,10 +76,33 @@ class ActivityPackagingTests(unittest.TestCase):
         self.assertEqual(release.plist(self.app / "Contents/Info.plist"), self.info)
         self.assertEqual(self.privacy.read_bytes(), self.neutral)
         self.assertEqual((staged / quick / self.manifest).read_bytes(), self.neutral)
-        self.assertNotIn("ODFAppActivityEnabled", release.plist(staged / quick / "Contents/Info.plist"))
+        extension = release.plist(staged / quick / "Contents/Info.plist")
+        self.assertNotIn("ODFAppActivityEnabled", extension)
+        self.assertNotIn("SUScheduledCheckInterval", extension)
         info = release.plist(staged / "Contents/Info.plist")
         verify.verify_activity_privacy(staged, info)
         return info, (staged / self.manifest).read_bytes()
+
+    def test_community_update_schedule(self):
+        self.info["SUScheduledCheckInterval"] = 86400
+        info, _ = self.stage()
+        self.assertIs(info["SUEnableAutomaticChecks"], True)
+        self.assertEqual(info["SUScheduledCheckInterval"], 4 * 60 * 60)
+        self.assertIs(info["SUAutomaticallyUpdate"], False)
+
+    def test_update_schedule_verification(self):
+        verify.verify_update_schedule({})
+        verify.verify_update_schedule(self.info)
+        invalid = [
+            {"SUScheduledCheckInterval": 14400},
+            {k: v for k, v in self.info.items() if k != "SUScheduledCheckInterval"},
+            dict(self.info, SUScheduledCheckInterval=86400),
+            dict(self.info, SUScheduledCheckInterval="14400"),
+            dict(self.info, SUEnableAutomaticChecks=False),
+        ]
+        for info in invalid:
+            with self.subTest(info=info), self.assertRaises(verify.BundleError):
+                verify.verify_update_schedule(info)
 
     def test_default_stays_neutral(self):
         info, privacy = self.stage()

@@ -195,6 +195,14 @@ def verify_captions_framework(app: Path, main_bundle_id: str) -> Path:
     return ensure_inside_app(binary, app, "OpenDuckFrameCaptionsUI.framework")
 
 
+def verify_update_schedule(info: dict) -> None:
+    if info.get("SUFeedURL") and info.get("SUPublicEDKey"):
+        if info.get("SUEnableAutomaticChecks") is not True or info.get("SUScheduledCheckInterval") != 14400:
+            raise BundleError("Sparkle must check for updates every four hours by default")
+    elif "SUScheduledCheckInterval" in info:
+        raise BundleError("unconfigured bundle must not include SUScheduledCheckInterval")
+
+
 def verify_activity_source(info: dict) -> None:
     """Validate official update metadata before and after staging the community bundle."""
     version = info.get("CFBundleShortVersionString", "")
@@ -296,6 +304,7 @@ def verify_bundle(
         raise BundleError(f"main executable missing: {main}")
     if str(info.get("LSMinimumSystemVersion", "")) != maximum_minos:
         raise BundleError("Info.plist minimum system version does not match dependency lock")
+    verify_update_schedule(info)
     verify_activity_privacy(app, info)
     if info.get("ODFAppActivityEnabled") is True:
         if not verify_codesign:

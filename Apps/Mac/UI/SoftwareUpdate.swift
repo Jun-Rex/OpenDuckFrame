@@ -8,38 +8,110 @@ import AppKit
 // there is no network request or resident updater. Direct-distribution builds
 // enable the feature by injecting both keys. App Store builds compile it out.
 //
-// The framework is embedded but not linked, so first-frame startup does not
-// load its dylib. It is loaded during an idle phase and invoked through the
-// Objective-C runtime. Only initialization and manual checking use selectors.
-//
-// Supply-chain model: Sparkle is built from a checksum-pinned source tag.
-// Update authenticity is anchored by the distributor's EdDSA private key and
-// Developer ID signature, both of which remain outside the source repository.
+// Keep Sparkle out of the first-frame path. After launch only the
+// check runs in the background. Scheduled UI waits for a quiet foreground
+// window. The framework owns feed validation, downloads and installation.
 @MainActor
 enum SPSoftwareUpdater {
     static let availabilityChanged = Notification.Name("SPUpdateAvailabilityChanged")
     private static let availableUpdateKey = "SPAvailableUpdate"
 
-    static var hasAvailableUpdate: Bool {
-        guard isConfigured,
-              let saved = UserDefaults.standard.dictionary(forKey: availableUpdateKey),
-              let version = saved["version"] as? String,
-              let feed = saved["feed"] as? String,
-              feed == Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
-              let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        else { return false }
-        return version.compare(current, options: .numeric) == .orderedDescending
+    private static let failureFeedKey = "SPUpdateCheckFailureFeed"
+    private static var feed: String? { Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String }
+    private static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" }
+
+    private static func versionLabel(_ name: String?, _ number: String) -> String {
+        guard let name, !name.isEmpty, name != number else { return "#\(number)" }
+        return "\(name) (\(number))"
     }
 
-    static func setAvailableUpdate(version: String?) {
-        if let version,
-           let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String {
-            UserDefaults.standard.set(["version": version, "feed": feed], forKey: availableUpdateKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: availableUpdateKey)
-        }
+    static var currentVersion: String {
+        versionLabel(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, build)
+    }
+
+    // Older builds recorded only the build number and feed. Never compare
+    // marketing versions to build numbers, or advertise a different feed.
+    private static var saved: [String: String]? {
+        guard isConfigured, !build.isEmpty,
+              let result = UserDefaults.standard.dictionary(forKey: availableUpdateKey) as? [String: String],
+              result["feed"] == feed, let number = result["version"], !number.isEmpty,
+              number.compare(build, options: .numeric) != .orderedAscending else { return nil }
+        return result
+    }
+
+    static var hasAvailableUpdate: Bool {
+        guard let number = saved?["version"] else { return false }
+        return number.compare(build, options: .numeric) == .orderedDescending
+    }
+
+    static var latestVersion: String? {
+        guard let result = saved, let number = result["version"] else { return nil }
+        return number == build ? currentVersion : versionLabel(result["displayVersion"], number)
+    }
+
+    static var lastCheckDate: Date? {
+        UserDefaults.standard.object(forKey: "SULastCheckTime") as? Date
+    }
+
+    private(set) static var isChecking = false
+    static var canCheckForUpdates: Bool {
+        guard isConfigured, !isChecking else { return false }
+        guard let updater else { return true }
+        return updater.value(forKey: "canCheckForUpdates") as? Bool == true
+    }
+
+    static var lastCheckFailed: Bool {
+        guard let feed, !isChecking else { return false }
+        return UserDefaults.standard.string(forKey: failureFeedKey) == feed
+    }
+
+    private static func changed() {
         NotificationCenter.default.post(name: availabilityChanged, object: nil)
     }
+
+    fileprivate static func beganChecking() {
+        isChecking = true
+        changed()
+    }
+
+    fileprivate static func found(_ item: NSObject) {
+        guard let version = item.value(forKey: "versionString") as? String, !version.isEmpty else { return }
+        record(version, display: item.value(forKey: "displayVersionString") as? String)
+    }
+
+    fileprivate static func noUpdate(_ error: NSError) {
+        // Sparkle also sends this callback for incompatible OS/hardware.
+        // Only the explicit 'on latest version' result confirms our build.
+        let current = (error.userInfo["SUNoUpdateFoundReason"] as? Int) == 1
+        record(current ? build : nil)
+    }
+
+    fileprivate static func record(_ number: String?, display: String? = nil) {
+        if let number, let feed {
+            var result = ["version": number, "feed": feed]
+            result["displayVersion"] = display
+            UserDefaults.standard.set(result, forKey: availableUpdateKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: availableUpdateKey)
+            waitingToShow = false
+        }
+        isChecking = false
+        UserDefaults.standard.removeObject(forKey: failureFeedKey)
+        changed()
+    }
+
+    fileprivate static func finished(_ error: NSError?) {
+        waitingToShow = false
+        // A decision about an already-found download is not a failed check.
+        // Retain the last verified result across transport/signature errors.
+        if isChecking, let error,
+           !(error.domain == "SUSparkleErrorDomain" && [1001, 4007, 4008].contains(error.code)) {
+            UserDefaults.standard.set(feed, forKey: failureFeedKey)
+        }
+        isChecking = false
+        changed()
+    }
+
     /// Enable only when both the appcast URL and EdDSA public key are present.
     /// This reads Info.plist only, so menu construction can call it safely.
     nonisolated static var isConfigured: Bool {
@@ -53,45 +125,47 @@ enum SPSoftwareUpdater {
     private static let delegate = UpdateDelegate()
     /// A found update that Sparkle has not put on screen yet.
     private static var waitingToShow = false
+    private static var reminderQueued = false
 
     private static var frameworkBundle: Bundle? {
         guard let fwDir = Bundle.main.privateFrameworksPath else { return nil }
         return Bundle(path: fwDir + "/Sparkle.framework")
     }
 
-    /// Idle-phase start (+5s after launch): dyld-load the framework on a
-    /// utility queue, then create the updater on the main thread only while
-    /// nothing is playing. Both steps used to run on the main thread at t≈5s,
-    /// exactly when a double-clicked file is in steady playback, and the pacing
-    /// gate never sees it because internal builds are unconfigured.
+    private static var updater: NSObject? { controller?.value(forKey: "updater") as? NSObject }
+
+    static func shouldCheckAtLaunch(last: Date?, now: Date) -> Bool {
+        guard let last else { return true }
+        let elapsed = now.timeIntervalSince(last)
+        return elapsed < 0 || elapsed >= 15 * 60
+    }
+
+    // AppDelegate calls this five seconds after launch. Playback can last
+    // hours, so it delays the prompt but never the availability check.
     static func startIfConfigured() {
-        guard isConfigured, controller == nil, !loadInFlight,
+        guard isConfigured, automaticChecksEnabled, controller == nil, !loadInFlight,
               let bundle = frameworkBundle else { return }
         loadInFlight = true
         DispatchQueue.global(qos: .utility).async {
             let loaded = bundle.load()
             DispatchQueue.main.async {
                 loadInFlight = false
+                guard controller == nil, automaticChecksEnabled else { return }
                 guard loaded else {
                     NSLog("[Updater] Failed to load Sparkle.framework")
                     return
                 }
-                startControllerWhenIdle()
+                startController()
+                // Sparkle schedules on the next main queue turn. Starting
+                // here lets it notice the session without a second timer.
+                guard let updater,
+                      updater.value(forKey: "automaticallyChecksForUpdates") as? Bool == true,
+                      updater.value(forKey: "canCheckForUpdates") as? Bool == true,
+                      updater.value(forKey: "sessionInProgress") as? Bool == false,
+                      shouldCheckAtLaunch(last: lastCheckDate, now: Date()) else { return }
+                updater.perform(NSSelectorFromString("checkForUpdatesInBackground"))
             }
         }
-    }
-
-    private static func startControllerWhenIdle() {
-        guard controller == nil else { return }
-        if OpenPanelWarmer.foregroundIOActive {
-            // Playing: re-check later rather than initialise the updater in the
-            // tick's run loop. Manual "Check for Updates" bypasses this wait.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-                startControllerWhenIdle()
-            }
-            return
-        }
-        startController()
     }
 
     /// Synchronous start (framework already loaded, or user-initiated).
@@ -128,7 +202,7 @@ enum SPSoftwareUpdater {
         if controller == nil, isConfigured, let bundle = frameworkBundle, bundle.load() {
             startController() // user action: synchronous, regardless of playback
         }
-        guard let controller else { return }
+        guard let controller, canCheckForUpdates else { return }
         waitingToShow = false
         controller.perform(NSSelectorFromString("checkForUpdates:"),
                            with: nil)
@@ -139,59 +213,98 @@ enum SPSoftwareUpdater {
         OpenPanelWarmer.foregroundIOActive || EnhancementWorkbenchController.existing?.deferPrivacyPrompts == true
     }
 
-    /// Sparkle opens the window by itself only within three seconds of its start. After that it
-    /// waits until the viewer leaves the app and returns, so a slow feed could hide an update for days.
+    /// When we defer a scheduled alert, Sparkle keeps a live session until
+    /// the user responds. Bring that very alert into focus when appropriate.
     fileprivate static func handled(byStandardWindow shown: Bool) {
-        let first = !waitingToShow
         waitingToShow = !shown
-        if waitingToShow && first { showWhenFree() }
+        // Sparkle marks a pending alert as focusable just after this callback.
+        DispatchQueue.main.async {
+            changed()
+            showWhenFree()
+        }
     }
 
     private static func showWhenFree() {
-        guard waitingToShow else { return }
-        if NSApp.isActive && !busy { return checkForUpdates() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { showWhenFree() }
+        // Disabling checks pauses this reminder without discarding the
+        // session. Re-enabling can resume it without another feed request.
+        guard waitingToShow, automaticChecksEnabled else { return }
+        guard updater?.value(forKey: "sessionInProgress") as? Bool == true else {
+            waitingToShow = false
+            return
+        }
+        if NSApp.isActive && !busy && canCheckForUpdates {
+            return checkForUpdates()
+        }
+        guard !reminderQueued else { return }
+        reminderQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            reminderQueued = false
+            showWhenFree()
+        }
     }
 
-    fileprivate static func opensNow(_ suggested: Bool) -> Bool { suggested && !busy }
+    fileprivate static func opensNow(_ suggested: Bool) -> Bool {
+        suggested && NSApp.isActive && !busy && automaticChecksEnabled
+    }
 
-    // ── Automatic-check toggle (menu item; cadence = Sparkle default 86400s) ──
-    // Storage is Sparkle's own user-defaults key. When unset, fall back to the
-    // Info.plist SUEnableAutomaticChecks (release builds inject YES so checks
-    // are on by default without the second-launch permission prompt), then to
-    // on. While the updater is running, write through KVC so it reschedules
-    // immediately instead of reading the default at the next launch.
+    // Keep the menu and settings in sync with Sparkle, including the
+    // legacy zero interval meaning that automatic checks are disabled.
     nonisolated static var automaticChecksEnabled: Bool {
-        if let v = UserDefaults.standard.object(forKey: "SUEnableAutomaticChecks")
-            as? Bool { return v }
-        if let v = Bundle.main.infoDictionary?["SUEnableAutomaticChecks"]
-            as? Bool { return v }
-        return true
+        let defaults = UserDefaults.standard
+        if (defaults.object(forKey: "SUScheduledCheckInterval") as? NSNumber)?.intValue == 0 { return false }
+        return defaults.object(forKey: "SUEnableAutomaticChecks") as? Bool
+            ?? Bundle.main.object(forInfoDictionaryKey: "SUEnableAutomaticChecks") as? Bool
+            ?? false
     }
 
     static func setAutomaticChecks(_ on: Bool) {
-        startIfConfigured()
-        if let controller,
-           let updater = controller.value(forKey: "updater") as? NSObject {
-            updater.setValue(on, forKey: "automaticallyChecksForUpdates")
-        } else {
-            UserDefaults.standard.set(on, forKey: "SUEnableAutomaticChecks")
+        guard isConfigured else { return }
+        let defaults = UserDefaults.standard
+        if on, (defaults.object(forKey: "SUScheduledCheckInterval") as? NSNumber)?.intValue == 0 {
+            // Let the packaged interval apply even if a prior manual check
+            // already started Sparkle with the legacy zero interval.
+            defaults.removeObject(forKey: "SUScheduledCheckInterval")
         }
+        if let updater {
+            updater.setValue(on, forKey: "automaticallyChecksForUpdates")
+            if on { showWhenFree() }
+        } else {
+            defaults.set(on, forKey: "SUEnableAutomaticChecks")
+            if on { startIfConfigured() }
+        }
+        changed()
     }
 }
 
 /// Sparkle finds these methods by name; the framework is not linked.
 @MainActor
 private final class UpdateDelegate: NSObject {
+    @objc(updater:mayPerformUpdateCheck:error:)
+    func mayCheck(_ updater: NSObject, kind: Int, error: AutoreleasingUnsafeMutablePointer<NSError?>?) -> Bool {
+        // SPUUpdateCheckUpdatesInBackground. A settings change may race the timer.
+        if kind == 1 && !SPSoftwareUpdater.automaticChecksEnabled { return false }
+        SPSoftwareUpdater.beganChecking()
+        return true
+    }
+
     @objc(updater:didFindValidUpdate:)
     func updater(_ updater: NSObject, didFindValidUpdate item: NSObject) {
-        guard let version = item.value(forKey: "versionString") as? String else { return }
-        SPSoftwareUpdater.setAvailableUpdate(version: version)
+        SPSoftwareUpdater.found(item)
     }
 
     @objc(updaterDidNotFindUpdate:error:)
     func updaterDidNotFindUpdate(_ updater: NSObject, error: NSError) {
-        SPSoftwareUpdater.setAvailableUpdate(version: nil)
+        SPSoftwareUpdater.noUpdate(error)
+    }
+
+    @objc(updater:didFinishUpdateCycleForUpdateCheck:error:)
+    func finished(_ updater: NSObject, check: Int, error: NSError?) {
+        SPSoftwareUpdater.finished(error)
+    }
+
+    @objc(updater:userDidMakeChoice:forUpdate:state:)
+    func chose(_ updater: NSObject, choice: Int, item: NSObject, state: NSObject) {
+        if choice == 0 { SPSoftwareUpdater.record(nil) } // SPUUserUpdateChoiceSkip
     }
 
     @objc var supportsGentleScheduledUpdateReminders: Bool { true }

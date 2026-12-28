@@ -95,7 +95,7 @@ if { [ -n "$SPARKLE_FEED_URL" ] && [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; } ||
   exit 2
 fi
 for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks ODFAppActivityEnabled \
-                  SUEnableSystemProfiling \
+                  SUScheduledCheckInterval SUAutomaticallyUpdate SUEnableSystemProfiling \
                   SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
   /usr/bin/plutil -remove "$update_key" "$MAIN_INFO" >/dev/null 2>&1 || true
 done
@@ -103,6 +103,7 @@ if [ -n "$SPARKLE_FEED_URL" ]; then
   /usr/bin/plutil -insert SUFeedURL -string "$SPARKLE_FEED_URL" "$MAIN_INFO"
   /usr/bin/plutil -insert SUPublicEDKey -string "$SPARKLE_PUBLIC_ED_KEY" "$MAIN_INFO"
   /usr/bin/plutil -insert SUEnableAutomaticChecks -bool YES "$MAIN_INFO"
+  /usr/bin/plutil -insert SUScheduledCheckInterval -integer 14400 "$MAIN_INFO"
   /usr/bin/plutil -insert SUEnableSystemProfiling -bool NO "$MAIN_INFO"
   /usr/bin/plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$MAIN_INFO"
   /usr/bin/plutil -insert SURequireSignedFeed -bool YES "$MAIN_INFO"

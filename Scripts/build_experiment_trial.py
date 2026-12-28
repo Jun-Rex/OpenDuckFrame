@@ -39,6 +39,7 @@ DEPENDENCIES = (
 )
 UPDATER_KEYS = (
     "SUFeedURL", "SUPublicEDKey", "SUEnableAutomaticChecks",
+    "SUScheduledCheckInterval", "SUAutomaticallyUpdate",
     "SUEnableSystemProfiling", "SUVerifyUpdateBeforeExtraction", "SURequireSignedFeed",
 )
 
