@@ -8913,7 +8913,13 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (BOOL)forecastOnly {
-    return [self gameForecastMultiplier] == 2 && _request.predictionPercent == 100 && !_request.automaticPrediction;
+    if ([self gameForecastMultiplier] != 2 || _request.predictionPercent != 100 || _request.automaticPrediction) return NO;
+    // A steady 15 FPS source may forecast its first quarter at 4x, but
+    // the 2x stall guard forbids predicting a 33 ms midpoint. When load
+    // relief selects 2x, keep that midpoint for real-pair interpolation.
+    // The cadence estimator already excludes isolated capture stalls.
+    return !(_gameRelief.reduced && _haveInterval &&
+             _intervalHost > SPRationalToHost(sp::gameForecastMaxSpan(2)));
 }
 
 - (double)informationLeadSeconds:(double)interval {
