@@ -23,12 +23,21 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
  }
  struct CaptureSelection {
   let id: UInt32
+  var target: UInt32 { id }
+  let bundle = "app.example"
   init(window: SCWindow) { id = window.windowID }
   init(display: SCDisplay) { id = display.displayID }
  }
+ final class Processor {
+  var revocations = 0
+  func disableGameInput() { revocations += 1 }
+ }
  struct Capture {
+  let processor: Processor
   var started: [UInt32] = []
+  var target: UInt32? { started.last }
   mutating func start(filter: SCContentFilter, selection: CaptureSelection) {
+   precondition(processor.revocations == started.count + 1, "Revoke mouse input before retargeting")
    precondition(filter.id == selection.id)
    started.append(filter.id)
   }
@@ -40,7 +49,14 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
  var shareableWindows: [SCWindowBox] = []
  var shareableDisplays: [SCDisplayBox] = []
  var ownCaptureApplications = [Int]()
- var capture = Capture()
+ let processor = Processor()
+ lazy var capture = Capture(processor: processor)
+ var applied = EnhancementProfile()
+ var pendingApply: EnhancementProfile?
+ var unbundledMouseOwner: Int32 = 0
+ var quickWindow: (restore: Bool?, active: Bool)?
+ var activeSourceBundle = ""
+ var gameSourceChanging = false
  func cancelCountdown() {}
  func switchToLiveSource(_ kind: String) { profile.sourceKind = kind }
  func showSourceTitle(_ title: String) {}
@@ -63,7 +79,11 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
   precondition(buttons.count == 4)
   precondition(buttons[0].title != buttons[1].title && buttons[2].title != buttons[3].title,
                "Duplicate window and display entries must be distinguishable")
+  applied.mouseWarpEnabled = true; applied.measureMouseLatency = true
+  pendingApply = applied
   pickShareable(buttons[1])
+  precondition(gameSourceChanging && applied.mouseWarpEnabled == nil && applied.measureMouseLatency == nil)
+  precondition(pendingApply != nil && pendingApply?.mouseWarpEnabled == nil && pendingApply?.measureMouseLatency == nil)
   precondition(capture.started == [22] && profile.sourceKind == "window", "Second same-title window must select window 22")
   shareableWindows.reverse()
   shareableDisplays.reverse()
@@ -167,7 +187,7 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
       func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
       let groups = descendants(host).compactMap { $0 as? WorkbenchPages.FormGroup }
       let input = host === pages.sourceHost
-      let counts = airBeta ? [1, 1] : (input ? [4, 2] : [3, 5])
+      let counts = airBeta ? [1, 1] : (input ? [4, 2] : [3, 9])
       precondition(groups.count == counts.count, "\(context): expected two groups")
       for (index, group) in groups.enumerated() {
        let box = group.convert(group.bounds, to: root)
@@ -215,6 +235,9 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
                     scalers[2] === pages.srLibraryButtons["artcnn.c4f16"])
        precondition(scalers[3] === pages.srLibraryButtons["metalfx.spatial"] && scalers[4] === pages.srLibraryButtons["lanczos"])
        precondition(scalers[3].isEnabled == ScalerSelection.supportsMetalFX && scalers[4].isEnabled)
+       for (index, id) in ["integer", "bilinear", "edge-adaptive", "catmull-rom"].enumerated() {
+        precondition(scalers[index+5] === pages.srLibraryButtons[id] && scalers[index+5].isEnabled)
+       }
       }
       checked += 1
      }

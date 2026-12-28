@@ -8,7 +8,9 @@ import numpy as np
 
 SIZE = 128
 TILE = 16
-RADIUS = 14
+RADIUS = 14  # Preserve the original feature normalization.
+PAN_RADIUS = 32
+REACH = PAN_RADIUS + 2
 Y, X = np.mgrid[:SIZE, :SIZE]
 KINDS = ("pan", "acceleration", "occlusion", "hud", "cut", "static")
 NAMES = ("best", "second", "zero", "texture", "speed", "disagreement")
@@ -35,12 +37,16 @@ def texture(rng):
     return 0.5 + rng.uniform(.08, .5) * np.tanh(field * rng.uniform(.5, 3))
 
 
-def triplet(rng, kind):
+def triplet(rng, kind, fast=False):
     """Two inputs and their held-out half-step future."""
     background, front = texture(rng), texture(rng)
     velocity = rng.uniform(-13, 13, 2)
     if rng.random() < .3:
         velocity = np.round(velocity / 4) * 4
+    if fast:
+        axis = rng.integers(2)
+        velocity[axis] = rng.choice([-1, 1]) * rng.uniform(19, 29)
+        velocity[1 - axis] = rng.uniform(-12, 12)
     if kind == "static":
         velocity[:] = 0
     acceleration = rng.uniform(-3, 3, 2) if kind == "acceleration" else np.zeros(2)
@@ -69,24 +75,45 @@ def offsets(radius, stride):
     return np.array(sorted(pairs, key=lambda d: d[0] ** 2 + d[1] ** 2))
 
 
-def match(previous, current):
-    """Mirror the two GPU searches and their six inference features."""
+PAN = offsets(PAN_RADIUS, 1)
+# Each Metal texture sample averages a 2x2 block. Its top-left pixel
+# starts one pixel before the integer texture coordinate.
+PROBES = PAN_RADIUS - 1 + (2 * np.arange(8) + 1) * (SIZE - 2 * PAN_RADIUS) // 16
+PROBE_X, PROBE_Y = np.meshgrid(PROBES, PROBES)
+
+
+def match(previous, current, local_only=False):
+    """Mirror global and local matching. Train the old expert on local matches alone."""
     sample_y, sample_x = np.mgrid[1:TILE:4, 1:TILE:4]
     y, x = np.mgrid[:SIZE:TILE, :SIZE:TILE]
     x = x.ravel()[:, None] + sample_x.ravel()
     y = y.ravel()[:, None] + sample_y.ravel()
     # The Metal linear filter samples the center of each 2x2 group.
-    padded = np.pad(previous, RADIUS, mode="edge")
+    padded = np.pad(previous, REACH, mode="edge")
     field = (padded[:-1, :-1] + padded[1:, :-1] + padded[:-1, 1:] + padded[1:, 1:]) / 4
     now = (current[y, x] + current[y + 1, x] + current[y, x + 1] + current[y + 1, x + 1]) / 4
 
     def errors(offset):
-        ref = field[y[:, None] + RADIUS + offset[:, :, 1, None], x[:, None] + RADIUS + offset[:, :, 0, None]]
+        ref = field[y[:, None] + REACH + offset[:, :, 1, None], x[:, None] + REACH + offset[:, :, 0, None]]
         return abs(ref - now[:, None]).mean(axis=2)
 
     coarse = offsets(12, 4)
     costs = errors(coarse[None])
     center = coarse[costs.argmin(axis=1)]
+    # A camera pan can exceed the local search. Use it only when it
+    # beats both the stationary image and this tile's own coarse match.
+    fast_pan = False
+    if not local_only:
+        u, v = PROBE_X.ravel(), PROBE_Y.ravel()
+        probes = (current[v, u] + current[v + 1, u] + current[v, u + 1] + current[v + 1, u + 1]) / 4
+        samples = field[v + REACH + PAN[:, 1, None], u + REACH + PAN[:, 0, None]]
+        pans = abs(samples - probes).mean(axis=1)
+        winner = pans.argmin()
+        if pans[winner] + 1 / 255 < .65 * pans[0]:
+            candidate = PAN[winner]
+            better = errors(candidate[None, None])[:, 0] + 1 / 255 < .90 * costs.min(axis=1)
+            center[better] = candidate
+            fast_pan = np.max(abs(candidate)) > RADIUS
     fine = center[:, None] + offsets(2, 1)
     refined = errors(fine)
     best = refined.min(axis=1)
@@ -102,7 +129,7 @@ def match(previous, current):
     adjacent = [neighbors[1:-1, :-2], neighbors[1:-1, 2:], neighbors[2:, 1:-1], neighbors[:-2, 1:-1]]
     difference = np.linalg.norm(adjacent - grid, axis=-1).mean(axis=0).ravel()
     speed = np.linalg.norm(motion, axis=1)
-    return motion, np.column_stack([best, second, costs[:, 0], detail,
+    return fast_pan, motion, np.column_stack([best, second, costs[:, 0], detail,
                                     np.minimum(speed / RADIUS, 1), np.minimum(difference / RADIUS, 1)])
 
 
@@ -121,11 +148,11 @@ def warp(current, motion, gain, previous=None):
     return np.where(valid, moved, current)
 
 
-def train_data(rng, count):
+def train_data(rng, count, fast=False, local_only=False):
     data = []
     for i in range(count):
-        previous, current, future = triplet(rng, KINDS[i % len(KINDS)])
-        motion, features = match(previous, current)
+        previous, current, future = triplet(rng, KINDS[i % len(KINDS)], fast)
+        _, motion, features = match(previous, current, local_only)
         # Label the gain from the actual future image, never fed to the model.
         gains = np.linspace(0., 1., 5)
         costs = []
@@ -170,15 +197,14 @@ def fit(data, rng):
     return tuple(np.float32(a) for a in (w / scale[:, None], b - (center / scale) @ w, v[:, 0], c[0]))
 
 
-def header(model):
+def network(name, model):
     w, b, v, c = model
 
     def affine(names, weights, bias):
         terms = [f"{'+' if a >= 0 else '-'} {abs(a):.8e}f * {n}" for n, a in zip(names, weights)]
         return f"{bias:.8e}f" + "".join("\n        " + " ".join(terms[i:i + 2]) for i in range(0, len(terms), 2))
 
-    result = ["// Generated by Experiments/GamePrediction/train.py. Inputs are normalized to [0, 1].",
-              "#pragma once", "", "static inline float spGamePredictionGain(float best, float second, float zero,",
+    result = [f"static inline float {name}(float best, float second, float zero,",
               "                                         float texture, float speed, float disagreement) {"]
     for i in range(len(v)):
         result.append(f"    const float h{i} = {affine(NAMES, w[:, i], b[i])};")
@@ -186,6 +212,18 @@ def header(model):
     result += [f"    const float value = {affine(names, v, c)};",
                "    return value <= 0.f ? 0.f : value >= 1.f ? 1.f : value;", "}", ""]
     return "\n".join(result)
+
+
+def emit(original, fast):
+    preamble = ("// Generated by Experiments/GamePrediction/train.py. Inputs are normalized to [0, 1].\n"
+                "#pragma once\n\n")
+    return preamble + network("spLocalGameGain", original) + "\n" + network("spFastGameGain", fast) + '''
+static inline float spGamePredictionGain(float best, float second, float zero,
+                                         float texture, float speed, float disagreement, bool fastPan = false) {
+    return fastPan ? spFastGameGain(best, second, zero, texture, speed, disagreement)
+                   : spLocalGameGain(best, second, zero, texture, speed, disagreement);
+}
+'''
 
 
 def consensus(motion, features, gain, reliable):
@@ -225,36 +263,53 @@ def guarded(previous, current, motion, features, gain, vote=False):
     return warp(current, motion, gain[:, None], previous)
 
 
-def evaluate(model, count, seed):
-    w, b, v, c = model
+def evaluate(models, count, seed, fast=False):
     rng = np.random.default_rng(seed)
     metrics = {k: [] for k in KINDS}
+    prior = []
     for i in range(count):
         kind = KINDS[i % len(KINDS)]
-        previous, current, future = triplet(rng, kind)
-        motion, features = match(previous, current)
+        previous, current, future = triplet(rng, kind, fast)
+        fast_pan, motion, features = match(previous, current)
+        w, b, v, c = models[int(fast_pan)]
         gain = np.clip(np.maximum(features.astype(np.float32) @ w + b, 0) @ v + c, 0, 1)
         estimates = (current, warp(current, motion, 1, previous),
                      guarded(previous, current, motion, features, 1),
                      guarded(previous, current, motion, features, gain),
                      guarded(previous, current, motion, features, gain, vote=True))
+        if fast_pan:
+            w, b, v, c = models[0]
+            original = np.clip(np.maximum(features.astype(np.float32) @ w + b, 0) @ v + c, 0, 1)
+            control = guarded(previous, current, motion, features, original, vote=True)
+        else:
+            control = estimates[-1]
+        if kind != "cut":
+            prior.append(abs(control - future).mean() * 255)
         metrics[kind].append([abs(image - future).mean() * 255 for image in estimates])
     overall = np.mean(np.concatenate(list(metrics.values())), axis=0)
+    print(f"Seed {seed}, {'fast' if fast else 'ordinary'} motion")
     print("Half-step luma MAE (8-bit units): hold / constant / guarded / guarded + learned / with consensus")
     for kind, rows in metrics.items():
         print(f"{kind:12} {len(rows):3}", np.round(np.mean(rows, axis=0), 4))
     noncuts = np.concatenate([rows for kind, rows in metrics.items() if kind != "cut"])
     print(f"{'without cuts':12} {len(noncuts):3}", np.round(noncuts.mean(axis=0), 4))
     print(f"{'all':12} {count:3}", np.round(overall, 4))
+    print("Same search, local expert only, without cuts", np.round(np.mean(prior), 4))
+    if fast and noncuts[:, 4].mean() >= np.mean(prior):
+        raise ValueError("Fast expert did not improve high-speed scenes")
+    if not fast and noncuts[:, 4].mean() > np.mean(prior) + 1e-6:
+        raise ValueError("Fast expert regressed local motion")
+    for kind in ("cut", "static"):
+        if np.mean(metrics[kind], axis=0)[4] > np.mean(metrics[kind], axis=0)[0]:
+            raise ValueError(f"Model added error on {kind} scenes")
     if not overall[3] < min(overall[:3]):
         raise ValueError("Model failed to beat all three controls on the held-out set")
     if not (overall[4] < min(overall[:4]) and noncuts[:, 4].mean() < noncuts[:, 3].mean()):
         raise ValueError("Consensus failed to improve both total and non-cut errors")
 
 
-def evaluate_turns(model, count, seed):
+def evaluate_turns(models, count, seed):
     """Stress motion outside the search window and an unobserved change in direction."""
-    w, b, v, c = model
     rng = np.random.default_rng(seed)
     for turn in (False, True):
         rows = []
@@ -270,29 +325,35 @@ def evaluate_turns(model, count, seed):
                 return np.rint(np.clip(pixels, 0, 1) * 255) / 255
 
             previous, current, future = map(frame, (-1., 0., .5))
-            motion, features = match(previous, current)
+            fast_pan, motion, features = match(previous, current)
+            w, b, v, c = models[int(fast_pan)]
             gain = np.clip(np.maximum(features.astype(np.float32) @ w + b, 0) @ v + c, 0, 1)
             old = guarded(previous, current, motion, features, gain)
             new = guarded(previous, current, motion, features, gain, vote=True)
             if (old is current) != (new is current):
                 raise ValueError("Consensus changed frame rejection")
             rows.append([new is current, *[abs(e - future).mean() * 255 for e in (current, old, new)]])
-        print("Unseen turn" if turn else "Beyond search", f"held {int(np.sum(rows, axis=0)[0])}/{count}",
+        if not turn and np.mean(rows, axis=0)[3] >= np.mean(rows, axis=0)[1]:
+            raise ValueError("Fast panning did not improve over holding the source")
+        print("Unseen turn" if turn else "Fast pan", f"held {int(np.sum(rows, axis=0)[0])}/{count}",
               "MAE hold / learned / consensus", np.round(np.mean(rows, axis=0)[1:], 4))
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--export", action="store_true", help="replace the shipping header after evaluation")
-    cli.add_argument("--stress", action="store_true", help="also check an independent split and sudden turns")
+    cli.add_argument("--stress", action="store_true", help="also check independent ordinary and fast samples and sudden turns")
     args = cli.parse_args()
-    rng = np.random.default_rng(43951)
-    model = fit(train_data(rng, 480), np.random.default_rng(426))
-    evaluate(model, 360, 73511)
-    if args.stress:
-        evaluate(model, 720, 461789)
-        evaluate_turns(model, 120, 27971)
-    contents = header(model)
+    local = fit(train_data(np.random.default_rng(43951), 480, local_only=True), np.random.default_rng(426))
+    fast = fit(train_data(np.random.default_rng(587201), 480, fast=True), np.random.default_rng(426))
+    models = (local, fast)
+    evaluate(models, 360, 73511)
+    evaluate(models, 720, 391302, fast=True)
+    if args.stress or args.export:
+        evaluate(models, 720, 461789)
+        evaluate(models, 720, 913754, fast=True)
+        evaluate_turns(models, 120, 27971)
+    contents = emit(local, fast)
     print("Header SHA-256", sha256(contents.encode()).hexdigest())
     if args.export:
         HEADER.write_text(contents)

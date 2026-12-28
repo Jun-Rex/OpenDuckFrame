@@ -1,93 +1,128 @@
 # Game motion prediction
 
-The Metal path in `Apps/Mac/Capture/SPGamePredictor.metal` estimates displacement
-from the latest two captures. A six-input, eight-unit ReLU network predicts how
-much of each tile's motion to carry forward by half a frame. The final gain is
-clamped to [0, 1]. Before using that estimate, the predictor rejects frames
-whose mean gain across active tiles is below 0.35. It cannot anticipate an
-unseen turn or reconstruct pixels that are missing from both captures. All 65 learned coefficients, including biases, are compiled from
-`Modules/VideoEnhancement/SPGamePredictionWeights.h`.
+The Metal predictor uses the two latest captures to estimate the picture
+half a frame after the latest one. It can follow a continuing pan. It cannot
+know about an action that happens after capture or reconstruct scenery hidden
+in both inputs.
 
-When an object uncovers part of the background, the previous picture may
-have no corresponding patch. A tile may borrow a displacement if at least
-three of its eight neighbors independently pass the matching thresholds
-and agree within one pixel per axis. Ties between distant directions,
-strong conflicting foreground matches and stationary tiles keep their
-local estimate. Neighbors cannot change frame acceptance. The warp preserves
-stationary pixels and rejects samples beyond the image.
+## Motion search
+
+The local matcher analyzes 16 × 16 tiles. It searches every four pixels
+through ±12 pixels, then checks every pixel within two pixels of the best
+match. For captures at least 96 pixels on each side, the camera matcher also
+checks every integer translation through ±32 pixels on each axis using 64
+samples spread across the picture. It runs once per pair. A two-pixel grid
+picked a wrong distant match on a repeating texture in the diagonal pan test.
+
+The camera estimate must beat zero displacement by a margin, and each tile
+checks it against its own coarse match before using it as a refinement center.
+A frame with reliable camera motion beyond 14 pixels along either axis uses
+the fast-pan network. Other frames use the original network. Each network has
+six features, eight hidden ReLU units and 65 learned coefficients. Both use
+the same six features: the best and competing errors, stationary error, local
+texture, motion magnitude and disagreement with adjacent tiles.
+
+The predicted gain is clamped to [0, 1]. The predictor rejects frames with
+mean gain below 0.35 across active tiles. A disoccluded tile may borrow a
+displacement when at least three neighbors agree on a direction. Strong
+conflicting foreground matches and stationary tiles retain their local
+estimates. This vote cannot change frame acceptance. The warp protects
+stationary pixels and rejects off-image lookups.
+
+An optional mouse hint represents the estimated displacement of the **image**
+over the next half-step, in capture pixels. Increasing X points right and
+increasing Y points down. The hint can adjust the estimate only when at least
+40 of 64 camera samples improve on the stationary match, the direction and
+speed agree, and the tile follows the camera. It adjusts only the difference
+from the visual estimate, by up to four pixels. A zero hint disables it.
 
 ## Reproduce
 
-From the repository root, run `python3 Experiments/GamePrediction/train.py`.
-The only extra Python dependency is NumPy. It trains in memory, reports errors
-against three controls and compares the regenerated header with the source.
-Use `--stress` for a second holdout and two turn scenarios. Use `--export`
-only to replace the header after the quality checks. The original Python
-3.14.6 and NumPy 2.5.4 run and an arm64 NumPy 2.5.5 run with one BLAS
-thread reproduced the same header SHA-256.
+Run `python3 Experiments/GamePrediction/train.py --stress` with NumPy. Training
+runs in memory. The script checks the generated header against the source and
+prints errors for independent evaluation sets. Use `--export` to write
+`Modules/VideoEnhancement/SPGamePredictionWeights.h` after the checks.
+The arm64 NumPy 2.5.5 run with one BLAS thread produced this SHA-256.
 
 ```text
-cdd249577bf40d99f401c47a784ad7e23b0bfe44089bd07ba55a646d1365e200
+9b96790a8726de37a94d4d992382e5063c0ee277efb2adb77a1f60f91105ef22
 ```
 
-Training uses 480 synthetic 128 × 128 grayscale triplets (30,720 tiles, seed
-43951). Each has two input frames and a reference half a frame later. The
-16 × 16 tile matcher computes the best, competing and stationary errors, local
-texture, motion magnitude and disagreement with adjacent tiles. Each target is
-the gain with the least absolute error on that tile among 0, 0.25, 0.5, 0.75
-and 1. The loss weights each tile by the range of these errors. Adam fits the
-model with Huber loss for 36 epochs (seed 426). No game assets, user captures
-or pretrained weights enter the process.
+The original network uses the original local search and training seed 43951.
+The second uses the extended search and seed 587201. Each trains on 480
+synthetic 128 × 128 grayscale triplets, or 30,720 tiles. Fast examples
+randomize the main axis and move 19–29 pixels per frame along it. Only
+training uses the future picture to label the least-error gain on each tile
+among 0, 0.25, 0.5, 0.75 and 1. The loss weights each tile by the range of
+those errors. Adam fits each network with Huber loss for 36 epochs (seed 426).
+Training requires no game assets, user captures or pretrained weights.
 
-## Validation scope
+## Evaluation
 
-Development used seed 9027 for the loss, rejection thresholds and neighbor
-vote. Two disjoint CPU evaluations used seeds 73511 and 461789. Each table
-reports mean absolute luma error in 8-bit levels against a known future
-picture. Lower is better. All warp variants share matching, flow smoothing,
-stationary-pixel protection and boundary checks. Guarded estimates also
-reject unreliable tiles and entire frames. Learned adds the network to the
-guarded estimate. Consensus adds the neighbor vote to the learned estimate.
+These figures measure mean absolute luma error in 8-bit levels against
+known future pictures. Lower is better. Each split contains equal parts
+pan, acceleration, occlusion, HUD, cut and static scenes. The table excludes
+cuts and compares networks with identical wide search and neighbor voting.
+On ordinary inputs the original network alone gives the same aggregate
+result to four decimals. Most of the gain on fast movement comes from
+finding the correct motion.
 
-| Motion | Triplets | Hold | Constant velocity | Guarded | Learned | Consensus |
-|---|---:|---:|---:|---:|---:|---:|
-| Pan | 60 | 36.7124 | 13.1119 | 13.3854 | 13.4276 | 9.1961 |
-| Acceleration | 60 | 32.6223 | 18.2029 | 17.9326 | 17.8248 | 16.2194 |
-| Occlusion | 60 | 35.4002 | 16.7153 | 16.7918 | 16.9050 | 13.0022 |
-| HUD | 60 | 34.5290 | 26.2654 | 26.5118 | 25.7572 | 22.8510 |
-| Cut | 60 | 3.4270 | 32.8505 | 17.9201 | 3.4270 | 3.4270 |
-| Static | 60 | 3.9663 | 3.9288 | 3.9456 | 3.9453 | 3.9458 |
-| Excluding cuts | 300 | 28.6461 | 15.6448 | 15.7134 | 15.5720 | 13.0429 |
-| All | 360 | 24.4429 | 18.5124 | 16.0812 | 13.5478 | 11.4402 |
+| CPU evaluation seed | Motion | Non-cut triplets | Original network | Both networks available |
+|---|---|---:|---:|---:|
+| 73511 | Ordinary | 300 | 12.3051 | 12.3051 |
+| 461789 | Ordinary | 600 | 12.3725 | 12.3725 |
+| 391302 | Fast | 600 | 19.5687 | 19.3956 |
+| 913754 | Fast | 600 | 18.6141 | 18.5351 |
 
-The second split doubles the count per class with fresh inputs.
+On seed 27971 the original local search held 119 of 120 horizontal
+19–29 pixel pans (40.1376 MAE). The updated predictor held 1 of 120
+(10.6538). The second scenario turns 90 degrees **after** the last input.
+Here the new estimate regressed from 38.0601 to 38.1653 and holding the
+source did better at 35.5761. The simulation omits mouse input, texture
+precision, chroma, queue behavior and presentation time.
 
-| Motion | Triplets | Hold | Constant velocity | Guarded | Learned | Consensus |
-|---|---:|---:|---:|---:|---:|---:|
-| Pan | 120 | 33.0230 | 11.3549 | 11.3775 | 11.2530 | 7.8761 |
-| Acceleration | 120 | 34.3842 | 17.4311 | 17.4553 | 17.0932 | 14.9529 |
-| Occlusion | 120 | 34.8814 | 17.0934 | 17.1861 | 17.0531 | 13.5240 |
-| HUD | 120 | 33.9450 | 28.6685 | 28.6668 | 28.3144 | 26.0158 |
-| Cut | 120 | 3.1082 | 31.0046 | 21.1009 | 3.1082 | 3.1082 |
-| Static | 120 | 2.9726 | 2.9306 | 2.9406 | 2.9397 | 2.9342 |
-| Excluding cuts | 600 | 27.8412 | 15.4957 | 15.5252 | 15.3307 | 13.0606 |
-| All | 720 | 23.7191 | 18.0805 | 16.4545 | 13.2936 | 11.4018 |
+Run `bash Scripts/test_game_prediction.sh` on a Mac with the Metal compiler.
+Synthetic BGRA and NV12 cases cover a newly exposed patch, fixed HUD strokes,
+rapid diagonal pans, cuts, geometry and color changes. A separate case
+compares a matching mouse hint on an accelerating pan with steady, reversed,
+perpendicular, nonfinite and excessive hints. These tests exercise the
+predictor independently of game input capture, scheduling and physical
+presentation.
 
-The cut fixture changes scenes between the inputs, then holds the new
-scene apart from noise. Both sets deliberately overrepresent cuts. The
-small regression in static scenes on the first split did not repeat on the
-second. These CPU approximations omit GPU texture precision, chroma,
-game interaction, queue behavior and presentation timing.
+## Optional Core ML motion search
 
-Seed 27971 adds two separate stress cases, 120 triplets each. At horizontal
-speeds of 19 to 29 pixels per frame, beyond the 14-pixel search radius,
-both guarded models held 119 of 120 frames. For a 90-degree turn *after*
-the last observation the CPU MAE was 35.5761 for holding, 37.6160 for the
-learned estimate and 38.0601 with consensus. No predictor using only the
-input pair can see that turn. Use ordinary interpolation when such artifacts
-matter more than waiting for the next capture.
+The default Metal path evaluates 49 candidate translations per 16 × 16
+tile. With Core ML enabled, Metal samples a pair of luma planes on the
+same four-pixel grid, including a three-sample border. The bundled
+ODFGameMotion model uses a fixed 7 × 7 convolution to subtract the current
+sample from the 49 possible previous samples. Absolute value and 4 × 4
+average pooling give the costs. These are analytic filters, independent of
+the two trained confidence networks. Metal still performs wide camera
+matching, single-pixel refinement, confidence estimation and warping.
 
-Run `bash Scripts/test_game_prediction.sh` on a Mac with the Metal compiler
-for synthetic BGRA and NV12 tests. These include a 16 × 16 newly visible
-patch, fixed HUD strokes, cuts and geometry and color changes. Recheck both
-CPU and GPU behavior after changing the matcher, rejection rules or horizon.
+The cost grid holds up to 128 × 72 tiles. Sources outside 640 × 360 through
+2048 × 1152 retain the full Metal search without resizing. A background
+load checks that the Core ML plan prefers the Neural Engine for the model.
+The active backend describes whether a pair used Core ML. A plan is not a
+trace of which hardware executed that pair. Missing resources and unsupported
+plans leave Metal active. An inference error or three overruns in eight
+attempts start a two-second Metal interval. The budget includes refinement
+and warping. Repeated overload doubles the interval up to 32 seconds.
+Eight on-time attempts reset it to two seconds.
+
+To regenerate the model with coremltools 9.0 and NumPy, run
+`python3 Experiments/GamePrediction/export_motion.py` from the repository
+root. Run `bash Scripts/test_game_motion.sh --require-coreml` with Xcode on a
+supported Mac to require actual predictions through both backends. This
+checks seven synthetic 1080p cases across BGRA, limited-range and full-range
+NV12, including opposite local motion, as well as cuts and fallback.
+
+Offloading this stage can increase latency. In a synthetic M3 Air test
+with 1080p BGRA and four pixels of horizontal motion per pair, two Metal
+runs had median end-to-end predictor times of 1.16 and 0.91 ms. The two
+Core ML runs took 2.55 and 2.46 ms. Each run measured 60 pairs after
+15 warmup pairs, in Metal, Core ML, Core ML, Metal order. The timings
+include GPU synchronization and exclude capture and display. The test
+does not measure the effect on a running game's frame rate or power use.
+This timing comparison preceded the translucent HUD protection changes.
+The seven quality and fallback checks also passed with those changes.

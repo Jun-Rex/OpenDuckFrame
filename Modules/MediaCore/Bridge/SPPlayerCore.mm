@@ -11,6 +11,7 @@
 #include "SPMotionFrameCompatibility.hpp"
 #include "SPFPSMeter.hpp"
 #include "SPFileLanczosScaler.h"
+#include "SPFileSDRInput.hpp"
 #include "SPFileAppleSRScaler.h"
 #include "SPFileAppleVideoSRScaler.h"
 #include "SPFileAnimationScaler.h"
@@ -787,6 +788,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     void (^_waitingFileScalePreparation)(BOOL start); // the newest request while an older one still runs
     SPFileLanczosScaler *_preparedFileLanczos;
     int64_t _preparedFileGeneration;
+    sp::FileSDRInput _filePrepareInput;
     BOOL _fileLanczosActive;
     BOOL _fileSourceDetailPreserved;
     BOOL _fileScaleTooSlow;
@@ -3984,7 +3986,12 @@ static BOOL spThumbsEnabled(void) {
         completion(NO,@"文件插帧需要已打开的 SDR 视频帧。");return;
     }
     const int64_t generation=_generation.load();
-    CVPixelBufferRef sample=CVPixelBufferRetain(_lastFrameBuffer);
+    CVPixelBufferRef sample=sp::FileSDRInput::is10Bit(_lastFrameBuffer)
+        ? _filePrepareInput.copy(_lastFrameBuffer) : CVPixelBufferRetain(_lastFrameBuffer);
+    if (!sample) {
+        [provider invalidate];
+        completion(NO,@"10 位文件插帧需要色彩信息完整的 BT.709 SDR 视频。"); return;
+    }
     _preparingFileProvider=provider;
     __weak SPPlayerCore *weakSelf=self;
     [provider prepareWithSample:sample completion:^(BOOL ready,NSString *message){
@@ -4034,6 +4041,24 @@ static BOOL spThumbsEnabled(void) {
         if(useScaler){_preparedFileLanczos=nil;_preparedFileGeneration=-1;}
         _interpolationResetRequested.store(true);
     }
+    // The display link is stopped while paused. Do not leave the last
+    // generated picture on screen until the next seek or resume.
+    if (_state == SPPlayerStatePaused && !_seekPending.load() && !_firstFramePending.load() &&
+        _lastFrameBuffer && _lastFrameGeneration == generation && generation == _generation.load()) {
+        if (!interpolation && _lastFrameSynthetic && _lastFrameOriginal) {
+            CVPixelBufferRef original = CVPixelBufferRetain(_lastFrameOriginal->buffer);
+            CVPixelBufferRelease(_lastFrameBuffer);
+            _lastFrameBuffer = original;
+            _lastFramePTSUs = _lastFrameOriginal->ptsUs;
+            _lastFrameOriginal.reset();
+            _lastFrameSynthetic = NO;
+            _lastFrameGenerated = NO;
+            _lastFrameInterpolationEpoch = 0;
+        }
+        [self syncCompareSourceForSynthetic:_lastFrameSynthetic gen:generation];
+        [_renderer renderPixelBuffer:_lastFrameBuffer original:_lastFrameOriginal ? _lastFrameOriginal->buffer : NULL
+                                ptsUs:_lastFramePTSUs presented:nil];
+    }
     _frameInterpolationActiveValue.store(false);
     _interpolationPolicyStatusCode.store(-1);
     { std::lock_guard<std::mutex> lock(_interpolationStatusMtx); _frameInterpolationStatusValue=NSLocalizedString(interpolation ? @"memc.status.waitingCompatibleFrames" : @"memc.status.off",nil); }
@@ -4069,8 +4094,9 @@ static BOOL spThumbsEnabled(void) {
         return;
     }
     const OSType format = _lastFrameBuffer ? CVPixelBufferGetPixelFormatType(_lastFrameBuffer) : 0;
-    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-        completion(NO, @"文件缩放需要已呈现的 SDR 8 位 NV12 视频帧。");
+    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+        !sp::FileSDRInput::accepts10Bit(_lastFrameBuffer)) {
+        completion(NO, @"文件缩放需要已呈现的 8 位 SDR 或 10 位 BT.709 SDR 视频帧。");
         return;
     }
     __weak SPPlayerCore *weakSelf = self;
@@ -4152,12 +4178,19 @@ static BOOL spThumbsEnabled(void) {
         }
         const int expectedWidth = width == 0 ? candidate.outputWidth : width;
         const int expectedHeight = height == 0 ? candidate.outputHeight : height;
-        BOOL submitted = [candidate submit:sample ptsUs:samplePTS completion:^(CVPixelBufferRef output, NSError *failure) {
-            BOOL valid = output && CVPixelBufferGetWidth(output) == (size_t)expectedWidth && CVPixelBufferGetHeight(output) == (size_t)expectedHeight && CVPixelBufferGetPixelFormatType(output) == format;
+        // Exercise the same working format as the renderer. The playback
+        // surface and its original precision stay with the decoder.
+        sp::FileSDRInput converter;
+        CVPixelBufferRef input = converter.copy(sample);
+        CVPixelBufferRelease(sample);
+        if (!input) { finish(NO, @"无法准备文件缩放所需的视频帧。"); return; }
+        const OSType workingFormat = CVPixelBufferGetPixelFormatType(input);
+        BOOL submitted = [candidate submit:input ptsUs:samplePTS completion:^(CVPixelBufferRef output, NSError *failure) {
+            BOOL valid = output && CVPixelBufferGetWidth(output) == (size_t)expectedWidth && CVPixelBufferGetHeight(output) == (size_t)expectedHeight && CVPixelBufferGetPixelFormatType(output) == workingFormat;
             if (output) CVPixelBufferRelease(output);
             finish(valid, failure.localizedDescription ?: @"");
         }];
-        CVPixelBufferRelease(sample);
+        CVPixelBufferRelease(input);
         if (!submitted) finish(NO, @"文件缩放准备任务繁忙。");
     });
 }

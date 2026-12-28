@@ -91,14 +91,51 @@ Check the bottom of the workbench to see whether
 frame generation and upscaling are active.
 At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
 falls behind the sound, choose **Other**.
-For a game on macOS 26 or later, choose the **Game** configuration, or **Game** under **Content**. Pictures appear as early as
-this Mac can prepare them, without waiting for even video timing. Under sustained
-load, a game set to 4× can temporarily run at 2×. If 2× also falls behind,
-you see the original pictures without added delay, and the app tries again later.
-To try prediction on a window or display, use **Apple low latency** with an
-automatic tier or **2×**. Turn off **Scale**, then select **Content → Game prediction (Beta)**.
-Switch back to **Game** if fast turns distort the picture. Local videos use
-the file's own timestamps.
+
+Local videos use the file's own timestamps.
+
+### Set up a game
+
+Before capture, click **Test this Mac** to try synthetic 1080p pictures
+without recording your screen. **Use suggestion** fills in the controls.
+You can review them before starting enhancement.
+
+On a supported Mac running macOS 26 or later, select a window or display
+and choose **Apple low latency**. Start with **Content → Game** for ordinary
+interpolation. Try the following settings if you want prediction.
+
+1. Choose **Content → Game prediction (Beta)**. Use **Automatic** under
+   **Performance** or pick **2×**. Turn off **Scale** or use a spatial scaler.
+2. For quick reactions, leave **Game output** on **Fixed multiplier**.
+   To fill more refreshes, choose **Match display**. A 40 FPS game can then
+   target 120 FPS on a 120 Hz screen. Prediction runs at 2× only. At other
+   rates the app interpolates as needed.
+3. Set **Prediction target**. Try 0% for interpolation or 100% for prediction
+   on every eligible slot. Tick **Auto** to let the app reduce prediction
+   below your chosen limit during turns. If already running, click **Apply Changes**.
+4. Watch the counts for the last two seconds in the status line. If fast
+   turns distort edges, lower the target. To try another motion search, open
+   **Engine & quality** and enable **Core ML search (Beta)**.
+
+For a selected game window, you can enable **Mouse turn assist** to learn
+turn speed and **Measure click delay** to estimate the time to the next
+displayed original. Both start off and sample only while the game is in
+front. The visible game response can come later. Press **⌃⌥⌘G** in the
+game for [quick controls](features.md#game-prediction-and-mouse-controls).
+
+### Change the live picture
+
+For a whole window, choose **Window output → Fullscreen viewer**, then a
+connected display. Input pauses until you press Esc. For pointer control,
+first turn off comparison and read the [mouse mapping requirements](features.md#input-and-output).
+During mapping, use the menu bar instead of the floating controls.
+
+For a window or display, open **Picture effects**. Adjust **Sharpness** or
+combine **CRT**, **Scanlines** and **Grid**. **SDR to HDR** expands SDR
+highlights when the display has brightness headroom. These controls also
+work with frame generation and scaling off.
+
+### Adjust detail under load
 
 Leave **Interpolation detail** on **Automatic** for everyday viewing. With
 **Content** set to **Video** or **Game** and no active upscaling, the app can reduce detail in
@@ -133,9 +170,10 @@ to use it on a window or display. When the Mac can't keep up with it at an
 automatic output size, the real-time one takes over.
 
 To try spatial scaling directly on a window or display, open **Scale → Technology**.
-Choose **Lanczos** or, where supported, **MetalFX Spatial**. Both enlarge the
-captured picture by up to 2× within 3840 × 2160 and work with or without frame
-generation. Compare fine detail at the same window size.
+Compare **MetalFX Spatial** (where supported), **Lanczos**, **Bilinear**,
+**Catmull-Rom** and **Edge-adaptive** at the same window size. For retro games,
+try **Integer (pixel art)**. It keeps the original size if a full 2× enlargement
+would exceed 3840 × 2160. See [scaling options](features.md#scaling-and-super-resolution).
 
 **Efficient Duo** keeps the 480p cap and can produce a smaller, softer picture.
 To lift it, set **Output size** to **Automatic (supported factor)**. For live

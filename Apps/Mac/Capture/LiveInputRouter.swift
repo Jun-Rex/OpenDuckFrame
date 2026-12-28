@@ -68,6 +68,11 @@ struct P1InputRoutingPolicy {
         let relative: Bool
         let exclusions: [CGRect]
         let sourceDisplays: [P1DisplayMapping]
+        var outputQuartz: CGRect = .null
+        var hasOutputDisplay: Bool {
+            !outputQuartz.isEmpty && !outputQuartz.isInfinite &&
+                sourceDisplays.contains { $0.quartz == outputQuartz }
+        }
     }
     struct Permission {
         let listen: Bool
@@ -88,14 +93,13 @@ struct P1InputRoutingPolicy {
     private var context: Context?
     private var policy = P1InputRoutingPolicy()
     private var lastPoints: [Int: CGPoint] = [:]
-    private var swallowingEscapeUp = false
     private var failing = false
     private var lifecycle: UInt64 = 0
     private var bootstrapControlWindowID: Int = 0
-    private var bootstrapOutputQuartz = CGRect.null
     private var bootstrapSuppressed: Set<Int> = []
     private var bootstrapControlHeld: Set<Int> = []
-    private var bootstrapOutsideHeld: Set<Int> = []
+    private var outsideHeld: Set<Int> = []
+    // Diagnostics describe routing decisions, never the user's coordinates.
     private var lastDown: [String: Any] = [:]
     private(set) var routed: UInt64 = 0
     private(set) var rejected: UInt64 = 0
@@ -140,33 +144,43 @@ struct P1InputRoutingPolicy {
     }
     static func sameRoutingIdentity(_ a: Context, _ b: Context) -> Bool {
         a.sourcePID == b.sourcePID && a.windowID == b.windowID && a.generation == b.generation &&
-            a.config == b.config && a.epoch == b.epoch && a.version == b.version && a.relative == b.relative
+            a.config == b.config && a.epoch == b.epoch && a.version == b.version && a.relative == b.relative &&
+            a.outputQuartz == b.outputQuartz
     }
     // A preparation tap consumes unverified pointer events before any
     // transparent output can appear; it never maps or synthesizes input.
     func startBootstrap(_ next: Context, controlWindowID: Int, outputQuartz: CGRect) -> Bool {
-        guard !next.relative, next.version == 0, verifyBootstrap(next), Permission.preflight().permits(relative:false), !outputQuartz.isEmpty else { reason="bootstrap_unavailable"; return false }
-        guard NSEvent.pressedMouseButtons == 0 else { reason="bootstrap_buttons_down"; return false }
-        if let current=context, active, current.version == 0 && current.sourcePID == next.sourcePID && current.windowID == next.windowID && current.generation == next.generation && current.config == next.config {
-            context=next; bootstrapControlWindowID=controlWindowID; bootstrapOutputQuartz=outputQuartz; return true
+        guard !next.relative, next.version == 0, next.outputQuartz == outputQuartz, next.hasOutputDisplay,
+              verifyBootstrap(next), Permission.preflight().permits(relative:false) else {
+            stop(reason:"bootstrap_unavailable"); return false
         }
-        if active { stop(reason:"bootstrap_identity_changed") }
-        bootstrapControlWindowID=controlWindowID; bootstrapOutputQuartz=outputQuartz
+        guard NSEvent.pressedMouseButtons == 0 else { reason="bootstrap_buttons_down"; return false }
+        if let current=context, active {
+            guard Self.sameRoutingIdentity(current,next) else { stop(reason:"bootstrap_identity_changed"); return false }
+            context=next; bootstrapControlWindowID=controlWindowID; return true
+        }
+        bootstrapControlWindowID=controlWindowID
         guard install(next) else { return false }
         guard NSEvent.pressedMouseButtons == 0 else { stop(reason:"bootstrap_buttons_down"); return false }
         return true
     }
     // Only the matching, presented geometry can promote the blocking tap.
     func start(_ next: Context) -> Bool {
+        guard next.relative || next.hasOutputDisplay else { stop(reason:"output_display_missing"); return false }
         if let current=context, active {
-            if Self.sameRoutingIdentity(current, next) { context=next; return true }
+            if Self.sameRoutingIdentity(current, next) {
+                guard verifyTarget(next) else { stop(reason:"target_or_geometry_unavailable"); return false }
+                context=next; return true
+            }
             if current.version == 0 && !next.relative && current.sourcePID == next.sourcePID && current.windowID == next.windowID &&
-               current.generation == next.generation && current.config == next.config {
-                guard next.version != 0, verifyBootstrap(current), verifyTarget(next), Permission.preflight().permits(relative:false) else { reason="target_or_geometry_unavailable"; return false }
-                guard Self.bootstrapCanPromote(suppressed: bootstrapSuppressed.count, controls: bootstrapControlHeld.count + bootstrapOutsideHeld.count, buttons: Int(NSEvent.pressedMouseButtons)) else { reason="bootstrap_buttons_pending"; return false }
+               current.generation == next.generation && current.config == next.config && current.outputQuartz == next.outputQuartz {
+                guard next.version != 0, verifyBootstrap(current), verifyTarget(next), Permission.preflight().permits(relative:false) else {
+                    stop(reason:"target_or_geometry_unavailable"); return false
+                }
+                guard Self.bootstrapCanPromote(suppressed: bootstrapSuppressed.count, controls: bootstrapControlHeld.count + outsideHeld.count, buttons: Int(NSEvent.pressedMouseButtons)) else { reason="bootstrap_buttons_pending"; return false }
                 context=next; reason="absolute_mapping"; return true
             }
-            stop(reason:"geometry_or_mode_changed")
+            stop(reason:"geometry_or_mode_changed"); return false
         }
         let permission = Permission.preflight()
         guard permission.permits(relative: next.relative) else {
@@ -175,9 +189,16 @@ struct P1InputRoutingPolicy {
         guard next.version != 0, verifyTarget(next) else { reason="target_or_geometry_unavailable"; return false }
         return install(next)
     }
+    // The workbench registers its own exit shortcut. The pointer router
+    // never receives keyboard events.
+    private static let pointerKinds: [CGEventType: P1InputRoutingPolicy.Kind] = [
+        .leftMouseDown:.down, .rightMouseDown:.down, .otherMouseDown:.down,
+        .leftMouseDragged:.drag, .rightMouseDragged:.drag, .otherMouseDragged:.drag,
+        .leftMouseUp:.up, .rightMouseUp:.up, .otherMouseUp:.up,
+        .mouseMoved:.motion, .scrollWheel:.scroll
+    ]
+    static let pointerMask = pointerKinds.keys.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
     private func install(_ next: Context) -> Bool {
-        let types: [CGEventType] = [.leftMouseDown,.leftMouseUp,.leftMouseDragged,.rightMouseDown,.rightMouseUp,.rightMouseDragged,.otherMouseDown,.otherMouseUp,.otherMouseDragged,.mouseMoved,.scrollWheel,.keyDown,.keyUp]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, user in
             guard let user else { return Unmanaged.passUnretained(event) }
             return MainActor.assumeIsolated {
@@ -185,7 +206,7 @@ struct P1InputRoutingPolicy {
             }
         }
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                           eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+                                           eventsOfInterest: Self.pointerMask, callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()),
               let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else { reason="tap_create_failed"; return false }
         lifecycle &+= 1; context=next; tap=port; tapSource=source; failing=false
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
@@ -216,8 +237,8 @@ struct P1InputRoutingPolicy {
                 cleanupPosted += 1; cleanupUnconfirmed += 1 // postToPid has no per-window delivery receipt
             }
         } else { cleanupUnconfirmed += UInt64(held.count) }
-        lastPoints.removeAll(); swallowingEscapeUp=false; context=nil; bootstrapControlWindowID=0
-        bootstrapOutputQuartz = .null; bootstrapSuppressed.removeAll(); bootstrapControlHeld.removeAll(); bootstrapOutsideHeld.removeAll()
+        lastPoints.removeAll(); context=nil; bootstrapControlWindowID=0
+        bootstrapSuppressed.removeAll(); bootstrapControlHeld.removeAll(); outsideHeld.removeAll()
         if let tap { CGEvent.tapEnable(tap:tap,enable:false); CFMachPortInvalidate(tap) }
         if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(),tapSource,.commonModes) }
         tap=nil; tapSource=nil; failing=false; lifecycle &+= 1; reason=why
@@ -250,13 +271,16 @@ struct P1InputRoutingPolicy {
         // Exercise the production callback with deterministic hit results; no event is posted.
         var hit = 0, targetValid = true, invalidateInQuery = false
         let tested=LiveInputRouter(mapper:{ point, version, clamp in
-            guard version == 9 else { return nil }; if point.x < 100 && !clamp { return nil }
-            return CGPoint(x:max(0,point.x-100),y:point.y)
+            guard version == 9 else { return nil }
+            if !clamp && !(100..<500).contains(point.x) { return nil }
+            return CGPoint(x:min(399,max(0,point.x-100)),y:point.y)
         },verifyTarget:{ _ in targetValid },verifyBootstrap:{ _ in targetValid },safeReleaseTarget:{ _ in false },hitTest:{ _ in
             if invalidateInQuery { targetValid = false }; return hit
         },stopped:{ _ in })
+        let output=CGRect(x:0,y:0,width:500,height:500)
+        let screens=[output, output.offsetBy(dx:500,dy:0)].map { P1DisplayMapping(quartz:$0,appKit:$0) }
         tested.context=Context(sourcePID:42,windowID:5,generation:1,config:2,epoch:3,version:9,relative:false,exclusions:[],
-            sourceDisplays:[P1DisplayMapping(quartz:CGRect(x:-100,y:-100,width:1000,height:1000),appKit:CGRect(x:-100,y:-100,width:1000,height:1000))])
+            sourceDisplays:screens, outputQuartz:output)
         func mouse(_ type: CGEventType, _ x: CGFloat) -> CGEvent? {
             CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:CGPoint(x:x,y:50),mouseButton:.left)
         }
@@ -265,6 +289,28 @@ struct P1InputRoutingPolicy {
             guard let down = mouse(.leftMouseDown,150), let up = mouse(.leftMouseUp,150) else { return false }
             return tested.handle(type:.leftMouseDown,event:down)==nil && down.location.x==150 && tested.handle(type:.leftMouseUp,event:up)==nil
         }
+        // Exercise absolute routing after bootstrap with a second display
+        // beyond x=500. Only the display containing the overlay owns input.
+        hit=5
+        guard let otherDown=mouse(.leftMouseDown,600), let otherDrag=mouse(.leftMouseDragged,150),
+              let otherUp=mouse(.leftMouseUp,150), let otherMotion=mouse(.mouseMoved,500),
+              let otherScroll=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:4,wheel2:0,wheel3:0) else { return false }
+        otherScroll.location=CGPoint(x:600,y:50)
+        for e in [otherDown, otherDrag, otherUp, otherMotion, otherScroll] {
+            let origin=e.location
+            guard tested.handle(type:e.type,event:e) != nil, e.location==origin else { return false }
+        }
+        guard tested.hitQueries==0, tested.lastDown.isEmpty, tested.routed==0, tested.rejected==0 else { return false }
+        // A gesture starting on the output keeps its original ownership
+        // crossing the edge, whether mapped or suppressed in a black bar.
+        guard let start=mouse(.leftMouseDown,150), let leave=mouse(.leftMouseDragged,600),
+              let finish=mouse(.leftMouseUp,600), let bar=mouse(.leftMouseDown,10),
+              let barRelease=mouse(.leftMouseUp,600) else { return false }
+        guard tested.handle(type:.leftMouseDown,event:start) != nil,
+              tested.handle(type:.leftMouseDragged,event:leave) != nil, leave.location.x==399,
+              tested.handle(type:.leftMouseUp,event:finish) != nil, finish.location.x==399,
+              tested.policy.held.isEmpty, tested.handle(type:.leftMouseDown,event:bar)==nil,
+              tested.handle(type:.leftMouseUp,event:barRelease)==nil, tested.policy.suppressed.isEmpty else { return false }
         let noWindow=blockedPair(0), otherWindow=blockedPair(8), ownPanel=blockedPair(99)
         guard let blackDown=mouse(.leftMouseDown,10), let blackRelease=mouse(.leftMouseUp,10),
               let move=mouse(.mouseMoved,150), let wheel=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:4,wheel2:0,wheel3:0) else { return false }
@@ -284,24 +330,25 @@ struct P1InputRoutingPolicy {
         hit = 5
         let oldDown=tested.handle(type:.leftMouseDown,event:staleDown) != nil
         targetValid = false
-        let noLeak=tested.handle(type:.leftMouseUp,event:staleUp)==nil && staleUp.location.x==150
+        let noLeak=tested.handle(type:.leftMouseUp,event:staleUp)==nil && staleUp.location.x==150 &&
+            tested.failing && tested.handle(type:.mouseMoved,event:otherMotion) != nil && otherMotion.location.x==500
         tested.stop(reason:"contract_cleanup")
         targetValid=true; invalidateInQuery=true
         tested.context=Context(sourcePID:42,windowID:5,generation:2,config:3,epoch:4,version:9,relative:false,exclusions:[],
-            sourceDisplays:[P1DisplayMapping(quartz:CGRect(x:-100,y:-100,width:1000,height:1000),appKit:CGRect(x:-100,y:-100,width:1000,height:1000))])
+            sourceDisplays:screens, outputQuartz:output)
         let oldQuery=tested.handle(type:.leftMouseDown,event:invalidDown)==nil && invalidDown.location.x==150 && tested.lastHitReason=="target_changed_after_query"
         tested.stop(reason:"contract_cleanup")
         targetValid=true; invalidateInQuery=false; hit=5
         tested.context=Context(sourcePID:42,windowID:5,generation:2,config:3,epoch:0,version:0,relative:false,exclusions:[],
-            sourceDisplays:[P1DisplayMapping(quartz:CGRect(x:-100,y:-100,width:1000,height:1000),appKit:CGRect(x:-100,y:-100,width:1000,height:1000))])
-        tested.bootstrapOutputQuartz=CGRect(x:0,y:0,width:500,height:500); tested.bootstrapControlWindowID=99
+            sourceDisplays:screens, outputQuartz:output)
+        tested.bootstrapControlWindowID=99
         guard let prepDown=mouse(.leftMouseDown,150), let prepUp=mouse(.leftMouseUp,600),
               let controlDown=mouse(.leftMouseDown,150), let controlUp=mouse(.leftMouseUp,150),
               let outsideDown=mouse(.leftMouseDown,600), let outsideUp=mouse(.leftMouseUp,150) else { return false }
         let prepBlocked=tested.handle(type:.leftMouseDown,event:prepDown)==nil && tested.bootstrapSuppressed.contains(0) &&
             tested.handle(type:.leftMouseUp,event:prepUp)==nil && tested.bootstrapSuppressed.isEmpty
         let outsideUnchanged=tested.handle(type:.leftMouseDown,event:outsideDown) != nil && outsideDown.location.x==600 &&
-            tested.bootstrapOutsideHeld.contains(0) && tested.handle(type:.leftMouseUp,event:outsideUp) != nil && tested.bootstrapOutsideHeld.isEmpty
+            tested.outsideHeld.contains(0) && tested.handle(type:.leftMouseUp,event:outsideUp) != nil && tested.outsideHeld.isEmpty
         hit=99
         let stopControl=tested.handle(type:.leftMouseDown,event:controlDown) != nil && tested.bootstrapControlHeld.contains(0) &&
             tested.handle(type:.leftMouseUp,event:controlUp) != nil && tested.bootstrapControlHeld.isEmpty
@@ -317,48 +364,38 @@ struct P1InputRoutingPolicy {
             self.stop(reason:why); self.stopped(why)
         }
     }
+    // A gesture belongs to the screen where it began. Continue clamping a
+    // mapped drag, suppress a drag from a black bar, and never inspect or
+    // redirect a gesture that began on another display.
+    private func passOutside(_ kind: P1InputRoutingPolicy.Kind, button: Int, point: CGPoint, output: CGRect) -> Bool {
+        guard !output.isEmpty, point.x.isFinite, point.y.isFinite else { return false }
+        if kind == .motion || kind == .scroll { return !output.contains(point) }
+        if outsideHeld.contains(button) {
+            if kind == .up { outsideHeld.remove(button) }
+            return true
+        }
+        guard !output.contains(point), policy.held[button] == nil, !policy.suppressed.contains(button),
+              !bootstrapSuppressed.contains(button), !bootstrapControlHeld.contains(button) else { return false }
+        if kind == .down { outsideHeld.insert(button) }
+        return true
+    }
     private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput { fail("tap_disabled"); return Unmanaged.passUnretained(event) }
-        if event.getIntegerValueField(.eventSourceUserData) == Self.marker { return Unmanaged.passUnretained(event) }
-        let isPointer: Bool = [.leftMouseDown,.leftMouseUp,.leftMouseDragged,.rightMouseDown,.rightMouseUp,.rightMouseDragged,.otherMouseDown,.otherMouseUp,.otherMouseDragged,.mouseMoved,.scrollWheel].contains(type)
-        guard !failing else { return isPointer && context?.relative != true ? nil : Unmanaged.passUnretained(event) }
-        guard let current=context, (current.version == 0 ? verifyBootstrap(current) : verifyTarget(current)) else {
-            if [.leftMouseDown,.rightMouseDown,.otherMouseDown].contains(type) {
-                lastDown = ["originalScreenQuartz":[event.location.x,event.location.y], "result":"target_changed",
-                    "geometryVersion":context?.version ?? 0, "generation":context?.generation ?? 0, "config":context?.config ?? 0, "epoch":context?.epoch ?? 0]
-            }
-            fail("target_changed"); return isPointer && context?.relative != true ? nil : Unmanaged.passUnretained(event)
+        guard let kind=Self.pointerKinds[type], event.getIntegerValueField(.eventSourceUserData) != Self.marker,
+              let current=context else { return Unmanaged.passUnretained(event) }
+        let button=Int(event.getIntegerValueField(.mouseEventButtonNumber))
+        let passthrough = current.relative || passOutside(kind,button:button,point:event.location,output:current.outputQuartz)
+        guard !failing else { return passthrough ? Unmanaged.passUnretained(event) : nil }
+        guard current.version == 0 ? verifyBootstrap(current) : verifyTarget(current) else {
+            fail("target_changed"); return passthrough ? Unmanaged.passUnretained(event) : nil
         }
-        if type == .keyDown || type == .keyUp {
-            let code=event.getIntegerValueField(.keyboardEventKeycode)
-            if code == 53 && type == .keyDown && event.flags.contains([.maskControl,.maskAlternate]) {
-                swallowingEscapeUp=true
-                let token=lifecycle
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.lifecycle == token, self.active else { return }
-                    self.stopped("emergency_exit")
-                }
-                return nil
-            }
-            if code == 53 && type == .keyUp && swallowingEscapeUp { swallowingEscapeUp=false; return nil }
-            return Unmanaged.passUnretained(event)
-        }
-        if current.relative { return Unmanaged.passUnretained(event) }
+        if passthrough { return Unmanaged.passUnretained(event) }
         if current.version == 0 {
-            guard isPointer else { return Unmanaged.passUnretained(event) }
-            let button=Int(event.getIntegerValueField(.mouseEventButtonNumber))
-            let isDown = [.leftMouseDown,.rightMouseDown,.otherMouseDown].contains(type)
-            let isUp = [.leftMouseUp,.rightMouseUp,.otherMouseUp].contains(type)
-            let isDrag = [.leftMouseDragged,.rightMouseDragged,.otherMouseDragged].contains(type)
-            if isUp && bootstrapSuppressed.remove(button) != nil { rejected += 1; return nil }
-            if isDrag && bootstrapSuppressed.contains(button) { rejected += 1; return nil }
-            if isUp && bootstrapOutsideHeld.remove(button) != nil { return Unmanaged.passUnretained(event) }
-            if isDrag && bootstrapOutsideHeld.contains(button) { return Unmanaged.passUnretained(event) }
-            if isUp && bootstrapControlHeld.remove(button) != nil { return Unmanaged.passUnretained(event) }
-            if isDrag && bootstrapControlHeld.contains(button) { return Unmanaged.passUnretained(event) }
-            let within = bootstrapOutputQuartz.contains(event.location)
-            if !within { if isDown { bootstrapOutsideHeld.insert(button) }; return Unmanaged.passUnretained(event) }
-            guard isDown else { rejected += 1; return nil }
+            if kind == .up && bootstrapSuppressed.remove(button) != nil { rejected += 1; return nil }
+            if kind == .drag && bootstrapSuppressed.contains(button) { rejected += 1; return nil }
+            if kind == .up && bootstrapControlHeld.remove(button) != nil { return Unmanaged.passUnretained(event) }
+            if kind == .drag && bootstrapControlHeld.contains(button) { return Unmanaged.passUnretained(event) }
+            guard kind == .down else { rejected += 1; return nil }
             var controlHit = false, hit = 0, elapsed = 0.0
             if bootstrapControlWindowID > 0, let appPoint=P1DisplayMapping.appKitPoint(event.location,displays:current.sourceDisplays) {
                 let start=ProcessInfo.processInfo.systemUptime; hit=hitTest(appPoint)
@@ -366,26 +403,15 @@ struct P1InputRoutingPolicy {
                 controlHit = hit == bootstrapControlWindowID && verifyBootstrap(current)
             }
             recordHit(controlHit ? "preparing_control" : "preparing_blocked", hit, elapsed, 0)
-            lastDown = ["originalScreenQuartz":[event.location.x,event.location.y], "result":controlHit ? "preparing_control" : "preparing_blocked",
+            lastDown = ["result":controlHit ? "preparing_control" : "preparing_blocked",
                 "hitWindow":hit, "durationMS":elapsed, "geometryVersion":0, "generation":current.generation, "config":current.config]
             if controlHit { bootstrapControlHeld.insert(button); return Unmanaged.passUnretained(event) }
             bootstrapSuppressed.insert(button); rejected += 1; return nil
         }
-        let button=Int(event.getIntegerValueField(.mouseEventButtonNumber))
-        let kind: P1InputRoutingPolicy.Kind
-        switch type {
-        case .leftMouseDown,.rightMouseDown,.otherMouseDown: kind = .down
-        case .leftMouseDragged,.rightMouseDragged,.otherMouseDragged: kind = .drag
-        case .leftMouseUp,.rightMouseUp,.otherMouseUp: kind = .up
-        case .mouseMoved: kind = .motion
-        case .scrollWheel: kind = .scroll
-        default: return Unmanaged.passUnretained(event)
-        }
         let direct=mapper(event.location,current.version,false)
         guard verifyTarget(current) else { rejected += 1; fail("geometry_invalidated"); return nil }
         if let direct, !P1InputRoutingPolicy.pointOnDisplays(direct, current.sourceDisplays.map(\.quartz)) {
-            if kind == .down { lastDown = ["originalScreenQuartz":[event.location.x,event.location.y], "mappedQuartz":[direct.x,direct.y],
-                "result":"source_outside_displays", "geometryVersion":current.version, "generation":current.generation, "config":current.config, "epoch":current.epoch] }
+            if kind == .down { lastDown = ["result":"source_outside_displays", "geometryVersion":current.version, "generation":current.generation, "config":current.config, "epoch":current.epoch] }
             rejected += 1; fail("source_outside_displays"); return nil
         }
         var inside = direct != nil
@@ -396,8 +422,7 @@ struct P1InputRoutingPolicy {
                 let elapsed = max(0, (ProcessInfo.processInfo.systemUptime-started)*1000)
                 hitQueries &+= 1
                 inside = number == Int(current.windowID)
-                if kind == .down { lastDown = ["originalScreenQuartz":[event.location.x,event.location.y], "mappedQuartz":[direct.x,direct.y],
-                    "mappedAppKit":[appPoint.x,appPoint.y], "hitWindow":number, "durationMS":elapsed,
+                if kind == .down { lastDown = ["hitWindow":number, "durationMS":elapsed,
                     "geometryVersion":current.version, "generation":current.generation, "config":current.config, "epoch":current.epoch,
                     "result":inside ? "selected_window" : (number <= 0 ? "no_window" : "different_window")] }
                 guard verifyTarget(current) else {
@@ -406,11 +431,11 @@ struct P1InputRoutingPolicy {
                 }
                 recordHit(inside ? "selected_window" : (number <= 0 ? "no_window" : "different_window"), number, elapsed, current.version)
             } else { inside = false; recordHit("display_mapping_unknown", 0, 0, current.version)
-                if kind == .down { lastDown = ["originalScreenQuartz":[event.location.x,event.location.y],"mappedQuartz":[direct.x,direct.y],"result":"display_mapping_unknown","geometryVersion":current.version,"generation":current.generation,"config":current.config,"epoch":current.epoch] }
+                if kind == .down { lastDown = ["result":"display_mapping_unknown","geometryVersion":current.version,"generation":current.generation,"config":current.config,"epoch":current.epoch] }
             }
         } else if direct == nil && (kind == .down || kind == .motion || kind == .scroll) {
             recordHit("outside_image", 0, 0, current.version)
-            if kind == .down { lastDown = ["originalScreenQuartz":[event.location.x,event.location.y],"result":"outside_image","geometryVersion":current.version,"generation":current.generation,"config":current.config,"epoch":current.epoch] }
+            if kind == .down { lastDown = ["result":"outside_image","geometryVersion":current.version,"generation":current.generation,"config":current.config,"epoch":current.epoch] }
         }
         let decision=policy.decide(kind,button:button,version:current.version,inside:inside,relative:false)
         switch decision {

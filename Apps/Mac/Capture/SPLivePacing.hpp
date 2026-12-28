@@ -168,6 +168,7 @@ struct LivePacing {
     static constexpr double slowMs = 50, pauseMs = 100;
     bool resumed(bool game, double intervalMs) {
         const bool pause = game && intervalMs > slowMs && (!slow || intervalMs > pauseMs);
+        pauseSpanMs = pause ? intervalMs : 0;
         slow = game && intervalMs > slowMs && intervalMs <= pauseMs;
         return pause;
     }
@@ -250,6 +251,13 @@ struct LivePacing {
             thermalState = thermal;
             thermalCheckMs = nowMs + 1000;
         }
+        // A real pause advances both media time and arrival time. Do not
+        // spend an apparent gap twice, or spend a timestamp jump arriving
+        // as a burst. Leave one full source interval (at most four ticks)
+        // for the resumed group, including all of its interpolation phases.
+        const double gap = lastAdvanceMs > 0 ? std::min(pauseSpanMs, nowMs - lastAdvanceMs) : 0;
+        pauseSpanMs = 0;
+        lastAdvanceMs = nowMs;
         backlog = queued;
         floorMs = minimumMs;
         ceilingMs = limitMs;
@@ -290,7 +298,11 @@ struct LivePacing {
             } else if (nowMs - quietSinceMs < (hot ? 1000 : 500)) {
                 state = "holding";
             } else {
-                delayMs = std::max(goal, delayMs - std::min(1.5, frameMs / 6));
+                // Release surplus into the empty interval, not by squeezing
+                // the following full-rate pairs past the display cadence.
+                const double idle = queued || frameMs <= 0 ? 0 : gap - 4 * frameMs;
+                const double step = std::max(idle, std::min(1.5, frameMs / 6));
+                delayMs = std::max(goal, delayMs - step);
                 state = "recovering";
             }
             delayMs = std::min(delayMs, limitMs);
@@ -384,6 +396,7 @@ private:
     double previousLagMs = 0, pendingMediaAgeMs = 0, constrainedSinceMs = -1;
     double videoPeakMs = 0, videoGoalMs = 140, nextWindowMs = 0;
     double lastSampleMs = 0, quietSinceMs = 0, thermalCheckMs = 0;
+    double lastAdvanceMs = 0, pauseSpanMs = 0;
     bool slow = false;
 };
 

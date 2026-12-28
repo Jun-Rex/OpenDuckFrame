@@ -500,9 +500,27 @@ private struct DelayedSelection {
         let original = try Data(contentsOf: EnhancementProfileStore.fileURL())
         var rules = AppRules()
         rules.set(AppRule(bundle: AppWindow.iina, name: "IINA", profile: source))
+        var effects = source
+        effects.interpolationEnabled = false
+        effects.scaleEnabled = false
+        effects.liveLook = LiveLook(enabled: true, scanlines: true, grid: true, sharpness: 15, hdr: true)
+        rules.set(AppRule(bundle: browser, name: "Safari", profile: effects))
+        try AppRules.save(rules)
+        let effectsRule = AppRules.load().rule(for: browser)?.quality
+        precondition(effectsRule?.liveLook == effects.liveLook && effectsRule?.hasEnhancement == true)
+        precondition(effectsRule?.scaleEnabled == false && effectsRule?.interpolationEnabled == false)
         var game = source
         game.scaleEnabled = false
         game.liveContent = .predictiveGame
+        game.predictionPercent = 65
+        game.mouseWarpEnabled = true
+        game.measureMouseLatency = true
+        let unbound = AppRule(bundle: browser, name: "Safari", profile: game)
+        precondition(unbound.quality.mouseWarpEnabled == nil && unbound.quality.measureMouseLatency == nil)
+        game.mouseSettingsBundle = browser
+        let differentApp = AppRule(bundle: AppWindow.iina, name: "IINA", profile: game)
+        precondition(differentApp.quality.mouseWarpEnabled == nil && differentApp.quality.measureMouseLatency == nil)
+        precondition(differentApp.quality.mouseSettingsBundle == nil)
         game.liveSpatialScaler = ScalerSelection.metalFX
         rules.set(AppRule(bundle: browser, name: "Safari", profile: game))
         try AppRules.save(rules)
@@ -511,6 +529,9 @@ private struct DelayedSelection {
         precondition(decoded.rule(for: browser)?.quality.scaleEnabled == false && decoded.rule(for: "other") == nil)
         precondition(decoded.rule(for: browser)?.quality.liveSpatialScaler == ScalerSelection.metalFX)
         precondition(decoded.rule(for: browser)?.quality.liveContent == .predictiveGame)
+        precondition(decoded.rule(for: browser)?.quality.predictionPercent == 65)
+        precondition(decoded.rule(for: browser)?.quality.mouseWarpEnabled == true)
+        precondition(decoded.rule(for: browser)?.quality.measureMouseLatency == true)
         let saved = decoded.rule(for: AppWindow.iina)!.quality
         precondition(saved.rate == source.rate && saved.scaleEnabled && saved.srInputPreset == 480)
         precondition(saved.captureLimit == "30" && saved.lowLatencyProcessingPreset == 720)

@@ -55,9 +55,21 @@ inline bool displayPixelsToAppKitScreen(GeometryRect displayPoints, GeometryPoin
     return true;
 }
 inline OutputGeometry outputGeometry(GeometryRect viewport, GeometryRect sourceCrop,
-                                     bool fillContent, uint64_t version) {
+                                     bool fillContent, uint64_t version, int integerScale = 0) {
     if (!version || !validRect(viewport) || !validRect(sourceCrop))
         return {sourceCrop, {}, version, false};
+    // Fullscreen may not be an exact multiple of the upscaled texture.
+    // Fit whole capture pixels and bias an odd leftover pixel to the far edge.
+    // A smaller display must still show the full picture.
+    if (!fillContent && integerScale > 0) {
+        const double w = sourceCrop.width / integerScale, h = sourceCrop.height / integerScale;
+        const double factor = std::floor(std::min(viewport.width / w, viewport.height / h));
+        if (factor >= 1 && w == std::floor(w) && h == std::floor(h)) {
+            const double width = w * factor, height = h * factor;
+            return {sourceCrop, {viewport.x + std::floor((viewport.width-width)/2),
+                                 viewport.y + std::floor((viewport.height-height)/2), width, height}, version, true};
+        }
+    }
     const auto quad = outputQuad((float)viewport.width, (float)viewport.height,
                                  (float)sourceCrop.width, (float)sourceCrop.height, fillContent);
     const double width = viewport.width * quad.halfWidth, height = viewport.height * quad.halfHeight;

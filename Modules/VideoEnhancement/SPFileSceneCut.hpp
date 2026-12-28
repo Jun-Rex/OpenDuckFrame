@@ -1,7 +1,7 @@
 #pragma once
 
 // File providers bypass the FRC motion probe. Sample a small, fixed grid of
-// original NV12 pixels once per decoded frame, without retaining its surface.
+// original NV12 or P010 pixels once per decoded frame, without retaining its surface.
 #include <CoreVideo/CoreVideo.h>
 #include <algorithm>
 #include <cmath>
@@ -24,7 +24,7 @@ struct SPFileSceneSignature {
     bool valid = false;
 };
 
-// The caller owns the NV12 read lock. inset is the even number of luma
+// The caller owns the pixel buffer read lock. inset is the even number of luma
 // rows omitted at each edge for analysis only, never for the output.
 inline SPFileSceneSignature spSceneSignatureLocked(CVPixelBufferRef frame, size_t inset) {
     SPFileSceneSignature s;
@@ -36,18 +36,23 @@ inline SPFileSceneSignature spSceneSignatureLocked(CVPixelBufferRef frame, size_
     const auto *color = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(frame, 1));
     const size_t yPitch = CVPixelBufferGetBytesPerRowOfPlane(frame, 0);
     const size_t uvPitch = CVPixelBufferGetBytesPerRowOfPlane(frame, 1);
-    if (luma && color) {
+    const OSType fmt = CVPixelBufferGetPixelFormatType(frame);
+    const size_t step = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                         fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 2 : 1;
+    if (luma && color && yPitch >= width*2*step && uvPitch >= width*2*step) {
+        // P010 holds the same eight most significant bits in the high byte.
+        luma += step-1; color += step-1;
         for (int j = 0; j < s.rows; ++j) {
             for (int i = 0; i < s.columns; ++i) {
                 // Stagger samples with a fixed golden-ratio hash to reduce
                 // aliasing on repeated edges. Compare the same points over time.
                 const uint32_t phase = (j*s.columns + i + 1) * 0x9e3779b9u;
                 const size_t y = inset/2 + (j*256 + ((phase >> 16) & 255)) * height / (256*s.rows);
-                const size_t x = 2 * ((i*256 + (phase >> 24)) * width / (256*s.columns));
+                const size_t x = step * 2 * ((i*256 + (phase >> 24)) * width / (256*s.columns));
                 const uint8_t *top = luma + 2*y*yPitch, *bottom = top + yPitch;
                 const uint8_t *uv = color + y*uvPitch;
-                const int sum = top[x] + top[x+1] + bottom[x] + bottom[x+1];
-                s.cells[j*s.columns+i] = {uint8_t((sum + 2) / 4), uv[x], uv[x+1]};
+                const int sum = top[x] + top[x+step] + bottom[x] + bottom[x+step];
+                s.cells[j*s.columns+i] = {uint8_t((sum + 2) / 4), uv[x], uv[x+step]};
             }
         }
         s.valid = true;
@@ -58,7 +63,9 @@ inline SPFileSceneSignature spSceneSignatureLocked(CVPixelBufferRef frame, size_
 inline SPFileSceneSignature spFileSceneSignature(CVPixelBufferRef frame) {
     const OSType format = CVPixelBufferGetPixelFormatType(frame);
     if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-         format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
+         format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+         format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+         format != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ||
         CVPixelBufferGetPlaneCount(frame) != 2 ||
         CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return {};
     const auto s = spSceneSignatureLocked(frame, 0);

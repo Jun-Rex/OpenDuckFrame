@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SPLiveDisplayQueue.h"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,29 @@
 namespace spAirDisplayPolicyB {
 
 constexpr std::size_t refreshHistoryCapacity = 8;
+
+// An unattached display has no known physical limit. Do not invent a
+// period for it or for a timeline with no observations yet.
+inline int64_t minimumPeriodNs(int64_t maximumHz) {
+    return maximumHz > 0 ? 1000000000LL / maximumHz : 0;
+}
+
+// The presenter owns one future drawable at a time. Clustered callbacks
+// must not replace an earlier usable ticket. After an overlap, select
+// subsequent game frames earlier, without moving their display targets.
+// A second of evenly spaced callbacks releases the temporary reserve.
+struct GameSelectionReserve {
+    int64_t lastNs = 0, tightNs = 0, periodNs = 0;
+    int64_t observe(int64_t now, int64_t period, bool overlap) {
+        if (period != periodNs || now <= lastNs) *this = {};
+        periodNs = period;
+        if (period <= 0) return 0;
+        if (overlap || (tightNs && lastNs && now - lastNs < period * 4 / 5)) tightNs = now;
+        lastNs = now;
+        if (now - tightNs >= 1000000000LL) tightNs = 0;
+        return tightNs ? std::min<int64_t>(6000000, period * 3 / 4) : 0;
+    }
+};
 
 enum class Branch {
     original = 0,
@@ -33,7 +57,8 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
                        int64_t scheduledDisplayNs,
                        const std::array<int64_t, refreshHistoryCapacity> &recentIntervals,
                        std::size_t intervalCount,
-                       bool enabled, bool gamePair = false) {
+                       bool enabled, bool gamePair = false, int64_t nativeSelectionNs = 0,
+                       int64_t minimumNs = 0) {
     Decision result;
     result.originalSelected = sp::chooseDisplayFrame(pending, scheduledDisplayNs);
     result.selected = result.originalSelected;
@@ -46,6 +71,10 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
         if (interval > 0 && (result.refreshPeriodNs == 0 || interval < result.refreshPeriodNs))
             result.refreshPeriodNs = interval;
     }
+    // Two display-link targets can bunch up under load. A 5.54 ms
+    // difference on a 120 Hz screen is not a new 180 Hz refresh rate.
+    if (result.refreshPeriodNs > 0 && result.refreshPeriodNs < minimumNs)
+        result.refreshPeriodNs = minimumNs;
     if (result.prefixCount == 0) {
         result.branch = Branch::emptyPrefix;
         return result;
@@ -56,8 +85,13 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
     }
 
     // A wider intermediate preserves the exact strict integer comparison.
-    const __int128 oldestAllowedTarget = static_cast<__int128>(scheduledDisplayNs) -
-        static_cast<__int128>(2) * result.refreshPeriodNs;
+    // Native game frames are due on completion. Avoid carrying an extra
+    // refresh of input lag after a late callback. Allow the same 35% jitter
+    // as the native cadence gate and never wait for a future frame.
+    const __int128 period = result.refreshPeriodNs;
+    const __int128 oldestAllowedTarget = nativeSelectionNs > 0
+        ? static_cast<__int128>(nativeSelectionNs) - period * 135 / 100
+        : static_cast<__int128>(scheduledDisplayNs) - 2 * period;
     for (std::size_t index = 0; index < result.prefixCount; ++index) {
         if (static_cast<__int128>(pending[index].logicalTargetNs) > oldestAllowedTarget) {
             result.selected = index;
@@ -109,7 +143,7 @@ struct RefreshHistory {
 // eligible replacement, even if every later target is still in the future.
 inline bool canRetireHead(const std::vector<sp::DisplayQueueFrame> &pending,
                           sp::DisplayQueueFrame incoming, int64_t nowNs,
-                          const RefreshHistory &refresh) {
+                          const RefreshHistory &refresh, int64_t minimumNs = 0) {
     if (pending.size() != sp::displayQueueCapacity || !incoming.counts || incoming.redraw ||
         sp::spCmp(incoming.pts, pending.back().pts) <= 0) return false;
     int64_t last = 0;
@@ -118,7 +152,7 @@ inline bool canRetireHead(const std::vector<sp::DisplayQueueFrame> &pending,
         last = frame.logicalTargetNs;
     }
     if (incoming.logicalTargetNs <= last) return false;
-    const auto choice = decide(pending, nowNs, refresh.intervals, refresh.count, true);
+    const auto choice = decide(pending, nowNs, refresh.intervals, refresh.count, true, false, 0, minimumNs);
     return choice.refreshPeriodNs > 0 && choice.prefixCount >= 2 && choice.selected > 0;
 }
 

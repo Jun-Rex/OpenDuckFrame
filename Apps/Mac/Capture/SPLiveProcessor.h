@@ -33,6 +33,10 @@ typedef NS_ENUM(NSInteger, SPLiveScaleEngine) {
     SPLiveScaleRealCUGAN = 6,
     SPLiveScaleArtCNN16 = 7,
     SPLiveScaleArtCNN32 = 8,
+    SPLiveScaleInteger = 9,
+    SPLiveScaleBilinear = 10,
+    SPLiveScaleEdgeAdaptive = 11,
+    SPLiveScaleCatmullRom = 12,
 };
 
 typedef NS_ENUM(NSInteger, SPLiveViewMode) {
@@ -115,8 +119,21 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL automaticVideoCadence;
 /// Live Apple multiplier pacing without movie detection or display matching.
 @property (nonatomic) BOOL favorsLatency;
-/// Opt-in half-step prediction for unscaled X2 live game capture only.
+/// Causal half-step prediction on a live 2x game timeline.
 @property (nonatomic) BOOL predictsGameFrames;
+/// Target share of predicted slots (0...100). Zero selects ordinary interpolation.
+@property (nonatomic) int32_t predictionPercent;
+/// Opt-in variable game grid. Zero means the current screen's refresh rate.
+@property (nonatomic) BOOL gameAdaptiveRate;
+@property (nonatomic) int32_t gameTargetFPS;
+/// Limit the forecast share using measured motion, direction and load.
+@property (nonatomic) BOOL automaticPrediction;
+/// Try the bundled Core ML motion search when supported, retaining Metal fallback.
+@property (nonatomic) BOOL neuralMotion;
+/// Both options are off by default and require a selected foreground window.
+@property (nonatomic) BOOL mouseWarpEnabled;
+@property (nonatomic) BOOL measureMouseLatency;
+@property (nonatomic) int32_t gameTargetPID;
 /// Global window shortcut only. Use capture timestamps during bounded initial detection.
 @property (nonatomic) BOOL interpolateDuringStartup;
 /// Live Apple inference budget: 0 preserves API limits, 720 favors throughput.
@@ -185,6 +202,13 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 - (void)setSurfaceToken:(uint64_t)token;
 /// Divider position for SPLiveViewCompare, from 0 (all enhanced) to 1 (all original).
 @property (atomic) double compareSplit;
+/// Main thread. The three display effects stack. Sharpness is 0…1.
+/// HDR lifts SDR highlights only while the output screen has EDR headroom.
+- (void)setLiveLookCRT:(BOOL)crt scanlines:(BOOL)scanlines grid:(BOOL)grid
+             sharpness:(double)sharpness hdr:(BOOL)hdr
+    NS_SWIFT_NAME(setLiveLookCRT(_:scanlines:grid:sharpness:hdr:));
+@property (nonatomic, readonly) BOOL hdrSupported;
+@property (nonatomic, readonly) BOOL hdrActive;
 /// Fill the selected target content rectangle for same-geometry window output.
 - (void)setFollowTargetContent:(BOOL)follow;
 /// Per-instance window recipe. A false return leaves this view on its ordinary path.
@@ -282,6 +306,11 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 - (void)setViewMode:(SPLiveViewMode)mode;
 /// Clear FPS samples when the visible endpoint or pause state changes.
 - (void)resetFPSObservations;
+/// Revoke the current game's input subscription, including a plan still preparing.
+- (void)disableGameInput;
+/// Revoke only the specified channels. A draft can never grant access.
+- (void)disableGameInputWarp:(BOOL)warp measurement:(BOOL)measurement
+    NS_SWIFT_NAME(disableGameInput(warp:measurement:));
 - (void)adoptSourceGeneration:(uint64_t)generation;
 - (uint64_t)resumeSource;
 - (void)stop;

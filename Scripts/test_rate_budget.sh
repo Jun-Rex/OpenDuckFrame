@@ -20,10 +20,10 @@ import Foundation
         ]
         func render(_ chinese: Bool = true, now: Double = 10, running: Bool = true,
                     paused: Bool = false, generation: UInt64 = 7, config: UInt64 = 13, committed: Bool = true,
-                    interpolating: Bool = true, visible: Bool = true, automatic: Bool = false) -> String {
+                    interpolating: Bool = true, visible: Bool = true, automatic: Bool = false, timed: Bool = true) -> String {
             LiveFPSOverlay.text(stats: stats, now: now, receipt: 9, generation: generation,
                 config: config, running: running, paused: paused, committed: committed,
-                interpolation: interpolating, canObserve: visible, outputObservable: true, chinese: chinese,
+                interpolation: interpolating, canObserve: visible, outputObservable: timed, chinese: chinese,
                 automatic: automatic)
         }
         func check(_ ok: Bool, _ message: String) {
@@ -133,6 +133,36 @@ import Foundation
         stats["fixedFPSDenominator"] = NSNumber(value: 1001)
         check(render().contains("目标 59.94 FPS") && !render().contains("4×") && footer() == "目标 59.94", "fixed FPS without input")
         print("PASS HUD and footer: automatic lock, legacy snapshot, 2×/4×, fixed FPS, hidden and stale states")
+        stats = ["sourceGeneration": UInt64(7), "configVersion": UInt64(13), "pumpedInputSequence": UInt64(10),
+                 "favorsLatency": true, "measureMouseLatency": true, "mouseMonitorActive": true,
+                 "mouseToPresentMs": 64.12, "gameProcessingMs": 3.14, "overlayPresentedFPS": 60.0]
+        check(render().contains("点击→下一原帧 ≈64.1 ms · 处理 3.1 ms"), "click estimate and processing are distinct")
+        check(render(false).contains("Click → next original ≈64.1 ms · Processing 3.1 ms"), "English click estimate")
+        check(render().contains("呈现 60.0 FPS"), "metrics preserve the measured frame rate")
+        for stale in [render(paused: true), render(running: false), render(now: 11), render(config: 14),
+                      render(generation: 8), render(committed: false), render(interpolating: false),
+                      render(visible: false), render(timed: false)] {
+            check(!stale.contains("点击") && !stale.contains("3.1 ms"), "hidden or stale game measurement")
+        }
+        for key in ["snapshotStale", "outputPresentationUntimed"] {
+            stats[key] = true
+            check(!render().contains("点击"), "a stale or untimed output cannot show click timing")
+            stats.removeValue(forKey: key)
+        }
+        for key in ["favorsLatency", "measureMouseLatency"] {
+            stats[key] = false
+            check(!render().contains("点击"), "game mode and opt-in both required")
+            stats[key] = true
+        }
+        stats["mouseMonitorActive"] = false
+        check(!render().contains("64.1") && render().contains("处理 3.1 ms"), "inactive mouse never replays a click")
+        stats["mouseMonitorActive"] = true
+        for invalid in [-1.0, Double.infinity, Double.nan] {
+            stats["mouseToPresentMs"] = invalid
+            stats["gameProcessingMs"] = invalid
+            check(render().hasSuffix("点击→下一原帧 — · 处理 —"), "invalid samples stay blank")
+        }
+        print("PASS HUD: opt-in game click estimate, processing time, hidden and stale presentations")
     }
 }
 SWIFT

@@ -1,4 +1,5 @@
 #include "../SPDisplayMatch.hpp"
+#include "../SPGameCadence.hpp"
 #include "../SPVideoCadence.hpp"
 #include <cassert>
 #include <cstdio>
@@ -182,7 +183,134 @@ static void fastMotion(int fps, double hz, int tier, int expected) {
     assert(originals == 10 * fps + 1 && generated == 10 * fps * (expected - 1));
 }
 
+// Check every submitted position, including rational non-integral fills.
+// A 3x pair has exact third timestamps, with only the VT samples rounded.
+static void gameFill(int source, int display, int target, int expected, bool reduced = false) {
+    SPRateScheduler scheduler;
+    assert(scheduler.reset({}, 1, {1,2}));
+    GameCadence game;
+    SPRational last{-1,1};
+    int originals = 0, synthetic = 0;
+    uint64_t lastSource = 0;
+    for (int i=0; i<=10*source; ++i) {
+        auto result = game.push(scheduler, {{i,source},uint64_t(i+1),1}, display, target, reduced);
+        assert(result.reject == SPScheduleReject::None);
+        for (const auto &out : result.events) {
+            assert(spCmp(out.pts,last)>0);
+            last = out.pts;
+            if (out.action == SPScheduleAction::PresentSource) {
+                assert(out.sourceIdentity > lastSource);
+                lastSource = out.sourceIdentity;
+                ++originals;
+            } else if (!game.originalsOnly) {
+                assert(out.action == SPScheduleAction::Interpolate && out.phase.den>0 && 8%out.phase.den==0);
+                const int pos = spNearestEighth(out.phase);
+                assert(pos>=1 && pos<=7);
+                if (expected==3*source) assert(pos==3 || pos==5);
+                ++synthetic;
+            }
+        }
+    }
+    assert(originals==10*source+1 && synthetic==10*(expected-source));
+    assert(game.midpoint()==(expected==source*2));
+    assert(game.originalsOnly==(expected==source));
+    assert(std::abs(game.outputFPS()-expected)<.01 && game.burst() <= 4);
+    if(expected==source) assert(!game.leadSeconds(1./source));
+    else assert(game.workRate(source)==std::min(source,expected-source));
+    if(game.grid()) assert(game.leadSeconds(1./source)>0);
+}
+
+static void switchGameRate() {
+    SPRateScheduler scheduler;
+    assert(scheduler.reset({}, 7, {1,2}));
+    GameCadence game;
+    int64_t t=0;
+    uint64_t id=0;
+    SPRational last{-1,1};
+    for (int source : {30, 60, 90, 120, 30, 40, 48, 72, 25, 60}) {
+        for (int i=0;i<source;++i) {
+            t+=360000/source;
+            const auto result=game.push(scheduler, {{t,360000},++id,7},120,0,false);
+            assert(result.reject==SPScheduleReject::None);
+            for(const auto &event : result.events) {
+                assert(spCmp(event.pts,last)>0);
+                last=event.pts;
+            }
+        }
+        assert(std::abs(game.outputFPS()-std::min(4*source,120))<.01);
+    }
+    auto feed=[&](int64_t dt, bool reduce, double hz=120.) {
+        t+=dt;
+        return game.push(scheduler, {{t,360000},++id,7},hz,0,reduce);
+    };
+    assert(feed(0,false).reject==SPScheduleReject::DuplicatePTS);
+    assert(game.push(scheduler, {{t+1,360000},id,6},120,0,false).reject==SPScheduleReject::GenerationMismatch);
+    assert(feed(72000,false).events.size()==1); // pause, no burst
+    for(int i=0;i<30;++i) assert(feed(12000,false).events.size()==4);
+    assert(feed(12000,true).events.size()==2 && game.midpoint());
+    assert(feed(12000,false).events.size()==4);
+    assert(feed(12000,false,60).events.size()==2 && game.midpoint());
+    assert(feed(12000,false,119.88).events.size()==4);
+    assert(feed(12000,false,100).reject==SPScheduleReject::None && game.grid());
+}
+
+static void gameJitter() {
+    SPRateScheduler scheduler;
+    assert(scheduler.reset({}, 7, {1,2}));
+    GameCadence game;
+    // Match the probe's real 40 FPS signal, including its repeated jitter.
+    for(int i=0; i<100; ++i) {
+        auto result=game.push(scheduler, {{(i+1)*1500+i%4*48-72,60000},uint64_t(i+1),7},120,0,false);
+        assert(result.reject==SPScheduleReject::None);
+        if(i>=8) {
+            assert(game.multiplier()==3 && std::abs(game.outputFPS()-120)<.01);
+            assert(result.events.size()==3);
+        }
+    }
+    // When level three is unavailable, never submit a non-midpoint.
+    for(int i=100;i<200;++i) {
+        auto result=game.push(scheduler, {{(i+1)*1500,60000},uint64_t(i+1),7},60,0,false,true);
+        assert(result.reject==SPScheduleReject::None && !game.grid() && game.originalsOnly);
+    }
+
+    // A fixed grid may have placed the most recent original on a future
+    // tick. A burst and a switch to an integer schedule must not backtrack.
+    uint32_t seed=2;
+    auto random=[&] { seed=1664525u*seed+1013904223u; return seed; };
+    int fps=50;
+    int64_t t=0;
+    SPRational last{-1,1};
+    game={};
+    assert(scheduler.reset({}, 8, {1,2}));
+    for(int i=0;i<12000;++i) {
+        if(random()%31==0) fps=15+random()%210;
+        const int gap=360000/fps+int(random()%1400)-700;
+        t+=random()%120==0 ? 50000 : gap;
+        auto result=game.push(scheduler, {{t,360000},uint64_t(i+1),8},120,90,false);
+        assert(result.reject==SPScheduleReject::None && result.events.size()<=5);
+        for(const auto &event : result.events) {
+            assert(spCmp(event.pts,last)>0);
+            last=event.pts;
+        }
+    }
+}
+
 int main() {
+    gameJitter();
+    gameFill(20,120,0,80);
+    gameFill(30,120,0,120);
+    gameFill(40,120,0,120);
+    gameFill(48,144,0,144);
+    gameFill(60,120,0,120);
+    gameFill(90,120,0,120);
+    gameFill(40,60,0,60);
+    gameFill(120,120,0,120);
+    gameFill(60,120,90,90);
+    gameFill(60,120,30,60);
+    gameFill(30,60,120,60);
+    gameFill(30,120,0,60,true);
+    gameFill(90,120,0,120,true);
+    switchGameRate();
     transitions();
     assert(!spFastVideoMultiplier(0, 60, 2) && !spFastVideoMultiplier(24, 60, 2));
     fastMotion(60, 60, 2, 1);

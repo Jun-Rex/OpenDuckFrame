@@ -1,5 +1,6 @@
 #include "SPMetalRenderer.h"
 #include "SPFileLanczosScaler.h"
+#include "SPFileSDRInput.hpp"
 #include "SPFileAppleVideoSRScaler.h"
 #include "ShaderSource.h"
 #include "SPDoviRPU.hpp"
@@ -276,6 +277,7 @@ enum class SPDoviFrameMode : uint8_t {
     // here. Never acquire other locks, register handlers or wait on GPU inside.
     std::mutex _commitMtx;
     std::mutex _fileScaleMtx;
+    sp::FileSDRInput _fileScaleInput;
     SPFileLanczosScaler *_fileLanczosScaler;
     NSString *_fileScaleStatus;
     std::atomic<uint64_t> _fileScaleEpoch;
@@ -1950,7 +1952,17 @@ static bool spRenderInlineMode(void) {
         std::lock_guard<std::mutex> lock(_cfgMtx);
         if (_hasHdr || _doviMappingEnabled || _doviIPT) {
             std::lock_guard<std::mutex> statusLock(_fileScaleMtx);
-            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 的 8 位 NV12 视频。";
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 视频。";
+            scales = NO;
+        }
+    }
+    const bool scalesOriginal = buffer == rawOriginal;
+    SPFileBufferGuard working;
+    if (scales && !scaled->buffer && sp::FileSDRInput::is10Bit(buffer)) {
+        working.buffer = _fileScaleInput.copy(buffer);
+        if (!working.buffer) {
+            std::lock_guard<std::mutex> lock(_fileScaleMtx);
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"无法将当前帧转换为缩放所需的 SDR 格式，已显示原画。";
             scales = NO;
         }
     }
@@ -1963,7 +1975,7 @@ static bool spRenderInlineMode(void) {
             _fileScaleWaiter = ticket->done;
         }
         __weak SPMetalRenderer *weakRenderer = self;
-        BOOL accepted = [fileScaler submit:buffer ptsUs:ptsUs completion:^(CVPixelBufferRef output, NSError *error) {
+        BOOL accepted = [fileScaler submit:(working.buffer ?: buffer) ptsUs:ptsUs completion:^(CVPixelBufferRef output, NSError *error) {
             ticket->output = output;
             ticket->error = error.localizedDescription;
             SPMetalRenderer *renderer = weakRenderer;
@@ -2115,6 +2127,16 @@ static bool spRenderInlineMode(void) {
     SPDoviUniforms compareDoviSnapshot;
     const bool splitEnabled = fileView < 0 ? _compareSplitEnabled : fileView == 2;
     CVPixelBufferRef cmpSrc = fileView == 2 ? rawOriginal : _compareBuffer;
+    // Comparison textures share the working format. The original-only
+    // view, including on a seek or after disabling the plan, stays P010.
+    SPFileBufferGuard compareSDR;
+    if (splitEnabled && !_hasHdr && !_doviMappingEnabled && !_doviIPT &&
+        (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+        sp::FileSDRInput::is10Bit(cmpSrc)) {
+        compareSDR.buffer = working.buffer && scalesOriginal && cmpSrc == rawOriginal
+            ? CVPixelBufferRetain(working.buffer) : _fileScaleInput.copy(cmpSrc);
+        cmpSrc = compareSDR.buffer;
+    }
     if (cmpSrc && splitEnabled && !frameDovi) {
         const OSType cmpFmt = CVPixelBufferGetPixelFormatType(cmpSrc);
         if (cmpFmt != fmt && spPixelFormatIsPlanar3(cmpFmt) &&
