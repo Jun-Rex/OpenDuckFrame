@@ -11297,7 +11297,7 @@ presentationHost:(int64_t)presentationHost
         if ([self forecastOnly] ||
             sp::spCmp(previous.pts,slot.pts) >= 0 || sp::spCmp(slot.pts,current.pts) >= 0 ||
             !sp::spSub(current.pts,previous.pts,span) ||
-            sp::spCmp(span,sp::gameForecastMaxSpan([self gameForecastMultiplier])) > 0 ||
+            sp::spCmp(span,sp::gameForecastMaxSpan([self gameForecastMultiplier],_request.displayRefreshHz)) > 0 ||
             SPHostToNs(current.host-previous.host) > 80000000) return;
         if (sp::gameTurnContradicted(previous.source,current.source,slot.forecastMotion.x,slot.forecastMotion.y)) {
             ++_visualTurnRetractions;
@@ -11392,7 +11392,7 @@ presentationHost:(int64_t)presentationHost
         return;
     }
     sp::SPRational pts{};
-    if (!sp::gameForecastPTS(a->second.pts, b->second.pts, multiplier, pts)) {
+    if (!sp::gameForecastPTS(a->second.pts, b->second.pts, multiplier, pts, _request.displayRefreshHz)) {
         // A stall is not a long pan. Restart from the next close pair.
         ++_predictionSkipped;
         if (forecastOnly) ++_epochStaticHoldPhases;

@@ -260,6 +260,24 @@ static void forecastSlots() {
     assert(gameForecastPTS({0,1},{1001,30000},4,out) && !spCmp(out,{5005,120000}));
     assert(gameForecastPTS({0,1},{1,20},3,out) && !spCmp(out,{1,15}));
     assert(gameForecastPTS({0,1},{1,15},4,out) && !spCmp(out,{1,12}));
+    // Real captures represent 15 FPS with alternating rounded intervals.
+    // A missed timestamp would submit the whole interpolation group instead.
+    for (int m : {3,4}) for (int64_t scale : {1000000,1000000000}) for (int period : {1000,1001}) {
+        const double display = 60000. / period;
+        auto tick = [=](int n) { return spMake((scale*m*n*period+30000)/60000,scale); };
+        for (int i=0; i<300; ++i) {
+            auto a = tick(i), b = tick(i+1);
+            assert(gameForecastPTS(a,b,m,out,display));
+            SPRational step{}, span{};
+            assert(spSub(out,b,step) && spMul(step,{m,1},step) && spSub(b,a,span));
+            assert(!spCmp(step,span));
+        }
+    }
+    assert(!gameForecastPTS({0,1},{50001,1000000},2,out,59.94));
+    assert(!gameForecastPTS({0,1},{50001,1000000},3,out,60));
+    assert(!gameForecastPTS({0,1},{50051,1000000},3,out,59.94));
+    assert(!gameForecastPTS({0,1},{66668,1000000},4,out,60));
+    assert(!gameForecastPTS({0,1},{66735,1000000},4,out,59.94));
     assert(!gameForecastPTS({0,1},{1,14},4,out));
     assert(!gameForecastPTS({0,1},{1,19},3,out));
     assert(!gameForecastPTS({1,60},{1,60},4,out));

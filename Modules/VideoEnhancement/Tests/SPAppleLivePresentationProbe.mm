@@ -121,6 +121,10 @@ int main(int argc,char **argv) { @autoreleasepool {
     const BOOL autoPrediction=option("ODF_PROBE_AUTOPREDICT",0)!=0;
     const BOOL neural=option("ODF_PROBE_NEURAL",0)!=0;
     const int cap=option("ODF_PROBE_GAME_TARGET",0);
+    // Test ordinary 15 FPS captures as integer timestamps. A 60 kHz
+    // fixture alone cannot expose 66,666 / 66,667 us interval rounding.
+    const int captureScale=option("ODF_PROBE_GAME_TIMESCALE",60000);
+    if(captureScale!=60000 && (gameFPS!=15 || (captureScale!=1000000 && captureScale!=1000000000))) return 2;
     const int sourceW=option("ODF_PROBE_WIDTH",game ? 1920 : 2560), sourceH=option("ODF_PROBE_HEIGHT",game ? 1080 : 1410);
     const int multiplier=matchHz ? (matchHz==120 ? 4 : 2) : option("ODF_PROBE_MULTIPLIER",2);
     const int srInput=option("ODF_PROBE_SR_INPUT",0), maximumHz=matchHz ?: option("ODF_PROBE_HZ",game ? 120 : 60);
@@ -307,10 +311,11 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(!b){fprintf(stderr,"pixel buffer allocation failed\n");exit(1);}
         if(jitter){CVPixelBufferLockBaseAddress(b,0);uint32_t *pixels=(uint32_t*)CVPixelBufferGetBaseAddress(b);for(int x=0;x<32;++x)pixels[x]=0xff000000 | (frame&1?0xffffff:0x888888);CVPixelBufferUnlockBaseAddress(b,0);}
         const int64_t pts=game ? gamePTS(frame) : (int64_t)llround((CACurrentMediaTime()-began)*60000);
+        const int64_t capturePTS=captureScale==60000 ? pts : (pts*captureScale+30000)/60000;
         if(game && !startStats && pts>60000*warmup) startStats=gameBoundary(p);
         const int64_t host=mach_absolute_time();
         if(game) {
-            [p noteRawCapturePTSNum:pts ptsDen:60000 host:host width:sourceW height:sourceH generation:1];
+            [p noteRawCapturePTSNum:capturePTS ptsDen:captureScale host:host width:sourceW height:sourceH generation:1];
             if(startStats) {
                 if(!captures.count){[recordLock lock];firstMeasuredHost=host;[recordLock unlock];}
                 measuredPTS[@(host)]=@(pts);
@@ -321,7 +326,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             if(next>warmup+observationSeconds) [t invalidate];
             else t.fireDate=[NSDate dateWithTimeIntervalSinceNow:began+next-CACurrentMediaTime()];
         }
-        [p pushPixelBuffer:b ptsNum:pts ptsDen:60000 host:host generation:1];++frame;
+        [p pushPixelBuffer:b ptsNum:capturePTS ptsDen:captureScale host:host generation:1];++frame;
         CVPixelBufferRelease(b);
     }];
     [[NSRunLoop mainRunLoop] addTimer:feed forMode:NSRunLoopCommonModes];
@@ -604,6 +609,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             final[@"captures"]=captures;
             final[@"presentationFailureEvents"]=failuresRecorded;
             final[@"presentationFailureEventCount"]=@(failureTotal);
+            final[@"captureTimescale"]=@(captureScale);
             final[@"inputComplete"]=@(inputComplete);
             final[@"sourceCaptureToDisplay"]=distribution(sourceAges);
             final[@"syntheticCaptureToDisplay"]=distribution(syntheticAges);

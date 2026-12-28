@@ -5,18 +5,23 @@
 
 namespace sp {
 
-// A 15-to-60 fill still forecasts only 16.7 ms forward. Keep the existing
-// 50 ms stall guard for 2x and 3x, and never cross a longer pause at 4x.
-inline SPRational gameForecastMaxSpan(int multiplier) {
-    return {1, multiplier == 4 ? 15 : 20};
+// A 60 Hz display takes 15 -> 60 and 20 -> 60. On a fractional
+// display those same pairs are 1001/1000 as long. Round only the stall
+// cutoff up to a microsecond so 66,666 and 66,667 us both qualify.
+// Never change source timestamps or the game's latency budget.
+inline SPRational gameForecastMaxSpan(int multiplier, double refreshHz = 60) {
+    if (multiplier != 3 && multiplier != 4) return {1,20};
+    const auto display = spDisplayRate(refreshHz);
+    const int64_t micros = display.den == 1001 ? 1001000 : 1000000;
+    return spMake((micros * multiplier + 59) / 60, 1000000);
 }
 
 // Predict one slot beyond B from the last real interval. The interpolation
 // samples may be quantized to eighths, but prediction and PTS use exact thirds.
-inline bool gameForecastPTS(SPRational a, SPRational b, int multiplier, SPRational &out) {
+inline bool gameForecastPTS(SPRational a, SPRational b, int multiplier, SPRational &out, double refreshHz = 60) {
     SPRational span{}, step{};
     return multiplier >= 2 && multiplier <= 4 && spSub(b, a, span) && span.num > 0 &&
-           spCmp(span, gameForecastMaxSpan(multiplier)) <= 0 && spMul(span, {1,multiplier}, step) &&
+           spCmp(span, gameForecastMaxSpan(multiplier, refreshHz)) <= 0 && spMul(span, {1,multiplier}, step) &&
            spAdd(b, step, out);
 }
 
