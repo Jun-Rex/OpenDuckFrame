@@ -1094,6 +1094,11 @@ struct EnhancementProfile: Codable, Equatable {
     var canUseSpatialFallback: Bool {
         scaleEnabled && effectiveSRInput == -1 && usesAutomaticVideoCadence && !matchesDisplay && rate == .multiplier(2)
     }
+    var canPrewarmFileAppleSR: Bool {
+        sourceKind == "file" && scaleEnabled && selectedScaler == "apple.low-sr" &&
+            !usesEfficientScaling && outputWidth == 0 && outputHeight == 0 &&
+            (!interpolationEnabled || interpolationEngineID == "apple.lowlatency")
+    }
     var fileScaleVariant: String { usesEfficientScaling ? "efficient" : scaleQualityID }
 
     mutating func applyDualPreset(efficient: Bool, metalFX: Bool = ScalerSelection.supportsMetalFX) {
@@ -2327,6 +2332,26 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     func isPreparing(_ player: PlayerViewController) -> Bool { filePreparingPlayer === player }
+
+    static func prewarmFileIfSelected(_ player: PlayerViewController) {
+        guard let path = player.openMediaPath else { return }
+        // Opening a movie directly must not construct the workbench or read
+        // its saved profile on the main thread.
+        Task { [weak player] in
+            let saved = await Task.detached(priority: .utility) { EnhancementProfileStore.load() }.value
+            guard let player, player.openMediaPath == path, player.workbenchHasVideo,
+                  saved.canPrewarmFileAppleSR else { return }
+            var pictures = 1.0
+            if saved.interpolationEnabled {
+                let fps = player.workbenchSourceFPS
+                let hz = player.view.window?.screen?.maximumFramesPerSecond ?? 0
+                let rate = saved.matchesDisplay ? displayTarget(source: fps, for: saved, hz: hz) ?? saved.rate : saved.rate
+                guard fps > 0, let target = WorkbenchRate.target(rate, input: fps) else { return }
+                pictures = target / fps
+            }
+            player.prewarmFileAppleSR(pictures: pictures)
+        }
+    }
 
     /// One click in the player: enhance this movie with the current choices. The workbench opens only if that fails.
     func startFileEnhancement(for player: PlayerViewController) {
@@ -7994,7 +8019,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 
     /// The saved rate, or the one that fits this movie and its display.
     private func filePlanRate(_ profile: EnhancementProfile, player: PlayerViewController, hz: Int) -> RateRequest {
-        profile.matchesDisplay ? displayTarget(source: player.workbenchSourceFPS, for: profile, hz: hz) ?? profile.rate : profile.rate
+        profile.matchesDisplay ? Self.displayTarget(source: player.workbenchSourceFPS, for: profile, hz: hz) ?? profile.rate : profile.rate
     }
 
     /// Why this movie plays without the upscaling it was asked for.
@@ -8441,7 +8466,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         let fps = source.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         let hz = outputHz
         let rate = profile.rate(onDisplayHz: Double(hz))
-        let matched = profile.matchesDisplay ? fps.flatMap { displayTarget(source: $0, for: profile, hz: hz) } : nil
+        let matched = profile.matchesDisplay ? fps.flatMap { Self.displayTarget(source: $0, for: profile, hz: hz) } : nil
         var target = matched.map { WorkbenchRate.target($0, input: fps) ?? 0 } ?? WorkbenchRate.target(rate, input: fps)
         if current, profile.matchesDisplay, !hasPendingFormChanges, processor.resolvedPlan.committed,
            processor.resolvedPlan.interpolationActive, let live = LiveFPSOverlay.matchedTarget(lastStats) {
@@ -8489,7 +8514,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     /// The highest even rate this display and the selected source can use.
-    private func displayTarget(source fps: Double, for profile: EnhancementProfile, hz: Int) -> RateRequest? {
+    private static func displayTarget(source fps: Double, for profile: EnhancementProfile, hz: Int) -> RateRequest? {
         func match(_ ratio: Double) -> RateRequest? {
             var numerator: Int64 = 0, denominator: Int64 = 0
             guard SPDisplayMatchRate(fps, Double(hz), ratio, &numerator, &denominator) else { return nil }
