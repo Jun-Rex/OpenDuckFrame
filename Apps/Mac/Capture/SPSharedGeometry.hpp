@@ -120,7 +120,7 @@ public:
     }
     SharedGeometry candidate(const GeometrySource &frame, uint64_t generation, uint64_t config, uint64_t epoch,
                              uint64_t displayID, int drawableWidth, int drawableHeight,
-                             int textureWidth, int textureHeight, bool fill) {
+                             int textureWidth, int textureHeight, bool fill, int integerScale = 0) {
         if (!haveSource_ || !haveTarget_ || !(frame==source_) || generation!=source_.generation ||
             generation!=target_.generation || config!=target_.config || epoch!=target_.epoch) return {};
         if (!target_.verified ||
@@ -150,7 +150,7 @@ public:
             !nearly(source_.screenRect.height*source_.contentScale,source_.contentRect.height,2,.002) ||
             !nearly((double)textureWidth*source_.bufferHeight,(double)textureHeight*source_.bufferWidth,2,.002)) { revoke(); return {}; }
         auto geom=outputGeometry({0,0,(double)drawableWidth,(double)drawableHeight},
-                                 {0,0,(double)textureWidth,(double)textureHeight},fill,1);
+                                 {0,0,(double)textureWidth,(double)textureHeight},fill,1,integerScale);
         if (!geom.valid) return {};
         bool same=pendingVersion_ && pending_.generation==generation && pending_.config==config && pending_.epoch==epoch &&
             pending_.displayID==displayID && pending_.drawableWidth==drawableWidth && pending_.drawableHeight==drawableHeight &&

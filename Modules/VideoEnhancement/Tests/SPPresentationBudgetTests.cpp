@@ -16,7 +16,100 @@ static void feed(sp::NativeCadenceGate &g, int count, int fps, int64_t &pts, int
         g.observe(pts,host+jitter,gen,width,height);
     }
 }
+static void checkNativePause(int fps) {
+    sp::NativeCadenceGate gate;
+    gate.configure(fps,0);
+    int64_t pts=0,host=start;
+    auto observe = [&](int64_t dp, int64_t dh) {
+        pts+=dp; host+=dh;
+        gate.observe(pts,host,1,2560,1410);
+        return gate.query(host);
+    };
+    const int64_t frame=S/fps;
+    feed(gate,fps,fps,pts,host);
+    assert(gate.query(host).active);
+    // The 60 Hz game spike fixture pauses for 100 ms on both clocks.
+    // Arrival jitter adds 215 us. The first callback after it must stay
+    // native and the raw, unadjusted rates must still report the pause.
+    const auto first=observe(frame+100000000,frame+100215000);
+    assert(first.active && first.entries==1 && first.exits==0);
+    assert(first.ptsFPS<fps*.94 && first.hostFPS<fps*.94);
+    for(int i=0;i<fps;i++) assert(observe(frame,frame).active);
+    // An independent pause is still allowed at the exact freshness boundary.
+    assert(observe(150000000,150000000).active);
+    for(int i=0;i<fps/3;i++) assert(observe(frame,frame).active);
+    // The second pause fits the long window but is outside the short one.
+    auto repeated=observe(frame+100000000,frame+100000000);
+    assert(!repeated.active && !std::strcmp(repeated.reason,"cadence_slow"));
+    feed(gate,fps,fps,pts,host);
+    assert(gate.query(host).active);
+    // A real drop to half rate immediately after one pause still exits.
+    assert(observe(frame+100000000,frame+100000000).active);
+    feed(gate,3,fps/2,pts,host);
+    assert(!gate.query(host).active);
+    for(bool hostOnly:{false,true}) {
+        feed(gate,fps,fps,pts,host);
+        assert(gate.query(host).active);
+        assert(!observe(frame+(hostOnly?0:100000000),frame+(hostOnly?100000000:0)).active);
+    }
+    feed(gate,fps,fps,pts,host);
+    assert(gate.query(host).active);
+    const auto stale=observe(150000001,150000001);
+    assert(!stale.active && !std::strcmp(stale.reason,"timestamp_discontinuity"));
+}
+
+static void checkNativeJitter() {
+    sp::NativeCadenceGate gate;
+    gate.configure(60,0);
+    int64_t pts=0,host=start;
+    constexpr int64_t frame=S/60;
+    auto observe = [&](int64_t dp, int64_t dh) {
+        pts+=dp; host+=dh;
+        gate.observe(pts,host,1,2560,1410);
+        return gate.query(host).active;
+    };
+    // Two groups from a 60 Hz capture with evenly spaced source PTS.
+    // Timers that fire late are followed by earlier callbacks. The third
+    // late callback in each group previously broke native presentation.
+    feed(gate,60,60,pts,host);
+    assert(gate.query(host).active);
+    for (int64_t gap : {22843500,10713458,16488917,22736667,10619208,22583167,12844792})
+        assert(observe(frame,gap));
+    feed(gate,60,60,pts,host);
+    for (int64_t gap : {15615667,22760750,10861542,24737250,7926958,22556250,13467333})
+        assert(observe(frame,gap));
+    assert(gate.query(host).exits==0);
+    // A single 100 ms pause can land between two jittery callbacks.
+    // The pause cannot also be counted as a third slow interval.
+    feed(gate,60,60,pts,host);
+    for (int64_t gap : {11037000,22501000,10824000,22579000,119547000,7889000,22457000,10804000,22717000,12649000})
+        assert(observe(gap>100000000 ? frame+100000000 : frame,gap));
+    assert(gate.query(host).exits==0);
+    // Three slow callbacks on either clock or both still disengage.
+    for (int clocks : {1,2,3}) {
+        feed(gate,60,60,pts,host);
+        assert(gate.query(host).active);
+        for (int i=0;i<3;++i) observe(clocks&1 ? 2*frame : frame, clocks&2 ? 2*frame : frame);
+        assert(!gate.query(host).active);
+    }
+    // An earlier arrival alone is not a catch-up if the pair is still slow.
+    feed(gate,60,60,pts,host);
+    assert(gate.query(host).active);
+    for (int64_t gap : {22800000,15000000,22800000,15000000,22800000})
+        observe(frame,gap);
+    assert(!gate.query(host).active);
+    // Source timing that jumps with the callback is not host-only jitter.
+    feed(gate,60,60,pts,host);
+    assert(gate.query(host).active);
+    for (int64_t gap : {22800000,10600000,22800000,10600000,22800000})
+        observe(gap,gap);
+    assert(!gate.query(host).active);
+}
+
 int main() {
+    checkNativeJitter();
+    checkNativePause(60);
+    checkNativePause(120);
     for (int variant=0;variant<4;variant++) {
         sp::NativeCadenceGate g; g.configure(120,0); int64_t pts=0,host=start;
         feed(g,620,120,pts,host,variant==1,variant==2,variant==3 ? 70 : -1);

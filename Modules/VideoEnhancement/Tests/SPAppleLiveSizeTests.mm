@@ -463,6 +463,47 @@ static NSDictionary *runBusyMac(void) {
     [p stop]; return result;
 }
 
+// Exercise identity forwarding through the game plan, not just the engine.
+// The fitted motion input can be reused without scaling that smaller picture.
+static NSDictionary *runGameSpatialReuse(int multiplier) {
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.favorsLatency=YES;
+    r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.1";
+    r.rateKind=SPLiveRateMultiplier; r.multiplier=multiplier; r.displayRefreshHz=30*multiplier;
+    r.viewMode=SPLiveViewEnhanced;
+    r.lowLatencyProcessingPreset=720; r.scaleEnabled=YES; r.scaleEngine=SPLiveScaleBilinear;
+    [p updateRequest:r];
+    NSMutableArray *frames=[NSMutableArray array];
+    for (int i=0; i<8; ++i) [frames addObject:CFBridgingRelease(moviePicture(1600,900,i))];
+    int active=0;
+    for (int i=0; i<150 && active<12; ++i) {
+        [p pushPixelBuffer:(__bridge CVPixelBufferRef)frames[i%8] ptsNum:i ptsDen:30
+                      host:mach_absolute_time() generation:1];
+        usleep(33333);
+        if (p.resolvedPlan.committed) ++active;
+    }
+    NSDictionary *s=measurementBoundary(p);
+    BOOL ok=p.resolvedPlan.interpolationActive && p.resolvedPlan.scaleActive &&
+        [s[@"favorsLatency"] boolValue] && [s[@"liveInputReuseCount"] intValue]>0 &&
+        [s[@"syntheticOK"] intValue]>0 && ![s[@"syntheticFail"] intValue] &&
+        [s[@"sourceWidth"] intValue]==1600 && [s[@"sourceHeight"] intValue]==900 &&
+        [s[@"processingWidth"] intValue]==1280 && [s[@"processingHeight"] intValue]==720 &&
+        p.resolvedPlan.outputWidth==3200 && p.resolvedPlan.outputHeight==1800;
+    // Switching to a comparison must retire enhanced-only surfaces even
+    // when the new multiplier cannot submit another async pair.
+    [p setViewMode:SPLiveViewCompare];
+    NSDictionary *after=measurementBoundary(p);
+    BOOL retired=[after[@"clockEpoch"] unsignedLongLongValue]>[s[@"clockEpoch"] unsignedLongLongValue];
+    ok &= retired;
+    [p stop];
+    return @{@"ok":@(ok), @"retired":@(retired), @"reused":s[@"liveInputReuseCount"] ?: @0,
+             @"generated":s[@"syntheticOK"] ?: @0, @"engine":s[@"scaleEngineID"] ?: @"",
+             @"motion":@[s[@"processingWidth"] ?: @0,s[@"processingHeight"] ?: @0],
+             @"output":@[s[@"resolvedOutputWidth"] ?: @0,s[@"resolvedOutputHeight"] ?: @0]};
+}
+
 // Simulate the decision that the lightest detail level is overloaded. The
 // scheduler, 4x session and submitted midpoint requests are all real.
 static NSDictionary *runGameRate() {
@@ -612,6 +653,120 @@ static NSDictionary *runUnrecognizedRate(void) {
                token:(uint64_t)token completion:(SPFRCEngineCompletion)completion error:(NSError **)error;
 @end
 
+// A diagonal half-plane with analytically known pixel coverage. Both diagonal
+// directions should benefit from edge tracking without ringing into the flats.
+static NSDictionary *runSpatialPixels() {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    Class cls = NSClassFromString(@"SPSpatialScaler");
+    constexpr int n = 32;
+    auto make = [&](SPLiveScaleEngine engine, int w, int h) {
+        return [[cls alloc] initWithDevice:device inputW:n inputH:n outputW:w outputH:h engine:engine error:NULL];
+    };
+    bool integer = !make(SPLiveScaleInteger,48,48) && !make(SPLiveScaleInteger,64,96);
+    bool linear = true, bounded = true, sharper = true, format = true;
+    int linearError=0, edgeError=0;
+    for (bool reverse : {false,true}) {
+        auto value = [=](int x, int y, int size) {
+            if (reverse) x=size-1-x;
+            return x==y ? 128 : (x>y ? 232 : 24);
+        };
+        CVPixelBufferRef input=source(n,n,0);
+        CVPixelBufferRef nv12=source(n,n,0,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        if (!input || !nv12) {
+            if (input) CVPixelBufferRelease(input);
+            if (nv12) CVPixelBufferRelease(nv12);
+            return @{@"ok":@NO, @"case":@"Spatial fixture allocation"};
+        }
+        CVPixelBufferLockBaseAddress(input,0);
+        auto base=(uint8_t *)CVPixelBufferGetBaseAddress(input);
+        for (int y=0; y<n; ++y) for (int x=0; x<n; ++x) {
+            auto pixel=base+y*CVPixelBufferGetBytesPerRow(input)+4*x;
+            pixel[0]=pixel[1]=pixel[2]=value(x,y,n); pixel[3]=255;
+        }
+        CVPixelBufferUnlockBaseAddress(input,0);
+        int errors[2]={};
+        for (auto mode : {SPLiveScaleInteger,SPLiveScaleBilinear,SPLiveScaleEdgeAdaptive}) {
+            SPSpatialScaler *scaler=make(mode,2*n,2*n);
+            CVPixelBufferRef invalid=[scaler scaleBuffer:nv12 error:NULL];
+            format &= !invalid;
+            if (invalid) CVPixelBufferRelease(invalid);
+            CVPixelBufferRef result=[scaler scaleBuffer:input error:NULL];
+            if (!result) { bounded=false; continue; }
+            NSNumber *ratio=CFBridgingRelease(CVBufferCopyAttachment(result,CFSTR("app.openduckframe.integerScale"),NULL));
+            integer &= mode==SPLiveScaleInteger ? ratio.intValue==2 : !ratio;
+            CVPixelBufferLockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+            auto output=(uint8_t *)CVPixelBufferGetBaseAddress(result);
+            for (int y=0; y<2*n; ++y) for (int x=0; x<2*n; ++x) {
+                auto p=output+y*CVPixelBufferGetBytesPerRow(result)+4*x;
+                bounded &= p[0]>=24 && p[0]<=232 && p[0]==p[1] && p[1]==p[2] && p[3]==255;
+                if (mode==SPLiveScaleInteger) {
+                    integer &= p[0]==value(x/2,y/2,n);
+                    continue;
+                }
+                if (!x || !y || x==2*n-1 || y==2*n-1) continue;
+                if (mode==SPLiveScaleBilinear) {
+                    const int ix=(x-1)/2, iy=(y-1)/2, fx=x%2?1:3, fy=y%2?1:3;
+                    const int ref=((4-fx)*((4-fy)*value(ix,iy,n)+fy*value(ix,iy+1,n))
+                        +fx*((4-fy)*value(ix+1,iy,n)+fy*value(ix+1,iy+1,n))+8)/16;
+                    linear &= abs(ref-p[0])<=1;
+                }
+                errors[mode==SPLiveScaleBilinear?0:1] += abs(value(x,y,2*n)-p[0]);
+            }
+            CVPixelBufferUnlockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+            CVPixelBufferRelease(result);
+        }
+        CVPixelBufferRelease(input); CVPixelBufferRelease(nv12);
+        sharper &= errors[1]<errors[0];
+        linearError+=errors[0]; edgeError+=errors[1];
+    }
+    return @{@"case":@"Integer copy, bilinear reference, both diagonals",
+             @"ok":@(integer && linear && bounded && sharper && format),
+             @"exactBlocks":@(integer), @"matchesBilinear":@(linear), @"bounded":@(bounded),
+             @"rejectsNV12":@(format), @"bilinearAbsoluteError":@(linearError), @"edgeAbsoluteError":@(edgeError)};
+}
+
+// A sharp step would ring with an unrestricted cubic filter. The transition
+// retains the cubic weights (0.203125 and 0.796875 at quarter positions),
+// while every texel on the flat sides has to stay on its own plateau.
+static NSDictionary *runCubicSteps() {
+    id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+    Class cls=NSClassFromString(@"SPSpatialScaler");
+    SPSpatialScaler *scaler=[[cls alloc] initWithDevice:device inputW:32 inputH:32
+        outputW:64 outputH:64 engine:SPLiveScaleCatmullRom error:NULL];
+    bool bounded=true, cubic=true;
+    for (bool vertical : {false,true}) {
+        CVPixelBufferRef input=source(32,32,0);
+        if (!input) return @{@"case":@"Cubic fixture allocation", @"ok":@NO};
+        CVPixelBufferLockBaseAddress(input,0);
+        for (int y=0; y<32; ++y) for (int x=0; x<32; ++x) {
+            auto p=(uint8_t*)CVPixelBufferGetBaseAddress(input)+y*CVPixelBufferGetBytesPerRow(input)+4*x;
+            p[0]=(vertical?x:y)<16 ? 24:232;
+            p[1]=256-p[0]; p[2]=100; p[3]=255;
+        }
+        CVPixelBufferUnlockBaseAddress(input,0);
+        CVPixelBufferRef out=[scaler scaleBuffer:input error:NULL];
+        CVPixelBufferRelease(input);
+        if (!out) return @{@"case":@"Cubic output missing", @"ok":@NO};
+        CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+        for (int y=0; y<64; ++y) for (int x=0; x<64; ++x) {
+            auto p=(uint8_t*)CVPixelBufferGetBaseAddress(out)+y*CVPixelBufferGetBytesPerRow(out)+4*x;
+            int pos=vertical?x:y;
+            if (pos==31 || pos==32) {
+                int value=pos==31 ? 66:190;
+                cubic &= abs(p[0]-value)<=1 && abs(p[1]-(256-value))<=1;
+            } else {
+                int value=pos<31 ? 24:232;
+                bounded &= p[0]==value && p[1]==256-value;
+            }
+            bounded &= p[2]==100 && p[3]==255;
+        }
+        CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(out);
+    }
+    return @{@"case":@"Catmull-Rom horizontal and vertical steps", @"ok":@(bounded&&cubic),
+             @"plateausExact":@(bounded), @"quarterWeights":@(cubic)};
+}
+
 // Stop can discard the scaler while its GPU commands are still running.
 // The source outlives those commands, as it does in the live job queue.
 static NSDictionary *runSpatialTeardown(SPLiveScaleEngine engine) {
@@ -645,7 +800,7 @@ static NSDictionary *runSpatialTeardown(SPLiveScaleEngine engine) {
         }
         if (dispatch_group_wait(jobs, dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC))) break;
     }
-    return @{@"case":engine == SPLiveScaleMetalFX ? @"MetalFX stop while busy" : @"Lanczos stop while busy",
+    return @{@"case":@"Spatial stop while busy", @"engine":@(engine),
              @"ok":@(submitted == rounds*2 && received->load() == submitted),
              @"submitted":@(submitted), @"completed":@(received->load())};
 }
@@ -676,12 +831,13 @@ static NSDictionary *runSpatialResizes(SPLiveScaleEngine engine) {
         CVPixelBufferRelease(frame);
         return ok;
     };
-    BOOL wide=verify(2560,1600,3456,2160);
+    const bool integer=engine==SPLiveScaleInteger;
+    BOOL wide=integer ? verify(2560,1600,2560,1600) : verify(2560,1600,3456,2160);
     BOOL kept=verify(3840,2160,3840,2160);
-    BOOL portrait=verify(720,1440,1080,2160);
+    BOOL portrait=integer ? verify(720,1440,720,1440) : verify(720,1440,1080,2160);
     BOOL doubled=verify(1280,720,2560,1440);
     [p stop];
-    return @{@"case":engine==SPLiveScaleMetalFX ? @"MetalFX resize" : @"Lanczos resize",
+    return @{@"case":@"Spatial resize", @"engine":@(engine),
              @"ok":@(wide && kept && portrait && doubled && !r.outputWidth && !r.outputHeight),
              @"wide":@(wide), @"kept4K":@(kept), @"portrait":@(portrait), @"doubled":@(doubled)};
 }
@@ -773,18 +929,28 @@ static NSDictionary *runLivePlan(void) {
 
 int main(int argc,const char **argv) { @autoreleasepool {
     if(argc<2 || !dlopen(argv[1],RTLD_NOW|RTLD_LOCAL)) { fprintf(stderr,"dlopen: %s\n",dlerror()); return 2; }
-    if(![NSClassFromString(@"SPLowLatencyEngine") isSupported]) { puts("SKIP: Apple low latency is unavailable on this Mac"); return 0; }
+    const BOOL spatial = argc>2 && !strcmp(argv[2],"spatial");
+    if(!spatial && ![NSClassFromString(@"SPLowLatencyEngine") isSupported]) { puts("SKIP: Apple low latency is unavailable on this Mac"); return 0; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {
         if (argc>2 && !strcmp(argv[2],"game")) {
-            NSDictionary *result=runGameRate();
+            NSMutableDictionary *result=[runGameRate() mutableCopy];
+            NSDictionary *scaled=runGameSpatialReuse(2);
+            NSDictionary *quadScale=runGameSpatialReuse(4);
+            result[@"spatialQuad"]=quadScale;
+            result[@"spatialReuse"]=scaled;
+            result[@"cacheGuards"]=@(runLiveInputReuse());
+            result[@"ok"]=@([result[@"ok"] boolValue] && [scaled[@"ok"] boolValue] && [quadScale[@"ok"] boolValue] && [result[@"cacheGuards"] boolValue]);
             NSData *json=[NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
             fwrite(json.bytes,1,json.length,stdout); putchar('\n');
             exit([result[@"ok"] boolValue]?0:1);
         }
         const BOOL teardown = argc>2 && !strcmp(argv[2],"teardown");
-        if (teardown || (argc>2 && !strcmp(argv[2],"upscale"))) {
+        if (spatial || teardown || (argc>2 && !strcmp(argv[2],"upscale"))) {
             BOOL ok=YES;
-            NSArray *cases=teardown ? @[runSpatialTeardown(SPLiveScaleMetalFX), runSpatialTeardown(SPLiveScaleLanczos)] : runUpscales();
+            NSArray *cases=spatial ? @[runSpatialPixels(), runCubicSteps(),
+                runSpatialResizes(SPLiveScaleInteger), runSpatialResizes(SPLiveScaleBilinear), runSpatialResizes(SPLiveScaleEdgeAdaptive), runSpatialResizes(SPLiveScaleCatmullRom),
+                runSpatialTeardown(SPLiveScaleInteger), runSpatialTeardown(SPLiveScaleBilinear), runSpatialTeardown(SPLiveScaleEdgeAdaptive), runSpatialTeardown(SPLiveScaleCatmullRom)] :
+                teardown ? @[runSpatialTeardown(SPLiveScaleMetalFX), runSpatialTeardown(SPLiveScaleLanczos)] : runUpscales();
             for (NSDictionary *item in cases) {
                 ok=ok && [item[@"ok"] boolValue];
                 NSData *json=[NSJSONSerialization dataWithJSONObject:item options:NSJSONWritingSortedKeys error:nil];

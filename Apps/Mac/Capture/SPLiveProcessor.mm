@@ -4,6 +4,9 @@
 #import "SPFrameBudgetMetal.h"
 #import "SPLowLatencyEngine.h"
 #import "SPGamePredictor.h"
+#include "SPGamePredictionPolicy.hpp"
+#include "SPGameTurnCheck.hpp"
+#import "SPGameInputMonitor.h"
 #import "SPAppleLowLatencySR.h"
 #import "SPAppleVideoSR.h"
 #import "SPAnime4K.h"
@@ -20,6 +23,7 @@
 #import "SPRateSchedule.hpp"
 #include "SPVideoCadence.hpp"
 #include "SPDisplayMatch.hpp"
+#include "SPGameCadence.hpp"
 #include "SPLiveSceneCut.hpp"
 #import "SPLiveDisplayQueue.h"
 #include "SPLiveSRTime.hpp"
@@ -71,8 +75,18 @@
 #include <vector>
 #include <type_traits>
 
+static NSString *SPSinglePassScaler(SPLiveScaleEngine engine) {
+    switch (engine) {
+        case SPLiveScaleInteger: return @"spScaleInteger";
+        case SPLiveScaleBilinear: return @"spScaleBilinear";
+        case SPLiveScaleEdgeAdaptive: return @"spScaleEdgeAdaptive";
+        case SPLiveScaleCatmullRom: return @"spScaleCatmullRom";
+        default: return nil;
+    }
+}
+
 static BOOL SPLiveIsSpatialScaleEngine(SPLiveScaleEngine engine) {
-    return engine == SPLiveScaleMetalFX || engine == SPLiveScaleLanczos;
+    return engine == SPLiveScaleMetalFX || engine == SPLiveScaleLanczos || SPSinglePassScaler(engine) != nil;
 }
 
 static BOOL SPLiveIsArtCNNScaleEngine(SPLiveScaleEngine engine) {
@@ -732,6 +746,7 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
 @interface SPLivePlanRequest ()
 /// Prepared alongside the ordinary game engine. Never reuse it across plan changes.
 @property (nonatomic, strong) SPGamePredictor *gamePredictor;
+@property (nonatomic) uint64_t gameInputEpoch;
 @property (nonatomic) BOOL sourceDetailPreserved;
 @property (nonatomic) BOOL sharedInterpolationInput;
 /// Share the smaller grid between motion and generated-frame scaling only.
@@ -762,7 +777,9 @@ static NSSize SPLiveScaleOutput(NSSize input, SPLivePlanRequest *request) {
     if (!SPLiveIsSpatialScaleEngine(request.scaleEngine)) return SPLiveAutomaticAppleOutput(input, request);
     if (input.width < 2 || input.height < 2) return NSZeroSize;
     const double factor = std::min({2.0, 3840.0 / input.width, 2160.0 / input.height});
-    if (factor <= 1) return input;
+    // A fractional last step would undo the pixel-art grid. A source too
+    // large for a full 2x step stays at native size, with interpolation intact.
+    if (factor <= 1 || (request.scaleEngine == SPLiveScaleInteger && factor < 2)) return input;
     return NSMakeSize(2 * lround(input.width * factor / 2), 2 * lround(input.height * factor / 2));
 }
 NSString *const SPScaleNoteSlow = @"这台 Mac 跟不上这个尺寸的超分";
@@ -970,6 +987,11 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
 }
 
 @implementation SPLivePlanRequest
+- (instancetype)init {
+    if (!(self = [super init])) return nil;
+    _predictionPercent = 100;
+    return self;
+}
 - (id)copyWithZone:(NSZone *)zone {
     (void)zone;
     SPLivePlanRequest *copy = [[SPLivePlanRequest alloc] init];
@@ -999,7 +1021,16 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     copy.rifeStreamEnabled = self.rifeStreamEnabled;
     copy.automaticVideoCadence = self.automaticVideoCadence;
     copy.favorsLatency = self.favorsLatency;
+    copy.gameAdaptiveRate = self.gameAdaptiveRate;
+    copy.gameTargetFPS = self.gameTargetFPS;
     copy.predictsGameFrames = self.predictsGameFrames;
+    copy.predictionPercent = self.predictionPercent;
+    copy.automaticPrediction = self.automaticPrediction;
+    copy.neuralMotion = self.neuralMotion;
+    copy.mouseWarpEnabled = self.mouseWarpEnabled;
+    copy.measureMouseLatency = self.measureMouseLatency;
+    copy.gameTargetPID = self.gameTargetPID;
+    copy.gameInputEpoch = self.gameInputEpoch;
     copy.interpolateDuringStartup = self.interpolateDuringStartup;
     copy.lowLatencyProcessingPreset = self.lowLatencyProcessingPreset;
     copy.startsLight = self.startsLight;
@@ -1030,6 +1061,7 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _horizontal;
     id<MTLComputePipelineState> _vertical;
+    id<MTLComputePipelineState> _singlePass;
     id<MTLFXSpatialScaler> _metalFX;
     CVMetalTextureCacheRef _cache;
     CVPixelBufferPoolRef _outputPool;
@@ -1048,6 +1080,12 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
                          error:(NSError **)error {
     if (!(self = [super init])) return nil;
     _device = device;
+    if (inputW < 1 || inputH < 1 || outputW < 1 || outputH < 1 ||
+        (engine == SPLiveScaleInteger && (outputW % inputW || outputH % inputH ||
+                                         outputW / inputW != outputH / inputH))) {
+        if (error) *error = SPLiveError(33, SPScaleNoteOutput);
+        return nil;
+    }
     _inputW = inputW;
     _inputH = inputH;
     _outputW = outputW;
@@ -1085,6 +1123,16 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     }
     id<MTLLibrary> library = [device newDefaultLibrary];
     NSError *functionError = nil;
+    NSString *kernel = SPSinglePassScaler(engine);
+    if (kernel) {
+        id<MTLFunction> function = [library newFunctionWithName:kernel];
+        _singlePass = function ? [device newComputePipelineStateWithFunction:function error:&functionError] : nil;
+        if (!_singlePass) {
+            if (error) *error = functionError ?: SPLiveError(23, SPScaleNoteUnsupported);
+            return nil;
+        }
+        return self;
+    }
     id<MTLFunction> horizontal = [library newFunctionWithName:@"spLanczosHorizontal"];
     id<MTLFunction> vertical = [library newFunctionWithName:@"spLanczosVertical"];
     _horizontal = horizontal ? [device newComputePipelineStateWithFunction:horizontal error:&functionError] : nil;
@@ -1107,7 +1155,7 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
 // reads and writes. Output surfaces can remain in the presentation queue.
 // Don't allocate either for the unused comparison scaler.
 - (CVPixelBufferRef)copyScaleDestination {
-    if (!_scratch) {
+    if (!_singlePass && !_scratch) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:(_metalFX ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float)
             width:(NSUInteger)_outputW height:(NSUInteger)(_metalFX ? _outputH : _inputH) mipmapped:NO];
@@ -1127,7 +1175,13 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     }
     CVPixelBufferRef result = NULL;
     CVPixelBufferPoolCreatePixelBuffer(NULL, _outputPool, &result);
-    if (result) CVBufferRemoveAllAttachments(result);
+    if (result) {
+        CVBufferRemoveAllAttachments(result);
+        if (_engine == SPLiveScaleInteger) {
+            CVBufferSetAttachment(result, CFSTR("app.openduckframe.integerScale"),
+                                  (__bridge CFNumberRef)@(_outputW / _inputW), kCVAttachmentMode_ShouldNotPropagate);
+        }
+    }
     return result;
 }
 
@@ -1146,6 +1200,17 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
 - (BOOL)encodeSource:(CVPixelBufferRef)source result:(CVPixelBufferRef *)result
                token:(uint64_t)token completion:(SPFRCEngineCompletion)completion error:(NSError **)error {
     if (!source) return NO;
+    if (_singlePass) {
+        // The live timeline can round odd capture dimensions down by one.
+        // Reject a different source before the same-size fast path as well.
+        const size_t w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source);
+        if (CVPixelBufferGetPixelFormatType(source) != kCVPixelFormatType_32BGRA ||
+            (w != _inputW && (w & ~size_t(1)) != _inputW) ||
+            (h != _inputH && (h & ~size_t(1)) != _inputH)) {
+            if (error) *error = SPLiveError(25, @"缩放纹理失败");
+            return NO;
+        }
+    }
     if (_inputW == _outputW && _inputH == _outputH) {
         CVPixelBufferRef copy = CVPixelBufferRetain(source);
         if (completion) completion(token, copy, 0, nil);
@@ -1182,6 +1247,25 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
                       sourceSize:MTLSizeMake((NSUInteger)_outputW, (NSUInteger)_outputH, 1)
                        toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blitOut endEncoding];
+    } else if (_singlePass) {
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        if (!encoder) {
+            CFRelease(inputRef); CFRelease(outputRef);
+            CVPixelBufferRelease(destination);
+            if (error) *error = SPLiveError(26, @"缩放 GPU 失败");
+            return NO;
+        }
+        [encoder setComputePipelineState:_singlePass];
+        [encoder setTexture:input atIndex:0];
+        [encoder setTexture:output atIndex:1];
+        if (_engine == SPLiveScaleInteger) {
+            const uint32_t factor = _outputW / _inputW;
+            [encoder setBytes:&factor length:sizeof(factor) atIndex:0];
+        }
+        const NSUInteger tw = _singlePass.threadExecutionWidth;
+        const NSUInteger th = MIN((NSUInteger)8, _singlePass.maxTotalThreadsPerThreadgroup / tw);
+        [encoder dispatchThreads:MTLSizeMake(_outputW, _outputH, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+        [encoder endEncoding];
     } else {
         id<MTLComputeCommandEncoder> horizontal = [command computeCommandEncoder];
         [horizontal setComputePipelineState:_horizontal];
@@ -1607,6 +1691,7 @@ static sp::DisplayQueueFrame SPDisplayFrameTiming(SPDisplayFrameRequest *frame) 
 @public
     sp::DisplaySlotWindow timing;
     spAirDisplayPolicyB::RefreshHistory ruleBHistory;
+    int64_t minimumPeriodNs;
     bool ruleBEnabled;
     int64_t selectionScanEndedHostTicks;
     int64_t discardReportsStartedHostTicks, discardReportsEndedHostTicks;
@@ -1853,6 +1938,16 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
 }
 #endif
 
+enum class SPGameDisplayMode { none, pair, burst, nativeOriginal, nativeScaled };
+
+// One atomic snapshot for both display paths. Matches Enhancement.metal.
+struct SPLiveLook {
+    uint16_t mask = 0;
+    uint16_t sharpness = 0;
+    float white = 1;
+};
+static_assert(sizeof(SPLiveLook)==8);
+
 @interface SPLivePreviewView () <CAMetalDisplayLinkDelegate>
 #if ODF_AIR_RIFE_PRESCALE_DIAGNOSTIC
 @property (atomic, strong, nullable) SPPresentedVideoRecorder *presentedVideoRecorder;
@@ -1890,7 +1985,7 @@ static NSDictionary *SPAirFusedRenderExport(const SPAirFusedRenderPtr &record) {
     consumes:(std::vector<SPAirSlotConsumeEvent> *)consumes consumeTotal:(uint64_t *)consumeTotal snapshot:(SPAirSlotSnapshot *)snapshot;
 - (BOOL)copyAirSlotCallbacks:(std::vector<SPAirSlotCallbackEvent> *)events total:(uint64_t *)total
     mainCallerSynchronouslyOnProcessorQueue:(BOOL)safe unsupported:(uint64_t *)unsupported;
-- (void)setLowLatencyPresentationEnabled:(BOOL)enabled gamePair:(BOOL)gamePair;
+- (void)setLowLatencyPresentationEnabled:(BOOL)enabled game:(SPGameDisplayMode)game;
 - (BOOL)boundedPresentationEnabled;
 @end
 
@@ -1920,13 +2015,19 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     spAirDisplayPolicyB::Decision _airRuleBLastDecision;
     uint64_t _airRuleBDecisionCount;
     std::size_t _airRuleBLastHistoryCount;
-    std::atomic<uint64_t> _displaySlotExpired, _displaySlotRetired, _displaySlotBusy, _displaySlotNoFrame;
+    std::atomic<uint64_t> _displaySlotExpired, _displaySlotRetired, _displaySlotNoFrame;
+    // Both counts are updated and sampled under _presentationMutex.
+    uint64_t _displaySlotOverlap, _displaySlotInflightLimit;
     std::mutex _presentationMutex;
     NSMutableArray<SPDisplayFrameRequest *> *_pendingPresentations;
     sp::SPRational _lastSubmittedPresentationPTS;
     bool _haveSubmittedPresentationPTS;
     id<MTLRenderPipelineState> _pipeline;
+    std::atomic<SPLiveLook> _liveLook;
+    BOOL _hdrRequested, _hdrUnavailable;
+    id<MTLRenderPipelineState> _hdrPipeline;
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
+    id<MTLRenderPipelineState> _hdrLanczosPipeline;
     BOOL _airFusedRifePresentDiagnostic;
     id<MTLRenderPipelineState> _airFusedPresentPipeline;
     std::mutex _airFusedNotesMutex;
@@ -1964,7 +2065,9 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     spAirMeasurement::TracePtr _measurementTrace;
     std::atomic<bool> _airPerformanceEnabled;
     std::atomic<bool> _lowLatencyPresentationEnabled;
-    std::atomic<bool> _gamePairPresentation;
+    std::atomic<SPGameDisplayMode> _gamePresentation;
+    std::atomic<int64_t> _minimumDisplayPeriodNs, _gameSelectionReserveNs;
+    spAirDisplayPolicyB::GameSelectionReserve _gameSelectionReserve;
     std::atomic<int64_t> _selectionGuardNs;
     int64_t _diagnosticSelectionGuardNs;
     std::unique_ptr<SPAirFrameRing> _airCadenceFrames;
@@ -1996,7 +2099,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         _measurementTrace = std::make_shared<spAirMeasurement::Trace>(spAirMeasurement::viewCapacity);
     _airPerformanceEnabled.store(false);
     _lowLatencyPresentationEnabled.store(false);
-    _gamePairPresentation.store(false);
+    _gamePresentation.store(SPGameDisplayMode::none);
+    _minimumDisplayPeriodNs.store(0); _gameSelectionReserveNs.store(0);
     const BOOL legacyAirRecipe = SPAirBetaEnabled() ||
         (strcmp(getenv("ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC") ?: "", "1") == 0 &&
          strcmp(getenv("ODF_AIR_RIFE_PRESCALE_DIAGNOSTIC") ?: "", "1") == 0 &&
@@ -2028,7 +2132,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     _nextDisplaySlotToken = 0;
     _displayPreparationLeadNs.store(16000000);
     _displayDeadlineLeadNs.store(0);
-    _displaySlotExpired.store(0); _displaySlotRetired.store(0); _displaySlotBusy.store(0); _displaySlotNoFrame.store(0);
+    _displaySlotExpired.store(0); _displaySlotRetired.store(0); _displaySlotNoFrame.store(0);
     _renderQueue = dispatch_queue_create("app.openduckframe.display-slot-render",
         dispatch_queue_attr_make_with_autorelease_frequency(
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
@@ -2049,6 +2153,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     _airPreparedTextureDiagnostic = preparedTextures && strcmp(preparedTextures, "1") == 0;
     if (_airPreparedTextureDiagnostic) _preparedTextures = [[SPPreparedTextureMapper alloc] initWithDevice:_device];
 #endif
+    _liveLook.store(SPLiveLook{});
     _metalLayer = [CAMetalLayer layer];
     _metalLayer.device = _device;
     _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -2105,6 +2210,74 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     if (_cache) CFRelease(_cache);
 }
 
+- (BOOL)hdrSupported {
+    NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+    return !_hdrUnavailable && _device && screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1;
+}
+
+- (BOOL)hdrActive {
+    return _liveLook.load().white > 1;
+}
+
+- (BOOL)prepareHDRPipelines {
+    if (_hdrPipeline) return YES;
+    id<MTLLibrary> lib = [_device newDefaultLibrary];
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+    desc.vertexFunction = [lib newFunctionWithName:@"spPresentVertex"];
+    desc.fragmentFunction = [lib newFunctionWithName:@"spPresentFragment"];
+    if (!desc.vertexFunction || !desc.fragmentFunction) return NO;
+    id<MTLRenderPipelineState> standard = [_device newRenderPipelineStateWithDescriptor:desc error:NULL];
+    if (!standard) return NO;
+#if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
+    desc.fragmentFunction = [lib newFunctionWithName:@"spAirPresentLanczos"];
+    if (!desc.fragmentFunction) return NO;
+    _hdrLanczosPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:NULL];
+    if (!_hdrLanczosPipeline) return NO;
+#endif
+    _hdrPipeline = standard;
+    return YES;
+}
+
+- (void)updateLiveLook:(SPLiveLook)look {
+    // EDR headroom often starts at 1.0 and ramps up only after the layer
+    // requests it. Keep SDR levels until the screen grants real headroom.
+    NSScreen *screen = self.window.screen;
+    BOOL extended = _hdrRequested && screen && self.hdrSupported;
+    if (extended && ![self prepareHDRPipelines]) {
+        _hdrUnavailable = YES;
+        extended = NO;
+    }
+    if (extended != (_metalLayer.pixelFormat == MTLPixelFormatRGBA16Float)) {
+        CGColorSpaceRef sdr = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
+        CGColorSpaceRef hdr = extended ? CGColorSpaceCreateExtended(sdr) : NULL;
+        if (extended && !hdr) { _hdrUnavailable = YES; extended = NO; }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _metalLayer.pixelFormat = extended ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+        _metalLayer.colorspace = hdr ?: sdr;
+        _metalLayer.wantsExtendedDynamicRangeContent = extended;
+        [CATransaction commit];
+        if (hdr) CGColorSpaceRelease(hdr);
+        CGColorSpaceRelease(sdr);
+    }
+    // The extended Rec.709 profile preserves the original code values on
+    // the unfiltered side. Convert the linear luminance limit to that profile.
+    const CGFloat room = extended ? screen.maximumExtendedDynamicRangeColorComponentValue : 1;
+    look.white = std::isfinite(room) && room > 1 ? powf(MIN(2.f,(float)room),1.f/2.4f) : 1;
+    _liveLook.store(look);
+}
+
+- (void)setLiveLookCRT:(BOOL)crt scanlines:(BOOL)scanlines grid:(BOOL)grid
+             sharpness:(double)sharpness hdr:(BOOL)hdr {
+    NSAssert(NSThread.isMainThread, @"Live look configuration belongs to the main thread");
+    _hdrRequested = hdr;
+    SPLiveLook look;
+    look.mask = (crt ? 1 : 0) | (scanlines ? 2 : 0) | (grid ? 4 : 0);
+    if (std::isfinite(sharpness)) look.sharpness = (uint16_t)lround(std::clamp(sharpness,0.,1.) * 1000.);
+    [self updateLiveLook:look];
+}
+
 - (BOOL)setAirPerformanceEnabled:(BOOL)enabled captureWidth:(int)width captureHeight:(int)height {
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC && ODF_AIR_BETA_DIAGNOSTIC
     if (enabled && !_airFusedPresentPipeline) {
@@ -2139,15 +2312,19 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 - (BOOL)boundedPresentationEnabled {
     return [self airPerformanceEnabled] || _lowLatencyPresentationEnabled.load();
 }
-- (void)setLowLatencyPresentationEnabled:(BOOL)enabled gamePair:(BOOL)gamePair {
-    _gamePairPresentation.store(gamePair);
+- (void)setLowLatencyPresentationEnabled:(BOOL)enabled game:(SPGameDisplayMode)game {
+    _gamePresentation.store(game);
     if (_lowLatencyPresentationEnabled.exchange(enabled) != enabled) {
         std::lock_guard<std::mutex> lock(_presentationMutex);
         [self resetAirDisplayPolicyLocked];
     }
 }
 - (int64_t)selectionGuardNs {
-    return sp::presentationSelectionGuardNs(_lowLatencyPresentationEnabled.load(), _selectionGuardNs.load());
+    const auto game = _gamePresentation.load();
+    const bool timed = _lowLatencyPresentationEnabled.load() && game != SPGameDisplayMode::nativeOriginal;
+    const auto base = sp::presentationSelectionGuardNs(timed, _selectionGuardNs.load());
+    return timed && (game == SPGameDisplayMode::pair || game == SPGameDisplayMode::burst)
+        ? std::max(base, _gameSelectionReserveNs.load()) : base;
 }
 
 - (void)setPresentedVideoReadbackEnabled:(BOOL)enabled {
@@ -2248,6 +2425,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 
 - (void)refreshVisibilitySnapshot {
     NSAssert(NSThread.isMainThread, @"AppKit visibility must be read on the main thread");
+    if (_hdrRequested) [self updateLiveLook:_liveLook.load()];
     NSWindow *window = self.window;
     BOOL visible = window != nil && window.isVisible && !self.isHiddenOrHasHiddenAncestor;
     BOOL drawable = visible && (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
@@ -2581,11 +2759,14 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     const auto fallback = sp::outputQuad(pw, ph, fw, fh, fill);
     float hw = geometry.valid ? (float)(geometry.image.width / pw) : fallback.halfWidth;
     float hh = geometry.valid ? (float)(geometry.image.height / ph) : fallback.halfHeight;
+    // Keep the render quad on the very same pixel grid as pointer mapping.
+    const float cx = geometry.valid ? (float)((2*geometry.image.x + geometry.image.width - pw) / pw) : 0;
+    const float cy = geometry.valid ? (float)((ph - 2*geometry.image.y - geometry.image.height) / ph) : 0;
     float xyuv[16] = {
-        -hw, -hh, 0, 1,
-         hw, -hh, 1, 1,
-        -hw,  hh, 0, 0,
-         hw,  hh, 1, 0,
+        cx-hw, cy-hh, 0, 1,
+        cx+hw, cy-hh, 1, 1,
+        cx-hw, cy+hh, 0, 0,
+        cx+hw, cy+hh, 1, 0,
     };
     memcpy(v, xyuv, sizeof(xyuv));
 }
@@ -2597,24 +2778,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
              buffer:(id<MTLCommandBuffer>)command
            drawable:(id<CAMetalDrawable>)drawable
                fill:(BOOL)fill {
-    [self drawTexture:texture frameWidth:fw frameHeight:fh viewport:viewport buffer:command drawable:drawable fill:fill geometry:nullptr];
-}
-
-- (void)drawTexture:(id<MTLTexture>)texture
-         frameWidth:(float)fw frameHeight:(float)fh viewport:(MTLViewport)viewport
-             buffer:(id<MTLCommandBuffer>)command drawable:(id<CAMetalDrawable>)drawable
-               fill:(BOOL)fill geometry:(const sp::OutputGeometry *)geometry {
-    [self drawTexture:texture frameWidth:fw frameHeight:fh viewport:viewport buffer:command
-        drawable:drawable fill:fill geometry:geometry pipeline:_pipeline];
-}
-
-- (void)drawTexture:(id<MTLTexture>)texture
-         frameWidth:(float)fw frameHeight:(float)fh viewport:(MTLViewport)viewport
-             buffer:(id<MTLCommandBuffer>)command drawable:(id<CAMetalDrawable>)drawable
-               fill:(BOOL)fill geometry:(const sp::OutputGeometry *)geometry
-           pipeline:(id<MTLRenderPipelineState>)pipeline {
     [self drawTexture:texture frameWidth:fw frameHeight:fh viewport:viewport buffer:command drawable:drawable
-                 fill:fill geometry:geometry pipeline:pipeline columns:drawable.texture.width];
+                 fill:fill geometry:nullptr pipeline:_pipeline columns:drawable.texture.width look:SPLiveLook{}];
 }
 
 // The original covers the part of the enhanced picture left of the divider.
@@ -2625,14 +2790,25 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     if (!columns) return;
     [self drawTexture:texture frameWidth:(float)CVPixelBufferGetWidth(buffer) frameHeight:(float)CVPixelBufferGetHeight(buffer)
              viewport:viewport buffer:command drawable:drawable fill:fill geometry:geometry pipeline:_pipeline
-              columns:MIN(columns, drawable.texture.width)];
+              columns:MIN(columns, drawable.texture.width) look:SPLiveLook{}];
 }
 
 - (void)drawTexture:(id<MTLTexture>)texture
          frameWidth:(float)fw frameHeight:(float)fh viewport:(MTLViewport)viewport
              buffer:(id<MTLCommandBuffer>)command drawable:(id<CAMetalDrawable>)drawable
                fill:(BOOL)fill geometry:(const sp::OutputGeometry *)geometry
-           pipeline:(id<MTLRenderPipelineState>)pipeline columns:(NSUInteger)columns {
+           pipeline:(id<MTLRenderPipelineState>)pipeline columns:(NSUInteger)columns look:(SPLiveLook)look {
+    // A previously acquired drawable may still use the other format.
+    // Select by its actual texture rather than the layer's current state.
+    if (drawable.texture.pixelFormat == MTLPixelFormatRGBA16Float) {
+#if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
+        pipeline = pipeline == _airFusedPresentPipeline ? _hdrLanczosPipeline : _hdrPipeline;
+#else
+        pipeline = _hdrPipeline;
+#endif
+    } else {
+        look.white = 1;
+    }
     float quad[16];
     [self writeQuad:quad viewportWidth:(float)viewport.width height:(float)viewport.height frameWidth:fw frameHeight:fh fill:fill geometry:geometry];
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2645,6 +2821,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     [enc setRenderPipelineState:pipeline];
     [enc setVertexBytes:quad length:sizeof(quad) atIndex:0];
     [enc setFragmentTexture:texture atIndex:0];
+    [enc setFragmentBytes:&look length:sizeof(look) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [enc endEncoding];
 }
@@ -2876,7 +3053,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     const auto incoming = SPDisplayFrameTiming(frame);
     auto decision = sp::admitDisplayFrame(timings, incoming, _haveSubmittedPresentationPTS, _lastSubmittedPresentationPTS);
     if (decision == sp::DisplayAdmission::full && _lowLatencyPresentationEnabled.load() &&
-        spAirDisplayPolicyB::canRetireHead(timings, incoming, SPHostToNs(frame.enqueueHost), _airDisplayRefreshHistory)) {
+        spAirDisplayPolicyB::canRetireHead(timings, incoming, SPHostToNs(frame.enqueueHost), _airDisplayRefreshHistory,
+            _gamePresentation.load()==SPGameDisplayMode::none ? 0 : _minimumDisplayPeriodNs.load())) {
         displaced = _pendingPresentations.firstObject;
         if (_airCadenceFrames) _airCadenceFrames->append(SPAirFrameRecord(displaced, SPAirFrameKind::discarded,
             SPAirFrameReason::queueFull, SPAirFrameStage::admission, nil, frame));
@@ -2910,7 +3088,9 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 
 - (void)updateDisplayLinkConfiguration {
     NSAssert(NSThread.isMainThread, @"display-link configuration belongs to its main run loop");
-    double maximum = self.window.screen.maximumFramesPerSecond ?: NSScreen.mainScreen.maximumFramesPerSecond;
+    const NSInteger physical = self.window.screen.maximumFramesPerSecond;
+    _minimumDisplayPeriodNs.store(spAirDisplayPolicyB::minimumPeriodNs(physical));
+    double maximum = physical ?: NSScreen.mainScreen.maximumFramesPerSecond;
     if (maximum <= 0) maximum = 60;
     float preferred = (float)MAX(1, maximum);
     _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(preferred, preferred, preferred);
@@ -3032,6 +3212,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 
 - (void)resetAirDisplayPolicyLocked {
     _airDisplayRefreshHistory.reset();
+    _gameSelectionReserve = {};
+    _gameSelectionReserveNs.store(0);
     _airRuleBLastDecision = {};
     _airRuleBDecisionCount = 0; _airRuleBLastHistoryCount = 0;
     if (_prospectiveSlot) _prospectiveSlot->ruleBEnabled = false;
@@ -3072,7 +3254,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 - (int64_t)presentationPreparationLeadNs { return _displayPreparationLeadNs.load(); }
 - (int64_t)presentationSelectionLeadNs {
     int64_t lead = _displayDeadlineLeadNs.load();
-    return lead > 0 ? lead + sp::presentationSelectionGuardNs(true, _selectionGuardNs.load()) : 0;
+    return lead > 0 ? lead + sp::presentationSelectionGuardNs(true, [self selectionGuardNs]) : 0;
 }
 
 - (void)recordDisplayTimerTraceLocked:(SPDisplayTimerTrace)trace {
@@ -3103,13 +3285,14 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 
 - (NSDictionary *)displaySlotDiagnostics {
     std::array<SPDisplayTimerTrace, 64> history;
-    uint64_t total; NSUInteger pendingFrames; bool pendingSlot;
+    uint64_t total, overlap, inflightLimit; NSUInteger pendingFrames; bool pendingSlot;
     bool ruleBEnabled;
     spAirDisplayPolicyB::Decision ruleBDecision;
     uint64_t ruleBDecisionCount; std::size_t ruleBHistoryCount;
     {
         std::lock_guard<std::mutex> lock(_presentationMutex);
         history = _displayTimerTrace; total = _displayTimerTraceCount;
+        overlap = _displaySlotOverlap; inflightLimit = _displaySlotInflightLimit;
         pendingFrames = _pendingPresentations.count; pendingSlot = _prospectiveSlot != nil;
         ruleBEnabled = [self boundedPresentationEnabled]; ruleBDecision = _airRuleBLastDecision;
         ruleBDecisionCount = _airRuleBDecisionCount; ruleBHistoryCount = _airRuleBLastHistoryCount;
@@ -3136,7 +3319,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         @"expiredSlotsLifetime": @(_displaySlotExpired.load()),
         @"expiredInConsumeLifetime": @(_displaySlotExpiredInConsume.load()),
         @"expiredByCallbackLifetime": @(_displaySlotExpiredByCallback.load()),
-        @"retiredSlotsLifetime": @(_displaySlotRetired.load()), @"busySlotsLifetime": @(_displaySlotBusy.load()),
+        @"retiredSlotsLifetime": @(_displaySlotRetired.load()), @"busySlotsLifetime": @(overlap + inflightLimit),
+        @"overlappingCallbacksLifetime": @(overlap), @"inflightLimitSlotsLifetime": @(inflightLimit),
         @"noFrameSlotsLifetime": @(_displaySlotNoFrame.load()), @"preparationLeadNs": @(_displayPreparationLeadNs.load()),
         @"selectionGuardNs": @([self selectionGuardNs]), @"timerLeewayNs": @50000, @"timerStrict": @YES,
         @"ruleB": @{ @"enabled": @(ruleBEnabled), @"historyCapacity": @8, @"decisionCountInContext": @(ruleBDecisionCount),
@@ -3199,8 +3383,13 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
                 slotEvent.generation = context.generation; slotEvent.config = context.config; slotEvent.epoch = context.measurementEpoch; slotEvent.clock = context.clockEpoch;
                 slotEvent.contextUnderPresentationMutex = true; slotEvent.observedToken = _prospectiveSlot ? _prospectiveSlot->timing.token : 0;
             }
-            if (_prospectiveSlot && !sp::canReplaceDisplaySlot(_prospectiveSlot->timing, context, nowNs)) {
-                _displaySlotBusy.fetch_add(1); recordCallback(SPAirSlotCallbackOutcome::busy); return; // preserve an older slot that is still usable
+            const bool overlap = _prospectiveSlot && !sp::canReplaceDisplaySlot(_prospectiveSlot->timing, context, nowNs);
+            const auto game = _gamePresentation.load();
+            const int64_t period = game == SPGameDisplayMode::pair || game == SPGameDisplayMode::burst
+                ? _minimumDisplayPeriodNs.load() : 0;
+            _gameSelectionReserveNs.store(_gameSelectionReserve.observe(nowNs, period, overlap));
+            if (overlap) {
+                ++_displaySlotOverlap; recordCallback(SPAirSlotCallbackOutcome::busy); return; // preserve an older slot that is still usable
             }
             if (_prospectiveSlot) {
                 if (sp::sameDisplaySlotContext(_prospectiveSlot->timing.context, context)) {
@@ -3217,6 +3406,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
             if (slot->ruleBEnabled) {
                 _airDisplayRefreshHistory.observe(slot->timing.displayNs);
                 slot->ruleBHistory = _airDisplayRefreshHistory;
+                slot->minimumPeriodNs = _minimumDisplayPeriodNs.load();
             }
             _prospectiveSlot = slot;
             _displayPreparationLeadNs.store(sp::displayPreparationLeadNs(slot->timing));
@@ -3266,7 +3456,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
                 _displaySlotRetired.fetch_add(1); trace.outcome = SPDisplayTimerOutcome::retired; [self recordDisplayTimerTraceLocked:trace]; return;
             }
             if (_inflightDraws.load() >= 2) {
-                _displaySlotBusy.fetch_add(1); trace.outcome = SPDisplayTimerOutcome::gpuBusy; [self recordDisplayTimerTraceLocked:trace]; return;
+                ++_displaySlotInflightLimit; trace.outcome = SPDisplayTimerOutcome::gpuBusy; [self recordDisplayTimerTraceLocked:trace]; return;
             }
             for (NSInteger i = (NSInteger)_pendingPresentations.count - 1; i >= 0; --i) {
                 SPDisplayFrameRequest *pending = _pendingPresentations[(NSUInteger)i];
@@ -3292,8 +3482,16 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
             for (SPDisplayFrameRequest *pending in _pendingPresentations) timings.push_back(SPDisplayFrameTiming(pending));
             const uint64_t measurementChoiceBegin = _measurementTrace ? SPHostNow() : 0;
             const bool ruleBEnabled = slot->ruleBEnabled && [self boundedPresentationEnabled];
-            const auto ruleB = spAirDisplayPolicyB::decide(timings, slot->timing.displayNs,
-                slot->ruleBHistory.intervals, slot->ruleBHistory.count, ruleBEnabled, _gamePairPresentation.load());
+            // Native originals have no playout offset. A direct original
+            // can use the shorter window at selection. GPU scaling may
+            // complete in bursts, so keep the full window at submission
+            // without counting time already reserved by the display link.
+            const auto game = _gamePresentation.load();
+            const auto target = game == SPGameDisplayMode::nativeScaled ? slot->timing.deadlineNs : slot->timing.displayNs;
+            const auto ruleB = spAirDisplayPolicyB::decide(timings, target,
+                slot->ruleBHistory.intervals, slot->ruleBHistory.count, ruleBEnabled, game == SPGameDisplayMode::pair,
+                game == SPGameDisplayMode::nativeOriginal ? lockAcquiredNs : 0,
+                game == SPGameDisplayMode::none ? 0 : slot->minimumPeriodNs);
             const auto selected = ruleB.selected;
             if (ruleBEnabled) {
                 _airRuleBLastDecision = ruleB; _airRuleBLastHistoryCount = slot->ruleBHistory.count;
@@ -3595,35 +3793,37 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     BOOL diagnosticSource = SPSourceGeometryValue(captureGeometry, diagnosticGeometry);
     sp::visualOutputGeometry(diagnosticSource ? &diagnosticGeometry : nullptr, seen, (int)fw, (int)fh, size.width, size.height, fillTarget, cropState);
     NSString *cropStatus = cropState == sp::SurfaceCropState::validated ? @"metadata-valid-unapplied" : (cropState == sp::SurfaceCropState::targetAspectMismatch ? @"target-aspect-mismatch-unapplied" : @"metadata-unavailable-unapplied");
+    NSNumber *integerTag = CFBridgingRelease(CVBufferCopyAttachment(primary, CFSTR("app.openduckframe.integerScale"), NULL));
+    const int integerScale = [integerTag isKindOfClass:NSNumber.class] ? integerTag.intValue : 0;
     sp::SharedGeometry geometryCandidate{};
     sp::GeometrySource sourceGeometry{};
     if (counts && SPSourceGeometryValue(captureGeometry, sourceGeometry)) {
         std::lock_guard<std::mutex> lock(self->_geometryMutex);
         geometryCandidate=self->_sharedGeometry.candidate(sourceGeometry, seen, seenConfig, seenEpoch, diagnosticDisplayID,
-            (int)size.width, (int)size.height, (int)fw, (int)fh, fillTarget);
+            (int)size.width, (int)size.height, (int)fw, (int)fh, fillTarget, integerScale);
     }
     // If this drawable cannot be tied to the current verified geometry,
     // no earlier mapping may remain active while it is being presented.
     if (counts && !geometryCandidate.valid) [self invalidateSharedGeometry];
     id imageRectPixels = [NSNull null];
-    auto shownGeometry = sp::outputGeometry({0,0,size.width,size.height},{0,0,fw,fh},fillTarget,1);
+    auto shownGeometry = sp::outputGeometry({0,0,size.width,size.height},{0,0,fw,fh},fillTarget,1,integerScale);
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
     if (fusedPresentation) shownGeometry = geometryCandidate.valid ? geometryCandidate.render : fusedGeometry;
 #endif
     if (shownGeometry.valid) imageRectPixels = @[@(shownGeometry.image.x), @(shownGeometry.image.y),
         @(shownGeometry.image.width), @(shownGeometry.image.height)];
     MTLViewport full = {0, 0, size.width, size.height, 0, 1};
-#if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
-    [self drawTexture:a frameWidth:fw frameHeight:fh viewport:full buffer:command drawable:drawable fill:fillTarget
-              geometry:geometryCandidate.valid ? &geometryCandidate.render : (fusedPresentation ? &fusedGeometry : nullptr)
-              pipeline:renderPipeline];
-#else
-    [self drawTexture:a frameWidth:fw frameHeight:fh viewport:full buffer:command drawable:drawable fill:fillTarget
-              geometry:geometryCandidate.valid ? &geometryCandidate.render : nullptr];
+#if !ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
+    id<MTLRenderPipelineState> renderPipeline = _pipeline;
 #endif
+    SPLiveLook look = mode == SPLiveViewOriginal ? SPLiveLook{} : _liveLook.load();
+    if (integerScale > 0 && mode != SPLiveViewOriginal) look.mask |= 8;
+    const auto *geometry = geometryCandidate.valid ? &geometryCandidate.render : &shownGeometry;
+    [self drawTexture:a frameWidth:fw frameHeight:fh viewport:full buffer:command drawable:drawable fill:fillTarget
+              geometry:geometry pipeline:renderPipeline columns:drawable.texture.width look:look];
     if (mode == SPLiveViewCompare && b)
         [self drawOriginal:b buffer:secondary viewport:full command:command drawable:drawable fill:fillTarget
-                  geometry:geometryCandidate.valid ? &geometryCandidate.render : nullptr];
+                  geometry:geometry];
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
     SPAirFusedRenderPtr fusedRecord;
     if (_airFusedRenderNotes && fusedPresentation) {
@@ -3945,6 +4145,8 @@ static void SPReleaseSRJob(SPSRJob *job) {
 
 struct SPPlaySlot {
     int64_t forecastReleaseHost = 0;
+    uint64_t forecastFrom = 0;
+    CGPoint forecastMotion = CGPointZero;
     sp::SPRational pts{};
     uint64_t jobID = 0, clockEpoch = 0, measurementEpoch = 0;
     int64_t targetHost = 0;
@@ -3975,7 +4177,15 @@ struct SPRateBudgetWindowSample {
     uint64_t planned = 0, dropped = 0;
 };
 
+struct SPGamePresentation {
+    double time;
+    int64_t processingNs;
+    bool forecast;
+};
+
 struct SPFrameMark {
+    bool forecast = false;
+    bool mouseCompensated = false;
     int processingWidth = 0, processingHeight = 0;
     uint64_t jobID = 0, clockEpoch = 0;
     int64_t readyHost = 0;
@@ -4039,6 +4249,16 @@ static NSArray *SPRifeJobPairClockValues(const SPLiveJob *job) {
         [values addObject:SPRifePairClockValue(job->pairClock[i],job->frameA,job->frameB)];
     return values;
 }
+
+// The headless game-overload contract never registers an input listener.
+@interface SPGameRetractionReplay : SPGameInputMonitor
+@property(nonatomic) int64_t retractHost;
+@end
+@implementation SPGameRetractionReplay
+- (BOOL)shouldRetractForecastForCaptureHost:(int64_t)capture {
+    return capture > 0 && capture == self.retractHost;
+}
+@end
 
 @interface SPLiveProcessor (SPRifePairClockPrivate)
 - (void)airDetachSessionServiceTrace:(nullable SPRifeBridge *)bridge reason:(NSString *)reason;
@@ -4214,8 +4434,19 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     uint64_t _detailToken, _detailSwitches;
     sp::VideoDetailRetry _detailRetry;
     sp::GameRelief _gameRelief;
+    sp::GameCadence _gameCadence;
     BOOL _predictionBusy;
+    SPGameInputMonitor *_gameInput;
+    uint64_t _gameInputEpoch, _warpRevokedAt, _measurementRevokedAt;
+    // Only a completed, admitted forecast can occupy the next interval.
+    uint64_t _forecastFrom, _predictedPresented, _interpolatedPresented, _mouseWarpedFrames;
+    int _forecastCredit;
+    sp::GamePredictionPolicy _forecastPolicy;
+    NSString *_lastMotionBackend;
+    uint64_t _motionAttempts, _coreMLMotionSearches;
+    std::deque<SPGamePresentation> _gamePresentations;
     uint64_t _predictedFrames, _predictionSkipped, _predictionFailures;
+    uint64_t _visualTurnRetractions, _mouseTurnRetractions;
     double _predictionLastMs, _predictionConfidence;
     BOOL _haveInterval;
     BOOL _airRobustSourceLeadRequested;
@@ -4432,6 +4663,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (instancetype)init {
     if (!(self = [super init])) return nil;
+    _gameInput = [SPGameInputMonitor new];
     _airOutputSubmitDeadlineFailures.store(0, std::memory_order_relaxed);
     _videoSamplingEnabled.store(false);
     _videoConfiguration = UINT64_MAX;
@@ -4602,7 +4834,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 - (BOOL)nativeBudgetForSnapshot:(const sp::NativeCadenceSnapshot &)snapshot {
     return !_stopped && _request.interpolationEnabled && _request.rateKind == SPLiveRateMultiplier &&
         ([self automaticVideoCadenceActive] ? [self fastVideoMultiplier] == 1
-                                           : [self gameResting] || [self matchesDisplay:snapshot]);
+                                           : [self gameResting] || [self matchesDisplay:snapshot] ||
+                                             (_request.gameAdaptiveRate && _gameCadence.originalsOnly));
 }
 
 // The source already updates at the display's rate.
@@ -4618,6 +4851,10 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (double)delayLimitSeconds {
     if ([self automaticVideoCadenceActive]) return 0.160;
+    // At 20 -> 60 the first of two true phases already needs 33 ms of
+    // lookahead. Reserve the game's existing recovery ceiling for these
+    // bursts. LivePacing still chooses only the measured cost, with no floor.
+    if (_request.gameAdaptiveRate && _gameCadence.burst() > 2) return 0.120;
     const double limit = _request.quality == SPFRCQualityHigh ? SPQualityCapSec : SPInteractiveCapSec;
     return _request.favorsLatency ? _gameRelief.limitSeconds(limit) : limit;
 }
@@ -5071,16 +5308,72 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     const int fast = requested ? [self fastVideoMultiplier] : 0;
     if (fast) requestedFPS = _fastVideoFPS * fast;
     if (matched) requestedFPS = matched;
+    const bool adaptiveGame = requested && _request.gameAdaptiveRate && _gameCadence.inputFPS > 0;
+    if (adaptiveGame) requestedFPS = _nativeBudgetActive ? _gameCadence.inputFPS : _gameCadence.outputFPS();
     const BOOL resting = [self gameResting] && ![self matchesDisplay:raw];
     const BOOL reducedGame = _request.favorsLatency && _gameRelief.reduced && ![self matchesDisplay:raw];
-    const int effective = resting ? 1 : reducedGame ? 2 : [self rateBudgetEnabled] ? _effectiveMultiplier : (int)_request.multiplier;
+    const int effective = adaptiveGame ? (_nativeBudgetActive ? 1 : _gameCadence.grid() ? 0 : _gameCadence.burst())
+        : resting ? 1 : reducedGame ? 2 : [self rateBudgetEnabled] ? _effectiveMultiplier : (int)_request.multiplier;
     const bool untimed = self.outputPreview.presentationTimingUnavailable;
-    const auto intervals = untimed ? sp::FrameIntervals{} : _fpsMeter.intervals((int64_t)(CACurrentMediaTime() * 1e9));
+    const double nowGame = CACurrentMediaTime();
+    const auto intervals = untimed ? sp::FrameIntervals{} : _fpsMeter.intervals((int64_t)(nowGame * 1e9));
+    int forecasts = 0, interpolations = 0;
+    std::vector<int64_t> gameWork;
+    if (_request.favorsLatency && !_stopped && !untimed) {
+        for (const auto &item : _gamePresentations) {
+            if (nowGame - item.time > 5) continue;
+            if (item.processingNs > 0) gameWork.push_back(item.processingNs);
+            if (nowGame - item.time <= 2) {
+                if (item.forecast) ++forecasts; else ++interpolations;
+            }
+        }
+    }
+    // Include only frames the engine added and the display actually showed.
+    // At 2x, even one missed midpoint can otherwise move the median onto
+    // the original frames, which can take nearly zero time to prepare.
+    double gameProcessingMs = -1;
+    if (!gameWork.empty()) {
+        const auto middle = gameWork.begin() + gameWork.size() / 2;
+        std::nth_element(gameWork.begin(), middle, gameWork.end());
+        const double lower = gameWork.size() % 2 ? *middle : *std::max_element(gameWork.begin(), middle);
+        gameProcessingMs = (lower + *middle) / 2e6;
+    }
+    NSDictionary *mouseStats = [_gameInput stats];
     NSDictionary *result = @{
         @"automaticVideoCadence": @([self automaticVideoCadenceActive]),
         @"videoUsingCaptureTiming": @([self usesCaptureTimingForRequest:_request]),
         @"favorsLatency": @(_request.favorsLatency),
+        @"gameAdaptiveRate": @(_request.gameAdaptiveRate),
+        @"gameAdaptiveAvailable": @(_request.gameAdaptiveRate && _lowLatency.frames == 3),
+        @"gameTargetFPS": @(_request.gameTargetFPS),
+        @"gameAdaptiveFPS": @(adaptiveGame ? requestedFPS : 0),
+        @"gameAdaptiveSourceFPS": @(adaptiveGame ? _gameCadence.inputFPS : 0),
+        @"gameAdaptiveMultiplier": @(adaptiveGame ? (_nativeBudgetActive ? 1 : _gameCadence.multiplier()) : 0),
+        @"gameAdaptivePredicting": @(adaptiveGame && !_nativeBudgetActive && _gameCadence.midpoint() && _request.gamePredictor != nil),
         @"predictionEnabled": @(_sessionReady && _request.gamePredictor != nil),
+        @"predictionPercent": @(_request.gamePredictor ? _request.predictionPercent : 0),
+        @"predictedPresented": @(_predictedPresented), @"interpolatedPresented": @(_interpolatedPresented),
+        @"recentPredictedPresented": @(forecasts), @"recentInterpolatedPresented": @(interpolations),
+        @"automaticPrediction": @(_request.gamePredictor && _request.automaticPrediction),
+        @"predictionCurrentTarget": @(_request.gamePredictor ? [self forecastTarget] : 0),
+        @"predictionTurnHolds": @(_forecastPolicy.suppressed),
+        @"visualTurnRetractions": @(_visualTurnRetractions),
+        @"mouseTurnRetractions": @(_mouseTurnRetractions),
+        @"motionBackend": _request.gamePredictor ? (_lastMotionBackend ?: @"pending") : @"off",
+        @"motionAttempts": @(_motionAttempts),
+        @"coreMLMotionSearches": @(_coreMLMotionSearches),
+        @"mouseTurnState": mouseStats[@"mouseTurnState"] ?: @"off",
+        @"mouseTurnGain": mouseStats[@"mouseTurnGain"] ?: @0,
+        @"mouseTurnSamples": mouseStats[@"mouseTurnSamples"] ?: @0,
+        @"mouseTurnHolds": mouseStats[@"mouseTurnHolds"] ?: @0,
+        @"mouseWarpedFrames": @(_mouseWarpedFrames),
+        @"measureMouseLatency": @(_request.measureMouseLatency && !_stopped),
+        @"mouseMonitorActive": mouseStats[@"mouseMonitorActive"] ?: @NO,
+        @"gameInputState": mouseStats[@"gameInputState"] ?: @"off",
+        @"mouseToPresentMs": untimed ? @(-1) : (mouseStats[@"mouseToPresentMs"] ?: @(-1)),
+        @"gameClickToCaptureMs": mouseStats[@"gameClickToCaptureMs"] ?: @(-1),
+        @"gameClickSamples": mouseStats[@"gameClickSamples"] ?: @0,
+        @"gameProcessingMs": @(gameProcessingMs),
         @"predictedFrames": @(_predictedFrames), @"predictionSkipped": @(_predictionSkipped),
         @"predictionFailures": @(_predictionFailures), @"predictionLastMs": @(_predictionLastMs),
         @"predictionConfidence": @(_predictionConfidence),
@@ -5421,10 +5714,29 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (BOOL)validateRequest:(SPLivePlanRequest *)request reason:(NSString **)reason {
+    if (request.gameAdaptiveRate && (!request.favorsLatency || request.rateKind != SPLiveRateMultiplier ||
+        request.multiplier != 2 || request.followsDisplayRate ||
+        (request.gameTargetFPS && (request.gameTargetFPS < 30 || request.gameTargetFPS > 240)))) {
+        if (reason) *reason = @"游戏自动倍率需要低延迟 2×，补帧目标可跟随屏幕或设为 30 至 240 FPS";
+        return NO;
+    }
+    if (request.predictionPercent < 0 || request.predictionPercent > 100) {
+        if (reason) *reason = @"游戏预测比例必须在 0% 到 100% 之间";
+        return NO;
+    }
+    if ((request.mouseWarpEnabled || request.measureMouseLatency) &&
+        (!request.favorsLatency || request.captureSourceKind != SPLiveCaptureSourceKindWindow ||
+         request.gameTargetPID <= 0 || (request.mouseWarpEnabled && !request.predictsGameFrames))) {
+        if (reason) *reason = @"鼠标辅助仅适用于所选游戏窗口";
+        return NO;
+    }
+    const BOOL incompatibleScale = request.scaleEnabled &&
+        (!SPLiveIsSpatialScaleEngine(request.scaleEngine) || request.srInputPreset != 0 ||
+         request.outputWidth || request.outputHeight);
     if (request.predictsGameFrames &&
-        (!request.favorsLatency || request.scaleEnabled || request.rateKind != SPLiveRateMultiplier ||
+        (!request.favorsLatency || incompatibleScale || request.rateKind != SPLiveRateMultiplier ||
          request.multiplier != 2 || request.followsDisplayRate)) {
-        if (reason) *reason = @"游戏预测仅支持窗口或屏幕的低延迟 2× 补帧，请关闭缩放";
+        if (reason) *reason = @"游戏预测支持自动或 2×，放大请使用空间缩放";
         return NO;
     }
     BOOL sourceGuard = request.requiredSourceWidth || request.requiredSourceHeight || request.requiredSourceWindowID || request.requiredSourcePID || request.requiredSourceAfterHost;
@@ -5609,16 +5921,19 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     return _appleSR || _artCNNSR;
 }
 
-- (BOOL)spatialVideoPair {
+- (BOOL)spatialQueueAvailable {
     return _lowLatency && _scaler && !_srInputScaler && _request.scaleEnabled &&
-        SPLiveIsSpatialScaleEngine(_request.scaleEngine) && SPLiveVideoPaced(_request) &&
+        SPLiveIsSpatialScaleEngine(_request.scaleEngine) && (SPLiveVideoPaced(_request) || _request.favorsLatency) &&
         _resolved.scaleActive && _resolved.outputWidth >= _width && _resolved.outputHeight >= _height;
 }
 
 // A compare view needs a separate reference picture on the caller's
-// timeline. Leave that path, game mode and pre-scaling synchronous.
+// timeline. When a game reaches the display rate, only originals need
+// scaling. Keep the queue available until every submitted job has drained,
+// even if the cadence gate reopens during a GPU callback.
 - (BOOL)queueSpatialVideo {
-    return [self spatialVideoPair] && _request.viewMode == SPLiveViewEnhanced;
+    return [self spatialQueueAvailable] && _request.viewMode == SPLiveViewEnhanced &&
+        (!_request.favorsLatency || _nativeBudgetActive);
 }
 
 - (BOOL)requestUsesLowPrescale:(SPLivePlanRequest *)request width:(int)width height:(int)height {
@@ -6243,10 +6558,20 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         SPArtCNNSR *artCNNSR = nil;
         if (copy.interpolationEnabled && [engine isEqualToString:@"apple.lowlatency"]) {
             NSInteger frames = (copy.rateKind == SPLiveRateFixedFPS || copy.multiplier >= 4) ? 2 : 1;
-            if (SPLiveDisplayMatching(copy)) frames = 3;
+            if (SPLiveDisplayMatching(copy) || copy.gameAdaptiveRate) frames = 3;
             lowLatency = [[SPLowLatencyEngine alloc] init];
             BOOL pre=[self requestUsesLowPrescale:copy width:width height:height];
-            if (![lowLatency prepareLiveWidth:pre ? copy.outputWidth : width height:pre ? copy.outputHeight : height frames:frames processingPreset:copy.lowLatencyProcessingPreset error:&error]) lowLatency = nil;
+            if (![lowLatency prepareLiveWidth:pre ? copy.outputWidth : width height:pre ? copy.outputHeight : height frames:frames processingPreset:copy.lowLatencyProcessingPreset error:&error]) {
+                lowLatency = nil;
+                // An unsupported multi-phase session must not block an
+                // otherwise playable game. Keep a verified X2 fallback.
+                if (copy.gameAdaptiveRate) {
+                    error = nil;
+                    lowLatency = [SPLowLatencyEngine new];
+                    if (![lowLatency prepareLiveWidth:pre ? copy.outputWidth : width height:pre ? copy.outputHeight : height
+                        frames:1 processingPreset:copy.lowLatencyProcessingPreset error:&error]) lowLatency = nil;
+                }
+            }
         } else if (copy.interpolationEnabled && [engine isEqualToString:@"rife.metal"]) {
             if (!copy.modelID.length) copy.modelID = @"rife-v4.25";
             if (!copy.qualityID.length) copy.qualityID = @"balanced";
@@ -6380,13 +6705,28 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                                                  refreshHz:copy.displayRefreshHz error:&error];
         }
         SPLowLatencyEngine *light = nil;
-        if (!error && lowLatency && copy.startsLight && (SPLiveVideoPaced(copy) || copy.favorsLatency) && SPLiveUnscaledOutput(copy) &&
+        const bool mixedGame = copy.favorsLatency && copy.predictsGameFrames &&
+            copy.predictionPercent > 0 && (copy.predictionPercent < 100 || copy.automaticPrediction);
+        const bool lightStart = copy.startsLight && (SPLiveVideoPaced(copy) || copy.favorsLatency) && SPLiveUnscaledOutput(copy);
+        // Ordinary game interpolation must also share the frame budget
+        // with a live spatial upscaler. Only fit the motion input, never
+        // the captured original or the requested scale output.
+        const bool lightGameScale = copy.startsLight && copy.favorsLatency &&
+            (!copy.predictsGameFrames || copy.predictionPercent == 0) && copy.scaleEnabled &&
+            !copy.sourceDetailPreserved && SPLiveIsSpatialScaleEngine(copy.scaleEngine);
+        if (!error && lowLatency && (mixedGame || lightStart || lightGameScale) &&
             copy.lowLatencyProcessingPreset == 0 && (int64_t)lowLatency.width * lowLatency.height > 1280 * 720) {
             // Half of a 24 FPS picture leaves room for the player, the browser and heat.
             const auto target = sp::spDisplayTarget(24, copy.displayRefreshHz, copy.displayMatchRatio);
             const int phases = lowLatency.frames == 3 && target.num && !copy.favorsLatency
                 ? MIN(4, (int)ceil((double)target.num / target.den / 24) - 1) : (int)copy.multiplier - 1;
-            if (SPLowLatencySeconds(lowLatency, phases) > 1.0 / 48 || NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) {
+            // A mixed pair can require a real midpoint and a forecast at
+            // the same instant. Leave one half tick to scale the pictures
+            // on small GPUs. Only the midpoint's motion estimate is fitted.
+            const double tick = 1.0 / std::clamp(copy.displayRefreshHz, 60.0, 240.0);
+            const double budget = (mixedGame || lightGameScale)
+                ? tick * (copy.scaleEnabled || copy.startsLight ? 0.5 : 1.0) : 1.0 / 48;
+            if (SPLowLatencySeconds(lowLatency, phases) > budget || NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) {
                 light = [SPLowLatencyEngine new];
                 if ([light prepareLiveWidth:width height:height frames:lowLatency.frames processingPreset:720 error:nullptr]) {
                     [lowLatency invalidate];
@@ -6395,13 +6735,19 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             }
         }
         if (!error && lowLatency.frames == 3) {
-            if (![lowLatency prepareIntegerRate:(int)copy.multiplier followsDisplay:copy.followsDisplayRate error:&error]) {
+            if (copy.gameAdaptiveRate) {
+                // Level 3 can handle every supported position itself. Use
+                // the lower-cost midpoint session when it fits alongside it.
+                [lowLatency prepareIntegerRate:2 followsDisplay:NO error:nullptr];
+            } else if (![lowLatency prepareIntegerRate:(int)copy.multiplier followsDisplay:copy.followsDisplayRate error:&error]) {
                 [lowLatency invalidate];
                 lowLatency = nil;
             }
         } else if (lowLatency) copy.modelID = lowLatency.modelID;
         if (!error && lowLatency && copy.predictsGameFrames) {
             copy.gamePredictor = [[SPGamePredictor alloc] initWithDevice:MTLCreateSystemDefaultDevice() error:NULL];
+            copy.gamePredictor.motionBudgetMilliseconds = MIN(4., 400. / MAX(60.,copy.displayRefreshHz));
+            copy.gamePredictor.usesNeuralMotion = copy.neuralMotion;
             if (!copy.gamePredictor) error = SPLiveError(68, @"游戏预测未能启动，请切换到普通游戏模式");
         }
         dispatch_async(self->_q, ^{
@@ -6461,13 +6807,20 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     SPLivePlanRequest *copy = [request copy];
     copy.favorsLatency = copy.favorsLatency && copy.interpolationEnabled && [copy.engineID isEqual:@"apple.lowlatency"] &&
         (copy.captureSourceKind == SPLiveCaptureSourceKindWindow || copy.captureSourceKind == SPLiveCaptureSourceKindDisplay);
+    if (!copy.predictionPercent) copy.predictsGameFrames = NO;
+    if (!copy.predictsGameFrames) copy.mouseWarpEnabled = NO;
     if (copy.favorsLatency) {
         copy.automaticVideoCadence = NO;
         copy.matchesDisplayRate = NO;
     }
-    if (copy.scaleEngine == SPLiveScaleLanczos) copy.srInputPreset = 0;
+    if (copy.scaleEngine == SPLiveScaleLanczos || SPSinglePassScaler(copy.scaleEngine)) copy.srInputPreset = 0;
     dispatch_async(_q, ^{
         [self cancelVideoDetailChange];
+        if (!copy.favorsLatency || copy.gameTargetPID != self->_request.gameTargetPID ||
+            copy.measureMouseLatency != self->_request.measureMouseLatency ||
+            copy.mouseWarpEnabled != self->_request.mouseWarpEnabled)
+            [self revokeGameInputOnQueue];
+        copy.gameInputEpoch = self->_gameInputEpoch;
         self->_ackRequestID = copy.requestID;
         self->_ackEngineID = copy.engineID ?: @"";
         self->_ackModelID = copy.modelID ?: @"";
@@ -6651,8 +7004,12 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (void)setViewMode:(SPLiveViewMode)mode {
     dispatch_async(_q, ^{
-        const BOOL retireSpatial = self->_request.viewMode != mode && [self queueSpatialVideo];
+        // A native frame can remain in flight after the cadence gate
+        // reopens. Retire enhanced-only pictures regardless of current rate.
+        const BOOL retireSpatial = self->_request.viewMode != mode &&
+            self->_request.viewMode == SPLiveViewEnhanced && [self spatialQueueAvailable];
         if (self->_request.viewMode != mode) {
+            [self resetGameObservations];
             // Enhanced-only spatial jobs don't carry a comparison image.
             // A late result must not replace the still redrawn below.
             if (retireSpatial) [self retireClockTimeline];
@@ -6686,11 +7043,23 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     });
 }
 
+- (void)resetGameObservations {
+    _gamePresentations.clear();
+    [_gameInput resetSamples];
+}
+
 - (void)resetFPSObservations {
-    dispatch_async(_q, ^{ self->_fpsMeter.reset(); self->_fpsObservationEpoch += 1; [self suspendRateBudgetOnQueue]; });
+    dispatch_async(_q, ^{
+        self->_fpsMeter.reset();
+        ++self->_fpsObservationEpoch;
+        [self resetGameObservations];
+        [self suspendRateBudgetOnQueue];
+    });
 }
 
 - (void)discardQueuedStateOnQueue {
+    [self resetGameObservations];
+    _forecastFrom = 0;
     [self cancelVideoDetailChange];
     _livePacing.reset();
     [self cancelVideoPendingInput];
@@ -6749,6 +7118,36 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     [self resetSchedulerOnQueue];
 }
 
+- (void)filterRevokedGameInput:(SPLivePlanRequest *)request {
+    // Old plans can finish after either switch is turned off. Preserve
+    // only options already in that plan and still allowed at commit.
+    if (request.gameInputEpoch < _warpRevokedAt) request.mouseWarpEnabled = NO;
+    if (request.gameInputEpoch < _measurementRevokedAt) request.measureMouseLatency = NO;
+    if (!request.mouseWarpEnabled && !request.measureMouseLatency) request.gameTargetPID = 0;
+}
+
+- (void)revokeGameInputOnQueueWarp:(BOOL)warp measurement:(BOOL)measurement {
+    ++_gameInputEpoch;
+    if (warp) _warpRevokedAt = _gameInputEpoch;
+    if (measurement) _measurementRevokedAt = _gameInputEpoch;
+    [_gameInput disableCompensation:warp measurement:measurement];
+    [self filterRevokedGameInput:_request];
+}
+
+- (void)revokeGameInputOnQueue {
+    [self revokeGameInputOnQueueWarp:YES measurement:YES];
+}
+
+- (void)disableGameInputWarp:(BOOL)warp measurement:(BOOL)measurement {
+    // Drop events immediately even if a previous update occupies the queue.
+    [_gameInput disableCompensation:warp measurement:measurement];
+    dispatch_async(_q, ^{ [self revokeGameInputOnQueueWarp:warp measurement:measurement]; });
+}
+
+- (void)disableGameInput {
+    [self disableGameInputWarp:YES measurement:YES];
+}
+
 - (void)adoptSourceGeneration:(uint64_t)generation {
     dispatch_async(_q, ^{
         if (generation < self->_sourceGeneration) return;
@@ -6795,6 +7194,9 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             self->_artCNNSR = nil;
             self->_sessionReady = NO;
         }
+        // A different source must opt in again, even if its geometry is
+        // identical and the previous processor session can be reused.
+        [self revokeGameInputOnQueue];
         self->_sourceGeneration = generation;
         // A resize restarts cadence detection but is still the same capture.
         self->_videoStartup = {};
@@ -6858,6 +7260,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (void)resetSchedulerOnQueue {
     _previousVideoScene.signature.valid = false;
+    _gameCadence = {};
     _displayRate = {};
     sp::SPRateRequest rate;
     BOOL valid = YES;
@@ -6908,6 +7311,10 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         case SPLiveScaleAppleVideoSR: _resolved.scaleEngineID = @"apple.video-sr"; break;
         case SPLiveScaleAppleLowLatencySR: _resolved.scaleEngineID = @"apple.low-sr"; break;
         case SPLiveScaleMetalFX: _resolved.scaleEngineID = @"metalfx.spatial"; break;
+        case SPLiveScaleInteger: _resolved.scaleEngineID = @"integer"; break;
+        case SPLiveScaleBilinear: _resolved.scaleEngineID = @"bilinear"; break;
+        case SPLiveScaleEdgeAdaptive: _resolved.scaleEngineID = @"edge-adaptive"; break;
+        case SPLiveScaleCatmullRom: _resolved.scaleEngineID = @"catmull-rom"; break;
         default: _resolved.scaleEngineID = @"lanczos"; break;
     }
     _resolved.scaleQualityID = _request.scaleEngine == SPLiveScaleRealCUGAN ? (_request.scaleQualityID ?: @"none") : @"";
@@ -6932,6 +7339,11 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         }
         if (source > 0) target = source * (double)_request.multiplier;
     }
+    if (_request.gameAdaptiveRate && _gameCadence.inputFPS > 0) {
+        target = _nativeBudgetActive ? _gameCadence.inputFPS : _gameCadence.outputFPS();
+        _resolved.targetNumerator = (int64_t)llround(target * 1000);
+        _resolved.targetDenominator = 1000;
+    }
     if ([self matchedTargetFPS]) target = [self matchedTargetFPS];
     if (int fast = [self fastVideoMultiplier]) target = fast * _fastVideoFPS;
     _resolved.presentationLimited = target > 1 && _request.displayRefreshHz > 1 && target > _request.displayRefreshHz + 1.0;
@@ -6945,6 +7357,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     NSString *requestedRate = _request.rateKind == SPLiveRateMultiplier
         ? [NSString stringWithFormat:@"X%ld", (long)_request.multiplier]
         : [NSString stringWithFormat:@"%lld/%lld", _request.fpsNumerator, _request.fpsDenominator];
+    if (_request.gameAdaptiveRate && target > 0) requestedRate = [NSString stringWithFormat:@"%.1f FPS", target];
     _resolved.requestedSummary = [NSString stringWithFormat:@"请求 %@ %@", requestedRate,
                                   _request.interpolationEnabled ? @"插帧" : @"不插帧"];
     _resolved.activeSummary = _resolved.committed
@@ -6962,6 +7375,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (void)stop {
     void (^stopOnQueue)(void) = ^{
+        [self revokeGameInputOnQueue];
         [self airRetireResidentKeeperForBridge:self->_rife reason:@"plan_stopped"];
         self->_stopped = YES;
         self->_r9FRCBudgetGate.reset();
@@ -8052,6 +8466,24 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                         @"onTimePlus2ms": @(onTime) }];
                 }
             } else _epochPhysicalSource++;
+            if (_request.favorsLatency && physicalVisible &&
+                [info[@"endpoint"] isEqualToString:(_scoreOutput ? @"output" : @"preview")]) {
+                const auto &mark = meterMark->second;
+                const int64_t capture = [info[@"captureHost"] longLongValue];
+                const bool synthetic = [info[@"synthetic"] boolValue];
+                const int64_t work = capture > 0 && mark.readyHost >= capture ? SPHostToNs(mark.readyHost - capture) : 0;
+                if (synthetic) {
+                    if (mark.forecast) ++_predictedPresented;
+                    else ++_interpolatedPresented;
+                    if (mark.mouseCompensated) ++_mouseWarpedFrames;
+                    while (!_gamePresentations.empty() &&
+                           (presentTime - _gamePresentations.front().time > 5 || _gamePresentations.size() >= 1200))
+                        _gamePresentations.pop_front();
+                    _gamePresentations.push_back({presentTime, work, mark.forecast});
+                } else if (_scoreOutput && _request.measureMouseLatency) {
+                    [_gameInput recordSourceCaptureHost:capture presentedTime:presentTime];
+                }
+            }
             _physicalLastPts=pts; _physicalHavePts=YES;
         }
     }
@@ -8170,6 +8602,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (void)clearPlaySlots {
+    _forecastFrom = 0;
     [self cancelSourceConversions];
     for (auto &slot : _slots) SPReleaseSlot(slot);
     _slots.clear();
@@ -8275,6 +8708,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (double)outputFramesPerSecond {
+    if (_request.gameAdaptiveRate && _gameCadence.inputFPS > 0)
+        return _nativeBudgetActive ? _gameCadence.inputFPS : _gameCadence.outputFPS();
     if ([self matchedTargetFPS]) return [self matchedTargetFPS];
     if (int fast = [self fastVideoMultiplier]) return fast * _fastVideoFPS;
     if (_request.rateKind == SPLiveRateFixedFPS && _request.fpsDenominator > 0) {
@@ -8309,6 +8744,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (int)videoBurst {
+    if (_request.gameAdaptiveRate) return _gameCadence.burst();
     if (_request.favorsLatency && _gameRelief.reduced) return 2;
     const double target = [self matchedTargetFPS];
     return target ? (int)ceil(target / _videoDetectedFPS) : ([self fastVideoMultiplier] ?: (int)_request.multiplier);
@@ -8329,7 +8765,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     double requested = 0;
     if (_lowLatency && SPLiveUnscaledOutput(_request)) {
         if (SPLiveRawPair(_request)) requested = SPInteractiveCapSec;
-        else if (_request.favorsLatency && _gameRelief.waitsLonger) requested = [self delayLimitSeconds];
+        else if (_request.favorsLatency && (_gameRelief.waitsLonger ||
+                 (_request.gameAdaptiveRate && _gameCadence.burst() > 2))) requested = [self delayLimitSeconds];
     }
     NSUInteger cap = (NSUInteger)sp::queueSlots(bytes, [self r8QueueByteBudget],
         experiment ? 0 : NSProcessInfo.processInfo.physicalMemory, [self outputFramesPerSecond], requested);
@@ -8347,7 +8784,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     double fps = [self outputFramesPerSecond];
     if (fps < 1) fps = 1;
     double delaySec = (double)SPHostToNs(_delayHost) / 1e9;
-    NSUInteger byTime = (NSUInteger)(fps * delaySec + 0.999) + ([self matchedTargetFPS] ? [self videoBurst] : 2);
+    NSUInteger byTime = (NSUInteger)(fps * delaySec + 0.999) + (([self matchedTargetFPS] || _request.gameAdaptiveRate) ? [self videoBurst] : 2);
     if (byTime < 3) byTime = 3;
     return MIN(byBytes, byTime);
 }
@@ -8366,7 +8803,21 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (void)beginMeasurementEpoch {
+    _forecastFrom = 0;
+    _forecastCredit = 0;
+    _forecastPolicy = {};
+    _lastMotionBackend = nil;
+    _motionAttempts = _coreMLMotionSearches = 0;
+    [self resetGameObservations];
+    _predictedPresented = _interpolatedPresented = _mouseWarpedFrames = 0;
+    [self filterRevokedGameInput:_request];
+    if (!_stopped && _sessionReady && _request.favorsLatency && _request.captureSourceKind == SPLiveCaptureSourceKindWindow) {
+        [_gameInput startWithTargetPID:_request.gameTargetPID
+                            compensate:_request.mouseWarpEnabled && _request.gamePredictor != nil
+                               measure:_request.measureMouseLatency];
+    } else [_gameInput stop];
     _predictedFrames = _predictionSkipped = _predictionFailures = 0;
+    _visualTurnRetractions = _mouseTurnRetractions = 0;
     _predictionLastMs = _predictionConfidence = 0;
     [self cancelVideoDetailChange];
     _detailRetry = {};
@@ -8439,7 +8890,10 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 
 - (double)informationLeadSeconds:(double)interval {
     // The prediction follows B. Unlike a midpoint, it never waits for the next original.
-    if (_request.gamePredictor) return 0;
+    // Mixed ratios reserve time for a real midpoint on non-forecast slots.
+    // Quarter, third and fractional positions always use actual pairs.
+    if (_request.gameAdaptiveRate && !_gameCadence.midpoint()) return _gameCadence.leadSeconds(interval);
+    if (_request.gamePredictor && (_request.predictionPercent == 100 && !_request.automaticPrediction)) return 0;
     if (!_request.interpolationEnabled || _rateBudgetPassthrough || interval <= 0) return 0;
     if ([self matchedTargetFPS]) {
         // The nearest tick belongs to the original. The next one can be
@@ -8488,6 +8942,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 // Retire only work tied to the previous PTS-to-host mapping. In-flight
 // model/SR work remains bounded and its callback is rejected by clockEpoch.
 - (void)retireClockTimeline {
+    _forecastFrom = 0;
+    [self resetGameObservations];
     [self cancelVideoDetailChange];
     _livePacing.reset();
     ++_clockEpoch;
@@ -8973,17 +9429,29 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
          frameID:(uint64_t)frameID
 presentationHost:(int64_t)presentationHost
           redraw:(BOOL)redraw {
-    const BOOL lowLatencyPresentation = _lowLatency && _resolved.interpolationActive && !_nativeBudgetActive && _request.viewMode != SPLiveViewOriginal;
-    const BOOL gamePair = lowLatencyPresentation && _request.favorsLatency &&
+    const BOOL nativeGame = _lowLatency && _resolved.interpolationActive && _nativeBudgetActive && _request.favorsLatency &&
+        _request.viewMode == SPLiveViewEnhanced && ![self gameResting];
+    const BOOL lowLatencyPresentation = _lowLatency && _resolved.interpolationActive &&
+        (!_nativeBudgetActive || nativeGame) && _request.viewMode != SPLiveViewOriginal;
+    const BOOL gamePair = lowLatencyPresentation && !_nativeBudgetActive && _request.favorsLatency &&
         _request.rateKind == SPLiveRateMultiplier && [self videoBurst] == 2;
-    [self.preview setLowLatencyPresentationEnabled:lowLatencyPresentation gamePair:gamePair];
-    [self.outputPreview setLowLatencyPresentationEnabled:lowLatencyPresentation gamePair:gamePair];
+    SPGameDisplayMode game = SPGameDisplayMode::none;
+    if (lowLatencyPresentation && _request.favorsLatency)
+        game = gamePair ? SPGameDisplayMode::pair : SPGameDisplayMode::burst;
+    if (nativeGame) game = _resolved.scaleActive ? SPGameDisplayMode::nativeScaled : SPGameDisplayMode::nativeOriginal;
+    [self.preview setLowLatencyPresentationEnabled:lowLatencyPresentation game:game];
+    [self.outputPreview setLowLatencyPresentationEnabled:lowLatencyPresentation game:game];
     [self.preview setDiagnosticsConfig:_configVersion epoch:_measurementEpoch];
     [self.outputPreview setDiagnosticsConfig:_configVersion epoch:_measurementEpoch];
     [self.preview setPresentationClockEpoch:_clockEpoch];
     [self.outputPreview setPresentationClockEpoch:_clockEpoch];
     BOOL outputVisible = self.outputPreview.windowVisibleSnapshot;
-    if (_scoreOutput != outputVisible) { _fpsMeter.resetOutput(); _fpsObservationEpoch += 1; _presentationGeometry.reset(); }
+    if (_scoreOutput != outputVisible) {
+        _fpsMeter.resetOutput();
+        ++_fpsObservationEpoch;
+        _presentationGeometry.reset();
+        [self resetGameObservations];
+    }
     _scoreOutput = outputVisible;
     uint64_t generation = _sourceGeneration;
     BOOL previewCounts = redraw ? NO : !outputVisible;
@@ -9030,6 +9498,34 @@ presentationHost:(int64_t)presentationHost
     }
 }
 
+- (BOOL)currentForecast:(const SPPlaySlot &)slot {
+    return slot.synthetic && slot.forecastFrom && slot.sourceGeneration == _sourceGeneration &&
+        slot.configVersion == _configVersion && slot.clockEpoch == _clockEpoch &&
+        slot.measurementEpoch == _measurementEpoch;
+}
+
+- (void)removeForecastAt:(size_t)index {
+    SPPlaySlot &slot = _slots[index];
+    if (_forecastFrom == slot.forecastFrom) _forecastFrom = 0;
+    _marks.erase(slot.frameID);
+    SPReleaseSlot(slot);
+    _slots.erase(_slots.begin() + index);
+    ++_predictionSkipped;
+}
+
+- (BOOL)retractMouseTurnAt:(size_t)index mayInterpolate:(BOOL)mayInterpolate {
+    const SPPlaySlot &slot = _slots[index];
+    if (!_request.mouseWarpEnabled || ![self currentForecast:slot] ||
+        ![_gameInput shouldRetractForecastForCaptureHost:slot.captureHost]) return NO;
+    // Until C arrives, a mixed plan can still submit the real B-C midpoint.
+    // Once C was processed (or prediction is exclusive), that chance is gone.
+    if (!mayInterpolate || (_request.predictionPercent == 100 && !_request.automaticPrediction))
+        [self noteUniqueSyntheticDrop:slot.pts];
+    ++_mouseTurnRetractions;
+    [self removeForecastAt:index];
+    return YES;
+}
+
 - (void)drainDue {
     int64_t now = SPHostNow();
     uint64_t measurementDrainID = 0;
@@ -9066,6 +9562,7 @@ presentationHost:(int64_t)presentationHost
             if (!_slots.front().synthetic) _sourceDueMergeDrops++;
             [self erasePending:_slots.front().pts];
             _marks.erase(_slots.front().frameID);
+            if (_slots.front().forecastFrom == _forecastFrom) _forecastFrom = 0;
             SPReleaseSlot(_slots.front());
             _slots.erase(_slots.begin());
         }
@@ -9078,6 +9575,9 @@ presentationHost:(int64_t)presentationHost
             [self armClockAt:_slots.front().forecastReleaseHost];
             return;
         }
+        const uint64_t forecast = _slots.front().forecastFrom;
+        if (forecast && [self retractMouseTurnAt:0 mayInterpolate:
+                (forecast == _forecastFrom && forecast == _previousSourceIdentity)]) continue;
         SPPlaySlot slot = _slots.front();
         _slots.erase(_slots.begin());
         if (slot.sourceGeneration != _sourceGeneration || slot.configVersion != _configVersion) {
@@ -9171,6 +9671,12 @@ presentationHost:(int64_t)presentationHost
 }
 
 - (void)enqueueReadyEnhanced:(CVPixelBufferRef)enhanced original:(CVPixelBufferRef)original pts:(sp::SPRational)pts synthetic:(BOOL)synthetic held:(BOOL)held captureHost:(int64_t)captureHost generation:(uint64_t)generation deadlineHost:(int64_t)deadlineHost jobID:(uint64_t)jobID geometryHost:(int64_t)geometryHost fixedFallback:(BOOL)fixedFallback {
+    [self enqueueReadyEnhanced:enhanced original:original pts:pts synthetic:synthetic held:held captureHost:captureHost
+                   generation:generation deadlineHost:deadlineHost jobID:jobID geometryHost:geometryHost
+                fixedFallback:fixedFallback forecastFrom:0 mouseCompensated:NO];
+}
+
+- (void)enqueueReadyEnhanced:(CVPixelBufferRef)enhanced original:(CVPixelBufferRef)original pts:(sp::SPRational)pts synthetic:(BOOL)synthetic held:(BOOL)held captureHost:(int64_t)captureHost generation:(uint64_t)generation deadlineHost:(int64_t)deadlineHost jobID:(uint64_t)jobID geometryHost:(int64_t)geometryHost fixedFallback:(BOOL)fixedFallback forecastFrom:(uint64_t)forecastFrom mouseCompensated:(BOOL)mouseCompensated {
     if (!enhanced || generation != _sourceGeneration) {
         if (enhanced) CVPixelBufferRelease(enhanced);
         if (original) CVPixelBufferRelease(original);
@@ -9180,7 +9686,11 @@ presentationHost:(int64_t)presentationHost
         const int64_t readyHost = SPHostNow();
         if (readyHost > captureHost) {
             SPPushSample(_captureToOutputReadyNs, SPHostToNs(readyHost - captureHost));
-            [self recordPacingForPTS:pts captured:captureHost ready:readyHost];
+            // A forecast and the preceding real midpoint can share the
+            // same capture. Only the midpoint has to beat the earlier
+            // deadline. Sampling the first completion hides its higher cost.
+            if (!forecastFrom || (_request.predictionPercent == 100 && !_request.automaticPrediction))
+                [self recordPacingForPTS:pts captured:captureHost ready:readyHost];
         }
     }
     if (synthetic && _lowLatency && !_request.favorsLatency && [self requestUsesLowPrescale:_request width:_width height:_height]) {
@@ -9207,8 +9717,12 @@ presentationHost:(int64_t)presentationHost
     slot.synthetic = synthetic;
     // Keep a speculative slot revocable until its media instant. When the
     // game's next frame arrives earlier than estimated it owns that time.
-    if (synthetic && _request.gamePredictor)
+    slot.forecastFrom = forecastFrom;
+    if (forecastFrom) {
+        // Snapshot B's verified pan before the next predictor job mutates it.
+        slot.forecastMotion = _request.gamePredictor.lastSceneMotion;
         slot.forecastReleaseHost = [self mediaHostForPTS:pts] + SPRationalToHost(sp::spMake(1, 1000));
+    }
     slot.fixedFallback = fixedFallback;
     slot.enhanced = enhanced;
     slot.original = original ?: CVPixelBufferRetain(enhanced);
@@ -9276,8 +9790,10 @@ presentationHost:(int64_t)presentationHost
     }
     SPFrameMark mark;
     // A prepared size change can take effect while this frame is queued.
-    mark.processingWidth = _lowLatency ? _lowLatency.width : _width;
-    mark.processingHeight = _lowLatency ? _lowLatency.height : _height;
+    // Forecast kernels use the capture grid even when Apple interpolation
+    // is running at a reduced processing size.
+    mark.processingWidth = _lowLatency && !forecastFrom ? _lowLatency.width : _width;
+    mark.processingHeight = _lowLatency && !forecastFrom ? _lowLatency.height : _height;
     mark.jobID = slot.jobID;
     mark.clockEpoch = slot.clockEpoch;
     mark.readyHost = slot.readyHost;
@@ -9286,6 +9802,9 @@ presentationHost:(int64_t)presentationHost
     mark.enhancedCenter = slot.enhancedCenter;
     mark.originalCenter = slot.originalCenter;
     mark.held = held;
+    mark.forecast = forecastFrom != 0;
+    mark.mouseCompensated = mouseCompensated;
+    if (forecastFrom) _forecastFrom = forecastFrom;
     mark.fpsEpoch = _fpsObservationEpoch;
     _marks[slot.frameID] = mark;
     if (SPR8FixtureEnabled()) {
@@ -9310,6 +9829,7 @@ presentationHost:(int64_t)presentationHost
         if (victim->synthetic && [self noteUniqueSyntheticDrop:victim->pts]) {
             _slotEvictionDrops++; [self recordR9SlotDrop:*victim reason:@"slotEvictionDrop"];
         }
+        if (victim->forecastFrom == _forecastFrom) _forecastFrom = 0;
         if (!victim->synthetic) _sourceSlotEvictionDrops++;
         _marks.erase(victim->frameID);
         SPReleaseSlot(*victim);
@@ -9328,21 +9848,21 @@ presentationHost:(int64_t)presentationHost
 // active frame. Treating every waiting frame as an allocated 4K output
 // turns two adjacent 24 → 60 bursts into a queue overflow.
 - (uint64_t)scaleJobBudget {
-    if (![self spatialVideoPair]) return SPQueueByteBudget;
+    if (![self spatialQueueAvailable]) return SPQueueByteBudget;
     const uint64_t rowBytes = ((uint64_t)_resolved.outputWidth * 4 + 255) & ~255ULL;
     const uint64_t reserved = SPSpatialInFlightLimit * rowBytes * _resolved.outputHeight;
     return SPQueueByteBudget > reserved ? SPQueueByteBudget - reserved : 0;
 }
 
 - (uint64_t)asyncScaleOutputBudget {
-    if ([self spatialVideoPair]) return 0;
+    if ([self spatialQueueAvailable]) return 0;
     // Temporal video SR retains the previous RGBA-half output, plus the new
     // RGBA-half output and converted BGRA. Include all three in the budget.
     return (uint64_t)MAX(_resolved.outputWidth, 1) * (uint64_t)MAX(_resolved.outputHeight, 1) * (_videoSR ? 20 : (_cuganSR ? 16 : 8));
 }
 
 - (size_t)asyncScaleWaitingLimit {
-    if ([self spatialVideoPair]) return SPSpatialWaitingLimit;
+    if ([self spatialQueueAvailable]) return _request.favorsLatency ? 1 : SPSpatialWaitingLimit;
     // A delayed midpoint and a fresh original can arrive together. Give
     // split SR one more waiting slot only within the existing byte bound.
     if (_request.timedDuoFPS && _appleSR.secondsPerFrame > 0 && _livePacing.active &&
@@ -9357,7 +9877,7 @@ presentationHost:(int64_t)presentationHost
 // original arrives. Keep the authentic picture and its timestamp. Only a
 // stateless upscaler can drop a pending phase without breaking history.
 - (NSInteger)replaceablePhaseBeforeSource:(sp::SPRational)pts bytes:(uint64_t)cost {
-    if (!([self hasPacedScaler] || [self spatialVideoPair]) || !_lowLatency) return NSNotFound;
+    if (!([self hasPacedScaler] || [self spatialQueueAvailable]) || !_lowLatency) return NSNotFound;
     const auto index = sp::replaceableSRPhase(_srPending, pts, _srPendingBytes, cost, [self scaleJobBudget]);
     return index >= 0 ? index : NSNotFound;
 }
@@ -9366,7 +9886,7 @@ presentationHost:(int64_t)presentationHost
 // cannot enter the queue even with zero input and comparison bytes. Latest-only
 // engines may replace a waiting job, so defer their byte check until replacement.
 - (BOOL)rejectAsyncScaleBeforeProcessing:(sp::SPRational)pts synthetic:(BOOL)synthetic {
-    if (_srFailed || (!_appleSR && !_videoSR && !_animeSR && !_cuganSR && !_artCNNSR && ![self spatialVideoPair])) return NO;
+    if (_srFailed || (!_appleSR && !_videoSR && !_animeSR && !_cuganSR && !_artCNNSR && ![self spatialQueueAvailable])) return NO;
     if (!_request.interpolationEnabled || [self requestUsesLatestScale:_request]) {
         if ((!_srInFlight || sp::spCmp(pts, _srActivePTS) > 0) &&
             (_srPending.empty() || sp::spCmp(pts, _srPending.front()->pts) > 0)) return NO;
@@ -9390,7 +9910,7 @@ presentationHost:(int64_t)presentationHost
 }
 
 - (void)enqueueAsyncScale:(CVPixelBufferRef)input original:(CVPixelBufferRef)original pts:(sp::SPRational)pts synthetic:(BOOL)synthetic held:(BOOL)held captureHost:(int64_t)captureHost generation:(uint64_t)generation deadlineHost:(int64_t)deadlineHost geometryHost:(int64_t)geometryHost {
-    if (!input || (!_appleSR && !_videoSR && !_animeSR && !_cuganSR && !_artCNNSR && ![self spatialVideoPair]) || _srFailed) {
+    if (!input || (!_appleSR && !_videoSR && !_animeSR && !_cuganSR && !_artCNNSR && ![self spatialQueueAvailable]) || _srFailed) {
         if (input) CVPixelBufferRelease(input); if (original) CVPixelBufferRelease(original);
         if (synthetic) { [self erasePending:pts]; [self noteUniqueSyntheticDrop:pts]; }
         return;
@@ -9463,7 +9983,7 @@ presentationHost:(int64_t)presentationHost
     // submission avoids waiting for a callback between successive phases.
     // Active and waiting jobs still share the byte limit. Stateful frame
     // processors keep exactly one job in flight.
-    const BOOL spatial = [self spatialVideoPair];
+    const BOOL spatial = [self spatialQueueAvailable];
     if (_srInFlight >= (spatial ? SPSpatialInFlightLimit : 1) || _srFailed || _srPending.empty() ||
         (!_appleSR && !_videoSR && !_animeSR && !_cuganSR && !_artCNNSR && !spatial)) return;
     SPSRJob *job = _srPending.front();
@@ -9525,7 +10045,8 @@ presentationHost:(int64_t)presentationHost
                     CVPixelBufferRef original = job->original;
                     job->original = nullptr;
                     [strong enqueueReadyEnhanced:bgra original:original pts:job->pts synthetic:job->synthetic held:job->held
-                                      captureHost:job->captureHost generation:job->sourceGeneration deadlineHost:job->targetHost jobID:0 geometryHost:job->geometryHost];
+                                      captureHost:job->captureHost generation:job->sourceGeneration deadlineHost:(spatial && strong->_request.favorsLatency ? SPHostNow() : job->targetHost)
+                                          jobID:0 geometryHost:job->geometryHost];
                 }
                 SPReleaseSRJob(job);
                 [strong drainAsyncScaleOnQueue];
@@ -10162,9 +10683,11 @@ presentationHost:(int64_t)presentationHost
                 // Spatial enlargement consumes the original after interpolation,
                 // so the next pair can reuse this exact fitted motion input.
                 const bool reuseInput = ((SPLiveVideoPaced(_request) || _request.favorsLatency || SPLiveRawPair(_request)) &&
-                                         SPLiveUnscaledOutput(_request)) || [self spatialVideoPair];
-                SPLowLatencyEngine *session = _lowLatency.frames == 3 && ![self matchedTargetFPS]
+                                         SPLiveUnscaledOutput(_request)) || [self spatialQueueAvailable];
+                SPLowLatencyEngine *session = _lowLatency.frames == 3 && ![self matchedTargetFPS] && !_request.gameAdaptiveRate
                     ? [_lowLatency engineForMultiplier:_displayRate.multiplier] : _lowLatency;
+                if (_request.gameAdaptiveRate && _gameCadence.midpoint())
+                    session = [_lowLatency engineForMultiplier:2] ?: _lowLatency;
                 // The cheaper midpoint session is already warm on plans that allow 2x.
                 if (_displayBudget.below.num && [self matchedTargetFPS] == 2 * _videoDetectedFPS &&
                     phases.count == 1 && phases.firstObject.doubleValue == 0.5)
@@ -10596,7 +11119,8 @@ presentationHost:(int64_t)presentationHost
         captured = _copiedFrames; shown = _epochPhysicalSource + _epochPhysicalSynthetic;
     }
     const BOOL reducedRate = matched && _displayBudget.below.num;
-    const auto change = _videoDetail.observe(nowMs, fps, planned, misses, reduced || reducedRate || (game && _gameRelief.reduced),
+    const int workRate = _request.gameAdaptiveRate ? _gameCadence.workRate(fps) : fps;
+    const auto change = _videoDetail.observe(nowMs, workRate, planned, misses, reduced || reducedRate || (game && _gameRelief.reduced),
         _livePacing.readyP90ms, _livePacing.ceilingMs, _livePacing.thermalState,
         stepped, stepped && nowMs - _videoDetail.startMs >= 1000 ? [self rateBudgetMedianTaskMs] : 0, game, captured, shown);
     // Recover frames before spending any headroom on a larger inference size.
@@ -10607,13 +11131,13 @@ presentationHost:(int64_t)presentationHost
     }
     if (change == sp::DetailChange::keep) return;
     const BOOL down = change == sp::DetailChange::reduce;
+    if (!down && game && _gameRelief.reduced) {
+        [self setGameRateReduced:NO];
+        return;
+    }
     if (_request.gamePredictor) {
         // Switching Apple's inference size would not reduce the predictor's GPU work.
         if (down) [self easeGameAt:nowMs];
-        return;
-    }
-    if (!down && game && _gameRelief.reduced) {
-        [self setGameRateReduced:NO];
         return;
     }
     if (!down && _request.lowLatencyProcessingPreset != 0) return;
@@ -10681,13 +11205,16 @@ presentationHost:(int64_t)presentationHost
     _gameRelief.reduced = reduced;
     _gameRelief.waitsLonger = false;
     _videoDetail = {};
+    // The adaptive timetable applies this ceiling before the next pair.
+    if (_request.gameAdaptiveRate) return;
     sp::SPRateRequest rate;
     rate.multiplier = reduced ? 2 : (int)_request.multiplier;
     _scheduler.retargetLive(rate);
 }
 
 - (void)easeGameAt:(double)nowMs {
-    if (_request.rateKind == SPLiveRateMultiplier && _request.multiplier == 4 && !_gameRelief.reduced) {
+    if (_request.rateKind == SPLiveRateMultiplier && !_gameRelief.reduced &&
+        (_request.multiplier == 4 || (_request.gameAdaptiveRate && _gameCadence.burst() > 2))) {
         [self setGameRateReduced:YES];
         return;
     }
@@ -10699,13 +11226,8 @@ presentationHost:(int64_t)presentationHost
 }
 
 - (void)preferCapturedFrameAt:(sp::SPRational)pts {
-    for (auto i = _slots.begin(); i != _slots.end();) {
-        if (!i->forecastReleaseHost || sp::spCmp(i->pts, pts) < 0) { ++i; continue; }
-        _marks.erase(i->frameID);
-        SPReleaseSlot(*i);
-        i = _slots.erase(i);
-        ++_predictionSkipped;
-    }
+    for (size_t i = _slots.size(); i-- > 0;)
+        if (_slots[i].forecastFrom && sp::spCmp(_slots[i].pts, pts) >= 0) [self removeForecastAt:i];
     // A delayed callback can arrive after submission to the display link.
     // Retire the speculative timeline before accepting the real timestamp.
     if (_haveLastPts && _lastSynthetic && sp::spCmp(_lastPresentedPts, pts) >= 0) {
@@ -10715,12 +11237,64 @@ presentationHost:(int64_t)presentationHost
     }
 }
 
+// The real C has already arrived. Only inspect B's forecast if it is still
+// revocable. Nothing in this path pushes back the time of display.
+- (void)reviewForecastBeforeSource:(const SPLiveHeld &)current {
+    if (!_forecastFrom || current.previousIdentity != _forecastFrom) return;
+    const auto b = _held.find(current.previousIdentity);
+    if (b == _held.end()) return;
+    const auto &previous = b->second;
+    for (size_t index = 0; index < _slots.size(); ++index) {
+        const SPPlaySlot &slot = _slots[index];
+        if (slot.forecastFrom != current.previousIdentity || ![self currentForecast:slot] ||
+            slot.captureHost != previous.host || previous.host <= 0 || current.host <= previous.host) continue;
+        if ([self retractMouseTurnAt:index mayInterpolate:YES]) return;
+        sp::SPRational span{};
+        if ((_request.predictionPercent == 100 && !_request.automaticPrediction) ||
+            sp::spCmp(previous.pts,slot.pts) >= 0 || sp::spCmp(slot.pts,current.pts) >= 0 ||
+            !sp::spSub(current.pts,previous.pts,span) || sp::spCmp(span,sp::spMake(1,20)) > 0 ||
+            SPHostToNs(current.host-previous.host) > 80000000) return;
+        if (sp::gameTurnContradicted(previous.source,current.source,slot.forecastMotion.x,slot.forecastMotion.y)) {
+            ++_visualTurnRetractions;
+            [self removeForecastAt:index];
+        }
+        return;
+    }
+}
+
+// B may have reserved B+half just before a change to a fractional grid.
+// Replace a queued forecast with the new real-pair phases. A picture already
+// handed off cannot be redrawn, so do not compute those phases twice.
+- (void)leaveMidpointCadence:(std::vector<sp::SPScheduleOutput> &)events {
+    const uint64_t previous = _forecastFrom;
+    _forecastFrom = 0;
+    _forecastCredit = 0;
+    if (!previous) return;
+    auto fromPrevious = [previous](const sp::SPScheduleOutput &event) {
+        return event.action == sp::SPScheduleAction::Interpolate && event.frameA == previous;
+    };
+    if (std::none_of(events.begin(),events.end(),fromPrevious)) return;
+    for (size_t index = 0; index < _slots.size(); ++index) {
+        if (_slots[index].forecastFrom != previous || ![self currentForecast:_slots[index]]) continue;
+        [self removeForecastAt:index];
+        return;
+    }
+    if (_haveLastPts && _lastSynthetic) {
+        events.erase(std::remove_if(events.begin(),events.end(),[&](const auto &event) {
+            return fromPrevious(event) && sp::spCmp(event.pts,_lastPresentedPts) <= 0;
+        }),events.end());
+    }
+}
+
 // The accepted input clock and its generated events must be processed as one
 // ordered operation. Shared with the deterministic production-path contract.
 - (void)handleAcceptedInput:(uint64_t)identity events:(const std::vector<sp::SPScheduleOutput> &)events generation:(uint64_t)generation {
     if (_request.gamePredictor) {
         auto source = _held.find(identity);
-        if (source != _held.end()) [self preferCapturedFrameAt:source->second.pts];
+        if (source != _held.end()) {
+            [self preferCapturedFrameAt:source->second.pts];
+            [self reviewForecastBeforeSource:source->second];
+        }
     }
     // Freeze this pair only after deciding whether it needs interpolation.
     if (_request.favorsLatency) {
@@ -10743,15 +11317,29 @@ presentationHost:(int64_t)presentationHost
     [self handleEvents:events generation:generation];
 }
 
+- (int)forecastTarget {
+    return _request.automaticPrediction ? _forecastPolicy.target(_request.predictionPercent) : _request.predictionPercent;
+}
+
+- (BOOL)forecastDue {
+    _forecastCredit += [self forecastTarget];
+    if (_forecastCredit < 100) return NO;
+    _forecastCredit -= 100;
+    return YES;
+}
+
 // X2 normally emits the midpoint of A and B, then B. In predictive mode
 // submit B normally and estimate B + (B - A)/2 without looking at C. There is
 // no pending phase in front of B, and slow GPU work must never queue behind it.
 - (void)predictAfterPair:(const sp::SPScheduleOutput &)event generation:(uint64_t)generation {
+    // In a mix the next capture can still fill a missed forecast using
+    // ordinary interpolation. Account for that slot only when it is due.
+    const BOOL forecastOnly = (_request.predictionPercent == 100 && !_request.automaticPrediction);
     auto a = _held.find(event.frameA), b = _held.find(event.frameB);
     if (a == _held.end() || b == _held.end() || _request.viewMode == SPLiveViewOriginal ||
         [self outputUnseen] || _timingUpscaler) {
         ++_predictionSkipped;
-        ++_epochStaticHoldPhases;
+        if (forecastOnly) ++_epochStaticHoldPhases;
         return;
     }
     sp::SPRational half{}, pts{};
@@ -10759,26 +11347,31 @@ presentationHost:(int64_t)presentationHost
         sp::spCmp(half, sp::spMake(1, 40)) > 0 || !sp::spAdd(b->second.pts, half, pts)) {
         // A stall is not a long pan. Restart from the next close pair.
         ++_predictionSkipped;
-        ++_epochStaticHoldPhases;
+        if (forecastOnly) ++_epochStaticHoldPhases;
         return;
     }
     const int64_t deadline = [self targetHostForPTS:pts];
     if (_predictionBusy || deadline <= SPHostNow()) {
         ++_predictionSkipped;
-        [self turnAway:1];
+        if (forecastOnly) [self turnAway:1];
         return;
     }
     SPGamePredictor *predictor = _request.gamePredictor;
     const uint64_t config = _configVersion, clock = _clockEpoch, epoch = _measurementEpoch;
-    const int64_t capture = b->second.host;
+    const int64_t previousHost = a->second.host, capture = b->second.host;
     const uint64_t current = event.frameB;
+    const CGPoint mouse = _request.mouseWarpEnabled ?
+        [_gameInput predictionHintFromHost:a->second.host toHost:capture geometry:_geometryInputs[@(capture)]] : CGPointZero;
     CVPixelBufferRef previous = CVPixelBufferRetain(a->second.source);
     CVPixelBufferRef latest = CVPixelBufferRetain(b->second.source);
     _predictionBusy = YES;
     ++_submitted;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
-        CVPixelBufferRef output = [predictor copyPredictionFrom:previous current:latest error:&error];
+        // A camera turn moves the scene against the mouse. The predictor
+        // uses this half-step hint only with matching visual motion.
+        CVPixelBufferRef output = [predictor copyPredictionFrom:previous current:latest
+            mouseDeltaX:mouse.x mouseDeltaY:mouse.y error:&error];
         CVPixelBufferRelease(previous);
         dispatch_async(self->_q, ^{
             self->_predictionBusy = NO;
@@ -10788,29 +11381,59 @@ presentationHost:(int64_t)presentationHost
             if (valid) {
                 self->_predictionLastMs = predictor.lastMilliseconds;
                 self->_predictionConfidence = predictor.lastConfidence;
+                self->_lastMotionBackend = predictor.motionBackend;
+                ++self->_motionAttempts;
+                if ([self->_lastMotionBackend isEqualToString:@"coreml"]) ++self->_coreMLMotionSearches;
+                const CGPoint motion = predictor.lastSceneMotion;
+                const BOOL mouseHold = !error && self->_request.mouseWarpEnabled &&
+                    [self->_gameInput shouldHoldForecastFromHost:previousHost toHost:capture
+                        geometry:self->_geometryInputs[@(capture)] sceneMotion:motion];
+                const BOOL adaptiveHold = self->_request.automaticPrediction && self->_forecastPolicy.observe(
+                    motion.x, motion.y, predictor.lastConfidence, output && !error, mouseHold,
+                    predictor.lastMilliseconds * MAX(1.,self->_request.displayRefreshHz) > 900., previousHost, capture);
                 if (error) {
                     // The normal X2 engine was prepared with this same request.
                     ++self->_predictionFailures;
                     ++self->_syntheticFail;
                     self->_request.gamePredictor = nil;
+                    [self->_gameInput startWithTargetPID:self->_request.gameTargetPID compensate:NO measure:self->_request.measureMouseLatency];
+                    [self recomputeInteractiveDelay];
                     [self publishStatus:@"游戏预测已停止，已恢复普通游戏补帧" failed:NO];
-                } else if (!output) {
-                    // A cut, a still frame or uncertain motion is not a generated frame.
+                } else if (!output || mouseHold || adaptiveHold) {
+                    // Never display a forecast contradicted by a turn. In a
+                    // mixed plan the following capture can fill this slot.
                     ++self->_predictionSkipped;
-                    ++self->_epochStaticHoldPhases;
-                    ++self->_staticHoldPhases;
+                    if (forecastOnly) {
+                        ++self->_epochStaticHoldPhases;
+                        ++self->_staticHoldPhases;
+                    }
                 } else if (self->_previousSourceIdentity != current || self->_nativeBudgetActive ||
                            self->_rateBudgetPassthrough || self->_request.viewMode == SPLiveViewOriginal) {
                     ++self->_predictionSkipped;
-                    [self noteUniqueSyntheticDrop:pts];
+                    if (forecastOnly) [self noteUniqueSyntheticDrop:pts];
                 } else {
-                    ++self->_predictedFrames;
-                    ++self->_syntheticOK;
-                    [self r9RecordUsableLatency:predictor.lastMilliseconds / 1000.0];
-                    CVPixelBufferRef original = self->_request.viewMode == SPLiveViewCompare
-                        ? [self bgraFromSource:latest] : NULL;
-                    [self enqueueReadyEnhanced:CVPixelBufferRetain(output) original:original pts:pts
-                                     synthetic:YES held:NO captureHost:capture generation:generation deadlineHost:deadline];
+                    SPSpatialScaler *scale = self->_resolved.scaleActive ? self->_scaler : nil;
+                    CVPixelBufferRef enhanced = [self scaleBuffer:output with:scale];
+                    CVPixelBufferRef original = NULL;
+                    if (enhanced && self->_request.viewMode == SPLiveViewCompare) {
+                        CVPixelBufferRef base = [self bgraFromSource:latest];
+                        original = [self scaleBuffer:base with:scale ? self->_baselineScaler : nil];
+                        if (base) CVPixelBufferRelease(base);
+                    }
+                    if (!enhanced || (self->_request.viewMode == SPLiveViewCompare && !original)) {
+                        if (enhanced) CVPixelBufferRelease(enhanced);
+                        if (original) CVPixelBufferRelease(original);
+                        ++self->_predictionSkipped;
+                        ++self->_syntheticFail;
+                        if (forecastOnly) [self noteUniqueSyntheticDrop:pts];
+                    } else {
+                        ++self->_predictedFrames;
+                        ++self->_syntheticOK;
+                        [self r9RecordUsableLatency:predictor.lastMilliseconds / 1000.0];
+                        [self enqueueReadyEnhanced:enhanced original:original pts:pts synthetic:YES held:NO
+                            captureHost:capture generation:generation deadlineHost:deadline jobID:0 geometryHost:capture
+                            fixedFallback:NO forecastFrom:current mouseCompensated:predictor.lastMouseCompensated];
+                    }
                 }
             }
             if (output) CVPixelBufferRelease(output);
@@ -10839,7 +11462,8 @@ presentationHost:(int64_t)presentationHost
             if (_request.gamePredictor && event.action == sp::SPScheduleAction::Hold) { ++index; continue; }
             auto found = _held.find(event.sourceIdentity);
             int64_t host = found == _held.end() ? 0 : found->second.host;
-            const BOOL retimed = ([self matchedTargetFPS] || [self usesFixedSourceReuse]) && event.action == sp::SPScheduleAction::PresentSource;
+            const BOOL retimed = ([self matchedTargetFPS] || [self usesFixedSourceReuse] ||
+                (_request.gameAdaptiveRate && _gameCadence.grid())) && event.action == sp::SPScheduleAction::PresentSource;
             if (retimed && found != _held.end() && sp::spCmp(event.pts, found->second.pts) != 0) _fixedSourceReused++;
             [self enqueueSourceIdentity:event.sourceIdentity pts:event.pts host:host generation:generation
                                    force:_nativeBudgetActive || _rateBudgetPassthrough || event.skipReason != sp::SPScheduleSkipReason::None retimed:retimed];
@@ -10872,9 +11496,14 @@ presentationHost:(int64_t)presentationHost
             continue;
         }
         [self noteRateBudgetPlanned:group.size()];
-        if (_request.gamePredictor) {
-            [self predictAfterPair:event generation:generation];
-            continue;
+        if (_request.gamePredictor && (!_request.gameAdaptiveRate || _gameCadence.midpoint())) {
+            // Forecast from B for the following B-C slot. At C, fill it by
+            // interpolation only if no forecast was admitted. Never mix two
+            // different scene times into one image or double-book a slot.
+            const bool covered = _forecastFrom && _forecastFrom == event.frameA;
+            _forecastFrom = 0;
+            if ([self forecastDue]) [self predictAfterPair:event generation:generation];
+            if (covered || (_request.predictionPercent == 100 && !_request.automaticPrediction)) continue;
         }
         if ([self usesFixedSourceReuse]) {
             const int batchCount = (int)MIN((size_t)3, group.size());
@@ -10884,7 +11513,7 @@ presentationHost:(int64_t)presentationHost
             }
             [self enqueueFixedFallbacks:group generation:generation];
         }
-        const size_t capacity = [self matchedTargetFPS] ? 4 : 3;
+        const size_t capacity = [self matchedTargetFPS] || _request.gameAdaptiveRate ? 4 : 3;
         if (group.size() > capacity) _phaseBatchSplits += 1;
         for (size_t batch = 0; batch < group.size(); batch += capacity) {
             size_t count = MIN(capacity, group.size() - batch);
@@ -10951,6 +11580,7 @@ presentationHost:(int64_t)presentationHost
         const BOOL automatic = !_request.outputWidth && !_request.outputHeight;
         if (automatic && outW <= _width && outH <= _height) {
             _request.sourceDetailPreserved = YES;
+            if (_request.scaleEngine == SPLiveScaleInteger) _request.scaleNote = SPScaleNoteSize;
         } else if (outW < 2 || outH < 2 || (outW & 1) || (outH & 1) ||
                    (_request.scaleEngine == SPLiveScaleMetalFX && (outW < inputW || outH < inputH))) {
             if (!_request.interpolationEnabled) {
@@ -11484,7 +12114,15 @@ presentationHost:(int64_t)presentationHost
             input.identity = identity;
             input.generation = _configVersion;
             input.sceneCutBefore = cut;
-            sp::SPSchedulePushResult result = [self matchedTargetFPS]
+            sp::SPSchedulePushResult result;
+            if (_request.gameAdaptiveRate) {
+                const bool wasMidpoint = _gameCadence.midpoint();
+                result = _gameCadence.push(_scheduler, input, _request.displayRefreshHz,
+                    _request.gameTargetFPS, _gameRelief.reduced, _lowLatency.frames != 3);
+                if (result.reject == sp::SPScheduleReject::None && result.events.empty()) ++_sourcePolicyDrops;
+                if (result.reject == sp::SPScheduleReject::None && wasMidpoint && !_gameCadence.midpoint())
+                    [self leaveMidpointCadence:result.events];
+            } else result = [self matchedTargetFPS]
                 ? sp::spPushDisplayFrame(_scheduler, _displayRate, input, item.videoDiscontinuity)
                 : _scheduler.push(input);
             if (result.reject == sp::SPScheduleReject::None) {
@@ -12419,6 +13057,98 @@ presentationHost:(int64_t)presentationHost
 }
 
 // Replay pressure at the lightest detail, recovery, and the final original-only fallback.
++ (BOOL)runGameTurnContract {
+    SPLiveProcessor *p = [SPLiveProcessor new];
+    __block BOOL ok = YES;
+    dispatch_sync(p->_q, ^{
+        SPGameRetractionReplay *mouse = [SPGameRetractionReplay new];
+        p->_gameInput = mouse;
+        p->_request.predictionPercent = 80;
+        const int64_t when = SPHostNow();
+        for (int i : {2,3}) {
+            auto &source = p->_held[i];
+            source.source = SPCreateBuffer(128,128,kCVPixelFormatType_32BGRA);
+            source.host = when + SPRationalToHost(sp::spMake(i-3,60));
+            source.pts = sp::spMake(i-1,60);
+            source.previousIdentity = i-1;
+            if (!source.source || CVPixelBufferLockBaseAddress(source.source,0) != kCVReturnSuccess) {
+                ok = NO; return;
+            }
+            auto base = (uint8_t *)CVPixelBufferGetBaseAddress(source.source);
+            const size_t stride = CVPixelBufferGetBytesPerRow(source.source);
+            for (int y=0; y<128; ++y) for (int x=0; x<128; ++x) {
+                const unsigned row = unsigned(y - (i == 3 ? 8 : 0));
+                const uint8_t luma = uint8_t((x*103u ^ row*47u ^ x*row*11u) % 251);
+                ((uint32_t *)(base+y*stride))[x] = 0xff000000u | luma*0x010101u;
+            }
+            CVPixelBufferUnlockBaseAddress(source.source,0);
+        }
+        const auto &b = p->_held.at(2), &c = p->_held.at(3);
+        auto insert = [&] {
+            SPPlaySlot slot;
+            slot.synthetic = YES; slot.frameID = 30; slot.forecastFrom = p->_forecastFrom = 2;
+            slot.sourceGeneration = p->_sourceGeneration; slot.configVersion = p->_configVersion;
+            slot.measurementEpoch = p->_measurementEpoch; slot.clockEpoch = p->_clockEpoch;
+            slot.pts = sp::spMake(3,120); slot.captureHost = b.host;
+            slot.forecastMotion = CGPointMake(8,0); slot.forecastReleaseHost = when;
+            slot.targetHost = when; slot.enhanced = CVPixelBufferRetain(b.source);
+            p->_slots.push_back(slot);
+            p->_marks[slot.frameID] = {};
+        };
+        insert();
+        auto &forecast = p->_slots.front();
+        ++forecast.clockEpoch;
+        [p reviewForecastBeforeSource:c];
+        if (p->_slots.empty()) { ok=NO; return; }
+        --forecast.clockEpoch;
+        p->_request.predictionPercent = 100;
+        [p reviewForecastBeforeSource:c];
+        ok &= p->_slots.size() == 1; // no interpolation budget at fixed 100%
+        p->_request.automaticPrediction = YES;
+        [p reviewForecastBeforeSource:c];
+        ok &= p->_slots.empty() && !p->_forecastFrom && !p->_marks.count(30) &&
+            p->_visualTurnRetractions == 1 && !p->_epochDeadline;
+
+        mouse.retractHost = b.host;
+        p->_request.mouseWarpEnabled = YES;
+        insert();
+        [p reviewForecastBeforeSource:c];
+        ok &= p->_slots.empty() && !p->_forecastFrom && !p->_epochDeadline && p->_mouseTurnRetractions == 1;
+        insert();
+        p->_previousSourceIdentity = 2;
+        [p drainDue];
+        ok &= p->_slots.empty() && !p->_epochDeadline && p->_mouseTurnRetractions == 2;
+        insert();
+        p->_previousSourceIdentity = 3;
+        p->_forecastFrom = 0; // C already consumed the forecast reservation
+        [p drainDue];
+        ok &= p->_slots.empty() && p->_epochDeadline == 1 && p->_mouseTurnRetractions == 3;
+
+        sp::SPRateScheduler scheduler;
+        sp::GameCadence cadence;
+        sp::SPRateRequest rate; rate.multiplier = 2;
+        scheduler.reset(rate,1,{1,2});
+        cadence.push(scheduler,{sp::spMake(0,120),1,1},120,0,false);
+        cadence.push(scheduler,{sp::spMake(2,120),2,1},120,0,false);
+        ok &= cadence.midpoint();
+        auto transition = cadence.push(scheduler,{sp::spMake(5,120),3,1},120,0,false);
+        ok &= cadence.grid() && transition.events.size() == 3;
+        insert();
+        [p leaveMidpointCadence:transition.events];
+        ok &= p->_slots.empty() && !p->_forecastFrom && transition.events.size() == 3;
+        p->_forecastFrom = 2;
+        p->_haveLastPts = p->_lastSynthetic = YES;
+        p->_lastPresentedPts = sp::spMake(3,120);
+        [p leaveMidpointCadence:transition.events];
+        ok &= transition.events.size() == 2 && sp::spCmp(transition.events[0].pts,sp::spMake(4,120))==0 &&
+            transition.events[1].action == sp::SPScheduleAction::PresentSource;
+        [p beginMeasurementEpoch];
+        ok &= !p->_visualTurnRetractions && !p->_mouseTurnRetractions;
+    });
+    [p stop];
+    return ok;
+}
+
 + (NSDictionary<NSString *, id> *)runGameOverloadContract {
     SPLiveProcessor *p = [[SPLiveProcessor alloc] init];
     CVPixelBufferRef frame = SPCreateBuffer(320,192,kCVPixelFormatType_32BGRA);
@@ -12500,10 +13230,12 @@ presentationHost:(int64_t)presentationHost
             SPPlaySlot forecast;
             forecast.synthetic = YES;
             forecast.forecastReleaseHost = SPHostNow();
+            forecast.forecastFrom = p->_forecastFrom = 2;
             forecast.pts = sp::spMake(6,120);
             p->_slots.push_back(forecast);
             [p preferCapturedFrameAt:sp::spMake(tick,120)];
             originalsWin &= p->_slots.size() == (tick > 6 ? 1 : 0);
+            originalsWin &= p->_forecastFrom == (tick > 6 ? 2 : 0);
             [p clearPlaySlots];
         }
         const auto clock = p->_clockEpoch;
@@ -12512,8 +13244,97 @@ presentationHost:(int64_t)presentationHost
         [p preferCapturedFrameAt:sp::spMake(5,120)];
         originalsWin &= !p->_haveLastPts && p->_clockEpoch == clock + 1;
     });
+    __block BOOL counters=NO, cleared=NO;
+    dispatch_sync(p->_q, ^{
+        const double now = CACurrentMediaTime();
+        p->_request.favorsLatency = YES;
+        p->_gamePresentations = {{now-6, 99000000, true}, {now-3, 3000000, false},
+                                 {now-1, 5000000, true}, {now-.2, 7000000, false}, {now-.1, 9000000, true}};
+        NSDictionary *m = [p currentStats];
+        counters = [m[@"recentPredictedPresented"] intValue]==2 && [m[@"recentInterpolatedPresented"] intValue]==1 &&
+            fabs([m[@"gameProcessingMs"] doubleValue]-6.0)<.001;
+    });
+    [p resetFPSObservations];
+    dispatch_sync(p->_q, ^{
+        NSDictionary *m = [p currentStats];
+        cleared = ![m[@"recentPredictedPresented"] intValue] && ![m[@"recentInterpolatedPresented"] intValue] &&
+            [m[@"gameProcessingMs"] doubleValue]<0;
+    });
+    __block BOOL mixedBudget=NO, revoked=NO, partialRevoked=YES, ratios=YES;
+    dispatch_sync(p->_q, ^{
+        // Check every prefix, not just the total after a full cycle.
+        for (int percent=0; percent<=100; ++percent) {
+            p->_request.predictionPercent=percent;
+            p->_forecastCredit=0;
+            int forecasts=0;
+            for (int i=1; i<=100; ++i) {
+                forecasts += [p forecastDue];
+                ratios &= forecasts == i*percent/100;
+            }
+        }
+        // One midpoint is due per pair. A speculative attempt to cover
+        // the next pair must not spend a second midpoint when hidden.
+        p->_request.multiplier=2;
+        p->_request.favorsLatency=YES;
+        p->_resolved.interpolationActive=YES;
+        p->_request.predictionPercent=50;
+        [p beginMeasurementEpoch];
+        p->_lastSeenHost=SPHostNow()-SPRationalToHost(sp::spMake(2,1));
+        sp::SPScheduleOutput mid;
+        mid.action=sp::SPScheduleAction::Interpolate; mid.frameA=21; mid.frameB=22;
+        mid.pts=sp::spMake(1,60); mid.phase=sp::spMake(1,2);
+        for (int i=0;i<2;i++) {
+            ++p->_epochScheduled;
+            if (i) [p predictAfterPair:mid generation:p->_sourceGeneration];
+            [p submitEventGroup:{mid} generation:p->_sourceGeneration];
+        }
+        mixedBudget=p->_epochScheduled==2 && p->_epochStaticHoldPhases==2 && p->_predictionSkipped==1;
+        p->_lastSeenHost=SPHostNow();
+        p->_held[21].pts=sp::spMake(0,30);
+        p->_held[22].pts=sp::spMake(1,30);
+        p->_predictionBusy=YES;
+        [p predictAfterPair:mid generation:p->_sourceGeneration];
+        mixedBudget &= !p->_epochTurnedAway && !p->_epochDeadline && p->_predictionSkipped==2;
+        p->_request.predictionPercent=100;
+        [p predictAfterPair:mid generation:p->_sourceGeneration];
+        mixedBudget &= p->_epochTurnedAway==1 && p->_predictionSkipped==3;
+        p->_predictionBusy=NO;
+        // No real monitor is started. Check the live and in-flight plans
+        // through the same per-channel filter used during commit.
+        for (bool warp : {true,false}) {
+            p->_request.gameInputEpoch=p->_gameInputEpoch;
+            p->_request.gameTargetPID=12345;
+            p->_request.mouseWarpEnabled=p->_request.measureMouseLatency=YES;
+            SPLivePlanRequest *waiting=[p->_request copy];
+            SPLivePlanRequest *single=[p->_request copy];
+            single.mouseWarpEnabled=warp;
+            single.measureMouseLatency=!warp;
+            [p revokeGameInputOnQueueWarp:warp measurement:!warp];
+            [p filterRevokedGameInput:waiting];
+            [p filterRevokedGameInput:single];
+            for (SPLivePlanRequest *plan in @[p->_request,waiting]) {
+                partialRevoked &= plan.gameTargetPID==12345 && plan.mouseWarpEnabled==!warp &&
+                    plan.measureMouseLatency==warp;
+            }
+            partialRevoked &= !single.gameTargetPID && !single.mouseWarpEnabled && !single.measureMouseLatency;
+            [p revokeGameInputOnQueueWarp:!warp measurement:warp];
+            [p filterRevokedGameInput:waiting];
+            partialRevoked &= !waiting.gameTargetPID && !waiting.mouseWarpEnabled && !waiting.measureMouseLatency;
+        }
+        // An outstanding plan from before a revoke cannot restore either option.
+        SPLivePlanRequest *pending=[p->_request copy];
+        pending.gameInputEpoch=p->_gameInputEpoch;
+        pending.gameTargetPID=12345; pending.measureMouseLatency=YES; pending.mouseWarpEnabled=YES;
+        [p revokeGameInputOnQueue];
+        p->_request=pending;
+        [p beginMeasurementEpoch];
+        revoked=!p->_request.gameTargetPID && !p->_request.measureMouseLatency && !p->_request.mouseWarpEnabled;
+    });
     [p stop]; CVPixelBufferRelease(frame);
-    return @{ @"earlyOriginalReplacesForecast":@(originalsWin), @"ok":@(originalsWin && counted && patient && resting && direct && reported && native && again && longerBreak && reset && reduced && restored && resetRate),
+    const BOOL turnChecks = [self runGameTurnContract];
+    return @{ @"turnRetractions":@(turnChecks), @"allForecastRatios":@(ratios), @"mixedPhaseBudget":@(mixedBudget), @"pendingInputRevoked":@(revoked), @"partialInputRevoked":@(partialRevoked),
+              @"gameMetricWindows":@(counters), @"gameMetricsCleared":@(cleared),
+        @"earlyOriginalReplacesForecast":@(originalsWin), @"ok":@(turnChecks && ratios && mixedBudget && revoked && partialRevoked && counters && cleared && originalsWin && counted && patient && resting && direct && reported && native && again && longerBreak && reset && reduced && restored && resetRate),
         @"triesDoubleFirst":@(reduced), @"restoresQuad":@(restored), @"clearsTemporaryRate":@(resetRate),
         @"countsMissedSlotsOnce":@(counted), @"displayRateIsNoShortfall":@(native), @"waitsLongerFirst":@(patient), @"thenRests":@(resting), @"originalsWithoutDelay":@(direct), @"reportedAsComputeLimit":@(reported),
         @"triesAgainAfterRest":@(again), @"nextRestIsLonger":@(longerBreak), @"settingsChangeStartsOver":@(reset) };
@@ -12554,10 +13375,15 @@ presentationHost:(int64_t)presentationHost
             !p->_testPlayout.back().second && sp::spCmp(p->_testPlayout.back().first,source.pts)==0 && ![p requestUsesLatestPresentation:p->_request];
         p->_sourceWidth=321; sameContext=![p nativeBudgetForSnapshot:[p nativeCadenceSnapshot]]; p->_sourceWidth=320;
         p->_rifeSlowMode=NO;
+        // Successful 80 ms inference fills the interactive budget. Pool
+        // errors must not replace this sample with their callback latency.
+        p->_frcEwmaSec=0.08;
+        [p recomputeInteractiveDelay];
+        const uint64_t pressureBefore=p->_rifePoolPressureEvents;
         pressureSource=YES; bounded=YES;
         for (int i=0;i<6;i++) {
             SPLiveJob *job=new SPLiveJob(); job->generation=1; job->configVersion=p->_configVersion; job->clockEpoch=p->_clockEpoch; job->inflightEpoch=p->_inflightEpoch;
-            job->count=1; job->pts[0]=sp::spMake(2403+i*2,240); p->_frcEwmaSec=0.08;
+            job->count=1; job->pts[0]=sp::spMake(2403+i*2,240);
             SPPendingPhase pending; pending.pts=job->pts[0]; pending.generation=1; pending.targetHost=SPHostNow(); p->_pending.push_back(pending);
             NSError *pool=[NSError errorWithDomain:@"app.openduckframe.rife" code:SPRifeBridgeErrorOutputPoolExhausted userInfo:nil];
             [p finishJob:job token:0 outputs:@[] latency:0.5 error:pool];
@@ -12565,7 +13391,8 @@ presentationHost:(int64_t)presentationHost
             p->_held[id].host=SPHostNow()-SPRationalToHost(sp::spMake(1,2));
             p->_haveAnchor=YES; p->_anchorPts=p->_held[id].pts; p->_anchorHost=p->_held[id].host; p->_havePreviousSourcePts=NO;
             [p enqueueSourceIdentity:id pts:p->_held[id].pts host:p->_held[id].host generation:1 force:NO];
-            pressureSource=pressureSource && p->_delayClamped && !p->_rifeSlowMode && !p->_testPlayout.back().second &&
+            pressureSource=pressureSource && p->_rifePoolPressureEvents==pressureBefore+i+1 &&
+                p->_frcEwmaSec==0.08 && p->_delayClamped && !p->_rifeSlowMode && !p->_testPlayout.back().second &&
                 sp::spCmp(p->_testPlayout.back().first,p->_held[id].pts)==0;
             bounded=bounded && p->_slots.size()<=[p slotCap] && p->_pending.empty();
         }
@@ -12648,6 +13475,27 @@ presentationHost:(int64_t)presentationHost
         // A display that never reports presentedTime still lifts the cover (SPUntimedPresentation.hpp).
         untimedCoverGuard=[SPLivePreviewView runUntimedCoverContract];
     });
+    // A full engine rejects immediately. Only an admitted single phase
+    // whose output pool is busy can enter the deferred retry slot.
+    auto queuePoolRetry=[](SPLiveProcessor *processor, const sp::SPScheduleOutput &event) {
+        const uint64_t retries=processor->_rifePoolRetryAdmissions;
+        const int64_t deadline=SPHostNow()+SPRationalToHost(sp::spMake(5,100));
+        SPLiveJob *job=new SPLiveJob();
+        job->generation=processor->_sourceGeneration; job->configVersion=processor->_configVersion;
+        job->clockEpoch=processor->_clockEpoch; job->inflightEpoch=processor->_inflightEpoch;
+        job->count=1; job->frameA=event.frameA; job->frameB=event.frameB;
+        job->pts[0]=event.pts; job->phase[0]=event.phase; job->targetHost[0]=deadline;
+        processor->_inflight++;
+        processor->_held[event.frameA].pins++; processor->_held[event.frameB].pins++;
+        SPPendingPhase phase; phase.pts=event.pts; phase.generation=job->generation; phase.targetHost=deadline;
+        processor->_pending.push_back(phase);
+        NSError *pool=[NSError errorWithDomain:@"app.openduckframe.rife" code:SPRifeBridgeErrorOutputPoolExhausted userInfo:nil];
+        [processor finishJob:job token:0 outputs:@[] latency:0 error:pool];
+        return processor->_haveRifeDeferred && processor->_rifePoolRetryAdmissions==retries+1 &&
+            processor->_rifeDeferredDeadline==deadline && processor->_rifeDeferredRetryHost>0 &&
+            processor->_pending.size()==1 && processor->_pending.front().targetHost==deadline &&
+            processor->_held[event.frameA].pins==1 && processor->_held[event.frameB].pins==1;
+    };
     SPLiveProcessor *d = [[SPLiveProcessor alloc] init];
     dispatch_sync(d->_q, ^{
         d->_request.interpolationEnabled=YES; d->_request.engineID=@"rife.metal"; d->_request.rateKind=SPLiveRateMultiplier; d->_request.multiplier=2;
@@ -12656,24 +13504,28 @@ presentationHost:(int64_t)presentationHost
         for(int i=0;i<2;i++) { d->_held[51+i].source=CVPixelBufferRetain(frame); d->_held[51+i].pts=sp::spMake(600+i,60); d->_held[51+i].host=d->_anchorHost+SPRationalToHost(sp::spMake(i,60)); }
         sp::SPScheduleOutput mid; mid.action=sp::SPScheduleAction::Interpolate; mid.frameA=51; mid.frameB=52; mid.pts=sp::spMake(1201,120); mid.phase=sp::spMake(1,2);
         d->_inflight=2; [d submitEventGroup:{mid} generation:1];
-        deferredAdmission=d->_haveRifeDeferred && d->_rifeDeferredAccepted==1 && d->_pending.size()==1 && d->_held[51].pins==1 && d->_held[52].pins==1;
-        [d submitEventGroup:{mid} generation:1]; deferredCapacity=d->_rifeDeferredCapacityDrops==1 && d->_pending.size()==1;
+        deferredCapacity=d->_rifeDeferredCapacityDrops==1 && d->_inflightLimitDrops==1 && d->_epochTurnedAway==1 &&
+            !d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0;
+        d->_inflight=1;
+        deferredAdmission=queuePoolRetry(d,mid) && d->_rifeDeferredAccepted==1;
+        // A full engine must also leave an existing deferred job intact.
+        d->_inflight=2; [d submitEventGroup:{mid} generation:1];
+        deferredCapacity &= d->_rifeDeferredCapacityDrops==2 && d->_inflightLimitDrops==2 &&
+            d->_haveRifeDeferred && d->_pending.size()==1 && d->_held[51].pins==1 && d->_held[52].pins==1;
+        d->_inflight=1;
         int64_t deadline=d->_rifeDeferredDeadline; [d expireDeferredRifeAt:deadline+1];
         deferredExpiry=!d->_haveRifeDeferred && d->_pending.empty() && d->_rifeDeferredExpired==1 && d->_held[51].pins==0 && d->_held[52].pins==0;
-        [d submitEventGroup:{mid} generation:1]; d->_clockEpoch++; [d expireDeferredRifeAt:SPHostNow()];
-        deferredClockReset=!d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0;
-        [d submitEventGroup:{mid} generation:1]; d->_sourceGeneration=2; [d expireDeferredRifeAt:SPHostNow()];
-        deferredGenerationReset=!d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0;
-        d->_sourceGeneration=1; [d submitEventGroup:{mid} generation:1]; d->_inflight=1;
+        BOOL queued=queuePoolRetry(d,mid); d->_clockEpoch++; [d expireDeferredRifeAt:SPHostNow()];
+        deferredClockReset=queued && !d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0;
+        queued=queuePoolRetry(d,mid); d->_sourceGeneration=2; [d expireDeferredRifeAt:SPHostNow()];
+        deferredGenerationReset=queued && !d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0;
+        d->_sourceGeneration=1; queued=queuePoolRetry(d,mid);
+        d->_rifeDeferredRetryHost=SPHostNow(); // retry is now due, without sleeping on the processor queue
         uint64_t rejected=d->_engineSubmissionRejectedDrops; [d resumeDeferredRife];
-        deferredSubmitFailure=!d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0 && d->_engineSubmissionRejectedDrops==rejected+1;
+        deferredSubmitFailure=queued && !d->_haveRifeDeferred && d->_pending.empty() && d->_held[51].pins==0 && d->_held[52].pins==0 && d->_engineSubmissionRejectedDrops==rejected+1;
         d->_inflight=0;
-        SPLiveJob *poolJob=new SPLiveJob(); poolJob->generation=1; poolJob->configVersion=d->_configVersion; poolJob->clockEpoch=d->_clockEpoch; poolJob->inflightEpoch=d->_inflightEpoch;
-        poolJob->count=1; poolJob->frameA=51; poolJob->frameB=52; poolJob->pts[0]=sp::spMake(2401,240); poolJob->phase[0]=sp::spMake(1,4);
-        poolJob->targetHost[0]=SPHostNow()+SPRationalToHost(sp::spMake(5,100));
-        int64_t deadline2=poolJob->targetHost[0]; NSError *pool=[NSError errorWithDomain:@"app.openduckframe.rife" code:SPRifeBridgeErrorOutputPoolExhausted userInfo:nil];
-        [d finishJob:poolJob token:0 outputs:@[] latency:0 error:pool];
-        poolRetry=d->_haveRifeDeferred && d->_rifePoolRetryAdmissions==1 && d->_rifeDeferredDeadline==deadline2 && d->_held[51].pins==1 && d->_held[52].pins==1;
+        auto quarter=mid; quarter.pts=sp::spMake(2401,240); quarter.phase=sp::spMake(1,4);
+        poolRetry=queuePoolRetry(d,quarter);
         d->_haveLastPts=YES; d->_lastPresentedPts=sp::spMake(2401,240); uint64_t oldExpired=d->_rifeDeferredExpired;
         [d expireDeferredRifeAt:SPHostNow()];
         deferredStale=!d->_haveRifeDeferred && d->_rifeDeferredStale==1 && d->_rifeDeferredExpired==oldExpired && d->_held[51].pins==0 && d->_held[52].pins==0;
@@ -12683,14 +13535,15 @@ presentationHost:(int64_t)presentationHost
         wake->_request.interpolationEnabled=YES; wake->_request.engineID=@"rife.metal";
         wake->_request.rateKind=SPLiveRateMultiplier; wake->_request.multiplier=2;
         wake->_rife=[[SPRifeBridge alloc] init]; wake->_width=320; wake->_height=192;
-        wake->_inflight=2; uint64_t retiredClock=wake->_clockEpoch;
+        wake->_inflight=1; uint64_t retiredClock=wake->_clockEpoch;
         [wake retireClockTimeline];
         wake->_haveAnchor=YES; wake->_anchorPts=sp::spMake(20,1); wake->_anchorHost=SPHostNow();
         wake->_delayHost=SPRationalToHost(sp::spMake(1,1));
         for(int i=0;i<2;i++) { wake->_held[71+i].source=CVPixelBufferRetain(frame); wake->_held[71+i].pts=sp::spMake(1200+i,60); wake->_held[71+i].host=wake->_anchorHost+SPRationalToHost(sp::spMake(i,60)); }
         sp::SPScheduleOutput mid; mid.action=sp::SPScheduleAction::Interpolate; mid.frameA=71; mid.frameB=72; mid.pts=sp::spMake(2401,120); mid.phase=sp::spMake(1,2);
-        [wake submitEventGroup:{mid} generation:1];
-        BOOL queued=wake->_haveRifeDeferred && wake->_pending.size()==1;
+        BOOL queued=queuePoolRetry(wake,mid) && wake->_inflight==1;
+        // The old job finishes after the retry delay, but before the deadline.
+        wake->_rifeDeferredRetryHost=SPHostNow();
         uint64_t rejected=wake->_engineSubmissionRejectedDrops, oldOutputs=wake->_syntheticOK;
         SPLiveJob *old=new SPLiveJob(); old->generation=1; old->configVersion=wake->_configVersion; old->clockEpoch=retiredClock; old->inflightEpoch=wake->_inflightEpoch;
         SPOwnedPixelBuffer *oldOutput=[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:CVPixelBufferRetain(frame)];
@@ -12910,17 +13763,26 @@ presentationHost:(int64_t)presentationHost
     __block uint64_t oddConfig=0,oddEpoch=0, finalConfig=0,finalEpoch=0;
     dispatch_sync(p->_q, ^{ initialEngine=p->_engine; oldConfig=p->_configVersion; oldEpoch=p->_measurementEpoch;
         initialRawUnknown=p->_sourceWidth==0 && p->_sourceHeight==0 && initialEngine!=nil && p->_sessionReady; });
+    // Simulated callbacks need the processing dimensions captured at
+    // submission, just like a real frame. An odd raw width rounds down.
+    auto markPresented = ^(uint64_t frameID) {
+        auto &mark=p->_marks[frameID];
+        mark.fpsEpoch=p->_fpsObservationEpoch;
+        mark.processingWidth=p->_width;
+        mark.processingHeight=p->_height;
+    };
     [p pushPixelBuffer:first ptsNum:0 ptsDen:60 host:SPHostNow() generation:1];
     dispatch_sync(p->_q, ^{
         firstKept=p->_sourceWidth==320 && p->_sourceHeight==192 && p->_engine==initialEngine && p->_sessionReady &&
             p->_configVersion==oldConfig && p->_measurementEpoch==oldEpoch;
-        p->_marks[9001].fpsEpoch=p->_fpsObservationEpoch;
+        markPresented(9001);
         [p notePresented:@{ @"counts":@YES, @"generation":@1, @"configVersion":@(oldConfig), @"measurementEpoch":@(oldEpoch),
             @"endpoint":@"preview", @"windowVisible":@YES, @"occluded":@NO, @"exposed":@YES,
             @"presentedTime":@1.0, @"ptsNum":@0, @"ptsDen":@60, @"frameID":@9001, @"synthetic":@NO,
             @"width":@320, @"height":@192, @"drawableWidth":@640, @"drawableHeight":@384 }];
         NSDictionary *chain=[p sizeChainSnapshot];
-        firstGeometry=[chain[@"sourceWidth"] intValue]==320 && [chain[@"drawableWidth"] intValue]==640;
+        firstGeometry=[chain[@"sourceWidth"] intValue]==320 && [chain[@"processingWidth"] intValue]==320 &&
+            [chain[@"processingHeight"] intValue]==192 && [chain[@"drawableWidth"] intValue]==640;
     });
     [p pushPixelBuffer:odd ptsNum:1 ptsDen:60 host:SPHostNow() generation:1];
     dispatch_sync(p->_q, ^{
@@ -12943,7 +13805,7 @@ presentationHost:(int64_t)presentationHost
     // A second genuine buffer gives the new scheduler its normal source pair.
     [p pushPixelBuffer:odd ptsNum:2 ptsDen:60 host:SPHostNow() generation:1];
     dispatch_sync(p->_q, ^{
-        p->_marks[9003].fpsEpoch=p->_fpsObservationEpoch;
+        markPresented(9003);
         [p notePresented:@{ @"counts":@YES, @"generation":@1, @"configVersion":@(oddConfig), @"measurementEpoch":@(oddEpoch),
             @"endpoint":@"preview", @"windowVisible":@YES, @"occluded":@NO, @"exposed":@YES,
             @"presentedTime":@3.0, @"ptsNum":@2, @"ptsDen":@60, @"frameID":@9003, @"synthetic":@NO,

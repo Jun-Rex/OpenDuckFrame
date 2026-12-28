@@ -44,6 +44,25 @@ int main() {
     // x=500 is inside the enlarged image but outside the original window.
     assert(sp::mapQuartzOutputToSource(full.active(),fg.version,{500,300},false,p) &&
            p.x>=960 && p.x<1600 && p.y>=255 && p.y<767);
+    // A 2x nearest-neighbour texture still represents a 640 x 512
+    // capture. Fit whole source pixels, rejecting all four letterbox edges.
+    auto pixel=full.candidate(fs,9,2,3,1,2560,1440,1280,1024,false,2);
+    assert(pixel.valid && pixel.version!=fg.version && !full.active().valid && full.activate(pixel.version));
+    assert(pixel.render.image.x==640 && pixel.render.image.y==208 &&
+           pixel.render.image.width==1280 && pixel.render.image.height==1024);
+    assert(!sp::mapQuartzOutputToSource(full.active(),fg.version,{1280,720},false,p));
+    for (auto bar : {sp::GeometryPoint{639,720}, {1920,720}, {1280,207}, {1280,1232}})
+        assert(!sp::mapQuartzOutputToSource(full.active(),pixel.version,bar,false,p));
+    assert(sp::mapQuartzOutputToSource(full.active(),pixel.version,{1280,720},false,p) &&
+           p.x==1280 && p.y==511);
+    // A 3x presentation of a 2x texture needs the original pixel grid.
+    auto triple=sp::outputGeometry({0,0,1921,1081},{0,0,1280,720},false,1,2);
+    assert(triple.valid && triple.image.x==0 && triple.image.y==0 &&
+           triple.image.width==1920 && triple.image.height==1080);
+    auto down=sp::outputGeometry({0,0,320,240},{0,0,1280,720},false,1,2);
+    assert(down.valid && std::abs(down.image.width-320)<.01 && std::abs(down.image.height-180)<.01);
+    auto overlay=sp::outputGeometry({0,0,800,600},{0,0,1280,720},true,1,2);
+    assert(overlay.valid && overlay.image.width==800 && overlay.image.height==600);
     // An interior crop can still fit inside a moved window at the old position.
     sp::SharedGeometryAuthority region;
     auto crop=s; crop.region=true; crop.screenRect={-1480,140,640,480};

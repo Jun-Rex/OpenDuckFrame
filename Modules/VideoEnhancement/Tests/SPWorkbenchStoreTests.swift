@@ -115,6 +115,8 @@ private final class SourceSizeControls {
  var sourceChoices = 0
 
  func selectedFilePlayer() -> Player? { filePlayer }
+ var matchingGameSource = true
+ func mouseSettingsMatch(_ profile: EnhancementProfile) -> Bool { matchingGameSource }
  var outputHz = 60
  func updateRateSummary() {
   // ACTUAL_RATE_SUMMARY
@@ -159,6 +161,43 @@ private final class SourceSizeControls {
 
 
 @main struct TestRunner {
+ @MainActor static func liveLooks() throws {
+  let ui = WorkbenchActionControls()
+  ui.profile.interpolationEnabled = false
+  ui.profile.scaleEnabled = false
+  precondition(ui.profile.liveLook == nil && !ui.profile.hasEnhancement)
+  let look = LiveLook(enabled: true, crt: true, scanlines: true, grid: true, sharpness: 37, hdr: true)
+  ui.profile.liveLook = look
+  let encoded = try JSONEncoder().encode(ui.profile)
+  var restored = EnhancementProfileStore.decode(encoded, fallbackName: "Effects")!
+  precondition(restored.hasLiveLook && restored.hasEnhancement && restored.liveLook == look)
+  restored.sourceKind = "file"
+  precondition(!restored.hasLiveLook && !restored.hasEnhancement)
+  restored.sourceKind = "display"
+  precondition(restored.hasLiveLook && restored.liveLook == look)
+  restored.liveLook?.enabled = false
+  precondition(!restored.hasEnhancement && restored.liveLook?.sharpness == 37)
+  precondition(!LiveLook(enabled: true, sharpness: -1).active && LiveLook(sharpness: 120).strength == 100)
+  applyDefaultPreset(&restored)
+  precondition(restored.liveLook == nil)
+
+  ui.capture.running = true
+  ui.refreshPlanLabel()
+  precondition(!ui.isEnhancing && ui.planLabel.stringValue.contains("Pending Picture effects"))
+  ui.applied = ui.profile
+  ui.processor.resolvedPlan.committed = true
+  ui.refreshPlanLabel()
+  precondition(ui.isEnhancing && !ui.hasPendingFormChanges && ui.planLabel.stringValue.contains("Active Picture effects"))
+  ui.profile.liveLook?.sharpness = 10
+  ui.refreshPlanLabel()
+  precondition(ui.hasPendingFormChanges)
+  ui.statusLabel.stringValue = "Picture effects on"
+  ui.profile.liveLook?.enabled = false
+  ui.applied = ui.profile
+  ui.refreshPlanLabel()
+  precondition(!ui.isEnhancing && ui.statusLabel.stringValue == "Previewing the original")
+ }
+
  /// The frame rate follows the tier until it is chosen by hand, and both survive saving.
  @MainActor static func tiers() throws {
   func saved(_ profile: EnhancementProfile, without key: String? = nil) throws -> EnhancementProfile {
@@ -334,6 +373,7 @@ private final class SourceSizeControls {
    precondition(failedPreview.statusLabel.stringValue == "Previewing the original · Pending ODF-VFI X2",
      "A recovered raw preview must show enabled settings even when the form matches the baseline")
   }
+  try liveLooks()
   let scalePreview = WorkbenchActionControls()
   scalePreview.capture.running = true
   scalePreview.profile.interpolationEnabled = false
@@ -583,6 +623,27 @@ private final class SourceSizeControls {
   precondition(live.statusLabel.stringValue == "Generating frames and upscaling",
                "A late capture callback must not describe an active plan as preview")
   let ordinary = live.applied
+  live.applied.liveContent = .predictiveGame
+  live.applied.selectedScaler = ScalerSelection.metalFX
+  live.lastStats["predictionEnabled"] = true
+  live.lastStats["predictedFrames"] = 999
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Waiting for predictable motion", "Lifetime generation is not current presentation")
+  live.lastStats["recentPredictedPresented"] = 8
+  live.lastStats["recentInterpolatedPresented"] = 4
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Last 2s · 8 predicted · 4 interpolated")
+  live.applied = ordinary
+  let timingSample: [String: Any] = ["gameProcessingMs": 3.2, "mouseToPresentMs": 18.5, "mouseMonitorActive": true]
+  precondition(GameFrameMetrics.text(timingSample, measure: true).contains("18.5 ms"))
+  precondition(!GameFrameMetrics.text(timingSample, measure: false).contains("18.5 ms"))
+  precondition(GameFrameMetrics.text(["mouseToPresentMs": -1.0, "mouseMonitorActive": true], measure: true).contains("No recent click"))
+  precondition(GameFrameMetrics.text(["mouseToPresentMs": 18.5], measure: true).contains("Inactive"))
+  let gameTranslationCount = EnhancementText.pairs.count
+  for i in 0..<120 {
+   _ = GameFrameMetrics.text(["gameProcessingMs": Double(i), "mouseToPresentMs": Double(i + 20), "mouseMonitorActive": true], measure: true)
+  }
+  precondition(EnhancementText.pairs.count == gameTranslationCount, "Live timing must not retain per-sample translations")
   live.applied.tierID = "custom"
   live.applied.srInputPreset = -1
   live.processor.resolvedPlan.scaleEngineID = ScalerSelection.metalFX
@@ -796,6 +857,27 @@ private final class SourceSizeControls {
   followingWindow.profile.outputFullscreen = true
   precondition(!followingWindow.hasChanges(relativeTo: EnhancementProfile()),
     "Follow-window mode does not apply separate output-screen or fullscreen settings")
+  // A screen selected for the live viewer cannot move the file player or
+  // silently enable input mapping on the next launch.
+  followingWindow.profile.windowDisplayID = 41
+  precondition(!followingWindow.hasChanges(relativeTo: EnhancementProfile()))
+  let followed = followingWindow.profile
+  followingWindow.profile.windowOutputMode = "viewer"
+  precondition(followingWindow.hasChanges(relativeTo: followed) &&
+    followingWindow.profile.windowFullscreen && followingWindow.profile.presentationDisplayID == 41)
+  let fullscreenWindow = followingWindow.profile
+  followingWindow.profile.windowDisplayID = 42
+  precondition(followingWindow.hasChanges(relativeTo: fullscreenWindow))
+  followingWindow.profile.windowOutputMode = "absolute"
+  let mappedWindow = followingWindow.profile
+  let savedWindow = try! JSONEncoder().encode(mappedWindow)
+  let restoredWindow = EnhancementProfileStore.decode(savedWindow, fallbackName: "mapped")!
+  precondition(restoredWindow.windowOutputMode == "follow" && !restoredWindow.windowFullscreen &&
+    restoredWindow.windowDisplayID == 42)
+  followingWindow.profile.sourceKind = "file"
+  precondition(!followingWindow.profile.windowFullscreen && followingWindow.profile.presentationDisplayID == 9 &&
+    followingWindow.profile.outputFullscreen)
+
 
   for modelIndex in 0...1 {
    for index in [1, 2, 3] {
@@ -862,6 +944,72 @@ private final class SourceSizeControls {
     precondition(predictive.liveContent == .predictiveGame && predictive.usesLowestLatency == active)
     precondition(predictive.usesGamePrediction == active && !predictive.usesAutomaticVideoCadence)
     precondition(!active || predictive.rate(onDisplayHz: 120) == .multiplier(2) && !predictive.followsDisplayRate)
+    precondition(predictive.predictionTarget == 100 && !predictive.usesMouseWarp && !predictive.measuresMouseLatency)
+    let window = active && source == "window"
+    for level in [-1, 0, 30, 100, 101] {
+     var tune = predictive
+     tune.predictionPercent = level
+     tune.mouseWarpEnabled = true
+     tune.measureMouseLatency = true
+     let roundTrip = EnhancementProfileStore.decode(try JSONEncoder().encode(tune), fallbackName:"mix")!
+     precondition(roundTrip.predictionTarget == min(max(level, 0), 100))
+     precondition(roundTrip.effectivePredictionPercent == (active ? roundTrip.predictionTarget : 0))
+     let valid = roundTrip.mouseOptions(owner: 170)
+     precondition(valid.pid == (window ? 170 : 0) && valid.warp == (window && level > 0) && valid.measure == window)
+     let none = roundTrip.mouseOptions(owner: 0)
+     precondition(none.pid == 0 && !none.warp && !none.measure)
+     var off = roundTrip
+     off.mouseSettingsBundle = "test.game"
+     off.clearMouseOptions()
+     precondition(off.mouseOptions(owner: 170).pid == 0 && off.mouseSettingsBundle == nil)
+     precondition(off.mouseWarpEnabled == nil && off.measureMouseLatency == nil)
+     precondition(off.predictionPercent == roundTrip.predictionPercent && off.liveContent == roundTrip.liveContent)
+     var zero = roundTrip
+     zero.liveContent = .game
+     precondition(!zero.usesGamePrediction && !zero.usesMouseWarp && zero.measuresMouseLatency == window)
+     zero.liveContent = .video
+     precondition(!zero.usesGamePrediction && !zero.usesMouseWarp && !zero.measuresMouseLatency)
+     applyDefaultPreset(&tune)
+     precondition(tune.predictionPercent == nil && tune.mouseWarpEnabled == nil && tune.measureMouseLatency == nil)
+    }
+    var flexible = predictive
+    precondition(flexible.adaptiveGameTarget == nil && !flexible.adaptPrediction && !flexible.useNeuralMotion)
+    flexible.gameAdaptiveRate = true
+    flexible.gameTargetFPS = 120
+    flexible.automaticPrediction = true
+    flexible.neuralMotion = true
+    if active {
+     precondition(flexible.adaptiveGameTarget == 120 && flexible.adaptPrediction && flexible.useNeuralMotion)
+     precondition(flexible.gameGoalLabel(displayHz: 60)?.contains("60 FPS") == true)
+     precondition(flexible.gameGoalLabel(displayHz: 144)?.contains("120 FPS") == true)
+     flexible.gameTargetFPS = -1
+     precondition(flexible.adaptiveGameTarget == 0)
+     flexible.tierID = "custom"
+     flexible.rate = .multiplier(4)
+     precondition(flexible.adaptiveGameTarget == nil && !flexible.adaptPrediction && !flexible.useNeuralMotion)
+    }
+    applyDefaultPreset(&flexible)
+    precondition(flexible.automaticPrediction == nil && flexible.neuralMotion == nil &&
+       flexible.gameAdaptiveRate == nil && flexible.gameTargetFPS == nil)
+    var joint = predictive
+    joint.scaleEnabled = true
+    for id in ScalerSelection.ids {
+     joint.selectedScaler = id
+     precondition(joint.usesGamePrediction == (active && ScalerSelection.spatial.contains(id)))
+    }
+    let options = WorkbenchActionControls()
+    options.capture.captureCapFPS = predictive.effectiveCaptureLimit
+    options.profile = predictive
+    options.profile.predictionPercent = 50
+    precondition(options.hasChanges(relativeTo: predictive) == active)
+    options.profile = predictive
+    options.profile.measureMouseLatency = true
+    precondition(options.hasChanges(relativeTo: predictive) == window)
+    options.profile = predictive
+    options.profile.mouseWarpEnabled = true
+    precondition(options.hasChanges(relativeTo: predictive) == window)
+    options.matchingGameSource = false
+    precondition(!options.hasChanges(relativeTo: predictive), "A different game does not inherit mouse authorization")
     prediction.scaleEnabled = true
     precondition(!prediction.usesGamePrediction && prediction.usesLowestLatency == active)
     prediction.scaleEnabled = false
@@ -1109,12 +1257,15 @@ private final class SourceSizeControls {
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
   precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
-  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos", "integer", "bilinear", "edge-adaptive", "catmull-rom"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
   let takenOver = ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.video-sr")
   precondition(takenOver != "Upscaling" && takenOver.hasPrefix("Upscaling")
       && ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.low-sr") == "Upscaling"
       && ScalerSelection.status("Upscaling", running: "", chosen: "apple.video-sr") == "Upscaling")
-  for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
+  for (index, id) in ScalerSelection.ids.enumerated() {
+   precondition(ScalerSelection.popupIndex(id) == index && ScalerSelection.fromPopup(index) == id)
+  }
+  for legacy in ["lanczos", "metalfx.spatial", "integer", "bilinear", "edge-adaptive", "catmull-rom", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
    var profile = EnhancementProfile()
    profile.scaleEngineID = legacy; profile.scaleEnabled = true
    profile.srInputPreset = 0; profile.sourceWindowPreset = 1080

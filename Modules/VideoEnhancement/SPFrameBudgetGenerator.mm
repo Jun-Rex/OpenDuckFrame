@@ -7,6 +7,7 @@
 #import "SPRuntimeGates.hpp"
 #import "SPFrameBudgetGeneratorRate.hpp"
 #import "SPFileSceneCut.hpp"
+#include "SPFileSDRInput.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -204,10 +205,11 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     SPFrameBudgetMetal *_metal;
     SPFRCEngine *_engine;
     id<SPFileFrameProvider> _pendingFileProvider, _activeFileProvider;
+    sp::FileSDRInput _fileProviderInput;
     bool _fileProviderBusy, _fileProviderFailed;
     FileInferenceBudget _fileWait;
     SPFileDisplayBudget _fileDisplay;
-    bool _fileEighths;
+    bool _fileEighths, _fileTenBitSource;
     int64_t _fileJobStartUs;
     double _fileJobPeriodUs;
     int _engineState;
@@ -379,7 +381,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         auto allocate = [&](SPBudgetMemoryPressure pressure) {
             if (fileNV12)
                 return spFileNV12Plan(phys, _media.videoWidth, _media.videoHeight,
-                                      (uint64_t)size.width * (uint64_t)size.height, fps, pressure, policy);
+                                      (uint64_t)size.width * (uint64_t)size.height, fps, pressure, policy, _fileTenBitSource);
             return spBudgetAllocate(phys, _bytesPerFrame, px, fps, _memoryDesiredSessions, pressure, policy);
         };
         const SPBudgetMemoryPlan normal = allocate(SPBudgetMemoryPressure::Normal);
@@ -501,6 +503,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         _fileDisplay = {};
         _fileCadenceStarted = false;
         _cadenceLimitReported = false;
+        _fileTenBitSource = false;
         _bytesPerFrame = spBudgetBytesPerFrame((uint32_t)std::max(info.videoWidth, 1), (uint32_t)std::max(info.videoHeight, 1), 0);
         _doviEnhancementBytes = 0;
         [self applyRingCapacityLocked];
@@ -964,6 +967,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         _activeFileProvider = nextProvider;
         _fileEighths = [nextProvider respondsToSelector:@selector(usesFileEighthPhases)] && [nextProvider usesFileEighthPhases];
         if (providerChanged) {
+            _fileTenBitSource = false;
             _fileProviderFailed = false;
             [self applyRingCapacityLocked];
         }
@@ -1159,7 +1163,10 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         rc.enforceDisplayLimit = SPDefaultFileDoubleRate(_activeFileRate, fileProviderSelected);
     }
     rc.apiAvailable = rc.requested && (fileProviderSelected || SPFRCEngine.isAvailable);
-    rc.dynamicHDRUnsafe = _media.dynamicHDRUnsafe || (fileProviderSelected && (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) ||
+    const bool adaptFileInput = fileProviderSelected && !_media.dynamicHDRUnsafe && !_media.dynamicHDRRequiresMetadata &&
+        sp::FileSDRInput::accepts10Bit(buffer);
+    rc.dynamicHDRUnsafe = _media.dynamicHDRUnsafe || (fileProviderSelected && !adaptFileInput &&
+        format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
         (_media.dynamicHDRRequiresMetadata && !spMotionDoviFrameEligible(buffer));
     rc.interlaced = _media.interlaced || ctx.interlaced;
     rc.scanUnknown = ctx.scanUnknown;
@@ -1175,6 +1182,10 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     bool memoryShort = false;
     if (policyActive) {
         std::lock_guard<std::mutex> lock(_mtx);
+        if (adaptFileInput && !_fileTenBitSource) {
+            _fileTenBitSource = true;
+            [self applyRingCapacityLocked];
+        }
         if (_media.dynamicHDRRequiresMetadata) {
             if (auto el = spDoviEnhancementFrame(buffer)) {
                 uint64_t bytes=0;
@@ -1585,6 +1596,27 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             const NSUInteger limit = _fileEighths ? 4 : 3;
             __weak SPFrameBudgetGenerator *weakSelf=self;
             lk.unlock();
+            // Convert only the admitted, single-flight job. Keep P010 in
+            // the ring for originals, comparisons, cancellations and seeks.
+            if (sp::FileSDRInput::is10Bit(fa)) {
+                CVPixelBufferRef pa=_fileProviderInput.copy(fa), pb=_fileProviderInput.copy(fb);
+                CVPixelBufferRef pp=needsPreceding ? _fileProviderInput.copy(preceding->buffer) : NULL;
+                if (!pa || !pb || (needsPreceding && !pp)) {
+                    if (pa) CVPixelBufferRelease(pa);
+                    if (pb) CVPixelBufferRelease(pb);
+                    if (pp) CVPixelBufferRelease(pp);
+                    CVPixelBufferRelease(fa); CVPixelBufferRelease(fb);
+                    [self fileProviderCompleted:provider token:token generation:generation policy:policy outputs:nil
+                        error:[NSError errorWithDomain:@"OpenDuckFrame.FileProvider" code:2 userInfo:@{NSLocalizedDescriptionKey:@"无法准备文件插帧所需的 SDR 画面。"}]];
+                    return;
+                }
+                if (pp) {
+                    preceding=std::make_shared<SPBudgetPreviousSource>(pp,preceding->ptsUs);
+                    CVPixelBufferRelease(pp);
+                }
+                CVPixelBufferRelease(fa); CVPixelBufferRelease(fb);
+                fa=pa; fb=pb;
+            }
             SPFRCPhasesCompletion done=^(uint64_t returned,NSArray<SPOwnedPixelBuffer *> *outputs,double latency,NSError *error){
                 (void)latency;SPFrameBudgetGenerator *strong=weakSelf;
                 if(!strong){CVPixelBufferRelease(fa);CVPixelBufferRelease(fb);return;}

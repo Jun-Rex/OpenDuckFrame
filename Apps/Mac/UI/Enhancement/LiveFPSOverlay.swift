@@ -43,6 +43,10 @@ enum LiveFPSOverlay {
                        chinese: Bool, compact: Bool) -> String {
         guard active, stats["snapshotStale"] as? Bool != true,
               stats["pumpedInputSequence"] as? UInt64 != 0 else { return "" }
+        if stats["gameAdaptiveRate"] as? Bool == true,
+           let fps = stats["gameAdaptiveFPS"] as? Double, fps.isFinite, fps > 0 {
+            return (chinese ? "目标 " : "Target ") + String(format: "%.0f", fps) + (compact ? "" : " FPS")
+        }
         let fixed = stats["rateKind"] as? String == "fixedFPS"
         let multiplier = requestedMultiplier(stats)
         let auto = !fixed && (automatic || stats["automaticVideoCadence"] as? Bool == true)
@@ -134,8 +138,20 @@ enum LiveFPSOverlay {
         let passthrough = showBudget && native(stats) ? (chinese ? " · 原生直通" : " · Native passthrough")
             : (limited ? (displayLimited ? (chinese ? " · 屏幕上限" : " · Limited by display")
                                         : (chinese ? " · 算力受限" : " · Limited by compute")) : "")
-        return first + "\n" + (chinese ? "呈现" : "Presented") + " \(value(output)) FPS · " +
+        let lines = first + "\n" + (chinese ? "呈现" : "Presented") + " \(value(output)) FPS · " +
             (chinese ? "屏幕" : "Display") + " \(screen) Hz" + passthrough
+        guard active, timed, stats["favorsLatency"] as? Bool == true,
+              stats["measureMouseLatency"] as? Bool == true else { return lines }
+
+        // The game may react later. Only the next captured original's
+        // presentation can be paired with a click, never a predicted frame.
+        func time(_ key: String, approximate: Bool = false) -> String {
+            guard let ms = stats[key] as? Double, ms.isFinite, ms >= 0 else { return "—" }
+            return (approximate ? "≈" : "") + String(format: "%.1f ms", ms)
+        }
+        let click = stats["mouseMonitorActive"] as? Bool == true ? time("mouseToPresentMs", approximate: true) : "—"
+        return lines + "\n" + (chinese ? "点击→下一原帧 " : "Click → next original ") + click +
+            (chinese ? " · 处理 " : " · Processing ") + time("gameProcessingMs")
     }
 }
 

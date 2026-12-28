@@ -26,8 +26,14 @@ elif [[ "${ODF_TEST_SCAN_WAIT:-0}" == 1 ]]; then
   DURATION=8
   GOP_ARGS=(-g 250 -tag:v avc3 -sc_threshold 0)
 fi
-"$FFMPEG" -v error -f lavfi -i "testsrc2=size=${VIDEO_SIZE}:rate=24" -t "$DURATION" -c:v libx264 -preset ultrafast \
-  "${GOP_ARGS[@]}" -pix_fmt yuv420p -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an "$TEST_DIR/source.mp4"
+if [[ "${ODF_TEST_MAIN10_SDR:-0}" == 1 ]]; then
+  "$FFMPEG" -v error -f lavfi -i "testsrc2=size=${VIDEO_SIZE}:rate=24" -t "$DURATION" -c:v libx265 -preset ultrafast \
+    -pix_fmt yuv420p10le -tag:v hvc1 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -g 12 \
+    -x265-params pools=2:log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709 -an "$TEST_DIR/source.mp4"
+else
+  "$FFMPEG" -v error -f lavfi -i "testsrc2=size=${VIDEO_SIZE}:rate=24" -t "$DURATION" -c:v libx264 -preset ultrafast \
+    "${GOP_ARGS[@]}" -pix_fmt yuv420p -color_primaries bt709 -color_trc bt709 -colorspace bt709 -an "$TEST_DIR/source.mp4"
+fi
 if [[ "${ODF_TEST_SCAN_REPLAY:-0}" == 1 ]]; then
   # Verify the fixture independently of decoder admission. Even the full
   # 192-packet history must fit in 2 MiB, including larger SR input sizes.

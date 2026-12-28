@@ -1,6 +1,7 @@
 #include "SPLiveDisplayQueue.h"
 #include "SPLivePacing.hpp"
 #include "SPDisplayMatch.hpp"
+#include "SPGameCadence.hpp"
 #include "SPPresentationBudget.hpp"
 #include "SPAirDisplayPolicyB.hpp"
 #include <cstdio>
@@ -573,7 +574,49 @@ static GameTrace replayGame(int fps, bool game, bool pause, bool slower, int lat
     return result;
 }
 
+// A preceding burst saturated the latency ceiling. At 60->120, shrinking
+// it gradually after a real pause would later put several midpoints on the
+// same display tick. Keep the quiet-period and pipeline-pressure checks.
+static void testGamePauseRecovery() {
+    using namespace sp;
+    constexpr double frame = 1000./120, interval = 2*frame;
+    auto replay = [&](int quiet, double mediaGap, double hostGap, int queued, int thermal) {
+        LivePacing p;
+        double now = 1000;
+        auto push = [&](double age, double gap, double host, int load) {
+            p.recordReady(now-1, age);
+            now += host;
+            p.resumed(true,gap);
+            return p.advance(now,0,90,frame,age,19.667,frame,load,thermal,false,0,true);
+        };
+        for (int i=0;i<18;i++) push(65,interval,interval,0);
+        for (int i=0;i<quiet;i++) push(13,interval,16.8,0);
+        require(p.delayMs == 90, "fixture did not reach the game buffer ceiling");
+        const int64_t left = std::llround(now * 1e6), right = left + std::llround(mediaGap * 1e6);
+        p.freezeSource(left,90000000);
+        const auto next = push(13,mediaGap,hostGap,queued);
+        const auto delay = std::llround(next * 1e6);
+        p.freezeSource(right,delay,std::llround(interval * 1e6));
+        const auto midpoint = p.targetHost((right+left)/2,delay);
+        require(midpoint > left + 90000000 && midpoint < p.targetHost(right,delay),
+                "resume displaced a frozen original");
+        return next;
+    };
+    constexpr auto pause = 100+interval;
+    const auto regular = replay(43,interval,interval,0,0);
+    require(regular > 88 && regular < 90, "regular game recovery changed");
+    require(replay(43,pause,pause,0,0)==44, "idle time was not used to unload the game queue");
+    require(replay(43,pause,interval,0,0)==regular, "media timestamp jump spent an arrival gap");
+    require(replay(43,interval,pause,0,0)==regular, "arrival delay spent a media gap");
+    require(replay(43,pause,pause,1,0)==regular, "unloaded a busy queue");
+    require(replay(20,pause,pause,0,0)==90, "skipped the quiet period");
+    require(replay(43,pause,pause,0,2)==90, "skipped the thermal hold");
+    const auto limited = replay(43,pause,60,0,0);
+    require(limited>63 && limited<64, "recovery used more than the shared gap");
+}
+
 static void testGame() {
+    testGamePauseRecovery();
     struct Scenario { int fps; bool pause, slower; };
     for (auto [fps, pause, slower] : {Scenario{60,false,false}, {40,false,false}, {30,false,false},
                                      {60,true,false}, {40,false,true}}) {
@@ -595,6 +638,31 @@ static void testGame() {
             later, slow.delay, slow.peak, slow.sourceMisses, slow.phaseMisses, slow.crowded);
         require(!slow.crowded && slow.phaseMisses <= 1 && !slow.sourceMisses, "slow game crowds its added pictures");
     }
+}
+
+// A 20 -> 60 capture trace needed over 90 ms for the first phase.
+// Check timing math separately from whether the monitor actually shows it.
+static void testAdaptiveGameLead() {
+    using namespace sp;
+    SPRateScheduler scheduler;
+    require(scheduler.reset({},1,{1,2}), "adaptive schedule");
+    GameCadence game;
+    game.push(scheduler, {{0,20},1,1},60,0,false);
+    auto pair=game.push(scheduler, {{1,20},2,1},60,0,false);
+    require(game.burst()==3 && pair.events.size()==3, "adaptive triple missing phases");
+    const double lead=game.leadSeconds(.05)*1000;
+    const double cost=lead+1.61+47.01+36.33;
+    auto budget=[&](double ceiling, double ready) {
+        LivePacing pacing;
+        for(int i=1;i<=8;++i) pacing.recordReady(i*50.,ready);
+        return pacing.advance(450,0,ceiling,lead,ready,36.33,1000./60,0,0,false,1.61,true);
+    };
+    GameRelief relief;
+    require(budget(90,47.01)<cost, "missing pressure in 20 -> 60 replay");
+    relief.waitsLonger=true;
+    const auto cap=relief.limitSeconds(.09)*1000;
+    require(budget(cap,47.01)>=cost && budget(cap,47.01)<=120, "first phase could not fit game recovery");
+    require(budget(cap,6)<90, "adaptive game delay became a floor");
 }
 
 static void testGameRecovery() {
@@ -797,6 +865,67 @@ static void testLargeDisplay() {
     }
 }
 
+static void testNativeSelection() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    constexpr int64_t now = 1000000000;
+    for (int hz : {60, 120}) {
+        const int64_t period = now/hz, limit = period*135/100;
+        RefreshHistory history;
+        history.observe(now - period);
+        history.observe(now);
+        std::vector<DisplayQueueFrame> frames{
+            {{1,hz}, now - limit + 1, 1, true, false, false},
+            {{2,hz}, now - limit + period, 2, true, false, false}
+        };
+        auto choose = [&]() {
+            return decide(frames, now+2*period, history.intervals, history.count, true, false, now).selected;
+        };
+        require(choose()==0, "native jitter displaced an eligible original");
+        frames.front().logicalTargetNs--;
+        require(choose()==1, "native selection accumulated a refresh of delay");
+        require(decide(frames, now, history.intervals, history.count, true).selected==0,
+                "timed playback lost its ordinary two-period window");
+        frames.pop_back();
+        require(choose()==0, "native selection waited for an unavailable successor");
+    }
+}
+
+static void testGameRefreshJitter() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    // Replay the eight final display-link deltas from a 120 Hz jitter
+    // trace and the age of a superseded original from the same run.
+    constexpr int64_t now = 1000000000;
+    const std::array<int64_t, 8> deltas = {
+        8333500, 12713209, 13338625, 5535666, 8333500, 8158625, 6293875, 8333500
+    };
+    RefreshHistory h;
+    h.observe(now);
+    for (auto delta : deltas) h.observe(h.lastDisplayNs+delta);
+    std::vector<DisplayQueueFrame> frames{
+        {{1,120}, now-15657000, 1, true, false, false},
+        {{2,120}, now-7323667,  2, true, false, true},
+        {{3,120}, now+1009666,  3, true, false, false},
+        {{4,120}, now+9343000,  4, true, false, true}
+    };
+    auto game = [&](int hz) {
+        return decide(frames, now, h.intervals, h.count, true, false, 0, minimumPeriodNs(hz));
+    };
+    const auto video = decide(frames, now, h.intervals, h.count, true);
+    require(video.selected==1 && video.refreshPeriodNs==5535666, "video policy changed");
+    require(game(0).selected==video.selected && game(-1).refreshPeriodNs==5535666, "guessed a screen limit");
+    require(game(120).selected==0 && game(120).refreshPeriodNs==8333333, "jitter retired a viable game original");
+    require(game(240).selected==1 && game(240).refreshPeriodNs==5535666, "slow observation forced to maximum Hz");
+    auto cold=decide(frames,now,{},0,true,false,0,minimumPeriodNs(120));
+    require(!cold.refreshPeriodNs && cold.branch==Branch::unknownRefreshPeriod, "invented a first interval");
+    const DisplayQueueFrame next{{5,120},now+17676333,5,true,false,false};
+    require(!canRetireHead(frames,next,now,h,minimumPeriodNs(120)), "admission discarded a viable original");
+    frames.front().logicalTargetNs=now-2*minimumPeriodNs(120);
+    require(game(120).selected==1 && canRetireHead(frames,next,now,h,minimumPeriodNs(120)),
+            "two-period cutoff stopped expiring stale originals");
+}
+
 static void testDisplayInterruption() {
     using namespace sp;
     using namespace spAirDisplayPolicyB;
@@ -841,10 +970,13 @@ static void testDisplayInterruption() {
 }
 
 int main() {
+    testNativeSelection();
+    testGameRefreshJitter();
     testDisplayInterruption();
     testLargeDisplay();
     testGameOnBaseMac();
     testGameNative();
+    testAdaptiveGameLead();
     testGameRecovery();
     testGame();
     testMatchedLoad();
@@ -857,6 +989,22 @@ int main() {
     require(sp::videoQueueSeconds(7, 60) == 7.0/60, "seven slots include input and display lead");
     using namespace sp;
     testPacing();
+    {
+        spAirDisplayPolicyB::GameSelectionReserve reserve;
+        const int64_t period = 8333333, start = 5000000000;
+        require(!reserve.observe(start, period, false), "ordinary callback keeps the existing guard");
+        require(!reserve.observe(start+5000000, period, false), "a short interval alone is harmless");
+        const auto early = reserve.observe(start+10000000, period, true);
+        require(early == 6000000 && period - early < 3000000, "selection must precede the next close callback");
+        require(reserve.observe(start+15000000, period, false)==early, "cluster retains reserve");
+        require(reserve.observe(start+1010000000, period, false)==early, "last tight pair extends reserve");
+        require(reserve.observe(start+1015000000, period, false)==early, "renewed tight pair retains reserve");
+        require(!reserve.observe(start+2015000000, period, false), "return to default after a quiet second");
+        require(reserve.observe(start+2025000000, period, true)==early, "new burst after recovery");
+        require(!reserve.observe(start+2035000000, period*2, false), "changed display retires reserve");
+        require(!reserve.observe(start+2045000000, 0, true), "no reserve on unknown or non-game mode");
+        require(reserve.observe(start+2055000000, period/2, true) <= period/2, "reserve bounded by physical period");
+    }
     require(presentationSelectionGuardNs(true, 1000000) == 3000000, "Apple low latency needs encoding room");
     require(presentationSelectionGuardNs(false, 1000000) == 1000000, "Other presentation modes keep their guard");
     require(presentationSelectionGuardNs(true, 4000000) == 4000000, "Larger explicit guards must survive");

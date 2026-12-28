@@ -105,14 +105,59 @@ vertex SPPresentVertex spPresentVertex(uint vid [[vertex_id]],
     return out;
 }
 
+// Matching 8-byte value in SPLiveProcessor.mm. Effects are applied to the
+// final image in a single pass, never to capture buffers or motion inputs.
+struct SPLiveLook {
+    ushort mask;       // 1 phosphor, 2 scanlines, 4 grid, 8 nearest
+    ushort sharpness;  // 0…1000
+    float white;       // max channel value in the layer's extended BT.709 space
+};
+
+inline float4 spLiveColor(SPPresentVertex in, texture2d<float> image, float3 rgb,
+                          constant SPLiveLook &look) {
+    if (look.sharpness) {
+        constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+        const float2 step = 1.f / float2(image.get_width(), image.get_height());
+        const float3 n = image.sample(nearest, in.uv - float2(0, step.y)).rgb;
+        const float3 s = image.sample(nearest, in.uv + float2(0, step.y)).rgb;
+        const float3 w = image.sample(nearest, in.uv - float2(step.x, 0)).rgb;
+        const float3 e = image.sample(nearest, in.uv + float2(step.x, 0)).rgb;
+        const float3 lo = min(rgb, min(min(n, s), min(w, e)));
+        const float3 hi = max(rgb, max(max(n, s), max(w, e)));
+        // Limit unsharp masking to the local range to avoid bright outlines.
+        rgb = clamp(rgb + (rgb - (n+s+w+e)*0.25f) * (look.sharpness * 0.001f), lo, hi);
+    }
+    if (look.white > 1.f) {
+        // A smooth shoulder above diffuse midtones preserves dark detail.
+        // Multiplying by one common gain keeps highlight chroma intact.
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        rgb *= 1.f + (look.white - 1.f) * smoothstep(0.62f, 1.f, luma);
+    }
+    // Anchor the mask to display pixels, so camera motion cannot drag it.
+    const uint2 p = uint2(in.position.xy);
+    if (look.mask & 1) {
+        const float2 xy = 2.f * in.uv - 1.f;
+        float3 mask = float3(0.89f);
+        mask[p.x % 3] = 1.f;
+        rgb *= mask * (1.f - 0.12f * dot(xy, xy));
+    }
+    if ((look.mask & 2) && (p.y & 1)) rgb *= 0.79f;
+    if ((look.mask & 4) && ((p.x & 3) == 3 || (p.y & 3) == 3)) rgb *= 0.84f;
+    return float4(rgb, 1.f);
+}
+
 fragment float4 spPresentFragment(SPPresentVertex in [[stage_in]],
-                                  texture2d<float> image [[texture(0)]]) {
+                                  texture2d<float> image [[texture(0)]],
+                                  constant SPLiveLook &look [[buffer(0)]]) {
     constexpr sampler linear(filter::linear, address::clamp_to_edge);
-    return float4(image.sample(linear, in.uv).rgb, 1.0);
+    constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+    float3 rgb = (look.mask & 8) ? image.sample(nearest, in.uv).rgb : image.sample(linear, in.uv).rgb;
+    return spLiveColor(in, image, rgb, look);
 }
 
 fragment float4 spAirPresentLanczos(SPPresentVertex in [[stage_in]],
-                                   texture2d<float, access::read> image [[texture(0)]]) {
+                                   texture2d<float> image [[texture(0)]],
+                                   constant SPLiveLook &look [[buffer(0)]]) {
     float2 center = in.uv * float2(image.get_width(), image.get_height()) - 0.5;
     int2 base = int2(floor(center)) - 2;
     float xWeights[6], yWeights[6];
@@ -134,7 +179,7 @@ fragment float4 spAirPresentLanczos(SPPresentVertex in [[stage_in]],
         vertical += horizontal * yWeights[j];
     }
     float3 rgb = sumY != 0.0 ? vertical / sumY : float3(0);
-    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+    return spLiveColor(in, image, clamp(rgb, 0.f, 1.f), look);
 }
 
 // One 16x16 group. Preserve whole static tiles as before. A stationary

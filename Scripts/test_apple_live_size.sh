@@ -1,6 +1,6 @@
 #!/bin/bash
 # Real Apple inference with large synthetic capture buffers; no screen recording.
-# Select "upscale", "size" or "game" to run one group.
+# Select "upscale", "size", "spatial", "teardown" or "game" to run one group.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 PRODUCTS="${ODF_TEST_FRAMEWORKS_DIR:-$ROOT/.build/Build/Products/Debug}"
@@ -16,8 +16,8 @@ xcrun clang++ -std=c++17 -fobjc-arc -I "$ROOT/Apps/Mac/Capture" -I "$ROOT/Module
   "$ROOT/Modules/VideoEnhancement/Tests/SPAppleLiveSizeTests.mm" \
   -framework AppKit -framework Metal -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
   -Wl,-rpath,"$PRODUCTS" -o "$TEST"
-case "${1:-}" in ""|size|upscale|game|teardown) ;; *) echo "expected size, upscale, game or teardown" >&2; exit 2;; esac
+case "${1:-}" in ""|size|upscale|game|teardown|spatial) ;; *) echo "expected size, upscale, game, spatial or teardown" >&2; exit 2;; esac
 if [[ -z "${1:-}" || "$1" == size ]]; then "$TEST" "$DYLIB"; fi
 if [[ -z "${1:-}" || "$1" == upscale ]]; then "$TEST" "$DYLIB" upscale; fi
 if [[ -z "${1:-}" || "$1" == game ]]; then "$TEST" "$DYLIB" game; fi
-if [[ "${1:-}" == teardown ]]; then "$TEST" "$DYLIB" teardown; fi
+if [[ "${1:-}" == teardown || "${1:-}" == spatial ]]; then "$TEST" "$DYLIB" "$1"; fi

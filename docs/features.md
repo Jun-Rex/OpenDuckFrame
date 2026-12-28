@@ -6,11 +6,11 @@ supports that backend.
 
 ## Input and output
 
-This guide covers **0.22.3 (90)**. An older installed version may have fewer features.
+This guide follows the current source tree. An older installed version may have fewer features.
 
 The workbench opens at 904 × 646 points unless it has a saved window size.
 The left column lists sources. The right
-column contains profiles, frame generation and scaling. In a narrower window
+column contains profiles, frame generation, scaling and picture effects. In a narrower window
 these stack into a single column. Start and stop stay at the bottom.
 
 Use **Input** to choose a source and **Library** to compare engine requirements.
@@ -19,10 +19,21 @@ For a local movie, the workbench shows a timeline once the player knows the
 duration. Drag to preview the time and release to seek in the separate player window.
 
 Window and display inputs use ScreenCaptureKit. Local files use the player's
-decoding path. Window and display output follow their source; video-file output
-can use a selected display, including fullscreen output. Scaling and
-interpolation have separate controls. Profiles preserve common settings, and
-the FPS overlay reports observed output.
+decoding path. Live output follows the source by default. Local movies can
+play fullscreen on a selected display. The FPS overlay reports observed output.
+
+After selecting a **whole window** manually, use **Window output** to pick
+a presentation mode. For either fullscreen option, select a connected display.
+
+- **Follow window** keeps the enhanced picture over the original window.
+- **Fullscreen viewer** fits the picture without stretching and pauses input.
+  Press Esc to return to the window.
+- **Fullscreen + mouse (Beta)** maps the pointer back to the original window.
+  Turn off **Compare side by side** first. Enable Input Monitoring and
+  Accessibility for OpenDuckFrame in System Settings and confirm that the
+  displayed stop shortcut works. Press that shortcut (default **⌃⌥⌘S** on
+  a US keyboard) to stop. Mapping applies only to this session. Quick starts
+  and remembered apps still use **Follow window**.
 
 **Select Area** on the workbench captures and enhances one part of a window or
 display, such as the video on a web page. Drag over it; Esc cancels. The enhanced
@@ -105,7 +116,7 @@ These options process playback and capture. To save a file, see
 | Engine | Workbench support |
 |---|---|
 | ODF-VFI | Default when Apple low latency is unavailable; target FPS or X2 / X3 / X4; fast / balanced / hq |
-| Apple low latency | macOS 26+ and runtime support; Match display; live window/display X2 or X4; local file X2. Other fixed rates and X3 are disabled |
+| Apple low latency | macOS 26+ with runtime support. Match display, manual live 2× or 4×, adaptive game output up to 4×, local file 2×. Manual 3× and fixed FPS require another engine |
 | Apple FRC | macOS 15.4+ and runtime support; live target FPS or X2 / X3 / X4, standard / quality; local files standard only, fixed FPS up to 5× source rate |
 
 Saved and named profiles retain the selected engine. Changing to low latency
@@ -149,19 +160,91 @@ the Mac's thermal state. A burst of slow frames can add a little delay. The buff
 gradually after work settles. This affects newly arriving frames and leaves
 already scheduled presentation times in place.
 
-For a window or display, **Content → Game prediction (Beta)** offers a different
-way to add frames. Choose **Apple low latency**, keep an automatic tier or
-select **2×**, and turn off **Scale**. The ordinary **Game** mode waits for the next picture to fill
-the gap. Prediction uses the two most recent captures to estimate motion half
-a frame ahead. A small neural network estimates how far to move each region
-based on the reliability of the motion estimate. Neighbouring regions help
-resolve uncertain motion near moving edges. All processing stays on this Mac.
+### Game prediction and mouse controls
 
-When the scene changes abruptly or motion is uncertain, the app can skip a
-prediction and keep the original picture. Fast turns can still distort edges.
-Select **Game** to return to interpolation. Choosing 4× or enabling scaling
-also uses ordinary game interpolation. Check the status line to see whether
-prediction is active.
+Before capture, choose a window or display input and click **Test this Mac**.
+The test uses synthetic 1080p pictures and needs no screen recording. It
+compares the median and 95th percentile of local processing times for the
+available combinations of prediction, interpolation and scaling. These
+times exclude capture and display. **Use suggestion** fills in the settings
+for you to review before starting.
+
+Choose **Apple low latency**, then **Game** or **Game prediction (Beta)**
+under **Content**. Leave **Performance** on **Automatic** or choose **2×**.
+Under **Game output**, choose **Fixed multiplier**, **Match display** or
+a frame-rate ceiling. The adaptive choices follow the game's input rate,
+up to 4× and within the display refresh rate. For example, on a 120 Hz screen
+with **Match display**, these are the intended rates when processing keeps up.
+
+| Incoming FPS | Target | Added pictures |
+|---|---|---|
+| 30 | 120 FPS (4×) | Three interpolated frames per pair |
+| 40 | 120 FPS (3×) | Two interpolated frames per pair |
+| 60 | 120 FPS (2×) | One predicted or interpolated frame per pair |
+| 90 | 120 FPS | Interpolation fills the remaining 30 slots per second |
+| 120 | 120 FPS | Originals only |
+
+A ceiling limits added pictures. It does not throttle the game. Lower input
+rates may fall short of the target even at 4×. Higher multipliers can add
+delay. For quick reactions, try fixed 2×. Performance limits can temporarily
+reduce the multiplier or leave the original frames on screen.
+
+**Game prediction (Beta)** works at 2×. Turn **Scale** off or use a
+[spatial scaler](#scaling-and-super-resolution) with automatic output.
+At other rates, the app pauses prediction and interpolates as needed.
+Ordinary interpolation waits for the next capture. Prediction estimates
+motion half a frame ahead from the two most recent captures.
+
+**Prediction target** applies to added frames. With **Auto** off, 0% uses
+only interpolation, 50% aims for an even mix, and 100% attempts prediction
+on each added frame. With **Auto** on, the slider sets a ceiling. A sudden
+change of direction, uncertain motion or high processing cost can lower the
+share. The app can skip a forecast and return to predicting more often as
+motion settles. The status line counts predictions and interpolated frames
+that reached the screen in the last two seconds. Fast turns, translucent
+overlays and newly revealed edges can still distort.
+
+**Engine & quality → Core ML search (Beta)** is off by default. On a supported
+Mac it can run the initial motion search through Core ML when its compute
+plan prefers the Neural Engine. Metal handles refinement and drawing.
+Unsupported inputs stay on Metal. If the search repeatedly takes too long,
+the app uses Metal and retries later. Compare both settings on your Mac.
+
+During game enhancement, press **⌃⌥⌘G** (US layout) with the game in front to
+adjust prediction, toggle FPS or picture effects, or stop. Finish pending
+workbench edits first. The panel closes after 12 seconds of inactivity.
+Change the shortcut in **Settings → Game controls**. While fullscreen
+mouse mapping is active, the panel stays closed. Use the menu bar for FPS,
+effects or stopping.
+
+Select the game window to use the following switches. Both start off. Enable
+either independently. Each samples only while the selected game app is in
+front. These options are unavailable for an entire display or a video file.
+
+- **Mouse turn assist** compares relative mouse movement with visible camera
+  motion. It learns sensitivity in memory for the selected game and can
+  suppress an incorrect forecast when the mouse stops or changes direction.
+  Repeated movement without matching camera motion, as in a menu, pauses
+  assistance. Prediction must be active with a target above 0%.
+- **Measure click delay** works in **Game** and **Game prediction (Beta)**,
+  including at 0%. After each mouse button press, the app looks for the
+  first original frame it receives that reaches the screen. The timer
+  starts on button down and ends when that frame appears. The frame may
+  already have been in transit when you clicked. Predicted frames,
+  interpolated frames and redraws are excluded. A sample expires if the
+  frame arrives more than 250 ms or appears more than 500 ms after the click.
+
+The workbench shows the median click delay over the last five seconds.
+**No recent click** means no valid sample is available. **Inactive** means
+sampling is unavailable, for example when the game is in the background. The FPS overlay reports the estimate alongside
+the processing time of displayed intermediate frames over the last five
+seconds. This includes preparing an intermediate picture from the latest
+capture and scaling it. Original frames and the time spent waiting for the
+screen are excluded. Without timed presentations the estimate is hidden. The frame
+may show no reaction yet. This measurement cannot tell you how long the
+game took to respond.
+
+### Video timing
 
 New and reset Apple low-latency profiles use **Content → Video** for window
 and display capture. Saved settings are preserved. The detector compares changes in
@@ -198,7 +281,7 @@ If animations obscure most of the video or the app keeps detecting the wrong rat
 choosing **Other**. Changing the source, dimensions, enhancement plan or
 cadence can reset detection.
 
-#### Performance tiers
+### Performance tiers
 
 For windows and displays with Apple low latency, **Performance** sorts this Mac
 into one of three tiers from its GPU and memory. Automatic uses the detected
@@ -389,18 +472,38 @@ to retry the same pending frame, it can reuse the existing upscaled result.
 
 ## Scaling and super resolution
 
-Scaling is off by default. For windows and displays, a new or reset default
-profile selects **MetalFX Spatial** where supported. You can also choose
-**Lanczos** under **Scale → Technology**. Both work on
-the full captured picture, with or without frame generation. **Automatic (up to 2×)**
-keeps the aspect ratio and limits the output to 3840 × 2160. For example, a
-2560 × 1440 window can grow to 3840 × 2160 at 1.5×. On the low tier, matching
+For windows and displays, **Picture effects** lets you adjust **Sharpness**
+and combine **CRT**, **Scanlines** and **Grid** while watching. You can
+use effects alone or with frame generation and scaling. **SDR to HDR**
+expands highlights in an SDR picture when the display has available
+brightness headroom. The output stays SDR when headroom or support is
+missing. This option does not enable live enhancement of HDR input.
+Local playback and exported files use their own settings.
+
+Scaling is off by default. Under **Scale → Technology**, windows and
+displays offer six spatial scalers. Each uses the full capture, with or
+without frame generation.
+
+| Technology | When to try it |
+|---|---|
+| MetalFX Spatial | Default where supported on a new or reset profile |
+| Lanczos | Fine texture or outlines |
+| Bilinear | A simpler, softer enlargement |
+| Catmull-Rom | Smooth curves with less ringing around strong edges |
+| Edge-adaptive | Slanted edges and line work |
+| Integer (pixel art) | A 2× grid with crisp pixel boundaries |
+
+Automatic sizing keeps the aspect ratio and limits output to 2× within
+3840 × 2160. For example, a 2560 × 1440 window can grow to 3840 × 2160
+at 1.5×. **Integer (pixel art)** keeps the original size when a full 2×
+step won't fit. Frame generation can continue independently.
+
+On the low tier, matching
 the display while upscaling also budgets the input and output of a full
 burst. If the extra frames would exceed that budget, the app keeps the
 output size and doubles the frame rate. For example, a 24 FPS video in
 that window targets 48 FPS. At the size limit, the picture keeps its
-original resolution. These are spatial scalers. The **SR input
-size** control stays hidden. Switching to a file restores the file's scaler.
+original resolution. For spatial scalers, **SR input size** stays hidden. Switching to a file restores the file's scaler.
 Return to a window or display to use your spatial scaler again.
 
 The workbench also offers [Animation upscaling](#animation) and, on supported

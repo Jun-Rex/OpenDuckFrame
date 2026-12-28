@@ -86,15 +86,90 @@ inline float2 consensus(device const GameMatch *matches, uint2 p, uint w, uint h
 } // namespace sp_game
 using namespace sp_game;
 
-// One SIMD group per 16x16 tile. Find the current-to-previous displacement,
-// first on a 4-pixel lattice and then at single-pixel precision.
-kernel void spGameMatch(texture2d<float> previous [[texture(0)]],
-                        texture2d<float> current [[texture(1)]],
-                        device GameMatch *matches [[buffer(0)]],
-                        constant uint &format [[buffer(1)]],
-                        uint2 tile [[threadgroup_position_in_grid]],
-                        uint2 count [[threadgroups_per_grid]],
-                        ushort lane [[thread_index_in_simdgroup]]) {
+// Search a sparse 8x8 grid across the image once per pair. Each SIMD
+// group tests one camera displacement. The ±32 inset keeps all samples
+// in bounds even for the outer candidates of this integer lattice.
+kernel void spGamePan(texture2d<float> previous [[texture(0)]],
+                      texture2d<float> current [[texture(1)]],
+                      device float2 *scores [[buffer(0)]],
+                      constant uint &format [[buffer(1)]],
+                      uint index [[threadgroup_position_in_grid]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    uint2 size(previous.get_width(), previous.get_height());
+    if (any(size < 96u)) {
+        if (!lane) scores[index] = 0;
+        return;
+    }
+    float2 d = float2(offset(index,65));
+    float error = 0, support = 0, aligned = 0, bounded = 0;
+    for (uint i = lane; i < 64; i += 32) {
+        float2 p = float2(32 + (uint2(i % 8, i / 8) * 2 + 1) * (size - 64u) / 16u);
+        float ref = luma(current, p, format);
+        float diff = abs(luma(previous, p + d, format) - ref);
+        error += diff;
+        bool better = diff + 1.0f/255 < abs(luma(previous,p,format) - ref);
+        support += float(better);
+        aligned += float(better && diff < 1.0f/255);
+        bounded += min(diff, 0.125f);
+    }
+    float2 score = simd_sum(float2(error,support)) / 64;
+    // A small, bright object crossing a fast pan can dominate mean
+    // error. Bound outliers only when three quarters of the grid
+    // independently prefer this vector to rest within one code value.
+    float2 robust = simd_sum(float2(aligned, bounded)) / 64;
+    if (robust.x >= 0.75f) score.x = robust.y;
+    if (!lane) scores[index] = score;
+}
+
+kernel void spGameSelectPan(device const float2 *scores [[buffer(0)]],
+                            device float4 &pan [[buffer(1)]],
+                            constant float2 &mouse [[buffer(2)]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    float best = 2;
+    uint key = ~0u;
+    for (uint i = lane; i < 65*65; i += 32) {
+        int2 d = offset(i,65);
+        uint rank = uint(d.x*d.x + d.y*d.y)*8192 + i;
+        float score = scores[i].x;
+        if (score < best || (score == best && rank < key)) { best = score; key = rank; }
+    }
+    float minimum = simd_min(best);
+    uint i = simd_min(best == minimum ? key : ~0u) % 8192;
+    if (lane) return;
+    pan = 0;
+    if (minimum + 1.0f/255 >= 0.65f * scores[65*65/2].x) return;
+    float2 back = float2(offset(i,65));
+    float2 correction = 0;
+    // Use a mouse hint only for a broad, aligned camera move. Refine
+    // the measured half-step instead of adding a second copy of it.
+    float2 estimate = -0.5f * back;
+    float speed = length(estimate), requested = length(mouse);
+    if (scores[i].y >= 0.625f && speed >= 1 && requested >= 0.5f*speed &&
+        requested <= 2*speed && dot(estimate,mouse) >= 0.85f*speed*requested) {
+        float2 delta = estimate - mouse;
+        correction = delta * min(0.75f, min(4.0f,0.5f*speed) / max(0.001f,length(delta)));
+    }
+    pan = float4(back,correction);
+}
+
+// Pack the same half-pixel luma samples used by cost(). The three-sample
+// border supplies ±12 source pixels to the 7×7 Core ML convolution.
+kernel void spGameMotionInput(texture2d<float> previous [[texture(0)]],
+                              texture2d<float> current [[texture(1)]],
+                              device half *lumaPair [[buffer(0)]],
+                              constant uint &format [[buffer(1)]],
+                              uint2 at [[thread_position_in_grid]]) {
+    float2 p = (float2(at) - 3.0f) * 4.0f + 2.0f;
+    uint i = at.y * 518 + at.x;
+    lumaPair[i] = half(luma(previous, p, format));
+    lumaPair[i + 294*518] = half(luma(current, p, format));
+}
+
+// One SIMD group per 16x16 tile. Both paths refine the coarse displacement
+// at single-pixel precision, with the same wide-pan candidate and tie break.
+inline void matchTile(texture2d<float> previous, texture2d<float> current,
+                      device GameMatch *matches, uint format, float4 pan,
+                      uint2 tile, uint2 count, ushort lane, device const half *coarseCost) {
     uint index = tile.y * count.x + tile.x;
     float2 origin = float2(tile * 16);
     float2 p = origin + position(lane % 16);
@@ -108,11 +183,18 @@ kernel void spGameMatch(texture2d<float> previous [[texture(0)]],
     float texture = simd_sum(abs(ref - mean)) / 32;
     uint i = lane, j = min(i + 32, 48u);
     int2 a = offset(i,7) * 4, b = offset(j,7) * 4;
-    float ea = cost(previous, origin + float2(a), ref, format);
-    float eb = cost(previous, origin + float2(b), ref, format);
+    uint at = tile.y * 128 + tile.x;
+    float ea = coarseCost ? float(coarseCost[i*72*128 + at]) : cost(previous, origin + float2(a), ref, format);
+    float eb = coarseCost ? float(coarseCost[j*72*128 + at]) : cost(previous, origin + float2(b), ref, format);
     float e = simd_min(min(ea,eb));
     uint coarse = simd_min(min(ea == e ? tie(i,a) : ~0u, eb == e ? tie(j,b) : ~0u)) % 64;
     int2 center = offset(coarse,7) * 4;
+    // A foreground tile may disagree with camera motion. Compare its own
+    // descriptor before refining around the wide displacement.
+    if (any(pan.xy != 0)) {
+        float panCost = simd_sum(abs(luma(previous, p + pan.xy, format) - ref)) / 32;
+        if (panCost + 1.0f/255 < 0.90f * e) center = int2(pan.xy);
+    }
     i = min(i,24u);
     int2 d = center + offset(i,5);
     float candidate = cost(previous, origin + float2(d), ref, format);
@@ -123,8 +205,32 @@ kernel void spGameMatch(texture2d<float> previous [[texture(0)]],
     if (!lane) matches[index] = {float2(back), best, second, still, texture};
 }
 
+kernel void spGameMatch(texture2d<float> previous [[texture(0)]],
+                        texture2d<float> current [[texture(1)]],
+                        device GameMatch *matches [[buffer(0)]],
+                        constant uint &format [[buffer(1)]],
+                        device const float4 &pan [[buffer(2)]],
+                        uint2 tile [[threadgroup_position_in_grid]],
+                        uint2 count [[threadgroups_per_grid]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    matchTile(previous, current, matches, format, pan, tile, count, lane, nullptr);
+}
+
+kernel void spGameMotionRefine(texture2d<float> previous [[texture(0)]],
+                        texture2d<float> current [[texture(1)]],
+                        device GameMatch *matches [[buffer(0)]],
+                        constant uint &format [[buffer(1)]],
+                        device const float4 &pan [[buffer(2)]],
+                        device const half *coarseCost [[buffer(3)]],
+                        uint2 tile [[threadgroup_position_in_grid]],
+                        uint2 count [[threadgroups_per_grid]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    matchTile(previous, current, matches, format, pan, tile, count, lane, coarseCost);
+}
+
 kernel void spGameForecast(device const GameMatch *matches [[buffer(0)]],
                            device atomic_uint *counts [[buffer(1)]],
+                           device const float4 &pan [[buffer(2)]],
                            texture2d<half, access::write> flow [[texture(0)]],
                            uint2 p [[thread_position_in_grid]]) {
     uint w = flow.get_width(), h = flow.get_height(), i = p.y * w + p.x;
@@ -140,13 +246,34 @@ kernel void spGameForecast(device const GameMatch *matches [[buffer(0)]],
                                 + distance(m.back,matches[p.y ? i-w : i].back)
                                 + distance(m.back,matches[p.y+1 < h ? i+w : i].back)) * 0.25f;
             gain = spGamePredictionGain(m.best, m.second, m.still, m.texture,
-                                        saturate(length(m.back)/14), saturate(disagreement/14));
+                                        saturate(length(m.back)/14), saturate(disagreement/14),
+                                        any(abs(pan.xy) > 14.0f));
             atomic_fetch_add_explicit(counts + 1, uint(gain*1024 + 0.5f), memory_order_relaxed);
         }
     }
     float2 back = m.still > 1.0f/255 ? consensus(matches, p, w, h, m, gain) : float2(0);
-    flow.write(half4(half2(back * 0.5f), 0, 0), p);
+    float2 shift = back * 0.5f;
+    if (any(pan.zw != 0) && gain > 0.5f && all(abs(back-pan.xy) <= 1.5f)) {
+        shift += pan.zw;
+        atomic_fetch_add_explicit(counts + 2, 1u, memory_order_relaxed);
+    }
+    flow.write(half4(half2(shift), 0, 0), p);
 }
+
+namespace sp_game {
+inline float energy(float3 v) { return dot(v,v); }
+
+// The same contour can remain in screen space even as the colours behind a
+// translucent overlay change. Check both time directions. A strong edge alone
+// cannot lock a newly exposed area when the old picture moved as expected.
+inline bool overlay(float3 now, float3 last, float3 fromPrevious, float3 toCurrent,
+                    float contour, float floorEnergy) {
+    float fixed = energy(now-last);
+    float3 forward = last-toCurrent;
+    float evidence = max(dot(now-fromPrevious, forward), min(contour,energy(forward)));
+    return fixed < 1.5f*floorEnergy && evidence > 2*fixed + floorEnergy;
+}
+} // namespace sp_game
 
 kernel void spGameWarp(texture2d<float> previous [[texture(0)]],
                        texture2d<float> current [[texture(1)]],
@@ -154,20 +281,107 @@ kernel void spGameWarp(texture2d<float> previous [[texture(0)]],
                        texture2d<half> flow [[texture(3)]],
                        texture2d<float,access::write> output [[texture(4)]],
                        constant uint4 &settings [[buffer(0)]],
+                       device const float4 &pan [[buffer(2)]],
                        uint2 pixel [[thread_position_in_grid]]) {
     float2 p = float2(pixel) + 0.5f;
-    float2 shift = float2(flow.sample(linearPixels, p/16).xy);
-    float2 q = p + shift;
+    float2 blend = float2(flow.sample(linearPixels, p/16).xy);
+    float2 shift = blend;
     float4 here = current.read(pixel);
     float4 result = here;
-    // Keep fixed HUD pixels in place. Also avoid copying them into nearby
-    // moving scenery. Reject off-image lookups instead of stretching edges.
-    if (any(previous.read(pixel).rgb != here.rgb) &&
-        all(q >= 0.5f) && all(q <= float2(current.get_width(), current.get_height())-0.5f)) {
-        float4 moved = current.sample(linearPixels, q);
-        if (any(moved.rgb != previous.sample(linearPixels, q).rgb)) {
-            result = moved;
-            p = q;
+    float3 last = previous.read(pixel).rgb;
+    if (any(last != here.rgb)) {
+        // A bilinear field can average two different velocities across a
+        // silhouette. Restore the nearest tile or the camera vector only
+        // if it explains this pixel substantially better than the blend.
+        float2 limit = float2(current.get_width(),current.get_height()) - 0.5f;
+        float2 back = round(2 * shift);
+        float2 nearest = float2(flow.read(pixel / 16).xy);
+        if (any(abs(nearest-shift) > 0.75f) && any(nearest != 0)) {
+            float2 local = round(2 * nearest);
+            if (energy(here.rgb-previous.sample(linearPixels,p+local).rgb) + 0.001f <
+                0.5f * energy(here.rgb-previous.sample(linearPixels,p+back).rgb)) {
+                shift = nearest;
+                back = local;
+            }
+        }
+        if (any(pan.xy != 0)) {
+            // Compare against the observed camera motion, without the
+            // forward-looking correction from the mouse.
+            float2 camera = 0.5f*pan.xy + pan.zw;
+            if (all(abs(camera-shift) <= 0.75f)) {
+                back = pan.xy;
+            } else if (energy(here.rgb-previous.sample(linearPixels,p+pan.xy).rgb) + 0.002f <
+                       0.5f * energy(here.rgb-previous.sample(linearPixels,p+back).rgb)) {
+                shift = camera;
+                back = pan.xy;
+            }
+        }
+        // At a crossing edge, the foreground may enter a pixel which
+        // still matches the background. Check a tile farther into the
+        // opposing motion. Its projected source must agree in both
+        // captures and disagree with the camera trajectory.
+        if (any(pan.xy != 0)) {
+            float2 inside = clamp(p - pan.xy, float2(0.5f), limit);
+            float2 inner = float2(flow.read(uint2(inside) / 16).xy);
+            float2 step = dot(inner, pan.xy) < 0 ? inner : nearest;
+            // A solid shape has no texture to track. Along a ray into
+            // its interior, a leading edge at distance d will reach us
+            // in half a frame if it was at least 3d away one frame ago.
+            if (all(inside == p - pan.xy)) {
+                float3 fill = current.read(uint2(inside)).rgb;
+                if (all(fill == previous.read(uint2(inside)).rgb) && any(fill != here.rgb)) {
+                    // Locate the current edge along the ray.
+                    float span = max(abs(pan.x),abs(pan.y));
+                    float2 ray = -pan.xy / span;
+                    float near = 0, far = span;
+                    for (int n=0; n<5 && far-near > 1; ++n) {
+                        float mid = floor((near+far)*0.5f);
+                        if (all(current.read(uint2(p + round(ray*mid))).rgb == fill)) far = mid;
+                        else near = mid;
+                    }
+                    float2 probe = round(ray*far);
+                    // Distances are discrete. At 3d-1 the object must
+                    // still be absent in the previous picture.
+                    float past = 3*far-1;
+                    if (past < span && any(previous.read(uint2(p + probe)).rgb != fill) &&
+                        all(current.read(uint2(p + round(ray*past))).rgb == fill) &&
+                        energy(previous.read(uint2(p + round(ray*past))).rgb - fill) > 0.001f) {
+                        shift = probe;
+                        back = 2 * probe;
+                    }
+                }
+            }
+            float2 local = round(2 * step);
+            float2 origin = p + step;
+            float2 source = origin + local;
+            float2 camera = origin + pan.xy;
+            if (any(abs(blend - 0.5f*pan.xy) > 0.75f) && dot(local,pan.xy) < 0 && all(abs(local - 2*step) < 0.02f) &&
+                all(min(source,camera) >= 0.5f) && all(max(source,camera) <= limit)) {
+                float3 object = current.sample(linearPixels,origin).rgb;
+                if (all(object == previous.sample(linearPixels,source).rgb) &&
+                    energy(object - previous.sample(linearPixels,camera).rgb) > 0.02f) {
+                    shift = step;
+                    back = local;
+                }
+            }
+        }
+        float2 q = p + shift;
+        if (all(q >= 0.5f) && all(q <= limit)) {
+            float4 moved = current.sample(linearPixels,q);
+            float3 prior = previous.sample(linearPixels,q).rgb;
+            // Protect both the original stroke and the place a displaced
+            // copy would land. Never infer a contour from a clamped edge.
+            float contour = dot(here.rgb-moved.rgb,last-prior);
+            float floorEnergy = settings.x ? 0.012f : 0.05f; // luma or three RGB channels
+            float2 lo = 0.5f + abs(back), hi = limit - abs(back);
+            bool fixed = all(p >= lo) && all(p <= hi) && overlay(here.rgb,last,
+                previous.sample(linearPixels,p+back).rgb,current.sample(linearPixels,p-back).rgb,contour,floorEnergy);
+            bool ghost = all(q >= lo) && all(q <= hi) && overlay(moved.rgb,prior,
+                previous.sample(linearPixels,q+back).rgb,current.sample(linearPixels,q-back).rgb,contour,floorEnergy);
+            if (any(moved.rgb != prior) && !fixed && !ghost) {
+                result = moved;
+                p = q;
+            }
         }
     }
     if (settings.x != 0) {

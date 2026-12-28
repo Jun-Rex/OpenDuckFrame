@@ -3,11 +3,23 @@ import Carbon.HIToolbox
 
 /// Only the selected combination is registered globally. Recording uses the focused settings button.
 @MainActor final class EnhancementExitShortcut {
-    enum Action {
-        case exit, window
-        var preference: String { self == .exit ? "OpenDuckFrameExitShortcut" : "OpenDuckFrameWindowShortcut" }
-        var initial: Binding { self == .exit ? .standard : .window }
-        var other: Action { self == .exit ? .window : .exit }
+    enum Action: CaseIterable {
+        case exit, window, game
+        var preference: String {
+            switch self {
+            case .exit: "OpenDuckFrameExitShortcut"
+            case .window: "OpenDuckFrameWindowShortcut"
+            case .game: "OpenDuckFrameGameShortcut"
+            }
+        }
+        var initial: Binding {
+            switch self {
+            case .exit: .standard
+            case .window: .window
+            case .game: .game
+            }
+        }
+        var disabledKey: String { preference + "Disabled" }
     }
 
     struct Binding: Codable, Equatable {
@@ -15,6 +27,7 @@ import Carbon.HIToolbox
         let modifiers: UInt32
         static let standard = Binding(code: UInt16(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey | cmdKey))
         static let window = Binding(code: UInt16(kVK_ANSI_A), modifiers: UInt32(controlKey | shiftKey))
+        static let game = Binding(code: UInt16(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey | cmdKey))
         private static let ansiKeys: [UInt16: String] = [
             0:"A", 1:"S", 2:"D", 3:"F", 4:"H", 5:"G", 6:"Z", 7:"X", 8:"C", 9:"V", 11:"B",
             12:"Q", 13:"W", 14:"E", 15:"R", 16:"Y", 17:"T", 18:"1", 19:"2", 20:"3", 21:"4",
@@ -27,7 +40,7 @@ import Carbon.HIToolbox
             (.control, controlKey, "⌃"), (.option, optionKey, "⌥"), (.shift, shiftKey, "⇧"), (.command, cmdKey, "⌘")
         ]
         var isValid: Bool {
-            // Any two modifiers are sufficient for both global actions.
+            // Any two modifiers are sufficient for global actions.
             Self.ansiKeys[code] != nil && modifiers.nonzeroBitCount >= 2 &&
                 modifiers & ~UInt32(controlKey | optionKey | shiftKey | cmdKey) == 0
         }
@@ -78,9 +91,8 @@ import Carbon.HIToolbox
     }
 
     typealias Register = @MainActor (Binding, @escaping () -> Void) -> (() -> Void)?
-    private static let disabledKey = "OpenDuckFrameWindowShortcutDisabled"
     fileprivate let action: Action
-    var enabled: Bool { action == .exit || !defaults.bool(forKey: Self.disabledKey) }
+    var enabled: Bool { action == .exit || !defaults.bool(forKey: action.disabledKey) }
     private let defaults: UserDefaults
     private let register: Register
     private var binding: Binding
@@ -125,17 +137,22 @@ import Carbon.HIToolbox
         return value
     }
 
-    // The exit key is registered only while enhancing. Reserve it even
-    // when idle, including custom keys saved before window shortcuts existed.
-    private func conflicts(_ value: Binding) -> Bool {
-        if action == .exit && defaults.bool(forKey: Self.disabledKey) { return false }
-        return value == Self.saved(action.other, in: defaults)
+    // Earlier shortcuts take priority on upgrade. When recording a new
+    // shortcut, reserve every enabled binding even outside a live session.
+    private func conflicts(_ value: Binding, registering: Bool = false) -> Bool {
+        Action.allCases.contains { other in
+            guard other != action else { return false }
+            if registering && (action == .exit || (action == .window && other == .game)) { return false }
+            if other != .exit && defaults.bool(forKey: other.disabledKey) { return false }
+            return value == Self.saved(other, in: defaults)
+        }
     }
 
     @objc private func toggleEnabled(_ sender: NSSwitch) {
         recorder?.finish()
-        defaults.set(sender.state != .on, forKey: Self.disabledKey)
-        setActive(enabled)
+        defaults.set(sender.state != .on, forKey: action.disabledKey)
+        // The game shortcut is active only while the game is on screen.
+        if action == .game { syncRegistration() } else { setActive(enabled) }
         onChange?()
     }
 
@@ -159,7 +176,7 @@ import Carbon.HIToolbox
     // Registration uses a physical key. When its label becomes a menu command
     // in a different layout, relinquish it until the conflict goes away.
     func syncRegistration(source: TISInputSource? = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()) {
-        if active && enabled && !binding.reservedForMenu(in: source) && (action == .exit || !conflicts(binding)) {
+        if active && enabled && !binding.reservedForMenu(in: source) && !conflicts(binding, registering: true) {
             if !isRegistered { release = register(binding, { [weak self] in self?.pressed() }) }
         } else {
             release?()
@@ -240,13 +257,15 @@ import Carbon.HIToolbox
         resetButton = reset
         hint = label
         refresh()
-        if action == .window {
+        if action != .exit {
             let toggle = NSSwitch()
             toggle.controlSize = .small
             toggle.state = enabled ? .on : .off
             toggle.target = self
             toggle.action = #selector(toggleEnabled(_:))
-            toggle.setAccessibilityLabel(EnhancementText.t("Global window shortcut", "全局窗口补帧快捷键"))
+            toggle.setAccessibilityLabel(action == .game
+                ? EnhancementText.t("Game controls shortcut", "游戏控制快捷键")
+                : EnhancementText.t("Global window shortcut", "全局窗口补帧快捷键"))
             let control = NSStackView(views: [toggle, stack])
             control.spacing = 12
             return control
@@ -287,6 +306,8 @@ import Carbon.HIToolbox
             hint.stringValue = EnhancementText.t("In use or unavailable. Try another.", "快捷键被占用或不可用，请换一组")
         } else if action == .window {
             hint.stringValue = EnhancementText.t("Click keys to change", "点按上方组合键可更改")
+        } else if action == .game {
+            hint.stringValue = EnhancementText.t("In game mode", "游戏增强时可用")
         } else {
             hint.stringValue = EnhancementText.t("Click to change", "点按更改快捷键")
         }
@@ -306,8 +327,11 @@ private final class ExitShortcutRecorder: NSButton {
     @objc func layoutChanged() {
         guard let owner else { return }
         title = recording ? EnhancementText.t("Press keys…", "请按组合键…") : owner.displayString
-        let label = owner.action == .exit ? EnhancementText.t("Change stop shortcut", "更改退出快捷键")
-            : EnhancementText.t("Change window shortcut", "更改窗口补帧快捷键")
+        let label = switch owner.action {
+        case .exit: EnhancementText.t("Change stop shortcut", "更改退出快捷键")
+        case .window: EnhancementText.t("Change window shortcut", "更改窗口补帧快捷键")
+        case .game: EnhancementText.t("Change game controls shortcut", "更改游戏控制快捷键")
+        }
         setAccessibilityLabel(label + " " + title)
     }
 

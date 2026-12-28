@@ -22,11 +22,10 @@ your Mac, without an account or uploading your picture.
   Available frame-rate and quality settings follow the selected engine and source;
   Apple options require runtime hardware/system support. Watch the actual output rate.
   Achieved performance depends on the source, settings and Mac.
-- **Upscaling.** Choose Apple real-time or Apple video super resolution on supported macOS 26+ systems. Larger inputs may be reduced before processing. Live Apple video SR requires frame generation to be off. For a window or display, you can also use Lanczos or, on supported Macs, MetalFX Spatial.
+- **Upscaling.** Choose Apple real-time or Apple video super resolution on supported macOS 26+ systems. Larger inputs may be reduced before processing. Live Apple video SR requires frame generation to be off. Windows and displays also offer Lanczos, Bilinear, Catmull-Rom, Edge-adaptive, Integer for pixel art and, on supported Macs, MetalFX Spatial.
 - **See what it does.** Drag a line between the original and the enhanced picture, and watch the delay and missed pictures.
 - **A workbench for everyday use.** Save profiles for games, films and animation, or enhance part of a window. Remembered apps can start enhancement automatically and stop it when you switch apps.
-  Window and display output follow the
-  source; video-file output can go fullscreen on a selected display.
+  Live output follows the source by default. A whole window or local movie can go fullscreen on a selected display.
 - **A local video player, too.** Open formats including MKV, MP4, MOV and WebM,
   with subtitles, HDR playback on compatible displays, playback resume, speed
   control, and Finder Quick Look previews.
@@ -160,7 +159,7 @@ See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 |---|---|
 | App and local playback | Apple silicon Mac, macOS 14 or later |
 | Window / display capture | Screen Recording permission; protected content may not be capturable |
-| Apple low-latency interpolation | macOS 26+ and runtime support; live X2/X4, file X2 |
+| Apple low-latency interpolation | macOS 26+ and runtime support, manual live 2× or 4×, adaptive game output up to 4×, file 2× |
 | Apple FRC | macOS 15.4+ and runtime support; quality-oriented, added delay and speed vary |
 | Apple super resolution | macOS 26+ and a supported Mac; sizes and factors depend on the processor; video SR may download an Apple model |
 | Exporting an enhanced copy | macOS 15.4+ to double the frame rate; MP4, MOV, M4V, MKV or WebM, SDR, HDR10 or HLG, up to 1920×1080 when upscaling |
@@ -185,9 +184,33 @@ choose **Game** to adjust the buffer to this Mac's measured processing time.
 If reducing detail is not enough, a game set to 4× can temporarily run at 2×.
 If 2× also falls behind, the game's own frames play without added delay and the app tries again later.
 
-To try **Content → Game prediction (Beta)**, use an automatic tier or 2× and turn off **Scale**.
-The app uses the two most recent captures to predict motion half a frame
-ahead. If quick turns distort the picture, switch back to **Game**.
+Before capture, **Test this Mac** measures processing on synthetic 1080p
+frames. **Use suggestion** fills in the controls. Start enhancement when ready.
+
+For **Game** or **Game prediction (Beta)**, leave **Performance** on **Automatic**
+or choose **2×**. Under **Game output**, keep the fixed multiplier, match
+the display or set a frame-rate ceiling. With **Match display** on a 120 Hz
+screen, a 30 FPS game can target 4×, a 40 FPS game 3×, and a 90 FPS game
+just 30 extra frames per second. The ceiling limits added frames without
+throttling the game. Only 2× can predict half a frame ahead. Other rates
+use interpolation as needed.
+
+With prediction, turn **Scale** off or choose a spatial scaler. Set **Prediction
+target** to 0% for interpolation, 100% to try predicting each added frame,
+or a mix. **Auto** treats the slider as a ceiling and can reduce prediction
+during turns. **Core ML search (Beta)** is off by default. If enabled, it
+can fall back to Metal.
+For a selected foreground game window, opt in to **Mouse turn assist** or
+**Measure click delay** separately. The latter times the next displayed
+original frame. The game may respond later. Press **⌃⌥⌘G** to open
+[Game Controls](docs/features.md#game-prediction-and-mouse-controls).
+
+Under **Window output**, **Fullscreen viewer** pauses input. **Fullscreen +
+mouse (Beta)** maps the pointer for this session and needs Input Monitoring,
+Accessibility and a working stop shortcut. During mapping, use the menu bar
+instead of the floating controls. For live SDR pictures, **Picture effects**
+combines sharpness, CRT, scanlines, a grid and optional highlight expansion on
+compatible displays. See [live output options](docs/features.md#input-and-output).
 
 **Video** suits web video. It tracks the movie when the capture speed varies.
 It estimates 24, 25 or 30 FPS. **Match display** can also estimate a target for

@@ -23,6 +23,16 @@ struct AppRule: Codable, Equatable {
         copy.modelID = profile.modelID
         copy.rate = profile.rate
         copy.liveContent = profile.liveContent
+        copy.predictionPercent = profile.predictionPercent
+        copy.automaticPrediction = profile.automaticPrediction
+        copy.neuralMotion = profile.neuralMotion
+        copy.gameAdaptiveRate = profile.gameAdaptiveRate
+        copy.gameTargetFPS = profile.gameTargetFPS
+        if !bundle.isEmpty && profile.mouseSettingsBundle == bundle {
+            copy.mouseSettingsBundle = bundle
+            copy.mouseWarpEnabled = profile.mouseWarpEnabled
+            copy.measureMouseLatency = profile.measureMouseLatency
+        }
         copy.lowLatencyProcessingPreset = profile.lowLatencyProcessingPreset
         copy.tierID = profile.tierID
         copy.captureLimit = profile.captureLimit
@@ -30,6 +40,7 @@ struct AppRule: Codable, Equatable {
         copy.scaleEngineID = profile.scaleEngineID
         copy.liveSpatialScaler = profile.liveSpatialScaler
         copy.scaleQualityID = profile.scaleQualityID
+        copy.liveLook = profile.liveLook
         copy.srInputPreset = profile.srInputPreset
         copy.efficientScaling = profile.efficientScaling
         copy.outputWidth = profile.outputWidth
@@ -76,7 +87,7 @@ struct AppRules: Equatable {
     private static func rule(bundle: String, name: String, picture: Any?) -> AppRule? {
         guard let picture, let body = try? JSONSerialization.data(withJSONObject: picture),
               let quality = EnhancementProfileStore.decode(body, fallbackName: name),
-              quality.interpolationEnabled || quality.scaleEnabled else { return nil }
+              quality.hasEnhancement else { return nil }
         return AppRule(bundle: bundle, name: name, profile: quality)
     }
 

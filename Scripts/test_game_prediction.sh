@@ -15,6 +15,6 @@ xcrun -sdk macosx metal -c -target air64-apple-macos14.0 Apps/Mac/Capture/SPGame
 xcrun -sdk macosx metallib "$D/game.air" -o "$APP/Resources/default.metallib"
 xcrun clang++ -std=c++17 -O2 -fobjc-arc -I Apps/Mac/Capture \
     Apps/Mac/Capture/SPGamePredictor.mm Modules/VideoEnhancement/Tests/SPGamePredictorTests.mm \
-    -framework Foundation -framework Metal -framework QuartzCore -framework CoreVideo \
+    -framework Foundation -framework Metal -framework CoreML -framework CoreGraphics -framework QuartzCore -framework CoreVideo \
     -o "$APP/MacOS/test"
 "$APP/MacOS/test"

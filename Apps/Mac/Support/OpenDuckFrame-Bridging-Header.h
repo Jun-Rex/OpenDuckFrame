@@ -6,6 +6,7 @@
 #import "SPCaptionAudioReader.h"
 #import "SPCaptionSubtitleReader.h"
 #import "SPLiveProcessor.h"
+#import "SPGameBenchmark.h"
 #import "SPFRCEngine.h"
 #import "SPAppleLowLatencySR.h"
 #import "SPAppleVideoSR.h"

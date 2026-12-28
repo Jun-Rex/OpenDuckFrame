@@ -192,6 +192,11 @@ int main() {
     constexpr uint64_t gib = 1ull << 30, uhd = 3840 * 2160, hd = 1920 * 1080;
     using Pressure = SPBudgetMemoryPressure;
     auto old = spBudgetAllocate(8*gib, uhd*3, uhd, 24, 3, Pressure::Normal, {});
+    auto nv12 = spFileNV12Plan(8*gib, 1920, 1080, hd, 25, Pressure::Normal, {});
+    auto p010 = spFileNV12Plan(8*gib, 1920, 1080, hd, 25, Pressure::Normal, {}, true);
+    const auto frameBytes = 2048LL * 1088 * 3 / 2;
+    assert(p010.fits && p010.seconds < nv12.seconds);
+    assert((p010.seconds * 25 + 1) * 3 * frameBytes <= 512LL * 1024 * 1024);
     auto fitted = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {});
     assert(!old.fits && fitted.fits && fitted.sessions == 1 && fitted.seconds == 1);
     auto normal = spFileNV12Plan(32*gib, 3840, 2160, hd, 24, Pressure::Normal, {});
