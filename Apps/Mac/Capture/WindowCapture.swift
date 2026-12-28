@@ -1803,6 +1803,8 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
         switch selected {
         case let .window(id, owner) where id != 0 && owner > 0:
             value["windowID"] = id; value["pid"] = owner
+            // Never substitute callback arrival time for the WindowServer clock.
+            if let displayTime = info[.displayTime] as? NSNumber { value["sourceDisplayHost"] = displayTime }
         case let .display(id) where plan != nil:
             value["displayID"] = id
         default: return nil

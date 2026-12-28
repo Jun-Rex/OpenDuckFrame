@@ -83,9 +83,9 @@ after longer waits. During slow playback, the app compares targets using the fil
 own timeline. For example, a 24 FPS movie at quarter speed has six original pictures
 per second of playback. The workbench shows the current target and the reason.
 
-For windows and displays, set **Content** to **Video**. When upscaling is off or
-skipped and reducing interpolation detail is no longer enough, a 24 FPS movie can
-step from 120 to 60 to 48 FPS. The app tries one step up after ten seconds of
+For windows and displays, set **Content** to **Video**. With Apple low latency
+and automatic interpolation detail, a 24 FPS movie can step from a target of
+120 to 60 to 48 FPS under load. The app tries one step up after ten seconds of
 smooth motion with spare processing time. Heat, missed frames and still pictures
 interrupt the count. Repeated overloads extend the wait. Choosing 2×, 4× or a
 fixed rate turns off display matching.
@@ -116,12 +116,13 @@ These options process playback and capture. To save a file, see
 | Engine | Workbench support |
 |---|---|
 | ODF-VFI | Default when Apple low latency is unavailable; target FPS or X2 / X3 / X4; fast / balanced / hq |
-| Apple low latency | macOS 26+ with runtime support. Match display, manual live 2× or 4×, adaptive game output up to 4×, local file 2×. Manual 3× and fixed FPS require another engine |
+| Apple low latency | macOS 26+ with runtime support. Match display or choose a multiplier. Files offer 2×, live video offers 2× or 4×, and games offer 2×, 3× or 4×. Games can also adapt up to 4×. |
 | Apple FRC | macOS 15.4+ and runtime support; live target FPS or X2 / X3 / X4, standard / quality; local files standard only, fixed FPS up to 5× source rate |
 
 Saved and named profiles retain the selected engine. Changing to low latency
-follows this Mac's performance tier, or keeps the X2 or X4 you chose yourself. Changing to file input restricts
-low latency to Match display or X2 and FRC to standard. Unsupported hardware or input is reported
+follows this Mac's performance tier or keeps a compatible manual multiplier.
+Changing to file input restricts low latency to Match display or 2× and FRC to standard.
+Unsupported hardware or input is reported
 when preparing the engine; the previous committed plan is retained on failure.
 For live Apple low latency, inference fits the runtime dimension/pixel limits on
 macOS 27+ (a 720p pixel budget on macOS 26). A session can start at a size its
@@ -149,9 +150,10 @@ With **Content** set to **Other**, it requests a starting allowance of 80 ms,
 subject to time and memory limits. **Game** has no such floor: the buffer follows
 the measured time from capture to a finished picture. On a Mac that can't keep up,
 the app can reduce the detail of generated frames unless the picture is enlarged.
-If there is no lighter detail setting left, a game running at 4× can drop to 2×.
-The workbench shows the temporary rate. After 30 consecutive seconds of smooth
-motion with spare processing time, the app tries 4× again. Your saved choice stays the same.
+If reducing detail is unavailable or insufficient, a game running at 3× or 4× can
+drop to 2×. The workbench shows the temporary rate. After 30 consecutive seconds
+of smooth motion with spare processing time, the app tries the higher rate
+again. Your saved choice stays the same.
 If 2× also falls behind, the app can wait up to 120 ms. If most generated pictures
 are still too late, it plays only the original frames without added delay and tries again
 after a minute. Repeated failures can extend the break to 16 minutes.
@@ -170,16 +172,20 @@ times exclude capture and display. **Use suggestion** fills in the settings
 for you to review before starting.
 
 Choose **Apple low latency**, then **Game** or **Game prediction (Beta)**
-under **Content**. Leave **Performance** on **Automatic** or choose **2×**.
-Under **Game output**, choose **Fixed multiplier**, **Match display** or
-a frame-rate ceiling. The adaptive choices follow the game's input rate,
+under **Content**. Choose **Game output → Fixed multiplier** to set the
+**Frame rate** to 2×, 3× or 4×. For a fixed 3× or 4×, turn **Scale** off
+or select a [spatial scaler](#scaling-and-super-resolution) with automatic
+output size.
+
+Choosing **Match display** or a frame-rate ceiling switches from a fixed
+multiplier to adaptive output. These choices follow the game's input rate,
 up to 4× and within the display refresh rate. For example, on a 120 Hz screen
 with **Match display**, these are the intended rates when processing keeps up.
 
 | Incoming FPS | Target | Added pictures |
 |---|---|---|
-| 30 | 120 FPS (4×) | Three interpolated frames per pair |
-| 40 | 120 FPS (3×) | Two interpolated frames per pair |
+| 30 | 120 FPS (4×) | One predicted or interpolated frame, then two interpolated frames |
+| 40 | 120 FPS (3×) | One predicted or interpolated frame, then one interpolated frame |
 | 60 | 120 FPS (2×) | One predicted or interpolated frame per pair |
 | 90 | 120 FPS | Interpolation fills the remaining 30 slots per second |
 | 120 | 120 FPS | Originals only |
@@ -189,20 +195,25 @@ rates may fall short of the target even at 4×. Higher multipliers can add
 delay. For quick reactions, try fixed 2×. Performance limits can temporarily
 reduce the multiplier or leave the original frames on screen.
 
-**Game prediction (Beta)** works at 2×. Turn **Scale** off or use a
-[spatial scaler](#scaling-and-super-resolution) with automatic output.
-At other rates, the app pauses prediction and interpolates as needed.
-Ordinary interpolation waits for the next capture. Prediction estimates
-motion half a frame ahead from the two most recent captures.
+**Game prediction (Beta)** can draw the first added frame before the next
+capture arrives. It estimates motion from the two latest captures. At 2× it
+looks half a frame ahead, at 3× a third and at 4× a quarter. Interpolation
+fills the remaining slots after the next capture. At other ratios, such
+as 90 to 120 FPS, all added frames use interpolation. For prediction, keep
+scaling off or use a spatial scaler with automatic output size.
 
-**Prediction target** applies to added frames. With **Auto** off, 0% uses
-only interpolation, 50% aims for an even mix, and 100% attempts prediction
-on each added frame. With **Auto** on, the slider sets a ceiling. A sudden
-change of direction, uncertain motion or high processing cost can lower the
-share. The app can skip a forecast and return to predicting more often as
+**Prediction target** applies to the first added frame of each eligible
+pair. At 0% all added frames use interpolation. At 100% and 4×, the app
+tries to predict one of the three added frames in every pair. With **Auto**
+on, the slider sets a ceiling. A sudden change of direction, uncertain
+motion or high processing cost can lower the share. The app can skip a forecast and return to predicting more often as
 motion settles. The status line counts predictions and interpolated frames
-that reached the screen in the last two seconds. Fast turns, translucent
-overlays and newly revealed edges can still distort.
+that reached the screen in the last two seconds.
+
+During fast camera pans, the predictor looks farther for matching scenery
+and tries to keep stationary crosshairs and counters in place. This works
+automatically. Fast turns, changing digits, translucent overlays and newly
+revealed edges can still distort.
 
 **Engine & quality → Core ML search (Beta)** is off by default. On a supported
 Mac it can run the initial motion search through Core ML when its compute
@@ -234,15 +245,25 @@ front. These options are unavailable for an entire display or a video file.
   interpolated frames and redraws are excluded. A sample expires if the
   frame arrives more than 250 ms or appears more than 500 ms after the click.
 
-The workbench shows the median click delay over the last five seconds.
-**No recent click** means no valid sample is available. **Inactive** means
-sampling is unavailable, for example when the game is in the background. The FPS overlay reports the estimate alongside
-the processing time of displayed intermediate frames over the last five
-seconds. This includes preparing an intermediate picture from the latest
-capture and scaling it. Original frames and the time spent waiting for the
-screen are excluded. Without timed presentations the estimate is hidden. The frame
-may show no reaction yet. This measurement cannot tell you how long the
-game took to respond.
+**Click to next frame** reports the median over the last five seconds.
+The next frame can still show the old picture. **No recent click** means
+no valid sample is available. **Inactive** means sampling is unavailable,
+for example when the game is in the background.
+
+For **Click → visual change**, let the picture settle and click once.
+The app looks for a clear change in a small grid of brightness samples.
+It times the display of the first changed original whose source timestamp
+falls within 250 ms after the click. The frame must reach the screen
+within 500 ms. The readout gives the five-second median and sample count,
+plus the 95th percentile with at least 20 samples. Continuous motion,
+rapid clicks, a very small change or missing timing data can leave this
+readout blank. A change may be unrelated to the click, so neither reading
+establishes the game's actual response time.
+
+The FPS overlay also reports the median processing time of intermediate
+pictures displayed in the last five seconds. This includes preparing and
+scaling each added picture. It excludes original frames and time spent
+waiting for the display. The estimate requires timed presentations.
 
 ### Video timing
 
@@ -289,27 +310,27 @@ tier. You can also pick one.
 
 | Tier | Typical Macs | What it does |
 |---|---|---|
-| Low | MacBook Air and other Macs with a base M1 to M4 | Up to 60 FPS. Begins with smaller generated frames when a test run is not fast enough, then restores detail once playback keeps up |
+| Low | MacBook Air and other Macs with a base M1 to M4 | Up to 60 FPS. When scaling is on, the number of extra frames can depend on the input and output sizes. |
 | Medium | Base M5 and M6, most Pro chips, M1 Max | Up to 60 FPS at the largest size the system accepts |
 | High | M2 Max and later Max chips, 20-core M5 Pro, every Ultra; at least 24 GB of memory | Up to 120 FPS on a 120 Hz display with scaling off, otherwise 60 |
 
-For 24, 25 and 30 FPS video, **Match display** uses 2× or, on the high tier, 4×
-where no even rate fits. Choosing a rate yourself changes the control to **Custom** and keeps that
-choice. The rate follows the display showing the picture. For local movies, the app tests
-how long a group of intermediate frames takes. It can reduce the processing
-size to keep up, or fall back to a slower rate under load. The low tier's
-smaller start needs **Content** set to **Video**, the default. A tier is a starting point: every tier still reduces detail when
-generated frames repeatedly miss their time.
+For 24, 25 and 30 FPS video, **Match display** uses 2× or, on the high tier,
+4× where no even rate fits. Choosing a rate yourself changes the control
+to **Custom** and keeps that choice. The rate follows the display showing the picture.
+
+On all three tiers, **Interpolation detail → Automatic** for video keeps
+the largest processing size Apple low latency accepts. The
+engine's dimension and pixel limits still apply. Enabling scaling or running
+short on processing time leaves that size intact. **Match display** can
+lower the target rate. You can choose the 720p processing limit yourself.
+Games can reduce detail when busy. For [local movies](#local-movies),
+only **Favor smoothness** allows this reduction under load.
 
 Detection initially requests a 140 ms buffer within the 160 ms time cap and
 the existing byte limit. At 2× in the enhanced view, and at 4× without
 upscaling, the app can reduce that buffer to as little as 60 ms based on recent
-processing times. At 2× this includes Apple real-time super resolution. When upscaling is off or automatically skipped,
-**Automatic** interpolation detail can also reduce the processing size if
-intermediate frames repeatedly miss deadlines. After sustained headroom,
-the app tests a larger size before restoring detail. This leaves the original
-frames, output size and saved settings intact. A manually selected 720p
-limit stays in effect.
+processing times. At 2× this includes Apple real-time super resolution.
+The buffer changes independently of the interpolation size.
 
 A pending capture adds up to half a source-frame
 interval of lookahead. After two seconds in which only the video changes, each
@@ -419,12 +440,13 @@ Scripts and AI assistants can export without the app window. See
 
 ### Local movies
 
-When you turn on frame generation partway through a compatible H.264
-movie, the VideoToolbox decoder can check the pictures from the most recent
-keyframe without seeking. For stable avc1 streams, it keeps references to
-at most 192 compressed packets with a combined buffer limit of 2 MiB.
-Scan parsing starts only after you enable frame generation. No decoded
-pictures are cached for this check.
+When you turn on frame generation partway through a compatible H.264 or
+HEVC movie, the VideoToolbox decoder can check recently read video data
+without moving the playhead. This works with stable avc1 and hvc1 streams
+and some hev1 streams that repeat the complete file configuration at the
+keyframe. The player keeps references to at most 192 compressed packets
+with a combined buffer limit of 2 MiB. It starts checking the scan type
+when you enable frame generation. No decoded pictures are cached for this check.
 
 A seek clears the history. If the history is incomplete or the format
 changes, the player can wait for the next keyframe. It uses the original
@@ -437,18 +459,42 @@ the player holds an original picture through the gap between shots. This
 reduces the risk of generating a frame that mixes two scenes. The detector
 can miss cuts, especially in very dark or nearly uniform shots.
 
-Apple low latency requires full, uncropped 8-bit SDR BT.709 NV12 frames
-with even dimensions. It tries the original size first. On macOS 27 or later,
+Apple low latency needs uncropped BT.709 SDR frames with even dimensions.
+It accepts 8-bit NV12 and compatible 10-bit sources tagged with BT.709
+primaries, transfer function and matrix. The motion model works at 8 bits.
+For 10-bit input the player can restore the two lower bits of a sample
+where the generated value matches the upper eight bits of a source sample
+at the same position. HDR and Dolby Vision are outside this path.
+
+It tries the original size first. On macOS 27 or later,
 if the device explicitly rejects that size for exceeding an edge length or
 pixel count limit, the app tests smaller sizes, starting with the largest
 candidate that fits. The test includes generating a midpoint and converting
-it back to the original NV12 dimensions and color range. Other preparation
+it back to the source dimensions and color range. Other preparation
 errors can still prevent interpolation.
 
-If the target calls for several intermediate frames between two originals,
-the app also warms up that group of frames. It times the conversion and detail
-restoration along with interpolation. A smaller processing size can give these
-frames more time to reach the display, at the cost of some fine detail.
+If a pair of originals needs several intermediate frames, the player times
+the whole group, including conversion and detail restoration. Choose how
+the player handles heavier scenes under **Playback priority**, just below
+**Frame rate**.
+
+| Playback priority | Local playback with Apple low latency |
+|---|---|
+| **Balanced** (default) | Use the matched rate and keep the supported interpolation size when processing slows. |
+| **Favor detail** | Keep the supported interpolation size. If matching the display would exceed 2×, target 2× instead. |
+| **Favor smoothness** | Keep the rate target. The player can estimate motion at a smaller size to meet it. Minor details can soften. |
+
+For example, a 25 FPS file on a 60 Hz display can target 60 FPS with
+**Balanced** or **Favor smoothness**. **Favor detail** targets 50 FPS,
+leaving more time for each picture. A manual 2× stays at 2×. The Mac's
+hardware size limits still apply to all three choices.
+
+With **Balanced** or **Favor detail**, if the measured group takes longer
+than one source frame, playback at a higher fixed rate can start at 2×.
+The player tries the requested rate again after about ten seconds of
+playback. If the full frame queue would exceed the memory limit, it stays
+at or below 2× while that limit applies. Neither adjustment changes your
+saved rate.
 
 When a smaller size passes, only the generated frames need resizing back to
 the original dimensions. Moving edges may look softer. The decoded originals
@@ -458,8 +504,9 @@ in **Efficient Duo** applies only to windows and displays.
 
 The engine adapts buffers when required by the session. It checks for consistent
 camera motion and stable edges, such as outlined subtitles burned into the
-image. It can refine the midpoint where both source pictures support a
-correction, and restores some of the sharpness that generated pictures lose.
+image. It can restore details at seven positions between two frames,
+in steps of one eighth. Where part of a caption is obscured or its
+contrast reverses, the player keeps the model output for that area.
 Fast motion, occlusion and subsequent upscaling can still soften detail.
 
 During enhanced playback, the player smooths small variations in display
@@ -503,8 +550,21 @@ the display while upscaling also budgets the input and output of a full
 burst. If the extra frames would exceed that budget, the app keeps the
 output size and doubles the frame rate. For example, a 24 FPS video in
 that window targets 48 FPS. At the size limit, the picture keeps its
-original resolution. For spatial scalers, **SR input size** stays hidden. Switching to a file restores the file's scaler.
-Return to a window or display to use your spatial scaler again.
+original resolution. For spatial scalers, **SR input size** stays hidden.
+
+For a movie file, **Scale → Technology** also offers **Lanczos** and, on
+supported Macs, **MetalFX Spatial**. Automatic sizing preserves the aspect
+ratio and caps the enlargement at 2× within 3840 × 2160. For a custom
+MetalFX size, keep the aspect ratio and choose even dimensions between
+1× and 2× within the same limit. Compare fine textures and outlines at the
+same output size. A file and a captured window can use different spatial
+scalers in the same profile.
+
+Both file scalers can read and return uncropped 10-bit P010 frames with
+complete BT.709 SDR color tags, in either full or video range. Each stage
+has its own precision limits. For 10-bit intermediate frames, try **Apple
+frame-rate conversion** with **Lanczos**. [Apple low latency](#local-movies) still uses 8-bit
+pictures for motion estimation.
 
 The workbench also offers [Animation upscaling](#animation) and, on supported
 macOS 26+ devices, Apple real-time and Apple video super resolution. Apple
@@ -515,9 +575,9 @@ picture independently.
 Automatic output chooses a supported factor within the current 3840×2160 output
 budget. For **SR input size**, 720p limits the input to 1280 × 720.
 Apple video SR may reduce the input further to fit the supported factor and
-a 3200 × 1800 live output box. File input is similarly reduced when needed.
-Reducing an input can lose detail. Use 8-bit SDR sources and check the result
-on your Mac.
+a 3200 × 1800 live output box. Apple video SR can also reduce file input
+when needed.
+Reducing an input can lose detail. Check the result against the original.
 
 For a custom output size, enter even dimensions from 2×2 to 3840×2160. A particular
 upscaler can have stricter limits. If the workbench flags a saved size, correct the
@@ -531,8 +591,8 @@ that Apple real-time super resolution can't handle are dimmed in their menus.
 Apple video SR needs tens of milliseconds for a picture even on the fastest Macs. With automatic
 output the app times it first. If it can't follow the source, added frames included, Apple
 real-time super resolution takes over, and the status line names the one at work.
-For file playback, Apple video SR currently requires a complete, uncropped NV12
-frame with supported 601 or 709 color metadata.
+For file playback, Apple video SR processes a complete, uncropped NV12
+working frame with supported 601 or 709 color metadata.
 
 ### Frame generation with real-time super resolution
 
@@ -551,38 +611,45 @@ while MetalFX enlarges the picture from 2560 × 1440 to 3840 × 2160.
 
 On a window or display, **Frames + Upscale** pairs MetalFX with **Match display**
 when using Apple low latency for video. Without MetalFX, the preset starts at
-a fixed 2× frame rate and uses Apple real-time SR with automatic 720p or
-1080p input. Saved manual settings take priority.
+a fixed 2× frame rate and uses Apple real-time SR with automatic input.
+Saved manual settings take priority.
 
 Apple real-time SR requires a supported Mac with macOS 26 or later. It rounds
 input dimensions down to multiples of four. Output dimensions must be even
 and fit within 3840 × 2160.
 
-#### 1080p input
+#### Live video input
 
-For a window or display, choose Apple real-time super resolution, automatic
-output and **SR input size → Auto (720p or 1080p)**. The app tries a 720p
-input first. If that wouldn't enlarge the captured picture, it tries 1080p.
-For example, a 1080p movie filling a 2560 × 1440 window can be processed
-at 1920 × 1080 and enlarged to 2880 × 1620. Text elsewhere in the window
-can lose detail when reduced to 1080p.
+For video in a window or on a display, select **Apple low latency** and
+leave **Interpolation detail** on **Automatic**. For **Apple real-time SR**,
+set the output size to automatic. Under **SR input size**, choose the
+automatic option or **Source size**.
+Both try the captured dimensions rounded down to multiples of four. For
+example, a 1920 × 1080 capture stays at 1920 × 1080 going into the upscaler.
+You can still choose a 480p, 720p or 1080p input limit to reduce the work.
 
 The app can process two overlapping halves when one session can't handle
-the full width. It times this work alongside frame generation. With Apple
-low latency, **Content → Video** and a fixed 2× rate, the app can use a
-smaller picture for motion estimation while keeping the original frames
-at the chosen SR input size. If the 1080p timing check fails, it can instead
-use **MetalFX Spatial** on the full captured picture. The status line shows
-the active scaler. Selecting **Match display** or choosing **720p** or
-**1080p** manually disables this automatic switch to MetalFX.
+the full width. With **Content → Video**, automatic SR input and fixed 2×
+frame generation, it can use **MetalFX Spatial** on the full capture if
+Apple real-time SR is too slow. Choosing **Match display** or a manual
+input size disables this automatic switch. If enlargement is unavailable,
+frame generation can continue at the original size. Check the status line
+for the active scaler and **Show FPS** for actual performance.
 
-If the Mac can't sustain upscaling, frame generation can continue at the
-original size. Check the output dimensions and **Show FPS** during playback.
+#### 1080p input
 
-Movie files of up to 1920 × 1080 are enlarged like this by default when the Mac is fast enough and
-frame generation is off or at 2×. The player can prepare frames ahead of time,
-so a file may keep both effects on even if a live window can't. Above 2×, such as 24 FPS matched to 60, frame generation alone
-takes most of the time, so the movie keeps its size. Slower Macs keep the previous behavior.
+For local movies, automatic Apple real-time SR preserves the input size
+across all three [playback priorities](#local-movies). It tests the full
+source up to 1920 × 1080 alongside frame generation at the requested rate,
+even for a 24 FPS movie matched to 60 FPS. If the Mac can't handle the
+combination, the player can keep adding frames at the original size. A
+900p movie, for example, keeps all 900 lines even when upscaling is skipped.
+
+If the load stays high during playback, automatic Apple real-time SR can
+return to the original size. It retries when normal playback is stable,
+the Mac is cool enough and frame generation can keep up. Seeking or
+switching settings can postpone the check. Repeated failures extend the
+wait. To leave more time for upscaling, try **Favor detail**.
 
 For regular **Automatic (supported factor)** output, Apple's upscalers
 compare a valid target size with the dimensions of the original
@@ -596,6 +663,13 @@ processing load and may produce a smaller picture than the source. For 1080p
 or higher, compare **Film** with the original first. To restore regular sizing,
 select **Output size → Automatic (supported factor)**. The **Interpolation
 detail** setting for live sources remains independent.
+
+On supported Macs, a saved **Video File** profile with Apple real-time super
+resolution and automatic output can load the models in the background
+after the first picture appears. This applies to compatible SDR movies up
+to 1920 × 1080, with frame generation off or set to Apple low latency.
+Low Power Mode and **Efficient Duo** skip this step. You still start
+enhancement yourself. Starting immediately can mean waiting for the models.
 
 For local movies, Apple low-latency interpolation and Apple real-time super
 resolution prepare in parallel, and the player switches to the new processing

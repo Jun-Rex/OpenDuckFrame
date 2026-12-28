@@ -41,6 +41,31 @@ struct SPFileDisplayBudget {
     double heldUs = 0, retryUs = 0;
     double deficitUs = 0, earnedUs = 0, spikeUs = 0;
     bool deferredReduction = false;
+    bool memoryLimited = false;
+
+    // A multi-phase preflight includes input conversion and detail repair.
+    // Avoid a burst of late frames before the feedback loop has any history.
+    // A slow result is temporary, unlike the memory limit below.
+    void start(const SPRateRequest &rate, double sourceFPS, double speed, double groupSeconds) {
+        if (rate.kind != SPRateKind::FixedFPS || divisor != 1 || sourceFPS <= 0 ||
+            double(rate.fps.num) <= 2.02 * sourceFPS * rate.fps.den ||
+            !(groupSeconds * sourceFPS * speed > 1)) return;
+        divisor = doubled;
+        retryUs = 10e6;
+    }
+
+    // Timing recovery must not retry a grid that cannot fit in memory.
+    // Keep the user's requested rate intact for the next plan or media.
+    void limitToDoubleForMemory(FileInferenceBudget &wait, bool limited) {
+        if (limited == memoryLimited) return;
+        memoryLimited = limited;
+        if (divisor == original) return;
+        divisor = limited ? doubled : 1;
+        retryUs = limited ? 10e6 : 0;
+        heldUs = deficitUs = earnedUs = spikeUs = 0;
+        deferredReduction = false;
+        wait.reset();
+    }
 
     void completed(FileInferenceBudget &wait, int64_t elapsedUs, double wallPeriodUs,
                    const SPRateRequest &rate, double sourceFPS, int64_t availableUs = 0) {
@@ -87,8 +112,8 @@ struct SPFileDisplayBudget {
     // after ten, and wait twice as long whenever that proves too much again within a minute.
     bool played(FileInferenceBudget &wait, double periodUs) {
         heldUs += periodUs;
-        if (divisor == 1 || heldUs < retryUs) return false;
-        divisor = 1;
+        if (divisor == 1 || (memoryLimited && divisor == doubled) || heldUs < retryUs) return false;
+        divisor = memoryLimited ? doubled : 1;
         heldUs = 0;
         deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;

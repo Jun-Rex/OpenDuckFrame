@@ -41,10 +41,12 @@ static CVPixelBufferRef frame(OSType format,int w,int h,double dx,double dy,bool
     return b;
 }
 
-static void test(SPGamePredictor *predictor,OSType format,int w,int h,int dx,int dy) {
+static void test(SPGamePredictor *predictor,OSType format,int w,int h,int dx,int dy, int multiplier=2) {
     CVPixelBufferRef a = frame(format,w,h,-dx,-dy), b = frame(format,w,h,0,0);
     NSError *error = nil;
-    auto *out = [predictor copyPredictionFrom:a current:b error:&error];
+    double phase = 1.0 / multiplier;
+    auto *out = multiplier == 2 ? [predictor copyPredictionFrom:a current:b error:&error]
+        : [predictor copyPredictionFrom:a current:b phase:phase mouseDeltaX:0 mouseDeltaY:0 error:&error];
     if (!out) NSLog(@"Unexpected hold: %@",error);
     assert(out && !error && predictor.lastConfidence>0 && predictor.lastConfidence<=1);
     assert(CVPixelBufferGetPixelFormatType(out) == kCVPixelFormatType_32BGRA);
@@ -61,7 +63,7 @@ static void test(SPGamePredictor *predictor,OSType format,int w,int h,int dx,int
                 assert(((uint32_t *)row)[x]==0xffffffff);
                 ++fixed; continue;
             }
-            int gt = sample(x-.5*dx,y-.5*dy);
+            int gt = sample(x-phase*dx,y-phase*dy);
             hold += abs(gt-sample(x,y));
             predicted += abs(gt-row[4*x]);
             ++samples;
@@ -73,6 +75,14 @@ static void test(SPGamePredictor *predictor,OSType format,int w,int h,int dx,int
            w,h,format>>24,format>>16,format>>8,format,dx,dy,hold/samples,predicted/samples,fixed,predictor.lastConfidence);
     fflush(stdout);
     assert(fixed && predicted < .6*hold);
+    if (multiplier > 2) {
+        // Reusing a midpoint would pass pointer and size checks.
+        assert(predicted < .20*hold);
+        for (double bad : {0., -phase, 1., double(NAN), double(INFINITY)}) {
+            assert(![predictor copyPredictionFrom:a current:b phase:bad mouseDeltaX:0 mouseDeltaY:0 error:&error]);
+            assert(!error && predictor.lastConfidence == 0 && predictor.lastSceneMotion.x == 0);
+        }
+    }
     if (w==1920) {
         std::vector<double> times;
         for (int n=0; n<34; ++n) {
@@ -238,7 +248,7 @@ static void testOverlay(SPGamePredictor *predictor, OSType format, int dx, int d
     const char *names[]={"scenery","reticle","minimap","digits","trailing edge"};
     // Keep the scenery moving. HUD error is measured against the actual
     // blended future, so holding the current overlay still has a cost.
-    const double limit[]={.2,3.,1.8,2.6,1.45};
+    const double limit[]={.2,1.7,1.8,2.1,1.2};
     for(int i=0;i<5;++i) {
         assert(count[i] && held[i]>0);
         printf("Overlay %d,%d %s (%u): hold %.3f predicted %.3f\n",
@@ -308,6 +318,8 @@ int main() { @autoreleasepool {
     test(predictor,kCVPixelFormatType_32BGRA,637,353,-7,3);
     test(predictor,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,640,364,8,-4);
     test(predictor,kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,640,364,-4,-8);
+    test(predictor,kCVPixelFormatType_32BGRA,640,360,12,-12,3);
+    test(predictor,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,640,360,-12,12,4);
     testDisocclusion(predictor);
     testCrossing(predictor,false);
     testCrossing(predictor,true);

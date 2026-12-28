@@ -119,9 +119,9 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL automaticVideoCadence;
 /// Live Apple multiplier pacing without movie detection or display matching.
 @property (nonatomic) BOOL favorsLatency;
-/// Causal half-step prediction on a live 2x game timeline.
+/// Forecast the first added picture on an integer 2x, 3x or 4x game timeline.
 @property (nonatomic) BOOL predictsGameFrames;
-/// Target share of predicted slots (0...100). Zero selects ordinary interpolation.
+/// Target share of eligible first slots (0...100). Zero selects ordinary interpolation.
 @property (nonatomic) int32_t predictionPercent;
 /// Opt-in variable game grid. Zero means the current screen's refresh rate.
 @property (nonatomic) BOOL gameAdaptiveRate;
@@ -136,10 +136,10 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) int32_t gameTargetPID;
 /// Global window shortcut only. Use capture timestamps during bounded initial detection.
 @property (nonatomic) BOOL interpolateDuringStartup;
-/// Live Apple inference budget: 0 preserves API limits, 720 favors throughput.
+/// For window and display video, 0 keeps the largest verified Apple input.
+/// An explicit 720 caps inference for throughput. Games adapt independently.
 @property (nonatomic) int lowLatencyProcessingPreset;
-/// For Macs with little to spare: begin at the smaller size unless the
-/// full one takes under half of a 24 FPS picture. Detail returns once playback keeps up.
+/// Start games conservatively. Matched video limits the burst without shrinking the motion input.
 @property (nonatomic) BOOL startsLight;
 /// Run X4 while the display showing the picture reaches 95 Hz and X2 elsewhere,
 /// also when the picture moves to another display.

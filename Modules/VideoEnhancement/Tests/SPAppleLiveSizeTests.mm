@@ -15,6 +15,12 @@
 - (void)easeGameAt:(double)nowMs;
 @end
 
+@interface SPLiveProcessor (VideoDetailTesting)
+- (void)resetSchedulerOnQueue;
+- (void)advanceVideoDetailAt:(double)nowMs;
+- (double)matchedTargetFPS;
+@end
+
 static double elapsedMS(uint64_t start) {
     mach_timebase_info_data_t base; mach_timebase_info(&base);
     return (double)(mach_absolute_time()-start)*base.numer/base.denom/1e6;
@@ -304,6 +310,59 @@ static NSDictionary *measurementBoundary(SPLiveProcessor *processor) {
     return sample;
 }
 
+// Compare the live motion grid with the same engine's verified hardware fit.
+// A restored output size alone would also pass after a soft 720p round trip.
+static NSDictionary *runVideoDetail(int width, int height, SPLiveCaptureSourceKind kind,
+                                    SPLiveScaleEngine scaler, BOOL matched, int appleInput=-1) {
+    SPLowLatencyEngine *reference=[NSClassFromString(@"SPLowLatencyEngine") new];
+    NSError *error=nil;
+    if (![reference prepareLiveWidth:width height:height frames:matched ? 3 : 1 error:&error])
+        return @{@"ok":@NO, @"error":error.localizedDescription ?: @"reference"};
+    const int expectedWidth=reference.width, expectedHeight=reference.height;
+    [reference invalidate];
+    SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
+    [p adoptSourceGeneration:1];
+    SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
+    r.captureSourceKind=kind; r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency";
+    r.rateKind=SPLiveRateMultiplier; r.multiplier=2; r.displayRefreshHz=60;
+    r.automaticVideoCadence=YES; r.startsLight=YES; r.matchesDisplayRate=matched; r.displayMatchRatio=2.5;
+    r.scaleEnabled=scaler!=0; r.scaleEngine=scaler; r.srInputPreset=scaler==SPLiveScaleAppleLowLatencySR ? appleInput : 0;
+    [p updateRequest:r];
+    CVPixelBufferRef frame=source(width,height,0);
+    if (!frame) { [p stop]; return @{@"ok":@NO, @"error":@"input"}; }
+    [p pushPixelBuffer:frame ptsNum:0 ptsDen:24 host:mach_absolute_time() generation:1];
+    CVPixelBufferRelease(frame);
+    for (int i=0;i<500 && !p.resolvedPlan.committed && !p.resolvedPlan.unavailableReason.length;++i) usleep(10000);
+    __block double before=0, after=0;
+    if (matched && p.resolvedPlan.committed) {
+        // Simulate three seconds of missed 24 -> 60 phases on the real scheduler.
+        dispatch_sync((dispatch_queue_t)[(id)p valueForKey:@"q"], ^{
+            [p setValue:@24 forKey:@"videoDetectedFPS"];
+            [p resetSchedulerOnQueue];
+            before=[p matchedTargetFPS];
+            for (int i=0;i<=3;++i) {
+                [p setValue:@(36*i) forKey:@"epochScheduled"];
+                [p setValue:@(36*i) forKey:@"epochDeadline"];
+                [p advanceVideoDetailAt:i*1000.0];
+            }
+            after=[p matchedTargetFPS];
+        });
+    }
+    NSDictionary *s=measurementBoundary(p);
+    SPLiveResolvedPlan *plan=p.resolvedPlan;
+    const int w=[s[@"lowLatencyProcessingWidth"] intValue], h=[s[@"lowLatencyProcessingHeight"] intValue];
+    const int sw=[s[@"srInputWidth"] intValue], sh=[s[@"srInputHeight"] intValue];
+    const BOOL detail=plan.scaleActive ? sw==width && sh==height && plan.outputWidth>width && plan.outputHeight>height
+        : plan.outputWidth==width && plan.outputHeight==height && (!r.scaleEnabled || (plan.sourceDetailPreserved && plan.scaleNote.length));
+    const BOOL ok=plan.committed && plan.interpolationActive && detail && w==expectedWidth && h==expectedHeight &&
+        (!matched || (before==60 && after==48)) && ![s[@"liveDetailSwitches"] intValue];
+    NSDictionary *result=@{@"ok":@(ok), @"source":@[@(width),@(height)], @"verified":@[@(expectedWidth),@(expectedHeight)],
+        @"motion":@[@(w),@(h)], @"scaler":@(scaler), @"scaleInput":@[@(sw),@(sh)], @"target":@[@(before),@(after)],
+        @"scaleActive":@(plan.scaleActive), @"scaleNote":plan.scaleNote ?: @"", @"error":plan.unavailableReason ?: @""};
+    [p stop];
+    return result;
+}
+
 // Frame generation must run whatever becomes of upscaling, and the plan says why a picture keeps its size.
 // Films get what an M5 Max uses on a 120 Hz display, and upscaling must not make the added frames late.
 static NSDictionary *runUpscale(NSString *name, int width, int height, int preset, int outWidth, int outHeight,
@@ -356,7 +415,9 @@ static NSDictionary *runUpscale(NSString *name, int width, int height, int prese
     const int made=during(@"syntheticOK"), lost=during(@"pendingExpiredDrops")+during(@"lateReadyDrops")+during(@"queueDrops");
     SPLiveResolvedPlan *plan=p.resolvedPlan;
     BOOL generates=!interpolate || (plan.interpolationActive && made>0), inTime=!plan.scaleActive || lost*4<=made;
-    NSDictionary *result=@{@"case":name, @"ok":@(recovered && generates && inTime && expected(plan)), @"generates":@(generates),
+    const BOOL fullInput=!interpolate || scaler!=SPLiveScaleAppleLowLatencySR || preset>0 || !plan.scaleActive ||
+        ([s[@"srInputWidth"] intValue]==(width&~3) && [s[@"srInputHeight"] intValue]==(height&~3));
+    NSDictionary *result=@{@"case":name, @"ok":@(recovered && generates && inTime && fullInput && expected(plan)), @"generates":@(generates),
         @"snapshotStale":@(stale), @"inputSequences":@[was[@"pumpedInputSequence"] ?: @0, s[@"pumpedInputSequence"] ?: @0],
         @"snapshotEndHostTicks":@[was[@"statsSampling"][@"endHostTicks"] ?: NSNull.null, s[@"statsSampling"][@"endHostTicks"] ?: NSNull.null],
         @"pendingExpired":@(during(@"pendingExpiredDrops")), @"lateReady":@(during(@"lateReadyDrops")), @"queueDrops":@(during(@"queueDrops")),
@@ -852,14 +913,18 @@ static NSArray *runUpscales(void) {
     NSDictionary *window=runUpscale(@"1080p input in a 1440p window",2560,1440,1080,0,0,24,YES,NO,enlarged);
     return @[
         window,
-        runUpscale(@"captured size is too large, so 1080p follows",2560,1440,0,0,0,24,YES,NO,enlarged),
+        runUpscale(@"large original input keeps its detail",2560,1440,0,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive ? plan.outputWidth>2560 && plan.outputHeight>1440 : kept(plan) && plan.scaleNote.length;
+        }),
         runUpscale(@"ordinary live X2 with a 1080p movie",1920,1080,-1,0,0,30,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
             return plan.scaleActive && plan.outputWidth==2880 && plan.outputHeight==1620 &&
                 ([plan.scaleEngineID isEqual:@"apple.low-sr"] || [plan.scaleEngineID isEqual:@"metalfx.spatial"]);
         },SPLiveScaleAppleLowLatencySR,NO),
-        runUpscale(@"smart input enlarges a 1440p window",2560,1440,-1,0,0,24,YES,NO,enlarged),
-        runUpscale(@"smart input keeps one session for a smaller window",1600,900,-1,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
-            return plan.scaleActive && plan.outputWidth==1920 && plan.outputHeight==1080;
+        runUpscale(@"smart input keeps 1440p detail",2560,1440,-1,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive ? plan.outputWidth>2560 && plan.outputHeight>1440 : kept(plan) && plan.scaleNote.length;
+        }),
+        runUpscale(@"smart input keeps 900p detail",1600,900,-1,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
+            return plan.scaleActive ? plan.outputWidth>1600 && plan.outputHeight>900 : kept(plan) && plan.scaleNote.length;
         }),
         runUpscale(@"automatic MetalFX with interpolation",2560,1440,0,0,0,24,YES,NO,^BOOL(SPLiveResolvedPlan *plan) {
             return plan.scaleActive && [plan.scaleEngineID isEqual:@"metalfx.spatial"] && plan.outputWidth==3840 && plan.outputHeight==2160;
@@ -945,9 +1010,16 @@ int main(int argc,const char **argv) { @autoreleasepool {
             exit([result[@"ok"] boolValue]?0:1);
         }
         const BOOL teardown = argc>2 && !strcmp(argv[2],"teardown");
-        if (spatial || teardown || (argc>2 && !strcmp(argv[2],"upscale"))) {
+        const BOOL detail = argc>2 && !strcmp(argv[2],"detail");
+        if (spatial || teardown || detail || (argc>2 && !strcmp(argv[2],"upscale"))) {
             BOOL ok=YES;
-            NSArray *cases=spatial ? @[runSpatialPixels(), runCubicSteps(),
+            NSArray *cases=detail ? @[
+                runVideoDetail(2880,1800,SPLiveCaptureSourceKindDisplay,(SPLiveScaleEngine)0,NO),
+                runVideoDetail(1600,900,SPLiveCaptureSourceKindWindow,(SPLiveScaleEngine)0,YES),
+                runVideoDetail(1600,900,SPLiveCaptureSourceKindWindow,SPLiveScaleAppleLowLatencySR,NO),
+                runVideoDetail(2560,1440,SPLiveCaptureSourceKindDisplay,SPLiveScaleAppleLowLatencySR,NO,0),
+                runVideoDetail(1920,1080,SPLiveCaptureSourceKindWindow,SPLiveScaleMetalFX,NO),
+                runLivePlan()] : spatial ? @[runSpatialPixels(), runCubicSteps(),
                 runSpatialResizes(SPLiveScaleInteger), runSpatialResizes(SPLiveScaleBilinear), runSpatialResizes(SPLiveScaleEdgeAdaptive), runSpatialResizes(SPLiveScaleCatmullRom),
                 runSpatialTeardown(SPLiveScaleInteger), runSpatialTeardown(SPLiveScaleBilinear), runSpatialTeardown(SPLiveScaleEdgeAdaptive), runSpatialTeardown(SPLiveScaleCatmullRom)] :
                 teardown ? @[runSpatialTeardown(SPLiveScaleMetalFX), runSpatialTeardown(SPLiveScaleLanczos)] : runUpscales();

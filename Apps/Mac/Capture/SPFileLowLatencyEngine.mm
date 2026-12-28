@@ -15,8 +15,7 @@ static NSError *SPFileLLError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"OpenDuckFrame.FileLowLatency" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
 }
 
-// Keep the established inference geometry. Recheck it with the real first pair
-// even when preflight has already started a session for the expected cadence.
+// Only the explicit smoothness preference trades inference detail for throughput.
 static void SPFileLLFit(int &width, int &height, double phasesPerSecond) {
     if (phasesPerSecond > 80 && int64_t(width) * height > 1600 * 1000) {
         width = width * 3 / 4 & ~1;
@@ -88,7 +87,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     std::atomic<bool> _busy;
     uint64_t _epoch;
     int _width,_height;
-    double _expectedPhaseRate, _sourceFPS;
+    double _expectedPhaseRate, _sourceFPS, _groupSeconds;
     NSArray<NSNumber *> *_plannedPhases;
     int _initialWidth, _initialHeight;
     NSTimeInterval _retryNativeAfter;
@@ -100,11 +99,12 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 // Preserve unchanged detail (e.g. hardcoded subtitles). Protect a one-tile halo around every changed pixel.
 + (void)restoreStillFrom:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
                 midpoint:(CVPixelBufferRef)output {
-    [self restoreStillFrom:previous current:current output:output refine:YES];
+    SPFileMotion::PairAnalysis pair;
+    [self restoreStillFrom:previous current:current output:output eighth:4 analysis:&pair];
 }
 
 + (void)restoreStillFrom:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
-                  output:(CVPixelBufferRef)output refine:(BOOL)refine {
+                  output:(CVPixelBufferRef)output eighth:(int)eighth analysis:(SPFileMotion::PairAnalysis *)pair {
     const int width=(int)CVPixelBufferGetWidth(output), height=(int)CVPixelBufferGetHeight(output);
     struct Lock {
         CVPixelBufferRef buffer;
@@ -126,33 +126,38 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     Lock a(previous,kCVPixelBufferLock_ReadOnly), b(current,kCVPixelBufferLock_ReadOnly);
     if (!a.valid() || !b.valid()) return;
     constexpr int tile=32;
-    int left=width, right=0, top=height, bottom=0;
-    auto differs=[&](int x,int y){
-        int bytes=std::min(tile,width-x), end=std::min(y+tile,height);
-        for (int p=0;p<2;p++) {
-            for (int r=y>>p;r<(end>>p);r++) {
-                if (memcmp(a.data[p]+r*a.stride[p]+x,b.data[p]+r*b.stride[p]+x,bytes)) return true;
+    if (!pair->boundsReady) {
+        int left=width, right=0, top=height, bottom=0;
+        auto differs=[&](int x,int y){
+            int bytes=std::min(tile,width-x), end=std::min(y+tile,height);
+            for (int p=0;p<2;p++) {
+                for (int r=y>>p;r<(end>>p);r++) {
+                    if (memcmp(a.data[p]+r*a.stride[p]+x,b.data[p]+r*b.stride[p]+x,bytes)) return true;
+                }
             }
+            return false;
+        };
+        // A fast object can cross identical background between its endpoints.
+        // Only the outer strips qualify for unconditional restoration. Inside
+        // the bounds, keep the model output unless both inputs support a repair.
+        for (int y=0;y<height;y+=tile) for (int x=0;x<width;x+=tile) {
+            if (!differs(x,y)) continue;
+            left=std::min(left,std::max(0,x-tile));
+            right=std::max(right,std::min(width,x+2*tile));
+            top=std::min(top,std::max(0,y-tile));
+            bottom=std::max(bottom,std::min(height,y+2*tile));
         }
-        return false;
-    };
-    // A fast object can cross identical background between its endpoints.
-    // Only the outer strips qualify for unconditional restoration. Inside
-    // the bounds, keep the model output unless both inputs support a repair.
-    for (int y=0;y<height;y+=tile) for (int x=0;x<width;x+=tile) {
-        if (!differs(x,y)) continue;
-        left=std::min(left,std::max(0,x-tile));
-        right=std::max(right,std::min(width,x+2*tile));
-        top=std::min(top,std::max(0,y-tile));
-        bottom=std::max(bottom,std::min(height,y+2*tile));
+        pair->box = {left,top,right,bottom};
+        pair->boundsReady = true;
     }
+    const auto [left,top,right,bottom] = pair->box;
     Lock dst(output,0);
     if (!dst.valid()) return;
     if (left<right && top<bottom) {
         auto frame=[](const Lock &l) -> SPFileMotion::Frame {
             return {{l.data[0],l.stride[0]}, {l.data[1],l.stride[1]}};
         };
-        if (refine) SPFileMotion::refine(frame(a),frame(b),frame(dst),width,height,{left,top,right,bottom});
+        SPFileMotion::refine(frame(a),frame(b),frame(dst),width,height,pair->box,eighth,*pair);
         if (!left && !top && right==width && bottom==height) return;
     }
     for (int p=0;p<2;p++) {
@@ -173,6 +178,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     if (!(self=[super init])) return nil;
     _queue=dispatch_queue_create("app.openduckframe.file-lowlatency",DISPATCH_QUEUE_SERIAL);
     _details = dispatch_queue_create("app.openduckframe.file-lowlatency.details", DISPATCH_QUEUE_SERIAL);
+    _preserveDetail = YES;
     _busy.store(false); return self;
 }
 - (instancetype)initWithSourceFPS:(double)fps pictures:(double)pictures {
@@ -192,6 +198,9 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     return self;
 }
 - (BOOL)usesFileEighthPhases { return YES; }
+- (double)fileGroupSeconds {
+    @synchronized(self) { return _ready && _preserveDetail ? _groupSeconds : 0; }
+}
 - (CGSize)fileInferenceSize {
     @synchronized(self) {
         return _ready ? CGSizeMake(_engine.width, _engine.height) : CGSizeZero;
@@ -209,6 +218,8 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     // For fitted groups, restore detail on one output while VT resizes the
     // next. A single serial worker owns the scratch buffer. The boxes and
     // source pair stay alive until all repairs finish, including on error.
+    SPFileMotion::PairAnalysis pair;
+    auto *analysis = &pair;
     const int inferenceWidth = engine.width;
     const bool overlap = outputs.count > 1 && (inferenceWidth != (int)CVPixelBufferGetWidth(previous) ||
         engine.height != (int)CVPixelBufferGetHeight(previous));
@@ -219,11 +230,9 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
         [boxes addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:result]];
         void (^restore)(void) = ^{
             SPFileLLRestoreDetail(result, inferenceWidth, _scratch);
-            // Exact outer strips protect static subtitles on fitted fractional
-            // phases too. Motion repair itself projects only to half time.
-            const BOOL midpoint = phases[i].doubleValue == 0.5;
-            if (midpoint || overlap)
-                [SPFileLowLatencyEngine restoreStillFrom:previous current:current output:result refine:midpoint];
+            const int eighth = (int)lround(phases[i].doubleValue * 8);
+            [SPFileLowLatencyEngine restoreStillFrom:previous current:current output:result
+                                               eighth:eighth analysis:analysis];
         };
         if (overlap) dispatch_async(_details, restore);
         else restore();
@@ -268,7 +277,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 
 - (SPLowLatencyEngine *)prepareGroup:(CVPixelBufferRef)sample other:(CVPixelBufferRef)other
                               width:(int)width height:(int)height epoch:(uint64_t)epoch {
-    SPFileLLFit(width, height, _expectedPhaseRate);
+    if (!_preserveDetail) SPFileLLFit(width, height, _expectedPhaseRate);
     SPLowLatencyEngine *best = nil;
     // Reserve a fifth of the source period for decoding and presentation. Below
     // 720p, detail drops without reliably meeting a denser grid. Leave further
@@ -276,7 +285,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     const double budget = 0.8 / _sourceFPS;
     double remaining = 1, fastest = INFINITY;
     for (int pixels : {0, 1280 * 720}) {
-        if (pixels && int64_t(width) * height <= pixels) continue;
+        if (pixels && (_preserveDetail || int64_t(width) * height <= pixels)) continue;
         const double ratio = pixels ? std::sqrt(double(pixels) / (double(width) * height)) : 1;
         int w = int(width * ratio) & ~1, h = int(height * ratio) & ~1;
         @synchronized(self) { if (epoch != _epoch) break; }
@@ -300,6 +309,9 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
         } else [candidate invalidate];
         remaining -= NSProcessInfo.processInfo.systemUptime - start;
         if (fastest <= budget || remaining <= 0) break;
+    }
+    @synchronized(self) {
+        if (epoch == _epoch) _groupSeconds = best ? fastest : 0;
     }
     return best;
 }
@@ -385,7 +397,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
         const bool checkPlan = self->_initialWidth > 0;
         int width = checkPlan ? self->_initialWidth : self->_engine.width;
         int height = checkPlan ? self->_initialHeight : self->_engine.height;
-        if (phases.count > 1) {
+        if (!self->_preserveDetail && phases.count > 1) {
             SPFileLLFit(width, height, phases.count * 1e6 / (currentPTSUs - previousPTSUs));
             if (checkPlan && phases.count == self->_plannedPhases.count && self->_engine.width < width) {
                 width = self->_engine.width;

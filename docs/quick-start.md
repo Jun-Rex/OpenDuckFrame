@@ -54,8 +54,8 @@ Continuous caching is always on. Profiles saved with RIFE 4.25 use ODF-VFI.
    To save your own setup, open the adjacent ellipsis menu and choose
    **New Config…**. The same menu lets you rename or delete a profile.
 2. Choose a frame rate. **Match display** suits most video. Apple low latency also offers
-   2× or 4× for live sources and
-   2× for files. For a fixed target, expand **Engine & quality**, choose ODF-VFI
+   2× for files, 2× or 4× for live video, and 2×, 3× or 4× for games.
+   For a fixed FPS target, expand **Engine & quality**, choose ODF-VFI
    or Apple frame-rate conversion, then select **FPS**. A file's fixed target
    can be at most five times its source rate.
 3. While OpenDuckFrame runs in the background, press **⌃⇧A** in the video
@@ -92,7 +92,11 @@ frame generation and upscaling are active.
 At 2×, and at 4× without upscaling, buffering can decrease once processing settles. Audio stays in the source app. If the picture
 falls behind the sound, choose **Other**.
 
-Local videos use the file's own timestamps.
+Local videos use the file's own timestamps. For Apple low latency, start with
+**Playback priority → Balanced**. If a 25 FPS movie matched to a 60 Hz screen stays
+at its original size despite upscaling, try **Favor detail**. This targets
+50 FPS to leave more time for upscaling. **Favor smoothness** lets the
+player reduce interpolation detail under load. See [Local movies](features.md#local-movies).
 
 ### Set up a game
 
@@ -104,24 +108,25 @@ On a supported Mac running macOS 26 or later, select a window or display
 and choose **Apple low latency**. Start with **Content → Game** for ordinary
 interpolation. Try the following settings if you want prediction.
 
-1. Choose **Content → Game prediction (Beta)**. Use **Automatic** under
-   **Performance** or pick **2×**. Turn off **Scale** or use a spatial scaler.
-2. For quick reactions, leave **Game output** on **Fixed multiplier**.
+1. Choose **Content → Game prediction (Beta)**. Turn off **Scale** or
+   use a spatial scaler with automatic output size.
+2. For quick reactions, start with **Game output → Fixed multiplier** and **2×**.
    To fill more refreshes, choose **Match display**. A 40 FPS game can then
-   target 120 FPS on a 120 Hz screen. Prediction runs at 2× only. At other
-   rates the app interpolates as needed.
-3. Set **Prediction target**. Try 0% for interpolation or 100% for prediction
-   on every eligible slot. Tick **Auto** to let the app reduce prediction
+   target 120 FPS on a 120 Hz screen. You can also fix the rate at 3× or 4×.
+3. Set **Prediction target** to 0% for interpolation or 100% to attempt
+   prediction for the first added frame of each pair at 2×, 3× or 4×. Other
+   added frames use interpolation. Tick **Auto** to let the app reduce prediction
    below your chosen limit during turns. If already running, click **Apply Changes**.
 4. Watch the counts for the last two seconds in the status line. If fast
    turns distort edges, lower the target. To try another motion search, open
    **Engine & quality** and enable **Core ML search (Beta)**.
 
-For a selected game window, you can enable **Mouse turn assist** to learn
-turn speed and **Measure click delay** to estimate the time to the next
-displayed original. Both start off and sample only while the game is in
-front. The visible game response can come later. Press **⌃⌥⌘G** in the
-game for [quick controls](features.md#game-prediction-and-mouse-controls).
+For a selected game window, enable **Mouse turn assist** to learn turn
+speed or **Measure click delay** to time the next displayed original.
+Let the picture settle and click once to try **Click → visual change**.
+An unrelated change can trigger this estimate. Both options start off
+and sample only while the game is in front. Press **⌃⌥⌘G** in the game for
+[quick controls](features.md#game-prediction-and-mouse-controls).
 
 ### Change the live picture
 
@@ -137,10 +142,13 @@ work with frame generation and scaling off.
 
 ### Adjust detail under load
 
-Leave **Interpolation detail** on **Automatic** for everyday viewing. With
-**Content** set to **Video** or **Game** and no active upscaling, the app can reduce detail in
-intermediate frames under sustained load and try to restore it later. Your
-saved settings stay the same.
+For video in a window or on a display, choose **Apple low latency**,
+**Content → Video** and **Interpolation detail → Automatic**. The player
+keeps the largest size the engine accepts, even with upscaling enabled.
+If your Mac falls behind with **Match display**, a 24 FPS movie can drop
+from a target of 60 FPS to 48 FPS and return to 60 when playback stabilizes.
+You can also limit interpolation to 720p yourself. Games can reduce
+interpolation detail under load.
 
 ## Use frame generation and upscaling together
 
@@ -152,22 +160,26 @@ menu next to **Enhancement** and try one of these profiles.
 - **Frames + Upscale** on a window or display starts with **MetalFX Spatial**
   where supported. It enlarges the full captured picture. Apple low latency
   matches the video to the display. Macs without Apple low latency use
-  ODF-VFI fast at 2×. For local playback the profile uses Apple real-time
-  super resolution instead of MetalFX.
+  ODF-VFI fast at 2×. For local playback the profile starts with Apple
+  real-time super resolution.
 - **Efficient Duo** limits Apple real-time super resolution to 480p input and
   picks the smallest supported enlargement. On windows and displays it also
   limits Apple low-latency interpolation to a 720p processing budget.
 
 Apple real-time super resolution requires macOS 26 or later and a compatible
 Mac. If MetalFX is unavailable, **Frames + Upscale** on a window or display
-starts with Apple real-time super resolution, [automatic 720p or 1080p input](features.md#1080p-input)
-and 2× frame generation. Manually saved choices take priority.
-Check the status line for the active scaler. If scaling stops, frame generation
-can continue.
+starts with **Apple real-time SR** and 2× frame generation. Manually saved
+choices take priority. With Apple low latency and automatic detail, use
+[automatic SR input](features.md#live-video-input) or **Source size**
+to keep the capture resolution. If scaling stops, frame generation can continue.
+Check the status line for the active scaler.
 
-**Apple video super resolution** is a separate option. Turn off frame generation
+**Apple video SR** is a separate option. Turn off frame generation
 to use it on a window or display. When the Mac can't keep up with it at an
 automatic output size, the real-time one takes over.
+
+For a local movie, open **Scale → Technology** to compare **Lanczos** and
+**MetalFX Spatial** where supported. Start with automatic output size.
 
 To try spatial scaling directly on a window or display, open **Scale → Technology**.
 Compare **MetalFX Spatial** (where supported), **Lanczos**, **Bilinear**,
@@ -195,7 +207,8 @@ Performance, latency and artifacts vary with motion, resolution and backend.
   drag the timeline back or restart the movie.
 - **Absent capture:** check permission and source selection. Protected content
   may not be capturable.
-- **Softer moving edges in a local movie.** If your Mac reports a size limit,
+- **Softer moving edges in a local movie.** Try **Playback priority → Balanced** or
+  **Favor detail** with Apple low latency. If your Mac reports a size limit,
   Apple low latency may generate the intermediate frames at a smaller size and
   restore them to the original dimensions. Decoded frames retain their original
   resolution unless you enable scaling. See [Local movies](features.md#local-movies)

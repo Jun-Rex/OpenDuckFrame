@@ -5,6 +5,27 @@
 
 namespace sp {
 
+// A 15-to-60 fill still forecasts only 16.7 ms forward. Keep the existing
+// 50 ms stall guard for 2x and 3x, and never cross a longer pause at 4x.
+inline SPRational gameForecastMaxSpan(int multiplier) {
+    return {1, multiplier == 4 ? 15 : 20};
+}
+
+// Predict one slot beyond B from the last real interval. The interpolation
+// samples may be quantized to eighths, but prediction and PTS use exact thirds.
+inline bool gameForecastPTS(SPRational a, SPRational b, int multiplier, SPRational &out) {
+    SPRational span{}, step{};
+    return multiplier >= 2 && multiplier <= 4 && spSub(b, a, span) && span.num > 0 &&
+           spCmp(span, gameForecastMaxSpan(multiplier)) <= 0 && spMul(span, {1,multiplier}, step) &&
+           spAdd(b, step, out);
+}
+
+// A covered first slot leaves the second phase as the earliest one that
+// still needs the next capture. A missing prediction restores the full lead.
+inline double gameForecastLead(double interval, int multiplier, bool firstCovered) {
+    return interval * (multiplier - (firstCovered ? 2 : 1)) / multiplier;
+}
+
 // A game may change rate without changing its capture mode. Work from the
 // accepted source timestamps, never from the speed of the inference queue.
 // Integer ratios retain each original's exact time, including 30000/1001.
@@ -20,7 +41,8 @@ public:
     double inputFPS = 0;
     bool originalsOnly = false;
     bool grid() const { return rate_.kind == SPRateKind::FixedFPS; }
-    bool midpoint() const { return !originalsOnly && !grid() && rate_.multiplier == 2; }
+    int forecastMultiplier() const { return originalsOnly || grid() ? 0 : rate_.multiplier; }
+    bool midpoint() const { return forecastMultiplier() == 2; }
     double multiplier() const {
         if (originalsOnly) return 1;
         if (grid()) return double(rate_.fps.num) / rate_.fps.den / inputFPS;

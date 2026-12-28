@@ -159,6 +159,18 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     p.usesNeuralMotion=NO;
     metalOnly(p,1920,1080);
+    // Include the dense/wide boundary, sub-grid refinement, and the
+    // outermost search sample. Assert actual motion as well as image error.
+    const int movements[][2]={{33,0},{-35,12},{42,6},{-48,3},{60,-19},{0,56},
+                              {64,32},{-60,-42},{58,18},{-45,9},{0,-39},{-56,52}};
+    for (OSType format : {kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange}) {
+        for (auto [dx,dy] : movements) {
+            Pan scene(640,360,format,dx,dy);
+            double mae=scene.measure(scene.predict(p));
+            printf("Wide camera pan %d,%d MAE %.3f\n",dx,dy,mae);
+            assert(mae<6);
+        }
+    }
     int coreML=0;
     for(OSType format : {kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                           kCVPixelFormatType_420YpCbCr8BiPlanarFullRange}) {

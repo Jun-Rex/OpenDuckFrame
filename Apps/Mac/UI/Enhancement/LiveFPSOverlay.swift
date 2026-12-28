@@ -107,6 +107,20 @@ enum LiveFPSOverlay {
             (stats["rateBudgetLimit"] as? String == "display" && stats["rateEffectiveMultiplier"] as? Int == 1)
     }
 
+    static func clickChange(_ stats: [String: Any], chinese: Bool) -> String? {
+        guard stats["mouseMonitorActive"] as? Bool == true,
+              stats["outputPresentationUntimed"] as? Bool != true,
+              let count = stats["gameChangeSamples"] as? Int, count > 0,
+              let ms = stats["gameClickToChangeMs"] as? Double, ms.isFinite, ms > 0, ms <= 500 else { return nil }
+        var line = (chinese ? "点击→画面变化 " : "Click → visual change ") + String(format: "≈%.1f\u{00a0}ms", ms)
+        line += chinese ? " · \(count) 次" : " · n=\(count)"
+        if count >= 20, let p95 = stats["gameClickToChangeP95Ms"] as? Double,
+           p95.isFinite, p95 >= ms, p95 <= 500 {
+            line += String(format: " · P95\u{00a0}%.1f\u{00a0}ms", p95)
+        }
+        return line
+    }
+
     static func text(stats: [String: Any], now: TimeInterval, receipt: TimeInterval,
                      generation: UInt64, config: UInt64, running: Bool, paused: Bool,
                      committed: Bool, interpolation: Bool, canObserve: Bool,
@@ -143,15 +157,16 @@ enum LiveFPSOverlay {
         guard active, timed, stats["favorsLatency"] as? Bool == true,
               stats["measureMouseLatency"] as? Bool == true else { return lines }
 
-        // The game may react later. Only the next captured original's
-        // presentation can be paired with a click, never a predicted frame.
+        // Both timers use original presentations. An observed change can
+        // arrive later than the next original, and need not be a response.
         func time(_ key: String, approximate: Bool = false) -> String {
             guard let ms = stats[key] as? Double, ms.isFinite, ms >= 0 else { return "—" }
-            return (approximate ? "≈" : "") + String(format: "%.1f ms", ms)
+            return (approximate ? "≈" : "") + String(format: "%.1f\u{00a0}ms", ms)
         }
         let click = stats["mouseMonitorActive"] as? Bool == true ? time("mouseToPresentMs", approximate: true) : "—"
-        return lines + "\n" + (chinese ? "点击→下一原帧 " : "Click → next original ") + click +
-            (chinese ? " · 处理 " : " · Processing ") + time("gameProcessingMs")
+        let timing = lines + "\n" + (chinese ? "点击→下一原帧 " : "Click → next original ") + click +
+            (chinese ? " · 处理 " : " · Processing\u{00a0}") + time("gameProcessingMs")
+        return timing + (clickChange(stats, chinese: chinese).map { "\n" + $0 } ?? "")
     }
 }
 

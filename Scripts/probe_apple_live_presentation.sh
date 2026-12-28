@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 if [ "$#" -lt 1 ] || [ "$#" -gt 4 ]; then
-  echo "usage: $0 OUTPUT.json [steady|jitter|source25|auto24|auto25|auto30|match60|match120|fast120|display58|game90|game60|game40|game30|game20|gamespike|gamecycle] [0|720] [20|90 observation-seconds]" >&2
+  echo "usage: $0 OUTPUT.json [steady|jitter|source25|auto24|auto25|auto30|match60|match120|fast120|display58|game90|game60|game40|game30|game20|game15|gamespike|gamecycle] [0|720] [20|90 observation-seconds]" >&2
   exit 2
 fi
 PROFILE="${2:-jitter}"
@@ -11,12 +11,13 @@ PROCESSING_PRESET="${3:-0}"
 OBSERVATION_SECONDS="${4:-20}"
 case "$OBSERVATION_SECONDS" in 20|90) ;; *) echo 'expected observation duration 20 or 90 seconds' >&2; exit 2 ;; esac
 case "$PROCESSING_PRESET" in 0|720) ;; *) echo 'expected processing preset 0 or 720' >&2; exit 2 ;; esac
-case "$PROFILE" in steady|jitter|source25|auto24|auto25|auto30|match60|match120|fast120|display58|game90|game60|game40|game30|game20|gamespike|gamecycle) ;; *) echo 'expected steady, jitter, source25, auto24, auto25, auto30, match60, match120, fast120, display58, game90, game60, game40, game30, game20, gamespike or gamecycle' >&2; exit 2 ;; esac
+case "$PROFILE" in steady|jitter|source25|auto24|auto25|auto30|match60|match120|fast120|display58|game90|game60|game40|game30|game20|game15|gamespike|gamecycle) ;; *) echo 'expected steady, jitter, source25, auto24, auto25, auto30, match60, match120, fast120, display58, game90, game60, game40, game30, game20, game15, gamespike or gamecycle' >&2; exit 2 ;; esac
 # Adaptive rate uses the live game's timestamps, not the movie detector.
 case "${ODF_PROBE_ADAPTIVE:-0}:${ODF_PROBE_AUTOPREDICT:-0}:${ODF_PROBE_NEURAL:-0}" in
   0:0:0) ;;
-  [01]:[01]:[01]) [[ "$PROFILE" == game* && "${ODF_PROBE_GAME:-1}" == 1 && "${ODF_PROBE_MULTIPLIER:-2}" == 2 ]] ||
-    { echo 'adaptive settings require a game profile, latency mode and a 2x baseline' >&2; exit 2; } ;;
+  [01]:[01]:[01]) [[ "$PROFILE" == game* && "${ODF_PROBE_GAME:-1}" == 1 &&
+                   ( "${ODF_PROBE_ADAPTIVE:-0}" == 0 || "${ODF_PROBE_MULTIPLIER:-2}" == 2 ) ]] ||
+    { echo 'use a latency-mode game profile and keep the adaptive-rate baseline at 2x' >&2; exit 2; } ;;
   *) echo 'expected ADAPTIVE, AUTOPREDICT and NEURAL flags to be 0 or 1' >&2; exit 2 ;;
 esac
 if [[ "${ODF_PROBE_GAME_TARGET:-0}" != 0 ]]; then
@@ -31,7 +32,7 @@ fi
 case "${ODF_PROBE_PAN-0}:${ODF_PROBE_PREDICT-0}" in
   0:0) ;;
   1:0|0:1|1:1)
-    [[ "$PROFILE" == game* ]] || { echo 'pan and prediction require game20, game30, game40, game60, game90, gamespike or gamecycle' >&2; exit 2; } ;;
+    [[ "$PROFILE" == game* ]] || { echo 'pan and prediction require game15, game20, game30, game40, game60, game90, gamespike or gamecycle' >&2; exit 2; } ;;
   *) echo 'expected ODF_PROBE_PAN and ODF_PROBE_PREDICT to be 0 or 1' >&2; exit 2 ;;
 esac
 # An explicit percent overrides the legacy on/off flag. At 0 use regular
@@ -46,9 +47,9 @@ if [[ "${ODF_PROBE_AUTOPREDICT:-0}" == 1 || "${ODF_PROBE_NEURAL:-0}" == 1 ]]; th
     { echo 'automatic prediction and neural motion need a positive prediction target' >&2; exit 2; }
 fi
 if [[ "${ODF_PROBE_PREDICT-0}" == 1 || -n "${ODF_PROBE_PREDICTION_PERCENT+x}" ]]; then
-  [[ "${ODF_PROBE_GAME-1}" == 1 && "${ODF_PROBE_MULTIPLIER-2}" == 2 &&
+  [[ "${ODF_PROBE_GAME-1}" == 1 && "${ODF_PROBE_MULTIPLIER-2}" == [234] &&
      "${ODF_PROBE_ARTCNN-0}" == 0 ]] ||
-    { echo 'game prediction requires latency mode, 2x and no animation scaling' >&2; exit 2; }
+    { echo 'game prediction requires latency mode, 2x/3x/4x and no animation scaling' >&2; exit 2; }
   case "${ODF_PROBE_SPATIAL-}:${ODF_PROBE_SR_INPUT-0}" in
     :0|metalfx:0|metalfx:-1|lanczos:0|lanczos:-1|integer:0|integer:-1|bilinear:0|bilinear:-1|edge-adaptive:0|edge-adaptive:-1|catmull-rom:0|catmull-rom:-1) ;;
     *) echo 'use metalfx, lanczos, integer, bilinear, edge-adaptive or catmull-rom with full-size input, or turn scaling off' >&2; exit 2 ;;

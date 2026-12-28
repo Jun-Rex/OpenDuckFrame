@@ -56,6 +56,26 @@ static void checkBudget() {
     constexpr double film = 41667;
     SPRateRequest rate;
     rate.kind = SPRateKind::FixedFPS;
+    {
+        SPFileDisplayBudget first;
+        FileInferenceBudget wait;
+        rate.fps = {120, 1};
+        first.start(rate, 24, 1, 0.030);
+        first.start(rate, 24, 0.5, 0.060);
+        assert(first.divisor == 1);
+        first.start(rate, 24, 1, 0.060);
+        assert(first.reducedFPS(rate, 24) == 48);
+        assert(!first.played(wait, 9999999));
+        assert(first.played(wait, 1) && first.divisor == 1);
+        rate.fps = {48, 1};
+        first.start(rate, 24, 1, 0.080);
+        assert(first.divisor == 1);
+        rate.kind = SPRateKind::Multiplier;
+        rate.multiplier = 4;
+        first.start(rate, 24, 1, 0.080);
+        assert(first.divisor == 1);
+        rate.kind = SPRateKind::FixedFPS;
+    }
     // Replay short bursts at 24 -> 60 and 24 -> 120. Neither should throw
     // seconds of decoded work off the requested grid when the sink is ahead.
     for (int hz : {60, 120}) {

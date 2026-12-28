@@ -149,6 +149,10 @@ NS_SWIFT_UI_ACTOR
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant completion:(void (^)(BOOL ready, NSString *message))completion;
 /// Pictures the scaler gets for each one in the movie: more than one with added frames. Set it before preparing.
 @property (nonatomic) double fileScalerPictures;
+/// File-only choice for the next plan: balanced (default), quality or smooth.
+@property (nonatomic, copy) NSString *fileScalerPriority;
+/// A background capacity check is in flight. Playback keeps its current plan.
+@property (nonatomic, readonly) BOOL fileScalerRetrying;
 - (BOOL)activatePreparedFileLanczos;
 - (void)cancelPreparedFileLanczos;
 - (void)disableFileLanczos;

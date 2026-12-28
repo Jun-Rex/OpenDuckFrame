@@ -35,6 +35,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Safe to repeat while the same capture is still the current pair.
 - (BOOL)shouldRetractForecastForCaptureHost:(int64_t)capture;
 
+/// Compare the processor's existing 8×8 luma samples. No picture or sample
+/// values are retained. The geometry must be from this single source frame.
+- (void)observeCaptureHost:(int64_t)capture geometry:(nullable NSDictionary *)geometry
+              previousLuma:(const uint8_t * _Nullable)previous currentLuma:(const uint8_t * _Nullable)current;
+
 /// Only distinct visible original presentations, excluding redraws and holds.
 /// capture is the source arrival in mach_absolute_time ticks. presentedTime is
 /// CAMetalDrawable.presentedTime in seconds, never callback arrival time.
@@ -43,6 +48,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// mouseToPresentMs and gameClickToCaptureMs are rolling 5 s medians from
 /// button-down to the next original captured and shown, or -1 without samples.
 /// Timing is an estimate. It cannot establish the game's response to a click.
+/// gameClickToChangeMs measures a distinct visual change after a quiet
+/// baseline. It may be unrelated to the click. P95 needs at least 20 samples.
 /// mouseTurnState is off, waiting, learning, tracking, cursor or turning.
 /// Only calibrated sensitivity is cached in memory per game. No event,
 /// click, coordinate or permission is restored from that cache.

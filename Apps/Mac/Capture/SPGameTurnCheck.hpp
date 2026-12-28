@@ -15,13 +15,17 @@ inline bool gameTurnContradicted(CVPixelBufferRef previous, CVPixelBufferRef cur
                                  double dx, double dy) {
     const double span = std::max(std::abs(dx), std::abs(dy));
     if (!previous || !current || previous == current || !std::isfinite(dx) || !std::isfinite(dy) ||
-        span < 3 || span > 32) return false;
+        span < 3 || span > 64) return false;
     const auto format = CVPixelBufferGetPixelFormatType(previous);
     const bool bgra = format == kCVPixelFormatType_32BGRA;
     if (!bgra && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
         format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return false;
     const size_t w = CVPixelBufferGetWidth(previous), h = CVPixelBufferGetHeight(previous);
-    if (w < 96 || h < 96 || w != CVPixelBufferGetWidth(current) ||
+    // Only extend the search for a fast pan. Preserve the old sampling
+    // density and bounded cost on smaller captures and ordinary turns.
+    const int radius = span > 32 ? 64 : 32;
+    const size_t minimum = size_t(2 * radius + 32);
+    if (w < minimum || h < minimum || w != CVPixelBufferGetWidth(current) ||
         h != CVPixelBufferGetHeight(current) || format != CVPixelBufferGetPixelFormatType(current)) return false;
 
     auto lock = [](CVPixelBufferRef b) { return CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess; };
@@ -39,16 +43,13 @@ inline bool gameTurnContradicted(CVPixelBufferRef previous, CVPixelBufferRef cur
     const auto s = stride(previous), t = stride(current);
     if (!a || !b) { unlock(current); unlock(previous); return false; }
 
-    // As in spGamePan, a 32-pixel inset covers every candidate without
-    // repeating clamped edges. Cap the influence of HUD and independently
-    // moving foregrounds by allowing only one vote per sample.
     constexpr int count = 64;
     const int step = bgra ? 4 : 1;
     int reference[count];
     const uint8_t *samples[count];
     for (int i=0; i<count; ++i) {
-        const auto x = (32 + (2*(i%8)+1)*(w-64)/16)*step;
-        const auto y = 32 + (2*(i/8)+1)*(h-64)/16;
+        const auto x = (radius + (2*(i%8)+1)*(w-2*radius)/16)*step;
+        const auto y = radius + (2*(i/8)+1)*(h-2*radius)/16;
         reference[i] = luma(a + y*s + x);
         samples[i] = b + y*t + x;
     }
@@ -77,7 +78,7 @@ inline bool gameTurnContradicted(CVPixelBufferRef previous, CVPixelBufferRef cur
         int other = still;
         // Speed changes along the old direction are not turns. Check the
         // full range of integer speeds before acting on a competing match.
-        for (int speed=1; speed<=32; ++speed) {
+        for (int speed=1; speed<=radius; ++speed) {
             const int x = std::lround(dx*speed/span), y = std::lround(dy*speed/span);
             same = std::max(same,support(x,y));
             if (same > 54) return false;
@@ -94,7 +95,7 @@ inline bool gameTurnContradicted(CVPixelBufferRef previous, CVPixelBufferRef cur
         for (double tilt : {-.125,.125,-.25,.25}) {
             const double u=dx+tilt*dy, v=dy-tilt*dx;
             const double maxShift=std::max(std::abs(u),std::abs(v));
-            for (int speed=3; speed<=32; ++speed) {
+            for (int speed=3; speed<=radius; ++speed) {
                 const int x = std::lround(u*speed/maxShift);
                 const int y = std::lround(v*speed/maxShift);
                 if (support(-y,x)>=needed || support(y,-x)>=needed) return true;

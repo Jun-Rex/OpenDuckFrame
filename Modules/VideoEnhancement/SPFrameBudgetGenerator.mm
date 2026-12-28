@@ -8,6 +8,7 @@
 #import "SPFrameBudgetGeneratorRate.hpp"
 #import "SPFileSceneCut.hpp"
 #include "SPFileSDRInput.hpp"
+#include "SPFilePrecision.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -206,6 +207,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     SPFRCEngine *_engine;
     id<SPFileFrameProvider> _pendingFileProvider, _activeFileProvider;
     sp::FileSDRInput _fileProviderInput;
+    sp::FilePrecision _filePrecision;
     bool _fileProviderBusy, _fileProviderFailed;
     FileInferenceBudget _fileWait;
     SPFileDisplayBudget _fileDisplay;
@@ -378,13 +380,18 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         const CGSize size = [_activeFileProvider respondsToSelector:@selector(fileInferenceSize)]
             ? [_activeFileProvider fileInferenceSize] : CGSizeZero;
         const bool fileNV12 = size.width > 0 && size.height > 0 && size.width <= _media.videoWidth && size.height <= _media.videoHeight;
+        const unsigned pictures = _activeFileRate.kind == SPRateKind::FixedFPS
+            ? (unsigned)std::ceil(double(_activeFileRate.fps.num) / _activeFileRate.fps.den / fps)
+            : _activeFileRate.multiplier;
         auto allocate = [&](SPBudgetMemoryPressure pressure) {
             if (fileNV12)
                 return spFileNV12Plan(phys, _media.videoWidth, _media.videoHeight,
-                                      (uint64_t)size.width * (uint64_t)size.height, fps, pressure, policy, _fileTenBitSource);
+                                      (uint64_t)size.width * (uint64_t)size.height, fps, pressure, policy, _fileTenBitSource,
+                                      pictures, _activeFileRate.kind == SPRateKind::FixedFPS);
             return spBudgetAllocate(phys, _bytesPerFrame, px, fps, _memoryDesiredSessions, pressure, policy);
         };
         const SPBudgetMemoryPlan normal = allocate(SPBudgetMemoryPressure::Normal);
+        _fileDisplay.limitToDoubleForMemory(_fileWait, normal.fileDoubleLimit);
         const SPBudgetMemoryPlan plan = _memoryPressure == SPBudgetMemoryPressure::Normal ? normal : allocate(_memoryPressure);
         base = normal.seconds;
         now = plan.seconds;
@@ -969,8 +976,12 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         if (providerChanged) {
             _fileTenBitSource = false;
             _fileProviderFailed = false;
-            [self applyRingCapacityLocked];
         }
+        // The same provider may be reused with a different phase count.
+        if (providerChanged || nextProvider) [self applyRingCapacityLocked];
+        if (providerChanged && [nextProvider respondsToSelector:@selector(fileGroupSeconds)])
+            _fileDisplay.start(_activeFileRate, _media.videoFps, _live.playbackRate->load(),
+                               [nextProvider fileGroupSeconds]);
     }
     if (mode == SPFrameInterpolationModeOff || providerChanged) [self destroyEngine];
     if (oldProvider && oldProvider != nextProvider) [oldProvider invalidate];
@@ -1594,10 +1605,16 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             // finishes. Keep its true PTS interval and rate as submitted.
             _fileJobPeriodUs = a.deltaUs / std::max(_live.playbackRate->load(), 0.01);
             const NSUInteger limit = _fileEighths ? 4 : 3;
+            const bool restorePrecision = _fileEighths && sp::FileSDRInput::is10Bit(fa);
             __weak SPFrameBudgetGenerator *weakSelf=self;
             lk.unlock();
             // Convert only the admitted, single-flight job. Keep P010 in
             // the ring for originals, comparisons, cancellations and seeks.
+            SPOwnedPixelBuffer *originalA = nil, *originalB = nil;
+            if (restorePrecision) {
+                originalA = [[SPOwnedPixelBuffer alloc] initRetainingBuffer:fa];
+                originalB = [[SPOwnedPixelBuffer alloc] initRetainingBuffer:fb];
+            }
             if (sp::FileSDRInput::is10Bit(fa)) {
                 CVPixelBufferRef pa=_fileProviderInput.copy(fa), pb=_fileProviderInput.copy(fb);
                 CVPixelBufferRef pp=needsPreceding ? _fileProviderInput.copy(preceding->buffer) : NULL;
@@ -1622,7 +1639,22 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 if(!strong){CVPixelBufferRelease(fa);CVPixelBufferRelease(fb);return;}
                 dispatch_async(strong->_work,^{
                     CVPixelBufferRelease(fa);CVPixelBufferRelease(fb);
-                    [strong fileProviderCompleted:provider token:returned generation:generation policy:policy outputs:outputs error:error];
+                    // Never patch the decoder's surfaces. Retire stale work
+                    // without touching pixels and keep NV12 if allocation fails.
+                    NSArray *ready = outputs;
+                    if (originalA && !error && outputs.count == phases.count &&
+                        generation == strong->_live.generation->load() && policy == strong->_live.policyEpoch->load()) {
+                        NSMutableArray *restored = [NSMutableArray arrayWithCapacity:outputs.count];
+                        for (NSUInteger i = 0; i < outputs.count; ++i) {
+                            const unsigned eighths = (unsigned)llround(phases[i].doubleValue * 8);
+                            CVPixelBufferRef out = strong->_filePrecision.copy(originalA.buffer, originalB.buffer,
+                                                                              outputs[i].buffer, eighths);
+                            if (!out) break;
+                            [restored addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:out]];
+                        }
+                        if (restored.count == outputs.count) ready = restored;
+                    }
+                    [strong fileProviderCompleted:provider token:returned generation:generation policy:policy outputs:ready error:error];
                 });
             };
             BOOL submitted=needsPreceding

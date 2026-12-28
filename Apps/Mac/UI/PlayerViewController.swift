@@ -3637,9 +3637,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let provider = SPFileRifeEngine(modelID: modelID, quality: quality)
         core.prepare(provider, completion: completion)
     }
-    func workbenchPrepareFileLowLatency(pictures: Double, completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileLowLatency(pictures: Double, preserveDetail: Bool, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
-        core.prepare(SPFileLowLatencyEngine(sourceFPS: workbenchSourceFPS, pictures: pictures), completion: completion)
+        let provider = SPFileLowLatencyEngine(sourceFPS: workbenchSourceFPS, pictures: pictures)
+        provider.preserveDetail = preserveDetail
+        core.prepare(provider, completion: completion)
     }
     func workbenchPrepareFileDistil(completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
@@ -3660,12 +3662,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         core?.prewarmFileAppleSR(pictures: pictures)
     }
 
-    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, priority: String, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
         core.fileScalerPictures = pictures
+        core.fileScalerPriority = priority
         workbenchScalerPreparationGeneration &+= 1
         let generation = workbenchScalerPreparationGeneration
-        if ["apple.low-sr", "artcnn.c4f16"].contains(engine) && width == 0 && height == 0 {
+        if (["apple.low-sr", "artcnn.c4f16"].contains(engine) || ScalerSelection.fileSpatial.contains(engine)) && width == 0 && height == 0 {
             core.prepareFileScalerWidth(0, height: 0, engine: engine, variant: variant, completion: completion)
             return
         }
@@ -3714,6 +3717,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     var workbenchFileScalerID: String { core?.fileScalerID ?? "" }
     var workbenchSourceDetailPreserved: Bool { core?.fileSourceDetailPreserved ?? false }
     var workbenchScaleTooSlow: Bool { core?.fileScaleTooSlow ?? false }
+    var workbenchScalerRetrying: Bool { core?.fileScalerRetrying ?? false }
     var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
     var workbenchFileScalerDiagnostics: [String: Any] { core?.fileScalerDiagnostics ?? [:] }

@@ -559,10 +559,10 @@ static NSString *SPAirBetaFormatReason(CVPixelBufferRef buffer) {
 
 
 
-static void SPSampleLuma(CVPixelBufferRef buffer, uint8_t *out, int count, sp::SPLiveVideoScene *video) {
+static bool SPSampleLuma(CVPixelBufferRef buffer, uint8_t *out, int count, sp::SPLiveVideoScene *video) {
     memset(out, 0, (size_t)count);
     if (!buffer || count <= 0 ||
-        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
     if (video) *video = sp::spLiveVideoSceneLocked(buffer);
     OSType format = CVPixelBufferGetPixelFormatType(buffer);
     size_t width = CVPixelBufferGetWidth(buffer);
@@ -601,6 +601,8 @@ static void SPSampleLuma(CVPixelBufferRef buffer, uint8_t *out, int count, sp::S
         }
     }
     CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return format == kCVPixelFormatType_32BGRA || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+           format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
 }
 
 static double SPWhiteCenterX(CVPixelBufferRef buffer) {
@@ -864,25 +866,35 @@ static SPAppleVideoSR *SPPrepareVideoSR(SPLivePlanRequest *request, int width, i
     return nil;
 }
 
-// The real-time upscaler takes a limited picture, and a larger one in two halves at more than twice
-// the cost. Try the wanted input, then the smaller ones. With none left the picture keeps its size.
+// Keep the largest verified motion input for ordinary video. Display matching
+// can shed extra phases under pressure without softening every midpoint.
+static bool SPLivePreservesVideoDetail(SPLivePlanRequest *request) {
+    return request.interpolationEnabled && !request.favorsLatency &&
+        request.lowLatencyProcessingPreset == 0 && [request.engineID isEqualToString:@"apple.lowlatency"] &&
+        (request.captureSourceKind == SPLiveCaptureSourceKindWindow || request.captureSourceKind == SPLiveCaptureSourceKindDisplay);
+}
+
+// Reducing SR input also softens the originals. With automatic video detail,
+// try the captured size (aligned for Apple SR) or keep the original picture.
 static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int width, int height, double rate,
                                              NSSize generationSize, void (^timing)(BOOL active), NSError **error) {
-    // The smart preset keeps the cheaper single-session path whenever it can
-    // enlarge the capture. Re-evaluate it on resize, including after a fallback.
+    const bool keepInput = request.srInputPreset <= 0 && SPLivePreservesVideoDetail(request);
     if (request.srInputPreset == -1) {
         request.scaleReplaced = YES;
         request.chosenScaleEngine = request.scaleEngine;
         request.chosenSRInput = request.srInputPreset;
-        request.srInputPreset = 720;
-        const NSSize output = SPLiveAutomaticAppleOutput(SPLiveSRInputSizeForRequest(width, height, request), request);
-        if (output.width <= width && output.height <= height) request.srInputPreset = 1080;
+        request.srInputPreset = keepInput ? 0 : 720;
+        if (!keepInput) {
+            const NSSize output = SPLiveAutomaticAppleOutput(SPLiveSRInputSizeForRequest(width, height, request), request);
+            if (output.width <= width && output.height <= height) request.srInputPreset = 1080;
+        }
     }
     const int wanted = request.srInputPreset;
     NSString *note = request.scaleNote;
     NSError *failure = nil;
     NSSize tried = NSZeroSize;
     for (int preset : {wanted, 1080, 720}) {
+        if (keepInput && preset != wanted) break;
         if (wanted && preset > wanted) continue;
         request.srInputPreset = preset;
         const NSSize input = SPLiveSRInputSizeForRequest(width, height, request);
@@ -4440,7 +4452,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     uint64_t _gameInputEpoch, _warpRevokedAt, _measurementRevokedAt;
     // Only a completed, admitted forecast can occupy the next interval.
     uint64_t _forecastFrom, _predictedPresented, _interpolatedPresented, _mouseWarpedFrames;
-    int _forecastCredit;
+    int _forecastCredit, _forecastMultiplier;
+    sp::SPRational _forecastPTS;
     sp::GamePredictionPolicy _forecastPolicy;
     NSString *_lastMotionBackend;
     uint64_t _motionAttempts, _coreMLMotionSearches;
@@ -5349,7 +5362,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"gameAdaptiveFPS": @(adaptiveGame ? requestedFPS : 0),
         @"gameAdaptiveSourceFPS": @(adaptiveGame ? _gameCadence.inputFPS : 0),
         @"gameAdaptiveMultiplier": @(adaptiveGame ? (_nativeBudgetActive ? 1 : _gameCadence.multiplier()) : 0),
-        @"gameAdaptivePredicting": @(adaptiveGame && !_nativeBudgetActive && _gameCadence.midpoint() && _request.gamePredictor != nil),
+        @"gameAdaptivePredicting": @(adaptiveGame && !_nativeBudgetActive && _gameCadence.forecastMultiplier() > 0 && _request.gamePredictor != nil),
         @"predictionEnabled": @(_sessionReady && _request.gamePredictor != nil),
         @"predictionPercent": @(_request.gamePredictor ? _request.predictionPercent : 0),
         @"predictedPresented": @(_predictedPresented), @"interpolatedPresented": @(_interpolatedPresented),
@@ -5373,6 +5386,9 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"mouseToPresentMs": untimed ? @(-1) : (mouseStats[@"mouseToPresentMs"] ?: @(-1)),
         @"gameClickToCaptureMs": mouseStats[@"gameClickToCaptureMs"] ?: @(-1),
         @"gameClickSamples": mouseStats[@"gameClickSamples"] ?: @0,
+        @"gameClickToChangeMs": untimed ? @(-1) : (mouseStats[@"gameClickToChangeMs"] ?: @(-1)),
+        @"gameClickToChangeP95Ms": untimed ? @(-1) : (mouseStats[@"gameClickToChangeP95Ms"] ?: @(-1)),
+        @"gameChangeSamples": untimed ? @0 : (mouseStats[@"gameChangeSamples"] ?: @0),
         @"gameProcessingMs": @(gameProcessingMs),
         @"predictedFrames": @(_predictedFrames), @"predictionSkipped": @(_predictionSkipped),
         @"predictionFailures": @(_predictionFailures), @"predictionLastMs": @(_predictionLastMs),
@@ -5733,10 +5749,12 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     const BOOL incompatibleScale = request.scaleEnabled &&
         (!SPLiveIsSpatialScaleEngine(request.scaleEngine) || request.srInputPreset != 0 ||
          request.outputWidth || request.outputHeight);
-    if (request.predictsGameFrames &&
-        (!request.favorsLatency || incompatibleScale || request.rateKind != SPLiveRateMultiplier ||
-         request.multiplier != 2 || request.followsDisplayRate)) {
-        if (reason) *reason = @"游戏预测支持自动或 2×，放大请使用空间缩放";
+    if ((request.predictsGameFrames &&
+         (!request.favorsLatency || request.rateKind != SPLiveRateMultiplier ||
+          request.multiplier < 2 || request.multiplier > 4 || request.followsDisplayRate)) ||
+        (incompatibleScale && (request.predictsGameFrames ||
+         (request.favorsLatency && request.multiplier >= 3 && !request.followsDisplayRate)))) {
+        if (reason) *reason = @"游戏预测或高倍率只支持关闭缩放或使用自动尺寸的空间缩放";
         return NO;
     }
     BOOL sourceGuard = request.requiredSourceWidth || request.requiredSourceHeight || request.requiredSourceWindowID || request.requiredSourcePID || request.requiredSourceAfterHost;
@@ -5787,7 +5805,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             if (reason) *reason = @"这台系统没有 Apple 低延迟插帧";
             return NO;
         }
-        if (request.rateKind == SPLiveRateMultiplier && request.multiplier == 3) {
+        if (request.rateKind == SPLiveRateMultiplier && request.multiplier == 3 && !request.favorsLatency) {
             if (reason) *reason = @"低延迟只提供 1/2，或 1/4、1/2、3/4。X3 的 1/3 和 2/3 不会被改写，可改用 Apple 帧率转换。";
             return NO;
         }
@@ -6558,7 +6576,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         SPArtCNNSR *artCNNSR = nil;
         if (copy.interpolationEnabled && [engine isEqualToString:@"apple.lowlatency"]) {
             NSInteger frames = (copy.rateKind == SPLiveRateFixedFPS || copy.multiplier >= 4) ? 2 : 1;
-            if (SPLiveDisplayMatching(copy) || copy.gameAdaptiveRate) frames = 3;
+            if (SPLiveDisplayMatching(copy) || copy.gameAdaptiveRate ||
+                (copy.favorsLatency && copy.multiplier == 3)) frames = 3;
             lowLatency = [[SPLowLatencyEngine alloc] init];
             BOOL pre=[self requestUsesLowPrescale:copy width:width height:height];
             if (![lowLatency prepareLiveWidth:pre ? copy.outputWidth : width height:pre ? copy.outputHeight : height frames:frames processingPreset:copy.lowLatencyProcessingPreset error:&error]) {
@@ -6601,12 +6620,11 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             copy.scaleEngine == SPLiveScaleAppleLowLatencySR && !copy.efficientSuperResolution;
         const BOOL autoPair = lowLatency && copy.rateKind == SPLiveRateMultiplier && copy.multiplier == 2 &&
             !copy.matchesDisplayRate && !copy.favorsLatency && !copy.outputWidth && !copy.outputHeight;
-        // Spend at most half an output interval on motion estimation when
-        // another stage must enlarge every picture. Preserve source resolution.
-        if (!error && lowLatency && copy.rateKind == SPLiveRateMultiplier && copy.multiplier == 2 &&
+        const bool canReduceDetail = copy.lowLatencyProcessingPreset == 0 && !SPLivePreservesVideoDetail(copy);
+        if (!error && lowLatency && canReduceDetail && copy.rateKind == SPLiveRateMultiplier && copy.multiplier == 2 &&
             !copy.favorsLatency && copy.scaleEnabled && !copy.scaleGaveUp &&
             (smartDuo || SPLiveIsSpatialScaleEngine(copy.scaleEngine)) &&
-            copy.lowLatencyProcessingPreset == 0 && (int64_t)lowLatency.width * lowLatency.height > 1280 * 720 &&
+            (int64_t)lowLatency.width * lowLatency.height > 1280 * 720 &&
             SPLowLatencySeconds(lowLatency, 1) * scaledRate > 0.5) {
             SPLowLatencyEngine *lighter = [SPLowLatencyEngine new];
             if ([lighter prepareLiveWidth:width height:height frames:lowLatency.frames processingPreset:720 error:nullptr]) {
@@ -6700,13 +6718,14 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                 copy.scaleNote = sized ? SPScaleNoteOutput : (targetWidth < 2 ? SPScaleNoteSize : SPScaleNoteFailed);
             } else if (scaleError) error = scaleError;
         }
-        if (!error && lowLatency && SPLiveVideoPaced(copy) && SPLiveUnscaledOutput(copy) && copy.lowLatencyProcessingPreset == 0) {
+        if (!error && lowLatency && canReduceDetail && SPLiveVideoPaced(copy) && SPLiveUnscaledOutput(copy)) {
             lowLatency = [lowLatency fitVideoQueueForWidth:width height:height byteBudget:SPQueueByteBudget
                                                  refreshHz:copy.displayRefreshHz error:&error];
         }
         SPLowLatencyEngine *light = nil;
         const bool mixedGame = copy.favorsLatency && copy.predictsGameFrames &&
-            copy.predictionPercent > 0 && (copy.predictionPercent < 100 || copy.automaticPrediction);
+            copy.predictionPercent > 0 && (copy.predictionPercent < 100 || copy.automaticPrediction ||
+                                           copy.gameAdaptiveRate || copy.multiplier > 2);
         const bool lightStart = copy.startsLight && (SPLiveVideoPaced(copy) || copy.favorsLatency) && SPLiveUnscaledOutput(copy);
         // Ordinary game interpolation must also share the frame budget
         // with a live spatial upscaler. Only fit the motion input, never
@@ -6714,8 +6733,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         const bool lightGameScale = copy.startsLight && copy.favorsLatency &&
             (!copy.predictsGameFrames || copy.predictionPercent == 0) && copy.scaleEnabled &&
             !copy.sourceDetailPreserved && SPLiveIsSpatialScaleEngine(copy.scaleEngine);
-        if (!error && lowLatency && (mixedGame || lightStart || lightGameScale) &&
-            copy.lowLatencyProcessingPreset == 0 && (int64_t)lowLatency.width * lowLatency.height > 1280 * 720) {
+        if (!error && lowLatency && canReduceDetail && (mixedGame || lightStart || lightGameScale) &&
+            (int64_t)lowLatency.width * lowLatency.height > 1280 * 720) {
             // Half of a 24 FPS picture leaves room for the player, the browser and heat.
             const auto target = sp::spDisplayTarget(24, copy.displayRefreshHz, copy.displayMatchRatio);
             const int phases = lowLatency.frames == 3 && target.num && !copy.favorsLatency
@@ -6735,7 +6754,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             }
         }
         if (!error && lowLatency.frames == 3) {
-            if (copy.gameAdaptiveRate) {
+            if (copy.gameAdaptiveRate || (copy.favorsLatency && copy.multiplier == 3)) {
                 // Level 3 can handle every supported position itself. Use
                 // the lower-cost midpoint session when it fits alongside it.
                 [lowLatency prepareIntegerRate:2 followsDisplay:NO error:nullptr];
@@ -8888,12 +8907,21 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     [self recomputeInteractiveDelay];
 }
 
+- (int)gameForecastMultiplier {
+    if (_request.gameAdaptiveRate) return _gameCadence.forecastMultiplier();
+    return _gameRelief.reduced ? 2 : (int)_request.multiplier;
+}
+
+- (BOOL)forecastOnly {
+    return [self gameForecastMultiplier] == 2 && _request.predictionPercent == 100 && !_request.automaticPrediction;
+}
+
 - (double)informationLeadSeconds:(double)interval {
-    // The prediction follows B. Unlike a midpoint, it never waits for the next original.
-    // Mixed ratios reserve time for a real midpoint on non-forecast slots.
-    // Quarter, third and fractional positions always use actual pairs.
-    if (_request.gameAdaptiveRate && !_gameCadence.midpoint()) return _gameCadence.leadSeconds(interval);
-    if (_request.gamePredictor && (_request.predictionPercent == 100 && !_request.automaticPrediction)) return 0;
+    const int multiplier = [self gameForecastMultiplier];
+    if (_request.gameAdaptiveRate && !multiplier) return _gameCadence.leadSeconds(interval);
+    if (_request.gamePredictor && [self forecastOnly]) return 0;
+    if (_request.gamePredictor && multiplier >= 3)
+        return sp::gameForecastLead(interval, multiplier, _forecastFrom && _forecastMultiplier == multiplier);
     if (!_request.interpolationEnabled || _rateBudgetPassthrough || interval <= 0) return 0;
     if ([self matchedTargetFPS]) {
         // The nearest tick belongs to the original. The next one can be
@@ -8903,9 +8931,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         return 1.0 / _videoDetectedFPS - (aligned ? 1.0 : 0.5) / [self matchedTargetFPS];
     }
     if (_request.rateKind == SPLiveRateFixedFPS) return interval;
-    int multiplier = [self rateBudgetEnabled] ? _effectiveMultiplier : [self videoBurst];
-    if (multiplier < 2) multiplier = 2;
-    return interval * (double)(multiplier - 1) / (double)multiplier;
+    const int burst = MAX(2, [self rateBudgetEnabled] ? _effectiveMultiplier : [self videoBurst]);
+    return interval * (double)(burst - 1) / burst;
 }
 
 - (BOOL)noteUniqueSyntheticDrop:(sp::SPRational)pts {
@@ -9519,7 +9546,7 @@ presentationHost:(int64_t)presentationHost
         ![_gameInput shouldRetractForecastForCaptureHost:slot.captureHost]) return NO;
     // Until C arrives, a mixed plan can still submit the real B-C midpoint.
     // Once C was processed (or prediction is exclusive), that chance is gone.
-    if (!mayInterpolate || (_request.predictionPercent == 100 && !_request.automaticPrediction))
+    if (!mayInterpolate || [self forecastOnly])
         [self noteUniqueSyntheticDrop:slot.pts];
     ++_mouseTurnRetractions;
     [self removeForecastAt:index];
@@ -9689,7 +9716,7 @@ presentationHost:(int64_t)presentationHost
             // A forecast and the preceding real midpoint can share the
             // same capture. Only the midpoint has to beat the earlier
             // deadline. Sampling the first completion hides its higher cost.
-            if (!forecastFrom || (_request.predictionPercent == 100 && !_request.automaticPrediction))
+            if (!forecastFrom || [self forecastOnly])
                 [self recordPacingForPTS:pts captured:captureHost ready:readyHost];
         }
     }
@@ -9804,7 +9831,11 @@ presentationHost:(int64_t)presentationHost
     mark.held = held;
     mark.forecast = forecastFrom != 0;
     mark.mouseCompensated = mouseCompensated;
-    if (forecastFrom) _forecastFrom = forecastFrom;
+    if (forecastFrom) {
+        _forecastFrom = forecastFrom;
+        _forecastMultiplier = [self gameForecastMultiplier];
+        _forecastPTS = pts;
+    }
     mark.fpsEpoch = _fpsObservationEpoch;
     _marks[slot.frameID] = mark;
     if (SPR8FixtureEnabled()) {
@@ -10684,9 +10715,9 @@ presentationHost:(int64_t)presentationHost
                 // so the next pair can reuse this exact fitted motion input.
                 const bool reuseInput = ((SPLiveVideoPaced(_request) || _request.favorsLatency || SPLiveRawPair(_request)) &&
                                          SPLiveUnscaledOutput(_request)) || [self spatialQueueAvailable];
-                SPLowLatencyEngine *session = _lowLatency.frames == 3 && ![self matchedTargetFPS] && !_request.gameAdaptiveRate
+                SPLowLatencyEngine *session = _lowLatency.frames == 3 && ![self matchedTargetFPS] && !_request.favorsLatency
                     ? [_lowLatency engineForMultiplier:_displayRate.multiplier] : _lowLatency;
-                if (_request.gameAdaptiveRate && _gameCadence.midpoint())
+                if (_request.favorsLatency && [self gameForecastMultiplier] == 2)
                     session = [_lowLatency engineForMultiplier:2] ?: _lowLatency;
                 // The cheaper midpoint session is already warm on plans that allow 2x.
                 if (_displayBudget.below.num && [self matchedTargetFPS] == 2 * _videoDetectedFPS &&
@@ -11069,12 +11100,20 @@ presentationHost:(int64_t)presentationHost
 }
 
 - (BOOL)canAdaptVideoDetail {
-    const BOOL game = _request.favorsLatency;
-    const BOOL timed = game ? _haveInterval : (_videoDetectedFPS > 0 && SPLiveVideoPaced(_request));
-    return _lowLatency && _sessionReady && !_preparing && !_stopped && timed &&
-        _livePacing.active && !_nativeBudgetActive && !_rateBudgetPassthrough &&
-        (game || (SPLiveUnscaledOutput(_request) && (_request.lowLatencyProcessingPreset == 0 || [self displayTargetRate].num))) &&
-        (self.outputPreview.drawableVisibleSnapshot || self.preview.drawableVisibleSnapshot);
+    if (!_lowLatency || !_sessionReady || _preparing || _stopped || !_livePacing.active ||
+        _nativeBudgetActive || _rateBudgetPassthrough) return NO;
+    if (_request.favorsLatency) {
+        if (!_haveInterval) return NO;
+    } else {
+        if (_videoDetectedFPS <= 0 || !SPLiveVideoPaced(_request)) return NO;
+        if (SPLivePreservesVideoDetail(_request)) {
+            // Only the display cadence can change, including with a paced upscaler.
+            if (![self displayTargetRate].num ||
+                !(SPLiveUnscaledOutput(_request) || [self hasPacedScaler] || [self queueSpatialVideo])) return NO;
+        } else if (!SPLiveUnscaledOutput(_request) ||
+                   (_request.lowLatencyProcessingPreset != 0 && ![self displayTargetRate].num)) return NO;
+    }
+    return self.outputPreview.drawableVisibleSnapshot || self.preview.drawableVisibleSnapshot;
 }
 
 - (void)advanceVideoDetail {
@@ -11141,7 +11180,8 @@ presentationHost:(int64_t)presentationHost
         return;
     }
     if (!down && _request.lowLatencyProcessingPreset != 0) return;
-    const int preset = down ? (stepped ? (SPLiveUnscaledOutput(_request) ? sp::videoReductionPreset(pixels) : 0) : 720) : 0;
+    const int preset = down && !SPLivePreservesVideoDetail(_request)
+        ? (stepped ? (SPLiveUnscaledOutput(_request) ? sp::videoReductionPreset(pixels) : 0) : 720) : 0;
     if (down && !preset) {
         if (game) {
             [self easeGameAt:nowMs];
@@ -11174,8 +11214,12 @@ presentationHost:(int64_t)presentationHost
                 std::min(700.0 / fps, budget - lead - reserve);
         }
         if (down && area >= pixels) usable = NO;
-        if (usable && candidate.frames == 3)
-            usable = [candidate prepareIntegerRate:multiplier followsDisplay:follows error:nullptr];
+        if (usable && candidate.frames == 3) {
+            // Game plans can use the live level-3 session itself for any
+            // midpoint if a cheaper dedicated 2x session does not fit.
+            if (game) [candidate prepareIntegerRate:2 followsDisplay:NO error:nullptr];
+            else usable = [candidate prepareIntegerRate:multiplier followsDisplay:follows error:nullptr];
+        }
         dispatch_async(self->_q, ^{
             if (token != self->_detailToken) { [candidate invalidate]; return; }
             self->_detailPreparing = NO;
@@ -11199,7 +11243,7 @@ presentationHost:(int64_t)presentationHost
     });
 }
 
-// The 4x session also accepts a single midpoint. Keep the last source and
+// The higher-rate sessions also accept a midpoint. Keep the last source and
 // all frozen timestamps, including the phases just submitted for this pair.
 - (void)setGameRateReduced:(BOOL)reduced {
     _gameRelief.reduced = reduced;
@@ -11214,7 +11258,7 @@ presentationHost:(int64_t)presentationHost
 
 - (void)easeGameAt:(double)nowMs {
     if (_request.rateKind == SPLiveRateMultiplier && !_gameRelief.reduced &&
-        (_request.multiplier == 4 || (_request.gameAdaptiveRate && _gameCadence.burst() > 2))) {
+        (_request.multiplier >= 3 || (_request.gameAdaptiveRate && _gameCadence.burst() > 2))) {
         [self setGameRateReduced:YES];
         return;
     }
@@ -11250,9 +11294,10 @@ presentationHost:(int64_t)presentationHost
             slot.captureHost != previous.host || previous.host <= 0 || current.host <= previous.host) continue;
         if ([self retractMouseTurnAt:index mayInterpolate:YES]) return;
         sp::SPRational span{};
-        if ((_request.predictionPercent == 100 && !_request.automaticPrediction) ||
+        if ([self forecastOnly] ||
             sp::spCmp(previous.pts,slot.pts) >= 0 || sp::spCmp(slot.pts,current.pts) >= 0 ||
-            !sp::spSub(current.pts,previous.pts,span) || sp::spCmp(span,sp::spMake(1,20)) > 0 ||
+            !sp::spSub(current.pts,previous.pts,span) ||
+            sp::spCmp(span,sp::gameForecastMaxSpan([self gameForecastMultiplier])) > 0 ||
             SPHostToNs(current.host-previous.host) > 80000000) return;
         if (sp::gameTurnContradicted(previous.source,current.source,slot.forecastMotion.x,slot.forecastMotion.y)) {
             ++_visualTurnRetractions;
@@ -11262,18 +11307,22 @@ presentationHost:(int64_t)presentationHost
     }
 }
 
-// B may have reserved B+half just before a change to a fractional grid.
+// B may have reserved a different first phase before a rate change or cut.
 // Replace a queued forecast with the new real-pair phases. A picture already
 // handed off cannot be redrawn, so do not compute those phases twice.
-- (void)leaveMidpointCadence:(std::vector<sp::SPScheduleOutput> &)events {
+- (void)reconcileForecastCadence:(std::vector<sp::SPScheduleOutput> &)events {
     const uint64_t previous = _forecastFrom;
+    if (!previous) return;
+    // A faster source can put a previously valid forecast at or beyond
+    // the next real-pair phase, even when the requested rate is unchanged.
+    if (events.size() >= 2 && events[0].action == sp::SPScheduleAction::Interpolate &&
+        events[0].frameA == previous && _forecastMultiplier == [self gameForecastMultiplier] &&
+        sp::spCmp(_forecastPTS, events[1].pts) < 0) return;
     _forecastFrom = 0;
     _forecastCredit = 0;
-    if (!previous) return;
     auto fromPrevious = [previous](const sp::SPScheduleOutput &event) {
         return event.action == sp::SPScheduleAction::Interpolate && event.frameA == previous;
     };
-    if (std::none_of(events.begin(),events.end(),fromPrevious)) return;
     for (size_t index = 0; index < _slots.size(); ++index) {
         if (_slots[index].forecastFrom != previous || ![self currentForecast:_slots[index]]) continue;
         [self removeForecastAt:index];
@@ -11328,13 +11377,13 @@ presentationHost:(int64_t)presentationHost
     return YES;
 }
 
-// X2 normally emits the midpoint of A and B, then B. In predictive mode
-// submit B normally and estimate B + (B - A)/2 without looking at C. There is
-// no pending phase in front of B, and slow GPU work must never queue behind it.
+// Predict only the first slot after B. No forecast waits for C, and no
+// predicted frame becomes a source of the next forecast or interpolation.
 - (void)predictAfterPair:(const sp::SPScheduleOutput &)event generation:(uint64_t)generation {
     // In a mix the next capture can still fill a missed forecast using
     // ordinary interpolation. Account for that slot only when it is due.
-    const BOOL forecastOnly = (_request.predictionPercent == 100 && !_request.automaticPrediction);
+    const int multiplier = [self gameForecastMultiplier];
+    const BOOL forecastOnly = [self forecastOnly];
     auto a = _held.find(event.frameA), b = _held.find(event.frameB);
     if (a == _held.end() || b == _held.end() || _request.viewMode == SPLiveViewOriginal ||
         [self outputUnseen] || _timingUpscaler) {
@@ -11342,9 +11391,8 @@ presentationHost:(int64_t)presentationHost
         if (forecastOnly) ++_epochStaticHoldPhases;
         return;
     }
-    sp::SPRational half{}, pts{};
-    if (!sp::spSub(b->second.pts, event.pts, half) || half.num <= 0 ||
-        sp::spCmp(half, sp::spMake(1, 40)) > 0 || !sp::spAdd(b->second.pts, half, pts)) {
+    sp::SPRational pts{};
+    if (!sp::gameForecastPTS(a->second.pts, b->second.pts, multiplier, pts)) {
         // A stall is not a long pan. Restart from the next close pair.
         ++_predictionSkipped;
         if (forecastOnly) ++_epochStaticHoldPhases;
@@ -11371,13 +11419,13 @@ presentationHost:(int64_t)presentationHost
         // A camera turn moves the scene against the mouse. The predictor
         // uses this half-step hint only with matching visual motion.
         CVPixelBufferRef output = [predictor copyPredictionFrom:previous current:latest
-            mouseDeltaX:mouse.x mouseDeltaY:mouse.y error:&error];
+            phase:1.0 / multiplier mouseDeltaX:mouse.x mouseDeltaY:mouse.y error:&error];
         CVPixelBufferRelease(previous);
         dispatch_async(self->_q, ^{
             self->_predictionBusy = NO;
             const BOOL valid = !self->_stopped && self->_sessionReady && generation == self->_sourceGeneration &&
                 config == self->_configVersion && clock == self->_clockEpoch && epoch == self->_measurementEpoch &&
-                self->_request.gamePredictor == predictor;
+                self->_request.gamePredictor == predictor && [self gameForecastMultiplier] == multiplier;
             if (valid) {
                 self->_predictionLastMs = predictor.lastMilliseconds;
                 self->_predictionConfidence = predictor.lastConfidence;
@@ -11392,7 +11440,7 @@ presentationHost:(int64_t)presentationHost
                     motion.x, motion.y, predictor.lastConfidence, output && !error, mouseHold,
                     predictor.lastMilliseconds * MAX(1.,self->_request.displayRefreshHz) > 900., previousHost, capture);
                 if (error) {
-                    // The normal X2 engine was prepared with this same request.
+                    // The normal interpolation session is already prepared.
                     ++self->_predictionFailures;
                     ++self->_syntheticFail;
                     self->_request.gamePredictor = nil;
@@ -11496,14 +11544,14 @@ presentationHost:(int64_t)presentationHost
             continue;
         }
         [self noteRateBudgetPlanned:group.size()];
-        if (_request.gamePredictor && (!_request.gameAdaptiveRate || _gameCadence.midpoint())) {
-            // Forecast from B for the following B-C slot. At C, fill it by
-            // interpolation only if no forecast was admitted. Never mix two
-            // different scene times into one image or double-book a slot.
+        if (_request.gamePredictor && [self gameForecastMultiplier]) {
+            // One reservation per original pair. Rejection or retraction at
+            // 3x/4x restores the full real pair even at a 100% target.
             const bool covered = _forecastFrom && _forecastFrom == event.frameA;
             _forecastFrom = 0;
             if ([self forecastDue]) [self predictAfterPair:event generation:generation];
-            if (covered || (_request.predictionPercent == 100 && !_request.automaticPrediction)) continue;
+            if (covered || [self forecastOnly]) group.erase(group.begin());
+            if (group.empty()) continue;
         }
         if ([self usesFixedSourceReuse]) {
             const int batchCount = (int)MIN((size_t)3, group.size());
@@ -12025,7 +12073,7 @@ presentationHost:(int64_t)presentationHost
             _videoStartup.permits(item.captureNs());
         const bool videoPair = item.videoRetimed || warmup || (automatic && SPLiveDisplayMatching(_request));
         sp::SPLiveVideoScene videoScene;
-        SPSampleLuma(item.buffer, luma, 64, videoPair ? &videoScene : nullptr);
+        const bool sampledLuma = SPSampleLuma(item.buffer, luma, 64, videoPair ? &videoScene : nullptr);
         BOOL cut = item.videoDiscontinuity;
         BOOL changed = YES;
         BOOL comparableLuma = _haveLuma && _r7LumaGeneration == _sourceGeneration &&
@@ -12043,6 +12091,13 @@ presentationHost:(int64_t)presentationHost
         if (videoPair && _previousSourceIdentity) {
             cut = cut || videoScene.cutFrom(_previousVideoScene);
             if (!item.videoDiscontinuity) videoScene.change = videoScene.changeFrom(_previousVideoScene);
+        }
+        NSDictionary *geometry = CFBridgingRelease(CVBufferCopyAttachment(item.buffer, CFSTR("app.openduckframe.capture.geometry"), NULL));
+        if (_scoreOutput && _request.favorsLatency && _request.measureMouseLatency &&
+            _request.captureSourceKind == SPLiveCaptureSourceKindWindow) {
+            [_gameInput observeCaptureHost:item.host geometry:geometry
+                             previousLuma:comparableLuma && !rawSizeChanged ? _previousLuma : nullptr
+                              currentLuma:sampledLuma ? luma : nullptr];
         }
         memcpy(_previousLuma, luma, 64);
         _haveLuma = YES;
@@ -12065,7 +12120,6 @@ presentationHost:(int64_t)presentationHost
         _held[identity].source = item.buffer;
         _held[identity].host = item.host;
         _held[identity].pts = sp::spMake(item.ptsNum, item.ptsDen);
-        NSDictionary *geometry = CFBridgingRelease(CVBufferCopyAttachment(item.buffer, CFSTR("app.openduckframe.capture.geometry"), NULL));
         if ([geometry isKindOfClass:NSDictionary.class] && item.host > 0) {
             NSNumber *key = @(item.host); _geometryInputs[key] = [geometry copy]; [_geometryInputOrder addObject:key];
             while (_geometryInputOrder.count > 128) { NSNumber *old = _geometryInputOrder.firstObject; [_geometryInputOrder removeObjectAtIndex:0]; [_geometryInputs removeObjectForKey:old]; }
@@ -12116,16 +12170,17 @@ presentationHost:(int64_t)presentationHost
             input.sceneCutBefore = cut;
             sp::SPSchedulePushResult result;
             if (_request.gameAdaptiveRate) {
-                const bool wasMidpoint = _gameCadence.midpoint();
                 result = _gameCadence.push(_scheduler, input, _request.displayRefreshHz,
                     _request.gameTargetFPS, _gameRelief.reduced, _lowLatency.frames != 3);
                 if (result.reject == sp::SPScheduleReject::None && result.events.empty()) ++_sourcePolicyDrops;
-                if (result.reject == sp::SPScheduleReject::None && wasMidpoint && !_gameCadence.midpoint())
-                    [self leaveMidpointCadence:result.events];
+            } else if (_request.favorsLatency && _request.multiplier == 3) {
+                // Preserve exact third PTS, quantizing only the VT input.
+                result = sp::spPushDisplayFrame(_scheduler, {}, input, false);
             } else result = [self matchedTargetFPS]
                 ? sp::spPushDisplayFrame(_scheduler, _displayRate, input, item.videoDiscontinuity)
                 : _scheduler.push(input);
             if (result.reject == sp::SPScheduleReject::None) {
+                if (_forecastFrom) [self reconcileForecastCadence:result.events];
                 if (videoPair) _previousVideoScene = videoScene;
                 _previousSourceIdentity = identity;
                 [self handleAcceptedInput:identity events:result.events generation:item.generation];
@@ -13109,6 +13164,19 @@ presentationHost:(int64_t)presentationHost
         ok &= p->_slots.empty() && !p->_forecastFrom && !p->_marks.count(30) &&
             p->_visualTurnRetractions == 1 && !p->_epochDeadline;
 
+        // Even at a 100% target the other high-rate phases require a
+        // real-pair submission. Restore its first phase on visual veto.
+        p->_request.automaticPrediction = NO;
+        for (int multiplier : {3,4}) {
+            p->_request.multiplier = multiplier;
+            insert();
+            p->_slots.front().pts = sp::spMake(multiplier+1,60*multiplier);
+            [p reviewForecastBeforeSource:c];
+            ok &= p->_slots.empty() && !p->_forecastFrom && !p->_epochDeadline;
+        }
+        ok &= p->_visualTurnRetractions == 3;
+        p->_request.multiplier = 2;
+        p->_request.automaticPrediction = YES;
         mouse.retractHost = b.host;
         p->_request.mouseWarpEnabled = YES;
         insert();
@@ -13134,14 +13202,28 @@ presentationHost:(int64_t)presentationHost
         auto transition = cadence.push(scheduler,{sp::spMake(5,120),3,1},120,0,false);
         ok &= cadence.grid() && transition.events.size() == 3;
         insert();
-        [p leaveMidpointCadence:transition.events];
+        [p reconcileForecastCadence:transition.events];
         ok &= p->_slots.empty() && !p->_forecastFrom && transition.events.size() == 3;
         p->_forecastFrom = 2;
         p->_haveLastPts = p->_lastSynthetic = YES;
         p->_lastPresentedPts = sp::spMake(3,120);
-        [p leaveMidpointCadence:transition.events];
+        [p reconcileForecastCadence:transition.events];
         ok &= transition.events.size() == 2 && sp::spCmp(transition.events[0].pts,sp::spMake(4,120))==0 &&
             transition.events[1].action == sp::SPScheduleAction::PresentSource;
+        rate.multiplier = p->_forecastMultiplier = p->_request.multiplier = 4;
+        scheduler.reset(rate,1,{1,2});
+        scheduler.push({{2,120},2,1});
+        auto fast = scheduler.push({{4,120},3,1});
+        insert();
+        p->_forecastPTS = sp::spMake(5,240);
+        [p reconcileForecastCadence:fast.events];
+        ok &= p->_slots.size()==1 && p->_forecastFrom==2 && fast.events.size()==4;
+        p->_forecastPTS = sp::spMake(3,120); // now coincides with the second phase
+        [p reconcileForecastCadence:fast.events];
+        ok &= p->_slots.empty() && !p->_forecastFrom && fast.events.size()==4;
+        p->_forecastFrom=2;
+        [p reconcileForecastCadence:fast.events];
+        ok &= fast.events.size()==2 && !sp::spCmp(fast.events[0].pts,sp::spMake(7,240));
         [p beginMeasurementEpoch];
         ok &= !p->_visualTurnRetractions && !p->_mouseTurnRetractions;
     });

@@ -136,13 +136,19 @@ import Foundation
         stats = ["sourceGeneration": UInt64(7), "configVersion": UInt64(13), "pumpedInputSequence": UInt64(10),
                  "favorsLatency": true, "measureMouseLatency": true, "mouseMonitorActive": true,
                  "mouseToPresentMs": 64.12, "gameProcessingMs": 3.14, "overlayPresentedFPS": 60.0]
-        check(render().contains("点击→下一原帧 ≈64.1 ms · 处理 3.1 ms"), "click estimate and processing are distinct")
-        check(render(false).contains("Click → next original ≈64.1 ms · Processing 3.1 ms"), "English click estimate")
+        check(render().contains("点击→下一原帧 ≈64.1\u{00a0}ms · 处理 3.1\u{00a0}ms"), "click estimate and processing are distinct")
+        check(render(false).contains("Click → next original ≈64.1\u{00a0}ms · Processing\u{00a0}3.1\u{00a0}ms"), "English click estimate")
         check(render().contains("呈现 60.0 FPS"), "metrics preserve the measured frame rate")
+        stats["gameClickToChangeMs"] = 83.2
+        stats["gameClickToChangeP95Ms"] = 95.6
+        stats["gameChangeSamples"] = 3
+        check(render().contains("点击→画面变化 ≈83.2\u{00a0}ms · 3 次") && !render().contains("P95"), "visual change with insufficient tail data")
+        stats["gameChangeSamples"] = 20
+        check(render(false).contains("Click → visual change ≈83.2\u{00a0}ms · n=20 · P95\u{00a0}95.6\u{00a0}ms"), "visual change latency percentiles")
         for stale in [render(paused: true), render(running: false), render(now: 11), render(config: 14),
                       render(generation: 8), render(committed: false), render(interpolating: false),
                       render(visible: false), render(timed: false)] {
-            check(!stale.contains("点击") && !stale.contains("3.1 ms"), "hidden or stale game measurement")
+            check(!stale.contains("点击") && !stale.contains("3.1\u{00a0}ms"), "hidden or stale game measurement")
         }
         for key in ["snapshotStale", "outputPresentationUntimed"] {
             stats[key] = true
@@ -155,10 +161,11 @@ import Foundation
             stats[key] = true
         }
         stats["mouseMonitorActive"] = false
-        check(!render().contains("64.1") && render().contains("处理 3.1 ms"), "inactive mouse never replays a click")
+        check(!render().contains("64.1") && !render().contains("画面变化") && render().contains("处理 3.1\u{00a0}ms"), "inactive mouse never replays a click")
         stats["mouseMonitorActive"] = true
         for invalid in [-1.0, Double.infinity, Double.nan] {
             stats["mouseToPresentMs"] = invalid
+            stats["gameClickToChangeMs"] = invalid
             stats["gameProcessingMs"] = invalid
             check(render().hasSuffix("点击→下一原帧 — · 处理 —"), "invalid samples stay blank")
         }

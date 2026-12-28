@@ -1958,7 +1958,8 @@ static bool spRenderInlineMode(void) {
     }
     const bool scalesOriginal = buffer == rawOriginal;
     SPFileBufferGuard working;
-    if (scales && !scaled->buffer && sp::FileSDRInput::is10Bit(buffer)) {
+    if (scales && !scaled->buffer && sp::FileSDRInput::is10Bit(buffer) &&
+        ![fileScaler acceptsNativeFile10Bit]) {
         working.buffer = _fileScaleInput.copy(buffer);
         if (!working.buffer) {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
