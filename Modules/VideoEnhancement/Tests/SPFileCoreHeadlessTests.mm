@@ -151,8 +151,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     NSDictionary *videoDiagnostics=core.fileScalerDiagnostics;
     bool videoRandomOK=!videoSR || ([videoDiagnostics[@"random"] unsignedIntegerValue]>=1 && [videoDiagnostics[@"sequential"] unsignedIntegerValue]==0 && [videoDiagnostics[@"history"] unsignedIntegerValue]==0 && ![videoDiagnostics[@"temporal"] boolValue] && [videoDiagnostics[@"mode"] isEqualToString:@"Random"]);
     bool rejectedAndKept=!providerRequested || (![core commitFilePlanWithInterpolation:YES usePreparedProvider:YES cadence:((lowRequested||distilRequested)?2:3) numerator:0 denominator:1 usePreparedScaler:NO] && core.fileLanczosActive);
-    // avc3 must wait for scan evidence, then recover on the initial keyframe.
-    // The avc1 replay case must activate without any seek or second keyframe.
+    // avc3 and hev1 without repeated headers must wait for fresh scan evidence.
+    // AVC and HEVC replay must activate without a seek or a second keyframe.
     bool sawScanWait=!scanTest || (providerRequested && awaitCondition(^BOOL{return core.frameInterpolationAwaitingScan;},5));
     HeadlessFileProvider *probe=[provider isKindOfClass:HeadlessFileProvider.class] ? (HeadlessFileProvider *)provider : nil;
     if (scanTest) {
