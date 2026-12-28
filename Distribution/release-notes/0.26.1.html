@@ -1,0 +1,13 @@
+<h2>OpenDuckFrame 0.26.1</h2>
+<h3 lang="zh-Hans">慢速平移时看字幕更清楚</h3>
+<ul lang="zh-Hans">
+  <li>播放本地视频时，苹果低延迟补帧修复了部分慢速平移中内嵌字幕和小字边缘模糊，高负载下仍可能减少插帧。</li>
+  <li>在支持的 Mac 上播放兼容的 10 位 SDR 本地文件时，苹果实时超分可结合原片，保留细腻色阶。</li>
+  <li>游戏模式固定 4 倍并手动开启预测时，高负载下可能先减少插值帧，尽量保留原帧，必要时仍会退回 2 倍。</li>
+</ul>
+<h3 lang="en">Clearer subtitles during slow camera pans</h3>
+<ul lang="en">
+  <li>Apple low-latency interpolation on local files fixes blurry embedded subtitles and fine text in some slow pans. High load may still cut extra frames.</li>
+  <li>On supported Macs, Apple real-time upscaling uses source details to preserve subtle color gradients in compatible 10-bit SDR local files.</li>
+  <li>In Game Mode at fixed 4x with manual prediction on, high load may cut added frames first to keep originals, and still fall back to 2x if needed.</li>
+</ul>
