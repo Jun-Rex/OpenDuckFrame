@@ -171,7 +171,7 @@ def main():
         if k.startswith('SU'):
             del value[k]
     value.update(CFBundleVersion=str(args.build_number), SUFeedURL=feed,
-                 SUPublicEDKey=key, SUEnableAutomaticChecks=True,
+                 SUPublicEDKey=key, SUEnableAutomaticChecks=True, SUScheduledCheckInterval=14400,
                  SUEnableSystemProfiling=False, SUVerifyUpdateBeforeExtraction=True,
                  SURequireSignedFeed=True, SUAutomaticallyUpdate=False,
                  ODFRepositoryURL='https://github.com/' + repo)

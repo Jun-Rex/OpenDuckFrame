@@ -55,7 +55,8 @@ class TrialBuildTests(unittest.TestCase):
             with (app / "Contents/Info.plist").open("wb") as stream:
                 plistlib.dump({"CFBundleIdentifier": f"{trial.BUNDLE_PREFIX}.{configuration.lower()}",
                                "CFBundleName": "OpenDuckFrame", "CFBundleDisplayName": "OpenDuckFrame",
-                               "CFBundleExecutable": "OpenDuckFrame", "SUFeedURL": "must-be-removed"}, stream)
+                               "CFBundleExecutable": "OpenDuckFrame", "SUFeedURL": "must-be-removed",
+                               "SUAutomaticallyUpdate": True, "SUScheduledCheckInterval": 14400}, stream)
         if command[0].endswith("/bundle_libs.sh"):
             # The signer must see the final Info.plist and sanitized, unchanged weights.
             app = Path(command[1])
@@ -67,6 +68,8 @@ class TrialBuildTests(unittest.TestCase):
                 info = plistlib.load(stream)
             self.assertIs(info["ODFExperimentTrial"], True)
             self.assertNotIn("SUFeedURL", info)
+            self.assertNotIn("SUAutomaticallyUpdate", info)
+            self.assertNotIn("SUScheduledCheckInterval", info)
         return subprocess.CompletedProcess(command, 0)
 
     def invoke(self, runner):

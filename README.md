@@ -53,9 +53,12 @@ certificate, so Screen Recording and Accessibility access carry over to later
 updates. When updating from 0.8.1 or earlier, macOS may ask once more for any of
 them the app uses. Apple silicon and macOS 14+ are required.
 
-The app checks for signed updates and lets you choose when to install them.
-You can also use **OpenDuckFrame → Check for Updates**, or disable automatic
-checks from the same menu. Updating never uploads your media.
+For community builds, check for updates from the workbench toolbar, next to
+Settings. A red dot and **Update** appear when a newer version is available.
+Settings shows version details, the last check and the automatic check switch.
+The app checks on launch unless it checked within the last 15 minutes, then
+normally every four hours while running. [Update checks](docs/quick-start.md#check-for-updates)
+use a signed feed and do not upload your media.
 
 ### Quality Workbench
 

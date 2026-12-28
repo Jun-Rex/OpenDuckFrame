@@ -2724,6 +2724,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     func windowDidResize(_ notification: Notification) {
         guard let window else { return }
         updateLayout(size: window.frame.size)
+#if !SP_APP_STORE
+        fitUpdateToolbar()
+#endif
     }
 
     private func updateLayout(size: NSSize) {
@@ -2792,24 +2795,22 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         window.toolbarStyle = .unified
         window.titleVisibility = .hidden
         window.title = "OpenDuckFrame"
+#if !SP_APP_STORE
+        fitUpdateToolbar()
+#endif
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         let compare: [NSToolbarItem.Identifier] = SPRifeExperiments.available && !SPRifeExperiments.airBeta ? [ToolbarID.compare] : []
         var items = [ToolbarID.brand, .flexibleSpace, ToolbarID.pages, .flexibleSpace] + compare
 #if !SP_APP_STORE
-        if SPSoftwareUpdater.hasAvailableUpdate { items.append(ToolbarID.update) }
+        if SPSoftwareUpdater.isConfigured { items.append(ToolbarID.update) }
 #endif
         return items + [ToolbarID.settings]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        let items = toolbarDefaultItemIdentifiers(toolbar)
-#if !SP_APP_STORE
-        return items.contains(ToolbarID.update) ? items : items + [ToolbarID.update]
-#else
-        return items
-#endif
+        toolbarDefaultItemIdentifiers(toolbar)
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
@@ -2857,28 +2858,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             item.visibilityPriority = .low
 #if !SP_APP_STORE
         case ToolbarID.update:
-            let label = EnhancementText.t("Update Available", "有可用更新")
-            let symbol = NSImage(systemSymbolName: "arrow.down.to.line", accessibilityDescription: label) ?? NSImage()
-            let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
-                symbol.draw(in: rect)
-                NSColor.systemBlue.set()
-                rect.fill(using: .sourceAtop)
-                return true
-            }
-            image.isTemplate = false
-            let button = NSButton(image: image, target: self, action: #selector(checkForUpdates))
-            button.isBordered = false
-            button.setAccessibilityLabel(label)
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: 32, height: 32))
-            container.wantsLayer = true
-            container.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.12).cgColor
-            container.layer?.cornerRadius = 16
-            button.frame = container.bounds
-            button.autoresizingMask = [.width, .height]
-            container.addSubview(button)
-            item.view = container
-            item.label = label
-            item.toolTip = label
+            guard SPSoftwareUpdater.isConfigured else { return nil }
+            let button = NSButton(title: "", target: self, action: #selector(checkForUpdates))
+            button.bezelStyle = .texturedRounded
+            item.view = button
+            refreshUpdateItem(item)
             item.visibilityPriority = .high
 #endif
         case ToolbarID.settings:
@@ -2896,15 +2880,51 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
 #if !SP_APP_STORE
-    @objc private func updateAvailabilityChanged() {
-        guard let toolbar = window?.toolbar else { return }
-        let index = toolbar.items.firstIndex { $0.itemIdentifier == ToolbarID.update }
-        if SPSoftwareUpdater.hasAvailableUpdate, index == nil,
-           let settingsIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == ToolbarID.settings }) {
-            toolbar.insertItem(withItemIdentifier: ToolbarID.update, at: settingsIndex)
-        } else if !SPSoftwareUpdater.hasAvailableUpdate, let index {
-            toolbar.removeItem(at: index)
+    private func refreshUpdateItem(_ item: NSToolbarItem) {
+        guard let button = item.view as? NSButton else { return }
+        let available = SPSoftwareUpdater.hasAvailableUpdate
+        let checking = SPSoftwareUpdater.isChecking
+        let label = checking ? EnhancementText.t("Checking for updates…", "正在检查更新…")
+            : (available ? EnhancementText.t("Update Available", "有新版本") : EnhancementText.t("Check for Updates…", "检查更新…"))
+        if available {
+            let dot = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { _ in
+                NSColor.systemRed.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 1, y: 1, width: 8, height: 8)).fill()
+                return true
+            }
+            dot.isTemplate = false
+            button.image = dot
+            button.imagePosition = .imageLeading
+            button.title = EnhancementText.t("Update", "有新版本")
+        } else {
+            button.image = NSImage(systemSymbolName: checking ? "hourglass" : "arrow.down.circle", accessibilityDescription: nil)
+            button.imagePosition = .imageOnly
+            button.title = ""
         }
+        button.isEnabled = SPSoftwareUpdater.canCheckForUpdates
+        item.label = label
+        item.toolTip = label
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+    }
+
+    // At narrow widths keep the application icon and make room for the
+    // update label without moving the action into the overflow menu.
+    private func fitUpdateToolbar() {
+        guard let toolbar = window?.toolbar,
+              let brand = toolbar.items.first(where: { $0.itemIdentifier == ToolbarID.brand })?.view as? NSStackView,
+              let name = brand.views.last as? NSTextField,
+              let update = toolbar.items.first(where: { $0.itemIdentifier == ToolbarID.update })?.view as? NSButton else { return }
+        let compact = !update.title.isEmpty && (window?.frame.width ?? 0) < 640
+        if name.isHidden != compact { name.isHidden = compact }
+    }
+
+    @objc private func updateAvailabilityChanged() {
+        if let item = window?.toolbar?.items.first(where: { $0.itemIdentifier == ToolbarID.update }) {
+            refreshUpdateItem(item)
+            fitUpdateToolbar()
+        }
+        refreshUpdateSettings()
     }
 
     @objc private func checkForUpdates() { SPSoftwareUpdater.checkForUpdates() }
@@ -7651,21 +7671,87 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if let url = components.url { NSWorkspace.shared.open(url) }
     }
 
+#if !SP_APP_STORE
+    private let automaticUpdateControl = NSSwitch()
+    private let checkUpdateButton = NSButton()
+    private let installedVersionLabel = NSTextField(labelWithString: "")
+    private let latestVersionLabel = NSTextField(labelWithString: "")
+    private let lastCheckLabel = NSTextField(labelWithString: "")
+
+    private func updateSettingsGroup() -> NSView {
+        checkUpdateButton.bezelStyle = .rounded
+        checkUpdateButton.target = self
+        checkUpdateButton.action = #selector(checkForUpdates)
+        automaticUpdateControl.controlSize = .small
+        automaticUpdateControl.target = self
+        automaticUpdateControl.action = #selector(automaticChecksChanged)
+        let automatic = NSTextField(labelWithString: EnhancementText.t("Automatically check for updates", "自动检查更新"))
+        for field in [installedVersionLabel, latestVersionLabel, lastCheckLabel] {
+            field.lineBreakMode = .byTruncatingTail
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+        for field in [latestVersionLabel, lastCheckLabel] {
+            field.font = WorkbenchStyle.captionFont
+            field.textColor = .secondaryLabelColor
+        }
+        func row(_ title: NSTextField, _ detail: NSTextField, _ action: NSView) -> NSView {
+            let fields = column([title, detail], spacing: 3)
+            let line = NSStackView(views: [fields, action])
+            line.alignment = .centerY
+            line.distribution = .fill
+            fields.setHuggingPriority(.init(1), for: .horizontal)
+            action.setContentHuggingPriority(.required, for: .horizontal)
+            action.setContentCompressionResistancePriority(.required, for: .horizontal)
+            return FormRow(line, padding: 9)
+        }
+        return formGroup([row(installedVersionLabel, latestVersionLabel, checkUpdateButton),
+                          row(automatic, lastCheckLabel, automaticUpdateControl)])
+    }
+
+    private func refreshUpdateSettings() {
+        guard SPSoftwareUpdater.isConfigured, checkUpdateButton.superview != nil else { return }
+        installedVersionLabel.stringValue = EnhancementText.t("Current version", "当前版本") + " " + SPSoftwareUpdater.currentVersion
+        let available = SPSoftwareUpdater.hasAvailableUpdate
+        if let latest = SPSoftwareUpdater.latestVersion {
+            latestVersionLabel.stringValue = EnhancementText.t("Latest version", "最新版本") + " " + latest
+        } else {
+            latestVersionLabel.stringValue = EnhancementText.t("Latest version unknown", "最新版本未知")
+        }
+        latestVersionLabel.textColor = available ? .labelColor : .secondaryLabelColor
+        if SPSoftwareUpdater.isChecking {
+            lastCheckLabel.stringValue = EnhancementText.t("Checking for updates…", "正在检查更新…")
+        } else if let date = SPSoftwareUpdater.lastCheckDate {
+            let result = SPSoftwareUpdater.lastCheckFailed
+                ? EnhancementText.t("Check failed", "检查失败") : EnhancementText.t("Last checked", "上次检查")
+            lastCheckLabel.stringValue = result + " " + DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+        } else {
+            lastCheckLabel.stringValue = SPSoftwareUpdater.lastCheckFailed
+                ? EnhancementText.t("Check failed", "检查失败") : EnhancementText.t("Never checked", "尚未检查")
+        }
+        for field in [installedVersionLabel, latestVersionLabel, lastCheckLabel] { field.toolTip = field.stringValue }
+        checkUpdateButton.title = available ? EnhancementText.t("View Update…", "查看更新…")
+            : EnhancementText.t("Check for Updates…", "检查更新…")
+        checkUpdateButton.isEnabled = SPSoftwareUpdater.canCheckForUpdates
+        automaticUpdateControl.setAccessibilityLabel(EnhancementText.t("Automatically check for updates", "自动检查更新"))
+        automaticUpdateControl.state = SPSoftwareUpdater.automaticChecksEnabled ? .on : .off
+    }
+
+    @objc private func automaticChecksChanged() {
+        SPSoftwareUpdater.setAutomaticChecks(automaticUpdateControl.state == .on)
+        refreshUpdateSettings()
+    }
+#endif
+
     @objc private func showSettings() {
         if settingsWindow == nil {
             let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 484, height: 260),
                                  styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false
-            let content = NSView()
             let stack = settingsContent()
-            stack.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(stack)
-            NSLayoutConstraint.activate([
-                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: WorkbenchStyle.edge),
-                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: WorkbenchStyle.stageMargin),
-                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -WorkbenchStyle.stageMargin),
-            ])
-            panel.contentView = content
+            let scroll = scrolled(stack, inset: WorkbenchStyle.edge)
+            scroll.translatesAutoresizingMaskIntoConstraints = true
+            scroll.autoresizingMask = [.width, .height]
+            panel.contentView = scroll
             settingsStack = stack
             settingsWindow = panel
             // The login item can also change in System Settings.
@@ -7758,6 +7844,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         ])
         var sections: [NSView] = [interface, background, countdown, overlay]
 #if !SP_APP_STORE
+        if SPSoftwareUpdater.isConfigured { sections.insert(updateSettingsGroup(), at: 1) }
         if SPActivityPrivacy.shared != nil {
             let privacy = button(L("privacy.activity.manage"), #selector(openPrivacy))
             privacy.image = NSImage(systemSymbolName: "hand.raised", accessibilityDescription: "")
@@ -7794,6 +7881,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         version.font = WorkbenchStyle.captionFont
         version.textColor = .secondaryLabelColor
         let about = column([name, version], spacing: 1)
+#if !SP_APP_STORE
+        version.isHidden = SPSoftwareUpdater.isConfigured
+#endif
         let footer = NSStackView(views: [icon, about, NSView()])
         footer.alignment = .centerY
         footer.spacing = 6
@@ -7833,10 +7923,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         guard let panel = settingsWindow, let content = panel.contentView, let stack = settingsStack else { return }
         content.layoutSubtreeIfNeeded()
         let height = ceil(stack.fittingSize.height) + 2 * WorkbenchStyle.edge
-        guard height != content.frame.height else { return }
         var frame = panel.frameRect(forContentRect: NSRect(x: 0, y: 0, width: content.frame.width, height: height))
+        let screen = panel.screen ?? window?.screen ?? NSScreen.main
+        if let screen { frame.size.height = min(frame.height, screen.visibleFrame.height) }
+        guard frame.height != panel.frame.height else { return }
         frame.origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - frame.height)
-        panel.setFrame(frame, display: true)
+        panel.setFrame(panel.constrainFrameRect(frame, to: screen), display: true)
     }
 
     private func refreshEnhancementDelayControls() {
@@ -7897,6 +7989,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func refreshSettingsLanguage() {
+#if !SP_APP_STORE
+        refreshUpdateSettings()
+#endif
         refreshViewerControlSettings()
         refreshBackgroundControls()
         let code = AppLanguage.current
