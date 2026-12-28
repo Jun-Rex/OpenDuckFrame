@@ -705,7 +705,50 @@ private final class SourceSizeControls {
   live.lastStats["recentPredictedPresented"] = 8
   live.lastStats["recentInterpolatedPresented"] = 4
   live.refreshActions()
-  precondition(live.statusLabel.stringValue == "Last 2s · 8 predicted · 4 interpolated")
+  let recentGameFrames = "Last 2s · 8 predicted · 4 interpolated"
+  precondition(live.statusLabel.stringValue == recentGameFrames)
+  // A mixed 4× timeline stays at 4× while shedding interpolation work.
+  // Cumulative skipped phases must not leave the warning on after recovery.
+  let normalStats = live.lastStats
+  live.applied.tierID = "custom"
+  live.applied.rate = .multiplier(4)
+  live.applied.predictionPercent = 50
+  live.lastStats["favorsLatency"] = true
+  live.lastStats["rateRequestedMultiplier"] = 4
+  live.lastStats["rateEffectiveMultiplier"] = 4
+  live.lastStats["gameMixedSkippedPhases"] = 30
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == recentGameFrames)
+  live.lastStats["gameMixedRelief"] = true
+  live.refreshActions()
+  let relief = live.statusLabel.stringValue
+  precondition(relief == "High load · Adding fewer frames")
+  precondition(EnhancementText.translated(relief, chinese: true) == "负载较高，暂时减少插帧")
+  live.lastStats["predictionEnabled"] = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Prediction stopped. Standard game interpolation resumed.")
+  live.lastStats["predictionEnabled"] = true
+  live.lastStats["rateEffectiveMultiplier"] = 2
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.contains("retry 4×"))
+  live.lastStats["rateEffectiveMultiplier"] = 4
+  live.lastStats["nativeBudgetActive"] = true
+  live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Native frame rate")
+  live.lastStats["nativeBudgetActive"] = false
+  live.processor.resolvedPlan.scaleActive = true
+  live.statusLabel.stringValue = "Preparation failed"
+  live.statusLabel.textColor = .systemRed
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Preparation failed")
+  live.statusLabel.textColor = .labelColor
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == relief)
+  live.lastStats["gameMixedRelief"] = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == recentGameFrames)
+  live.lastStats = normalStats
   live.applied = ordinary
   let timingSample: [String: Any] = ["gameProcessingMs": 3.2, "mouseToPresentMs": 18.5, "mouseMonitorActive": true]
   precondition(GameFrameMetrics.text(timingSample, measure: true).contains("18.5 ms"))
@@ -1459,8 +1502,12 @@ private final class SourceSizeControls {
   }
   // Do not describe unsupported chroma siting as a playback error or a machine load issue.
   for (reason, detail) in [
+   ("文件 Apple 超分需要完整的 8 位 SDR 或 10 位 BT.709 SDR 视频帧及有效时间戳。", "8-bit SDR or 10-bit BT.709 SDR frame with a valid timestamp"),
+   ("文件 Apple 超分暂不支持这种色度采样位置，请保留原始画面格式。", "chroma layout. Keep the original picture format"),
+   ("文件 Apple 视频超分（逐帧实验）需要完整的 SDR 8 位 NV12、支持的 601/709 色彩和有效时间戳。", "8-bit NV12 SDR frames, BT.601 or BT.709"),
+   ("文件低延迟插帧当前需要完整的 SDR 8 位 NV12 和 BT.709 色彩。", "8-bit NV12 SDR frames with BT.709"),
    ("文件 Lanczos 需要 SDR 的 8 位 NV12 或 10 位 BT.709 视频。", "10-bit BT.709"),
-   ("文件 Lanczos 暂不支持这种色度采样位置，请保留原始画面格式。", "chroma layout"),
+   ("文件 Lanczos 暂不支持这种色度采样位置，请保留原始画面格式。", "chroma layout. Keep the original picture format"),
    ("MetalFX 需要完整的 SDR 视频帧、有效时间戳和受支持的色彩标记。", "color metadata"),
    ("10 位文件插帧需要色彩信息完整的 BT.709 SDR 视频。", "BT.709 SDR"),
    ("文件缩放需要已呈现的 8 位 SDR 或 10 位 BT.709 SDR 视频帧。", "10-bit BT.709 SDR")

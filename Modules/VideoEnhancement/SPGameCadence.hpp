@@ -31,6 +31,37 @@ inline double gameForecastLead(double interval, int multiplier, bool firstCovere
     return interval * (multiplier - (firstCovered ? 2 : 1)) / multiplier;
 }
 
+// On a mixed 4x timeline a predicted quarter leaves only two real
+// phases due after the next capture. Without it, asking for all three
+// can repeatedly miss the first deadline. Before stepping down the whole
+// game, try one midpoint on just those pairs. No prediction is added.
+struct GameMixedRelief {
+    enum Mode { full, mixed, single } mode = full;
+    uint64_t skipped = 0;
+    bool active() const { return mode != full; }
+
+    // Select a step only on sustained pressure. A single fast pair never
+    // upgrades the plan. The normal stable-playback window handles recovery.
+    bool begin(int multiplier, int percent, bool atLimit) {
+        if (multiplier != 4 || percent <= 0 || percent > 100 || (percent == 100 && !atLimit)) return false;
+        if (active() && !(mode == mixed && atLimit)) return false;
+        mode = atLimit ? single : mixed;
+        return true;
+    }
+
+    void fit(std::vector<SPScheduleOutput> &phases) {
+        if (!active()) return;
+        // With a forecast at 1/4, a single 3/4 interpolation keeps the
+        // maximum gap at half an interval when scaling has no time left.
+        if (phases.size() == 3) {
+            if (spCmp(phases[1].phase,{1,2})) return;
+        } else if (mode != single || phases.size() != 2 || spCmp(phases[1].phase,{3,4})) return;
+        skipped += phases.size() - 1;
+        phases[0] = phases[1];
+        phases.resize(1);
+    }
+};
+
 // A game may change rate without changing its capture mode. Work from the
 // accepted source timestamps, never from the speed of the inference queue.
 // Integer ratios retain each original's exact time, including 30000/1001.

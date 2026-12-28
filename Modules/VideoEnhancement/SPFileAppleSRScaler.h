@@ -26,6 +26,13 @@
                                     variant:(NSString * _Nonnull)variant picturesPerSecond:(double)rate
                                   sourceFPS:(double)sourceFPS
                                    onTiming:(void (^ _Nullable)(BOOL active))onTiming error:(NSError * _Nullable * _Nullable)error;
+/// The source's pixel format selects timing work only; no decoded images
+/// are retained or used for the synthetic concurrent probe.
+- (nullable instancetype)initWithSourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight
+                                outputWidth:(int)outputWidth outputHeight:(int)outputHeight
+                                    variant:(NSString * _Nonnull)variant picturesPerSecond:(double)rate
+                                   sourceFPS:(double)sourceFPS sourceFormat:(OSType)sourceFormat
+                                   onTiming:(void (^ _Nullable)(BOOL active))onTiming error:(NSError * _Nullable * _Nullable)error;
 /// Cumulative work accepted by active scaling, excluding original passthrough.
 /// The time covers color conversion, queueing and the asynchronous session.
 @property (nonatomic, readonly) uint64_t submittedPictures;

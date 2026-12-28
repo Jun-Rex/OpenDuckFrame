@@ -203,7 +203,10 @@ private struct Profile: Equatable {
 
         // Trying again helps only when nothing about the movie or the Mac rules it out.
         for (message, note) in [("苹果实时超分不支持当前视频尺寸或倍率。", SPScaleNoteSize), ("低延迟超分需要 macOS 26 或更高版本。", SPScaleNoteUnsupported),
-                                ("文件缩放当前仅支持 SDR 的 8 位 NV12 视频。", SPScaleNoteFormat), ("低延迟超分模型准备失败。", SPScaleNoteFailed)] {
+                                ("文件缩放需要已呈现的 8 位 SDR 或 10 位 BT.709 SDR 视频帧。", SPScaleNoteFormat),
+                                ("文件 Apple 超分需要完整的 8 位 SDR 或 10 位 BT.709 SDR 视频帧及有效时间戳。", SPScaleNoteFormat),
+                                ("文件 Apple 超分暂不支持这种色度采样位置，请保留原始画面格式。", SPScaleNoteFormat),
+                                ("低延迟超分模型准备失败。", SPScaleNoteFailed)] {
             let workbench = Workbench(), player = Player()
             workbench.apply(player)
             player.provider!(true, "")

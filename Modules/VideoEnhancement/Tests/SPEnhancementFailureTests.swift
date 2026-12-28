@@ -24,6 +24,8 @@ import Foundation
         ("RIFE 输出画面分配失败。", .resources),
         ("无法分配超分输出缓冲。 ", .resources),
         ("文件低延迟插帧当前需要完整的 SDR 8 位 NV12 和 BT.709 色彩。", .format),
+        ("文件 Apple 超分需要完整的 8 位 SDR 或 10 位 BT.709 SDR 视频帧及有效时间戳。", .format),
+        ("文件 Apple 超分暂不支持这种色度采样位置，请保留原始画面格式。", .format),
         ("RIFE 帧对的格式或色彩信息不兼容。", .format),
         ("Apple 视频超分暂不支持同时插帧，请先关闭帧生成。", .settings),
         ("倍率只接受 X2、X3、X4", .settings),

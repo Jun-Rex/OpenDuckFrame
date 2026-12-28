@@ -34,6 +34,8 @@ static int sourceIndex(CVPixelBufferRef b) {
     std::atomic<bool> busy;
 }
 @property BOOL usesFileEighthPhases;
+@property double fileGroupSeconds;
+@property (copy) void (^onProbe)(dispatch_block_t);
 @end
 
 @implementation FileTestProvider
@@ -50,6 +52,11 @@ static int sourceIndex(CVPixelBufferRef b) {
         assert(p > 0 && p < 1 && (!self.usesFileEighthPhases || p * 8 == round(p * 8)));
         submitted.push_back(p);
         [out addObject:[[SPOwnedPixelBuffer alloc] initRetainingBuffer:a]];
+    }
+    if (phases.count > 1 && self.onProbe) {
+        self.onProbe(^{ done(token, out, 0, nil); });
+        self.onProbe = nil;
+        return YES;
     }
     // Both take longer than a 24 FPS pair lasts.
     auto &slow = phases.count > 1 ? slowGrid : slowMiddle;
@@ -174,6 +181,107 @@ static void checkBusyRetry() {
     puts("24 -> 120 beside a busy app: no original lost");
 }
 
+// Force the first multi-phase retry to finish at each of the five 25 -> 60
+// alignments. Keep A in the emitter until the worker has submitted the probe.
+// In the expiration case remove queue credit before the emitter can wait.
+static void checkProbeBoundary(int alignment, bool expire) {
+    const int turn = 245 + alignment;
+    constexpr int firstIndex = 10; // Start after the color cut at index 7.
+    const auto wait = [](dispatch_semaphore_t sem) {
+        assert(dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    };
+    constexpr int64_t anchor = 12345678;
+    std::atomic<int64_t> generation{1};
+    std::atomic<bool> seek{false}, first{false}, running{true}, paused{false}, active{false};
+    std::atomic<int> mode{SPFrameInterpolationModeDoubleRate};
+    std::atomic<uint64_t> epoch{1}, late{0};
+    // Ten seconds of wall time elapse on this pair, not the preceding one.
+    std::atomic<double> display{60}, speed{(turn - 0.5) / 250.0};
+    SPFrameGeneratorLiveState live{&generation, &seek, &mode, &epoch, &first, &running, &paused,
+                                    &display, &speed, &active, &late};
+    std::vector<Output> outputs;
+    auto *slots = &outputs;
+    std::atomic<size_t> depth{8};
+    auto *credit = &depth;
+    auto atA = dispatch_semaphore_create(0), releaseA = dispatch_semaphore_create(0);
+    auto atB = dispatch_semaphore_create(0), submitted = dispatch_semaphore_create(0);
+    SPFrameBudgetGenerator *g = [[SPFrameBudgetGenerator alloc] initWithDevice:MTLCreateSystemDefaultDevice()
+        logId:21 liveState:live enqueue:^PushResult(CVPixelBufferRef b, int64_t pts, int64_t gen, BOOL synthetic,
+            BOOL generated, CVPixelBufferRef, int64_t, uint64_t, uint64_t) {
+            int index = sourceIndex(b) - firstIndex;
+            slots->push_back({pts, gen, index, bool(generated)});
+            CVPixelBufferRelease(b);
+            if (!synthetic && index == turn - 1) {
+                dispatch_semaphore_signal(atA);
+                wait(releaseA);
+            }
+            if (!synthetic && index == turn) dispatch_semaphore_signal(atB);
+            return PushResult::Pushed;
+        } status:^(NSString *, BOOL, int){} queueDepth:^size_t{ return credit->load(); }];
+    SPFrameGeneratorMediaInfo info;
+    info.videoWidth = 320; info.videoHeight = 192; info.videoFps = 25; info.frameIntervalUs = 40000;
+    [g resetForNewMediaWithInfo:info];
+    FileTestProvider *provider = [FileTestProvider new];
+    provider.usesFileEighthPhases = YES;
+    provider.fileGroupSeconds = 0.080;
+    __block dispatch_block_t complete = nil;
+    provider.onProbe = ^(dispatch_block_t done) {
+        complete = done;
+        dispatch_semaphore_signal(submitted);
+    };
+    [g setPendingFileProvider:provider];
+    assert([g configureFileCadenceMode:1 numerator:60 denominator:1]);
+    [g applyModeReset:SPFrameInterpolationModeDoubleRate];
+    assert(g.reducedFileFPS == 50);
+    auto push = [&](int i) {
+        SPFrameGeneratorSubmitContext c;
+        c.generation = 1; c.ptsUs = anchor + i * 40000;
+        assert([g submitSourceBuffer:picture(i + firstIndex) context:c] == PushResult::Pushed);
+    };
+    for (int i = 0; i < turn; ++i) push(i);
+    wait(atA);
+    push(turn);
+    wait(submitted);
+    if (expire) {
+        depth = 1;
+        dispatch_semaphore_signal(releaseA);
+        wait(atB);
+        depth = 8;
+    }
+    complete();
+    complete = nil;
+    if (!expire) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (g.reducedFileFPS && std::chrono::steady_clock::now() < limit) usleep(100);
+        assert(g.reducedFileFPS == 0);
+        dispatch_semaphore_signal(releaseA);
+        wait(atB);
+    }
+    for (int i = turn + 1; i <= turn + 5; ++i) push(i);
+    [g breakPairChain];
+    while ([g pendingSourceFrameCount]) usleep(1000);
+    assert(g.reducedFileFPS == (expire ? 50 : 0));
+    [g shutdown];
+    size_t k = 0;
+    const int64_t seam = turn * 40000;
+    for (int64_t t = 0; t <= seam; t += 20000) {
+        assert(k < outputs.size() && outputs[k].pts == anchor + t);
+        if (t == seam - 20000) assert(outputs[k].generated == !expire);
+        if (t % 40000 == 0) assert(!outputs[k].generated && outputs[k].source == t / 40000);
+        ++k;
+    }
+    // Preserve the fixed grid's original anchor. B covers any tick less
+    // than half a display interval away. Retired probes stay at 2x instead.
+    const auto nextTick = int64_t(std::ceil(seam * 60 / 1e6 + 0.5));
+    for (int64_t i = expire ? turn * 2 + 1 : nextTick;; ++i) {
+        int64_t t = expire ? i * 20000 : (i * 1000000 + 30) / 60;
+        if (t > seam + 200000) break;
+        assert(k < outputs.size() && outputs[k].pts == anchor + t);
+        ++k;
+    }
+    assert(k == outputs.size());
+}
+
 static void checkFile(int n, int d, int hz, bool eighths) {
     std::atomic<int64_t> generation{1};
     std::atomic<bool> seek{false}, first{false}, running{true}, paused{false}, active{false};
@@ -254,6 +362,9 @@ static void checkFile(int n, int d, int hz, bool eighths) {
 
 int main() { @autoreleasepool {
     alarm(60);
+    for (int i = 0; i < 5; i++) checkProbeBoundary(i, false);
+    checkProbeBoundary(2, true);
+    puts("25 -> 60 recovery: all five alignments and expired probe passed");
     checkBusyRetry();
     for (bool originals : {false, true}) checkReduced(originals);
     for (int hz : {60, 120}) for (int n : {24, 25, 30, 24000, 30000})

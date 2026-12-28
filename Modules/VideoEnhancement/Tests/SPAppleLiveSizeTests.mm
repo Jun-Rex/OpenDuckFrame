@@ -567,13 +567,21 @@ static NSDictionary *runGameSpatialReuse(int multiplier) {
 
 // Simulate the decision that the lightest detail level is overloaded. The
 // scheduler, 4x session and submitted midpoint requests are all real.
-static NSDictionary *runGameRate() {
+static NSDictionary *runGameRate(bool slowPrediction = false) {
     SPLiveProcessor *p=[NSClassFromString(@"SPLiveProcessor") new];
     [p adoptSourceGeneration:1];
     SPLivePlanRequest *r=[NSClassFromString(@"SPLivePlanRequest") new];
     r.interpolationEnabled=YES; r.engineID=@"apple.lowlatency"; r.modelID=@"vt.llfi.temporal.2";
     r.captureSourceKind=SPLiveCaptureSourceKindWindow; r.rateKind=SPLiveRateMultiplier;
     r.multiplier=4; r.displayRefreshHz=120; r.favorsLatency=YES; r.lowLatencyProcessingPreset=720;
+    // A 15 FPS game can predict the first quarter but cannot safely
+    // predict the midpoint. Relief must interpolate it from real inputs.
+    const int fps=slowPrediction ? 15 : 36;
+    if (slowPrediction) {
+        r.displayRefreshHz=60;
+        r.predictsGameFrames=YES;
+        r.predictionPercent=100;
+    }
     [p updateRequest:r];
     NSMutableArray *pictures=[NSMutableArray array];
     for (int i=0;i<8;++i) [pictures addObject:CFBridgingRelease(moviePicture(1280,720,i))];
@@ -581,10 +589,10 @@ static NSDictionary *runGameRate() {
     const uint64_t startTime=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     auto play=^(int count) {
         for (int i=0;i<count;++i) {
-            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%8] ptsNum:pts ptsDen:36 host:mach_absolute_time() generation:1];
+            [p pushPixelBuffer:(__bridge CVPixelBufferRef)pictures[pts%8] ptsNum:pts ptsDen:fps host:mach_absolute_time() generation:1];
             ++pts;
             // Absolute deadlines prevent sleep rounding from drifting past the 150 ms clock reset.
-            uint64_t next=startTime+pts*1000000000ULL/36, now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t next=startTime+pts*1000000000ULL/fps, now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (next>now) usleep((useconds_t)((next-now)/1000));
         }
     };
@@ -611,8 +619,12 @@ static NSDictionary *runGameRate() {
         [after[@"rateBudgetLimit"] isEqual:@"compute"] && ![after[@"rateBudgetPassthrough"] boolValue] &&
         [after[@"configVersion"] isEqual:quad[@"configVersion"]] && [after[@"clockEpoch"] isEqual:quad[@"clockEpoch"]] &&
         inputs>=68 && scheduled==inputs && made>0 && ![after[@"syntheticFail"] intValue];
+    if (slowPrediction) {
+        ok &= [after[@"predictionEnabled"] boolValue] && [after[@"predictionPercent"] intValue]==100 &&
+              !delta(@"predictedFrames") && made>=inputs-1 && made<=inputs+1;
+    }
     [p stop];
-    return @{@"case":@"Game 4x overload to 2x", @"ok":@(ok), @"quadPhases":@(first),
+    return @{@"case":slowPrediction ? @"Slow game prediction under 2x relief" : @"Game 4x overload to 2x", @"predicted":@(delta(@"predictedFrames")), @"ok":@(ok), @"quadPhases":@(first),
         @"quadInputs":@([quad[@"pumpedInputSequence"] intValue]-[start[@"pumpedInputSequence"] intValue]),
         @"plan":@[quad[@"configVersion"] ?: @0,before[@"configVersion"] ?: @0,after[@"configVersion"] ?: @0],
         @"clock":@[quad[@"clockEpoch"] ?: @0,before[@"clockEpoch"] ?: @0,after[@"clockEpoch"] ?: @0],
@@ -999,12 +1011,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {
         if (argc>2 && !strcmp(argv[2],"game")) {
             NSMutableDictionary *result=[runGameRate() mutableCopy];
+            result[@"slowPrediction"]=runGameRate(true);
             NSDictionary *scaled=runGameSpatialReuse(2);
             NSDictionary *quadScale=runGameSpatialReuse(4);
             result[@"spatialQuad"]=quadScale;
             result[@"spatialReuse"]=scaled;
             result[@"cacheGuards"]=@(runLiveInputReuse());
-            result[@"ok"]=@([result[@"ok"] boolValue] && [scaled[@"ok"] boolValue] && [quadScale[@"ok"] boolValue] && [result[@"cacheGuards"] boolValue]);
+            result[@"ok"]=@([result[@"ok"] boolValue] && [scaled[@"ok"] boolValue] && [quadScale[@"ok"] boolValue] && [result[@"slowPrediction"][@"ok"] boolValue] && [result[@"cacheGuards"] boolValue]);
             NSData *json=[NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:nil];
             fwrite(json.bytes,1,json.length,stdout); putchar('\n');
             exit([result[@"ok"] boolValue]?0:1);

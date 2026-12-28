@@ -372,6 +372,7 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
     double base = _bufferSecondsRequested, now = _bufferSecondsRequested;
     unsigned cap = 0;
     _memoryFits = true;
+    bool regionAllowed = false;
     if (_bufferForced) {
         if (_memoryPressure == SPBudgetMemoryPressure::Warn) now *= policy.warnFactor;
         else if (_memoryPressure == SPBudgetMemoryPressure::Critical) { now = std::min(now, policy.minSeconds); cap = 1; }
@@ -398,9 +399,12 @@ struct SPBudgetEmitStat { uint8_t covered = 0; uint8_t toggled = 0; float benefi
         now = plan.seconds;
         _memoryFits = normal.fits;
         _memoryRequiredGB = normal.requiredGB;
+        regionAllowed = plan.fileRegionFits && !normal.fileDoubleLimit;
         if ((!fileNV12 && plan.sessions < _memoryDesiredSessions) || _memoryPressure == SPBudgetMemoryPressure::Critical)
             cap = plan.sessions;
     }
+    if ([_activeFileProvider respondsToSelector:@selector(setFileRegionAllowed:)])
+        [_activeFileProvider setFileRegionAllowed:regionAllowed];
     _memoryCap = cap;
     _bufferSeconds = now;
     _ringCapacityBase = std::max<size_t>(8, (size_t)std::ceil(base * fps));
@@ -646,8 +650,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             entry.pair.eligible = true;
             entry.pair.state = SPBudgetPairState::Idle;
         }
-    } else if (!entry.offGrid) {
-        entry.scheduledSource &= _fileDisplay.keep(entry.sourceSlotUs, _activeFileRate.fps);
+    } else {
+        if (!entry.offGrid) entry.scheduledSource &= _fileDisplay.keep(entry.sourceSlotUs, _activeFileRate.fps);
         auto &slots = entry.scheduledBetween;
         slots.erase(std::remove_if(slots.begin(), slots.end(), [&](const auto &event) {
             return !_fileDisplay.keep(event.ptsUs, _activeFileRate.fps);
@@ -1295,6 +1299,34 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 
     // Never map a decoded surface while holding the emission lock.
     const auto scene = eligible && fileProviderSelected ? spFileSceneSignature(buffer) : SPFileSceneSignature{};
+    // The cold preflight measures a full-image model. On a rigid pan the
+    // original pair itself may supply every phase at original resolution.
+    // Inspect the first real pair outside the emission lock. Its identity and
+    // compatibility must still match after we wait for room in the ring.
+    uint64_t translatedFrom = 0;
+    if (eligible && fileProviderSelected) {
+        id<SPFileFrameProvider> provider = nil;
+        CVPixelBufferRef previous = nullptr;
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> lock(_mtx);
+            if (_fileDisplay.canStartFromOriginals() && !_thermalCap && _ring.size() == 1 &&
+                _ring.back().eligible && _ring.back().generation == generation && _ring.back().epoch == policyEpoch &&
+                [_activeFileProvider respondsToSelector:@selector(canTranslateFileFrame:current:)]) {
+                provider = _activeFileProvider;
+                previous = CVPixelBufferRetain(_ring.back().buffer);
+                seq = _ring.back().seq;
+            }
+        }
+        if (previous) {
+            auto a = _fileProviderInput.copy(previous);
+            auto b = _fileProviderInput.copy(buffer);
+            if (a && b && [provider canTranslateFileFrame:a current:b]) translatedFrom = seq;
+            if (a) CVPixelBufferRelease(a);
+            if (b) CVPixelBufferRelease(b);
+            CVPixelBufferRelease(previous);
+        }
+    }
     SPFrameBudgetMetal *metal = nil;
     id<MTLTexture> prevProbe = nil;
     bool probePrev = false;
@@ -1339,6 +1371,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             prev.pair.eligible = true;
             prev.pair.cut = cutBefore;
             prev.deltaUs = delta;
+            if (!cutBefore && translatedFrom == prev.seq && !_thermalCap && _fileDisplay.canStartFromOriginals())
+                _fileDisplay.divisor = 1;
             if (_fileDisplay.played(_fileWait, delta / std::max(rc.playbackRate, 0.01))) [self clearCoverageLocked];
             probePrev = metal != nil && prev.probeTex != nil && prev.probeCommitted;
             prevProbe = prev.probeTex;
@@ -1373,10 +1407,21 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 if (_fileEighths) spFileEighthPhase(event);
                 if (event.action == SPScheduleAction::PresentSource) {
                     auto &source = event.sourceIdentity == entry.seq ? entry : _ring.back();
+                    // An original on the reduced timeline already has its own
+                    // slot, even if an eighth rounds back to it after recovery.
+                    if (source.offGrid) continue;
                     source.scheduledSource = true;
                     source.sourceSlotUs = event.ptsUs;
                 } else if (!_ring.empty() && event.frameA == _ring.back().seq) {
-                    _ring.back().scheduledBetween.push_back(event);
+                    auto &previous = _ring.back();
+                    // The last off-grid original occupies the nearest tick.
+                    // Keep the original grid anchor for all subsequent ticks.
+                    if (previous.offGrid && _fileDisplay.divisor > 0) {
+                        const auto rate = _activeFileRate.fps;
+                        const auto halfSlot = std::llround(500000. * _fileDisplay.divisor * rate.den / rate.num);
+                        if (event.ptsUs - previous.ptsUs < halfSlot) continue;
+                    }
+                    previous.scheduledBetween.push_back(event);
                 }
             }
             if (!_ring.empty()) {
@@ -1607,16 +1652,21 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
             _fileJobPeriodUs = a.deltaUs / std::max(_live.playbackRate->load(), 0.01);
             // Retry only with real queue credit. Sparse, hot or paused
             // playback keeps using the ordinary midpoint and its deadline.
-            const bool probe = _fileDisplay.needsProbe() && _fileEighths && a.offGrid &&
+            const bool hasCredit = _fileDisplay.recoveryPhases && _fileEighths && a.offGrid &&
                 phases.count == 1 && phases.firstObject.doubleValue == 0.5 &&
                 !_thermalCap && !_live.paused->load() && !_live.seekPending->load() &&
                 _queueDepth && _fileWait.waitUs(_queueDepth(), _fileJobPeriodUs,
                                                  _fileJobPeriodUs / 2, false) >= _fileJobPeriodUs;
+            _fileDisplay.regionReady(hasCredit && [provider respondsToSelector:@selector(fileRegionReady)] &&
+                                      [provider respondsToSelector:@selector(canProbeFileRegion:current:)] &&
+                                      [provider fileRegionReady]);
+            bool probe = hasCredit && _fileDisplay.needsProbe();
+            const bool checkRegion = probe && _fileDisplay.compactProbe;
             _fileJobProbing = probe;
             if (probe) {
                 [phases insertObject:@0.375 atIndex:0];
-                if (_fileDisplay.recoveryPhases >= 3) [phases addObject:@0.75];
-                if (_fileDisplay.recoveryPhases >= 4) [phases addObject:@0.875];
+                if (_fileDisplay.probePhases() >= 3) [phases addObject:@0.75];
+                if (_fileDisplay.probePhases() >= 4) [phases addObject:@0.875];
             }
             const NSUInteger limit = _fileEighths ? 4 : 3;
             const bool restorePrecision = _fileEighths && sp::FileSDRInput::is10Bit(fa);
@@ -1647,6 +1697,15 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 }
                 CVPixelBufferRelease(fa); CVPixelBufferRelease(fb);
                 fa=pa; fb=pb;
+            }
+            // The previous region cannot qualify the current image. If
+            // motion just spread, submit the scheduled midpoint only.
+            if (checkRegion && ![provider canProbeFileRegion:fa current:fb]) {
+                std::lock_guard<std::mutex> lock(_mtx);
+                _fileJobProbing = probe = false;
+                _fileDisplay.compactProbe = false;
+                [phases removeAllObjects];
+                [phases addObject:@0.5];
             }
             SPFRCPhasesCompletion done=^(uint64_t returned,NSArray<SPOwnedPixelBuffer *> *outputs,double latency,NSError *error){
                 (void)latency;SPFrameBudgetGenerator *strong=weakSelf;
@@ -1896,13 +1955,10 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         _fileProviderBusy=false;
         current=provider==_activeFileProvider;
         if(current && generation==_live.generation->load() && policy==_live.policyEpoch->load()) {
-            if (!error) {
-                const int64_t elapsed = spNowUs() - _fileJobStartUs;
-                if (_fileJobProbing) {
-                    if (outputs.count == 1 && _fileDisplay.finishProbe(_fileWait, elapsed, _fileJobPeriodUs))
-                        [self clearCoverageLocked];
-                } else [self recordFileGroupLocked:elapsed period:_fileJobPeriodUs];
-            }
+            const int64_t elapsed = spNowUs() - _fileJobStartUs;
+            if (!error && !_fileJobProbing)
+                [self recordFileGroupLocked:elapsed period:_fileJobPeriodUs];
+            bool accepted = false;
             // A deadline can retire the pair before its callback. A current
             // provider's real failure must still be reported and stop retries.
             if(error){_fileProviderFailed=true;_publishedActive=NO;failed=YES;}
@@ -1912,10 +1968,16 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                 if(!error && required>0 && outputs.count==required){
                     for(SPOwnedPixelBuffer *box in outputs)entry.generatedBetween.push_back(CVPixelBufferRetain(box.buffer));
                     entry.pair.state=SPBudgetPairState::Ready;_counters.generated.fetch_add(required);_filledOnce=true;
+                    accepted = true;
                     if(!_publishedActive){_publishedActive=YES;_publishedCode=static_cast<int>(SPInterpolationPolicyCode::Active);_lastStatusText=@"文件插帧运行中。";publishActive=YES;}
                 }else { entry.pair.state=SPBudgetPairState::Skipped;_fileProviderFailed=true;_publishedActive=NO;failed=YES; }
                 break;
             }
+            // A probe can finish within one source interval yet miss its
+            // shrinking queue deadline. Back off if its slot already retired.
+            if (_fileJobProbing && !error &&
+                _fileDisplay.finishProbe(_fileWait, accepted ? elapsed : 0, _fileJobPeriodUs))
+                [self clearCoverageLocked];
         }
     }
     if(publishActive) [self publishStatus:@"文件插帧运行中。" active:YES code:static_cast<int>(SPInterpolationPolicyCode::Active)];

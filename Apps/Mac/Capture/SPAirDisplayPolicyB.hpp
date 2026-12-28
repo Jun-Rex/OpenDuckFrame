@@ -116,6 +116,57 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
     return result;
 }
 
+// A display link can hand out a target two refreshes ahead of its
+// submission deadline. At 3x/4x a late callback can then discard a
+// just-ready original in favour of a prediction still in the future.
+struct GameBurstSelection {
+    unsigned spareSlots = 0;
+    int64_t lastDisplayNs = 0;
+
+    void apply(Decision &d, const std::vector<sp::DisplayQueueFrame> &frames,
+               int64_t displayNs, int64_t selectionNs, int64_t enqueuedNs) {
+        if (d.branch != Branch::boundedLag || d.selected >= d.prefixCount) {
+            *this = {};
+            return;
+        }
+        const auto slot = d.selected;
+        const auto &frame = frames[slot];
+        const __int128 tick = d.refreshPeriodNs;
+        // Only drain a tick of lag if every selection in two full 4x
+        // groups could have been made a refresh earlier. A late phase,
+        // empty slot, redraw or skipped frame invalidates that evidence.
+        constexpr unsigned window = 8;
+        if (displayNs <= lastDisplayNs || displayNs - static_cast<__int128>(lastDisplayNs) > tick * 3 / 2)
+            spareSlots = 0;
+        lastDisplayNs = displayNs;
+        if (slot || !frame.counts || frame.redraw || enqueuedNs <= 0 ||
+            enqueuedNs > selectionNs - tick || frame.logicalTargetNs > displayNs - tick)
+            spareSlots = 0;
+        else if (spareSlots < window) ++spareSlots;
+        if (!frame.synthetic || frame.redraw || !frame.counts) return;
+        if (slot) {
+            const auto &source = frames[slot - 1];
+            // Charge at most one missed refresh to a just-due original.
+            // The following selection still uses the unmodified targets.
+            if (!source.synthetic && !source.redraw && source.counts &&
+                source.logicalTargetNs > 0 && source.logicalTargetNs > selectionNs - tick &&
+                source.logicalTargetNs <= displayNs && source.logicalTargetNs < frame.logicalTargetNs &&
+                frame.logicalTargetNs > selectionNs &&
+                source.logicalTargetNs > displayNs - 3 * tick)
+                --d.selected;
+            return;
+        }
+        if (spareSlots < window || slot + 1 >= d.prefixCount ||
+            frame.logicalTargetNs >= displayNs - tick * 3 / 2) return;
+        const auto &next = frames[slot + 1];
+        if (!next.synthetic && !next.redraw && next.counts &&
+            next.logicalTargetNs > frame.logicalTargetNs && next.logicalTargetNs <= displayNs) {
+            ++d.selected;
+            spareSlots = 0;
+        }
+    }
+};
+
 // Updated only for actual newly created display-slot tokens. Each slot keeps
 // its own copy so later observations cannot change that slot's policy input.
 struct RefreshHistory {

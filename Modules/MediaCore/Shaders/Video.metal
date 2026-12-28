@@ -930,3 +930,38 @@ kernel void spFileLanczos10(texture2d<float, access::read> input [[texture(0)]],
     const float2 code = clamp(round(sum * (65535.0f / 64.0f)), 0.0f, 1023.0f);
     output.write(float4(code * (64.0f / 65535.0f), 0.0f, 1.0f), gid);
 }
+
+// Low-latency Apple SR works on the top eight bits. Recover the missing
+// precision from the actual P010 input, in its original Y / CbCr range.
+// On a smooth ramp the model can introduce 8-bit steps. Use the entire
+// 10-bit interpolation there. At edges retain the model's change relative
+// to the same bilinear filter applied to its 8-bit working image.
+static float spAppleCode(float4 v, float4 w, float model) {
+    v=round(v*(65535.0f/64.0f));
+    float2 high=max(v.xy,v.zw), low=min(v.xy,v.zw);
+    float gain=smoothstep(4.0f,16.0f,max(high.x,high.y)-min(low.x,low.y));
+    return dot(v,w)+gain*(model-dot(floor(v*0.25f),w))*4.0f;
+}
+
+kernel void spFileAppleSR10(texture2d<float> source [[texture(0)]],
+                            texture2d<float, access::read> scaled [[texture(1)]],
+                            texture2d<float, access::write> output [[texture(2)]],
+                            constant float4 &layout [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const uint2 size(output.get_width(), output.get_height());
+    if (any(gid >= size)) return;
+    const float2 src(source.get_width(), source.get_height());
+    const float2 center = layout.xy;
+    const float2 pos = (float2(gid) + center) * src / float2(size) - center;
+    const float2 uv = (floor(pos)+1)/src;
+    const float2 f = fract(pos);
+    // Metal gather returns bottom-left, bottom-right, top-right, top-left.
+    const float4 w = float4(1-f.x,f.x,f.x,1-f.x)*float4(f.y,f.y,1-f.y,1-f.y);
+    constexpr sampler taps(coord::normalized,address::clamp_to_edge,filter::nearest);
+    const float2 model = round(scaled.read(gid).rg * 255.0f);
+    float2 v;
+    v.x = spAppleCode(source.gather(taps,uv, int2(0), component::x),w,model.x);
+    v.y = layout.z > 0 ? spAppleCode(source.gather(taps,uv, int2(0), component::y),w,model.y) : 0;
+    const float2 code = clamp(round(v), 0.0f, 1023.0f);
+    output.write(float4(code * (64.0f / 65535.0f), 0.0f, 1.0f), gid);
+}

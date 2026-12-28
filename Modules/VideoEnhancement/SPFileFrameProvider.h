@@ -18,6 +18,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (CGSize)fileInferenceSize;
 /// Median seconds for a preflighted group, or zero without a timing hint.
 - (double)fileGroupSeconds;
+/// The file budget may allow a second, smaller session for motion
+/// confined to part of the frame. It always runs at the original pitch.
+- (void)setFileRegionAllowed:(BOOL)allowed;
+- (BOOL)fileRegionReady;
+- (BOOL)canProbeFileRegion:(CVPixelBufferRef)a current:(CVPixelBufferRef)b;
+/// True only for a verified rigid translation with every phase on whole pixels.
+- (BOOL)canTranslateFileFrame:(CVPixelBufferRef)a current:(CVPixelBufferRef)b;
 /// A temporal model may require the genuine original immediately before A.
 - (BOOL)requiresPrecedingSource;
 - (BOOL)submitPreceding:(CVPixelBufferRef)preceding previous:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current

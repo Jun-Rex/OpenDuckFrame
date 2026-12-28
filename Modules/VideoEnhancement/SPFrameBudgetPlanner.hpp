@@ -246,6 +246,7 @@ struct SPBudgetMemoryPlan {
     bool fits = true;
     double requiredGB = 0.0;
     bool fileDoubleLimit = false;
+    bool fileRegionFits = false;
 };
 
 inline SPBudgetMemoryPlan spBudgetAllocate(uint64_t physicalBytes, uint64_t bytesPerFrame, uint64_t pixels, double fps,
@@ -304,7 +305,17 @@ inline SPBudgetMemoryPlan spFileNV12Plan(uint64_t physicalBytes, uint32_t width,
         SPBudgetMemoryPolicy sized = policy;
         sized.baseBytes += working + (16ULL << 20); // plus one retained adjacent-frame input
         sized.requestedSeconds = std::min(policy.requestedSeconds, std::max(policy.minSeconds, pairs / rate));
-        return spBudgetAllocate(physicalBytes, pairBytes / 2, inferencePixels, rate, 1, pressure, sized);
+        auto plan = spBudgetAllocate(physicalBytes, pairBytes / 2, inferencePixels, rate, 1, pressure, sized);
+        // The optional native patch and its pools must fit without taking
+        // a single slot away from the full-picture queue.
+        if (plan.fits && fixedFPS && group > 2 && pressure == SPBudgetMemoryPressure::Normal &&
+            inferencePixels == uint64_t(width)*height) {
+            const double limit = std::min(physicalBytes * policy.budgetFraction, double(policy.budgetCapBytes));
+            const double frames = std::max(8., std::ceil(plan.seconds * rate)) * pairBytes;
+            const double sessions = 1.5 * inferencePixels * policy.perSessionBytesPerPixel;
+            plan.fileRegionFits = sized.baseBytes + frames + sessions + (group + 2)*frameBytes <= limit;
+        }
+        return plan;
     };
     auto requested = allocate(std::max(2u, pictures));
     // Only adaptive fixed-rate playback may fall back to one midpoint.

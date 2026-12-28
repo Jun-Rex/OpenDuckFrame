@@ -285,6 +285,49 @@ static void forecastSlots() {
     for (int m : {0,1,5}) assert(!gameForecastPTS({0,1},{1,60},m,out));
 }
 
+static void mixedRelief(bool limited, int percent) {
+    GameMixedRelief budget;
+    assert(!budget.begin(2,60,limited) && !budget.begin(3,60,limited) && !budget.begin(4,0,limited) && !budget.begin(4,100,false) && !budget.begin(4,101,true));
+    assert(budget.begin(4,percent,limited) && !budget.begin(4,percent,limited));
+    SPRateRequest request;
+    request.multiplier=4;
+    SPRateScheduler scheduler;
+    assert(scheduler.reset(request, 1, {1,2}));
+    int generated=0, predicted=0, credit=0;
+    for (int i=0; i<=300; ++i) {
+        auto result=scheduler.push({{i,15}, uint64_t(i+1),1});
+        assert(result.reject==SPScheduleReject::None);
+        auto &events=result.events;
+        assert(events.back().action==SPScheduleAction::PresentSource);
+        assert(!spCmp(events.back().pts,{i,15}));
+        if (!i) continue;
+        events.pop_back();
+        credit+=percent;
+        const bool covered=credit>=100;
+        if (covered) {
+            credit-=100;
+            ++predicted;
+            events.erase(events.begin());
+        }
+        budget.fit(events);
+        assert(events.size()==(covered && !limited ? 2u : 1u));
+        const int first=limited && covered ? 3 : 2;
+        assert(!spCmp(events.front().phase,{first,4}) && !spCmp(events.front().pts,{(i-1)*4+first,60}));
+        if (covered) assert(!spCmp(events.back().phase,{3,4}));
+        generated+=int(events.size());
+    }
+    const uint64_t skipped = limited ? 600 - predicted : 240;
+    assert(predicted==3*percent && generated==(limited ? 300 : 480) && budget.skipped==skipped);
+    assert(generated+predicted+budget.skipped==900);
+    assert(budget.begin(4,percent,true)==!limited);
+    assert(!budget.begin(4,percent,false));
+    budget.mode=GameMixedRelief::full;
+    auto next=scheduler.push({{301,15},302,1});
+    next.events.pop_back();
+    budget.fit(next.events);
+    assert(next.events.size()==3 && budget.skipped==skipped);
+}
+
 static void switchGameRate() {
     SPRateScheduler scheduler;
     assert(scheduler.reset({}, 7, {1,2}));
@@ -363,6 +406,9 @@ static void gameJitter() {
 int main() {
     forecastSlots();
     gameJitter();
+    mixedRelief(false,60);
+    mixedRelief(true,60);
+    mixedRelief(true,100);
     gameFill(15,60,0,60);
     gameFill(20,120,0,80);
     gameFill(30,120,0,120);

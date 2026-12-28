@@ -172,14 +172,17 @@ static void checkRecovery(OSType format) {
     CVPixelBufferRelease(wrong);
     // First pixel in both inputs belongs to code 100, second only
     // in A, third only in B. Fourth pixel has no matching original.
-    const uint16_t first[]={400,401,410,800}, second[]={403,407,403,801};
+    // Fifth is a moving edge with a common residual. Sixth is unchanged
+    // but unrelated. Test the vectorized group and scalar tail alike.
+    const uint16_t first[]={400,401,410,800,803,803}, second[]={403,407,403,801,123,803};
     for(auto frame:{a,b,model}) {
         assert(!CVPixelBufferLockBaseAddress(frame,0));
         for(int plane=0;plane<2;++plane) {
             auto *p=CVPixelBufferGetBaseAddressOfPlane(frame,plane);
-            for(int x=0;x<4;++x) {
+            for(int base : {0,632}) for(int i=0;i<6;++i) {
+                const int x=base+i;
                 if(frame==model) static_cast<uint8_t *>(p)[x]=100;
-                else static_cast<uint16_t *>(p)[x]=(frame==a?first[x]:second[x])<<6;
+                else static_cast<uint16_t *>(p)[x]=(frame==a?first[i]:second[i])<<6;
             }
         }
         CVPixelBufferUnlockBaseAddress(frame,0);
@@ -188,10 +191,10 @@ static void checkRecovery(OSType format) {
         auto out=precision.copy(a,b,model,phase);
         assert(out && CVPixelBufferGetPixelFormatType(out)==format);
         assert(!CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
-        const unsigned expected[]={400+(phase*3+4)/8,401,403,400};
+        const unsigned expected[]={400+(phase*3+4)/8,401,403,400,403,400};
         for(int plane=0;plane<2;++plane){
             auto *p=static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(out,plane));
-            for(int x=0;x<4;++x)assert(p[x]==(expected[x]<<6));
+            for(int base : {0,632}) for(int i=0;i<6;++i)assert(p[base+i]==(expected[i]<<6));
         }
         CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
         CVPixelBufferRelease(out);
@@ -200,7 +203,7 @@ static void checkRecovery(OSType format) {
         assert(!CVPixelBufferLockBaseAddress(frame,kCVPixelBufferLock_ReadOnly));
         for(int plane=0;plane<2;++plane){
             auto *p=static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(frame,plane));
-            for(int x=0;x<4;++x)assert(p[x]==((frame==a?first[x]:second[x])<<6));
+            for(int base : {0,632}) for(int i=0;i<6;++i)assert(p[base+i]==((frame==a?first[i]:second[i])<<6));
         }
         CVPixelBufferUnlockBaseAddress(frame,kCVPixelBufferLock_ReadOnly);
     }

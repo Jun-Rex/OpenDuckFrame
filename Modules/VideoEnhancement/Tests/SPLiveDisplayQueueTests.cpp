@@ -969,7 +969,70 @@ static void testDisplayInterruption() {
     require(age >= 0 && age < 2*tick, "recovery displayed a stale backlog");
 }
 
+static void testBurstSelection() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    constexpr int64_t tick = 16666666, now = 4000000000LL;
+    GameBurstSelection burst;
+    RefreshHistory history;
+    history.observe(now - tick);
+    history.observe(now);
+    auto run = [&](const auto &frames, int64_t display, int64_t selection, bool enabled = true,
+                   int64_t jitter = 0) {
+        auto d = decide(frames, display, history.intervals, history.count, enabled);
+        burst.apply(d, frames, display, selection, selection - tick + jitter);
+        return d.selected;
+    };
+    // A display target 36 ms after selection superseded an original only
+    // 7 ms old with a not-yet-due prediction. Skip the prediction on the
+    // following tick, rather than shifting any subsequent target.
+    const auto selection = now - 36220000;
+    std::vector<DisplayQueueFrame> frames{
+        {{1,60}, now - 43350000, 1, true, false, false},
+        {{2,60}, now - 43350000 + tick, 2, true, false, true},
+        {{3,60}, now - 43350000 + 2*tick, 3, true, false, true},
+    };
+    require(decide(frames, now, history.intervals, history.count, true).selected == 1, "control drifted");
+    require(run(frames, now, selection) == 0, "burst prediction displaced a just-ready source");
+    require(run(frames, now, selection, false) == 2, "disabled policy changed");
+    // CA may select a drawable just before the original's logical target.
+    // The original is already in the queue and due by the frozen display.
+    const auto sourceTarget = frames.front().logicalTargetNs;
+    require(run(frames, now, sourceTarget - 140000) == 0,
+            "early selection replaced a due source with its following prediction");
+    require(run(frames, now, sourceTarget + tick) == 1, "a stale source escaped its deadline");
+    frames[1].redraw = true;
+    require(run(frames, now, selection) == 1, "a redraw was treated as a prediction");
+    frames[1].redraw = false;
+    require(run(frames, now, selection + tick) == 1, "source preference retained expired work");
+    frames.front().redraw = true;
+    require(run(frames, now, selection) == 1, "redraw was treated as a source");
+    frames.erase(frames.begin());
+    require(run(frames, now + tick, selection + tick) == 1, "protection prolonged a stale prediction");
+    frames[1].synthetic = false;
+    auto slot = [&](int i, int64_t jitter = 0) {
+        auto queue = frames;
+        for (auto &item : queue) item.logicalTargetNs += i*tick;
+        return run(queue, now + i*tick, selection + i*tick, true, jitter);
+    };
+    burst = {};
+    for (int i = 0; i < 7; ++i)
+        require(slot(i) == 0, "advanced without two ready groups");
+    require(slot(7, 1) == 0, "late phase did not block an advance");
+    for (int i = 8; i < 15; ++i)
+        require(slot(i) == 0, "reused stale readiness evidence");
+    for (int i = 16; i < 23; ++i)
+        require(slot(i) == 0, "missed display callback did not reset readiness");
+    require(slot(23) == 1, "late burst did not drain before a due source");
+    require(slot(24) == 0, "consecutive pairs lost a phase");
+    for (int i = 25; i < 31; ++i)
+        require(slot(i) == 0, "consecutive groups lost a phase");
+    frames[1].logicalTargetNs = now + 1;
+    require(slot(31) == 0, "burst advanced an original early");
+}
+
 int main() {
+    testBurstSelection();
     testNativeSelection();
     testGameRefreshJitter();
     testDisplayInterruption();

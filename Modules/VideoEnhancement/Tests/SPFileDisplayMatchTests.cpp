@@ -95,6 +95,58 @@ static void checkBudget() {
         assert(first.divisor == 1);
         rate.kind = SPRateKind::FixedFPS;
     }
+    {
+        SPFileDisplayBudget trial;
+        FileInferenceBudget wait;
+        rate.fps = {120,1};
+        trial.start(rate, 24, 1, 0.060);
+        trial.regionReady(true);
+        assert(!trial.needsProbe());
+        assert(!trial.played(wait, 500000));
+        trial.regionReady(true);
+        assert(trial.needsProbe());
+        trial.regionReady(false);
+        assert(!trial.needsProbe());
+        trial.regionReady(true);
+        assert(!trial.canStartFromOriginals());
+        assert(!trial.finishProbe(wait, 63000, film));
+        assert(!trial.played(wait, 1000000));
+        trial.regionReady(true);
+        assert(!trial.needsProbe() && trial.retryUs == 20000000);
+        assert(!trial.played(wait, 19000000));
+        assert(trial.needsProbe() && trial.finishProbe(wait, 19000, film));
+    }
+    // A cold regional group took 47 ms at 24 FPS. Require fresh
+    // eligibility, two seconds of cooldown, and
+    // the same processing deadline. Expired pairs get no early retry.
+    for (int elapsed : {0, 47000, 90000}) {
+        SPFileDisplayBudget trial;
+        FileInferenceBudget wait;
+        rate.fps = {120,1};
+        trial.start(rate, 24, 1, 0.060);
+        trial.played(wait, 500000);
+        trial.regionReady(true);
+        assert(!trial.finishProbe(wait, elapsed, film));
+        trial.played(wait, 1999999);
+        trial.regionReady(true);
+        assert(!trial.needsProbe());
+        trial.played(wait, 1);
+        trial.regionReady(false);
+        assert(!trial.needsProbe());
+        trial.regionReady(true);
+        assert(trial.needsProbe() == (elapsed == 47000));
+        if (trial.needsProbe()) {
+            assert(trial.probePhases() == 2);
+            auto recovered = trial;
+            assert(recovered.finishProbe(wait, 39500, film) && recovered.divisor == 2);
+            assert(recovered.reducedFPS(rate, 24) == 60);
+            assert(recovered.played(wait, 20000000) && recovered.divisor == 1);
+            assert(!trial.finishProbe(wait, 46000, film));
+            trial.played(wait, 2000000);
+            trial.regionReady(true);
+            assert(!trial.needsProbe() && trial.retryUs == 20000000);
+        }
+    }
     // Replay short bursts at 24 -> 60 and 24 -> 120. Neither should throw
     // seconds of decoded work off the requested grid when the sink is ahead.
     for (int hz : {60, 120}) {

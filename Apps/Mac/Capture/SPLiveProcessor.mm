@@ -2024,6 +2024,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     std::atomic<int64_t> _displayPreparationLeadNs;
     std::atomic<int64_t> _displayDeadlineLeadNs;
     spAirDisplayPolicyB::RefreshHistory _airDisplayRefreshHistory;
+    spAirDisplayPolicyB::GameBurstSelection _gameBurstSelection;
     spAirDisplayPolicyB::Decision _airRuleBLastDecision;
     uint64_t _airRuleBDecisionCount;
     std::size_t _airRuleBLastHistoryCount;
@@ -3224,6 +3225,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 
 - (void)resetAirDisplayPolicyLocked {
     _airDisplayRefreshHistory.reset();
+    _gameBurstSelection = {};
     _gameSelectionReserve = {};
     _gameSelectionReserveNs.store(0);
     _airRuleBLastDecision = {};
@@ -3500,10 +3502,15 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
             // without counting time already reserved by the display link.
             const auto game = _gamePresentation.load();
             const auto target = game == SPGameDisplayMode::nativeScaled ? slot->timing.deadlineNs : slot->timing.displayNs;
-            const auto ruleB = spAirDisplayPolicyB::decide(timings, target,
+            auto ruleB = spAirDisplayPolicyB::decide(timings, target,
                 slot->ruleBHistory.intervals, slot->ruleBHistory.count, ruleBEnabled, game == SPGameDisplayMode::pair,
                 game == SPGameDisplayMode::nativeOriginal ? lockAcquiredNs : 0,
                 game == SPGameDisplayMode::none ? 0 : slot->minimumPeriodNs);
+            if (game == SPGameDisplayMode::burst) {
+                const int64_t enqueuedNs = ruleB.selected < timings.size()
+                    ? SPHostToNs(_pendingPresentations[ruleB.selected].enqueueHost) : 0;
+                _gameBurstSelection.apply(ruleB, timings, target, lockAcquiredNs, enqueuedNs);
+            } else _gameBurstSelection = {};
             const auto selected = ruleB.selected;
             if (ruleBEnabled) {
                 _airRuleBLastDecision = ruleB; _airRuleBLastHistoryCount = slot->ruleBHistory.count;
@@ -4446,6 +4453,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     uint64_t _detailToken, _detailSwitches;
     sp::VideoDetailRetry _detailRetry;
     sp::GameRelief _gameRelief;
+    sp::GameMixedRelief _gameMixed;
     sp::GameCadence _gameCadence;
     BOOL _predictionBusy;
     SPGameInputMonitor *_gameInput;
@@ -5421,12 +5429,15 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"fixedSourceReused": @(_fixedSourceReused),
         @"fixedFallbackPresented": @(_fixedFallbackPresented),
         @"fixedFallbackReplaced": @(_fixedFallbackReplaced),
-        @"rateBudgetLimit": [NSString stringWithUTF8String:sp::rateBudgetLimitName(resting || reducedGame ? sp::RateBudgetLimit::Compute : _rateBudget.snapshot().limit)],
+        @"rateBudgetLimit": [NSString stringWithUTF8String:sp::rateBudgetLimitName(resting || reducedGame || _gameMixed.active() ? sp::RateBudgetLimit::Compute : _rateBudget.snapshot().limit)],
         @"rateBudgetDisplayCap": @(_rateBudget.snapshot().displayCap),
         @"rateBudgetDisplayCapChanges": @(_rateBudget.snapshot().displayCapChanges),
         @"rateBudgetRejectedPhases": @(_rifeBudgetRejectedPhases),
         @"rifeBudgetRejectedPhases": @(_rifeBudgetRejectedPhases),
-        @"rateBudgetSkippedPhases": @(_rateBudgetSkippedPhases),
+        @"rateBudgetSkippedPhases": @(_rateBudgetSkippedPhases + _gameMixed.skipped),
+        @"gameMixedRelief": @(_gameMixed.active()),
+        @"gameSinglePhaseRelief": @(_gameMixed.mode == sp::GameMixedRelief::single),
+        @"gameMixedSkippedPhases": @(_gameMixed.skipped),
         @"rateBudgetDowngrades": @(_rateBudget.snapshot().downgrades),
         @"rateBudgetUpgrades": @(_rateBudget.snapshot().upgrades),
         @"rateBudgetPhaseCostMs": @(_rateBudget.snapshot().phaseCostMs),
@@ -8843,6 +8854,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     if (_gameRelief.reduced && _request.favorsLatency && _request.rateKind == SPLiveRateMultiplier)
         [self setGameRateReduced:NO];
     _gameRelief = {};
+    _gameMixed = {};
     _livePacing.reset();
     [self cancelSourceConversions];
     _r9FRCBudgetGate.reset();
@@ -8913,7 +8925,13 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (BOOL)forecastOnly {
-    return [self gameForecastMultiplier] == 2 && _request.predictionPercent == 100 && !_request.automaticPrediction;
+    if ([self gameForecastMultiplier] != 2 || _request.predictionPercent != 100 || _request.automaticPrediction) return NO;
+    // A steady 15 FPS source may forecast its first quarter at 4x, but
+    // the 2x stall guard forbids predicting a 33 ms midpoint. When load
+    // relief selects 2x, keep that midpoint for real-pair interpolation.
+    // The cadence estimator already excludes isolated capture stalls.
+    return !(_gameRelief.reduced && _haveInterval &&
+             _intervalHost > SPRationalToHost(sp::gameForecastMaxSpan(2)));
 }
 
 - (double)informationLeadSeconds:(double)interval {
@@ -8921,7 +8939,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     if (_request.gameAdaptiveRate && !multiplier) return _gameCadence.leadSeconds(interval);
     if (_request.gamePredictor && [self forecastOnly]) return 0;
     if (_request.gamePredictor && multiplier >= 3)
-        return sp::gameForecastLead(interval, multiplier, _forecastFrom && _forecastMultiplier == multiplier);
+        return sp::gameForecastLead(interval, multiplier,
+            _gameMixed.active() || (_forecastFrom && _forecastMultiplier == multiplier));
     if (!_request.interpolationEnabled || _rateBudgetPassthrough || interval <= 0) return 0;
     if ([self matchedTargetFPS]) {
         // The nearest tick belongs to the original. The next one can be
@@ -11150,7 +11169,9 @@ presentationHost:(int64_t)presentationHost
     if (!stepped && ((!reduced && pixels <= 1280 * 720) || !_detailRetry.ready(nowMs, false))) return;
     const int fps = game ? (int)llround(1e9 / SPHostToNs(_intervalHost)) : _videoDetectedFPS;
     // Count only actual motion and include frames lost after inference, e.g. queue eviction.
-    const uint64_t planned = stepped ? _epochScheduled - _epochStaticHoldPhases - _nativeBudgetSkippedPhases : _epochScheduled;
+    const uint64_t planned = stepped
+        ? _epochScheduled - _epochStaticHoldPhases - _nativeBudgetSkippedPhases - _gameMixed.skipped
+        : _epochScheduled;
     const uint64_t misses = stepped ? _epochDeadline + _epochTurnedAway : _pendingExpiredDrops + _lateReadyDrops + _inflightLimitDrops;
     uint64_t captured = 0, shown = 0;
     if (game && !(self.outputPreview.windowVisibleSnapshot ? self.outputPreview : self.preview).presentationTimingUnavailable) {
@@ -11159,7 +11180,7 @@ presentationHost:(int64_t)presentationHost
     }
     const BOOL reducedRate = matched && _displayBudget.below.num;
     const int workRate = _request.gameAdaptiveRate ? _gameCadence.workRate(fps) : fps;
-    const auto change = _videoDetail.observe(nowMs, workRate, planned, misses, reduced || reducedRate || (game && _gameRelief.reduced),
+    const auto change = _videoDetail.observe(nowMs, workRate, planned, misses, reduced || reducedRate || (game && (_gameRelief.reduced || _gameMixed.active())),
         _livePacing.readyP90ms, _livePacing.ceilingMs, _livePacing.thermalState,
         stepped, stepped && nowMs - _videoDetail.startMs >= 1000 ? [self rateBudgetMedianTaskMs] : 0, game, captured, shown);
     // Recover frames before spending any headroom on a larger inference size.
@@ -11170,6 +11191,11 @@ presentationHost:(int64_t)presentationHost
     }
     if (change == sp::DetailChange::keep) return;
     const BOOL down = change == sp::DetailChange::reduce;
+    if (!down && game && _gameMixed.active()) {
+        _gameMixed.mode = sp::GameMixedRelief::full;
+        _videoDetail = {};
+        return;
+    }
     if (!down && game && _gameRelief.reduced) {
         [self setGameRateReduced:NO];
         return;
@@ -11246,6 +11272,7 @@ presentationHost:(int64_t)presentationHost
 // The higher-rate sessions also accept a midpoint. Keep the last source and
 // all frozen timestamps, including the phases just submitted for this pair.
 - (void)setGameRateReduced:(BOOL)reduced {
+    _gameMixed.mode = sp::GameMixedRelief::full;
     _gameRelief.reduced = reduced;
     _gameRelief.waitsLonger = false;
     _videoDetail = {};
@@ -11259,6 +11286,14 @@ presentationHost:(int64_t)presentationHost
 - (void)easeGameAt:(double)nowMs {
     if (_request.rateKind == SPLiveRateMultiplier && !_gameRelief.reduced &&
         (_request.multiplier >= 3 || (_request.gameAdaptiveRate && _gameCadence.burst() > 2))) {
+        const BOOL atLimit = _resolved.scaleActive && _livePacing.ceilingMs > 0 &&
+            _livePacing.delayMs >= _livePacing.ceilingMs && _livePacing.neededMs > _livePacing.ceilingMs;
+        if (_request.gamePredictor && !_request.gameAdaptiveRate && !_request.automaticPrediction &&
+            _videoDetail.hopeless < 3 && _livePacing.thermalState < 2 &&
+            _gameMixed.begin((int)_request.multiplier, (int)_request.predictionPercent, atLimit)) {
+            _videoDetail = {};
+            return;
+        }
         [self setGameRateReduced:YES];
         return;
     }
@@ -11444,6 +11479,7 @@ presentationHost:(int64_t)presentationHost
                     ++self->_predictionFailures;
                     ++self->_syntheticFail;
                     self->_request.gamePredictor = nil;
+                    if (self->_gameMixed.active()) [self setGameRateReduced:YES];
                     [self->_gameInput startWithTargetPID:self->_request.gameTargetPID compensate:NO measure:self->_request.measureMouseLatency];
                     [self recomputeInteractiveDelay];
                     [self publishStatus:@"游戏预测已停止，已恢复普通游戏补帧" failed:NO];
@@ -11551,6 +11587,7 @@ presentationHost:(int64_t)presentationHost
             _forecastFrom = 0;
             if ([self forecastDue]) [self predictAfterPair:event generation:generation];
             if (covered || [self forecastOnly]) group.erase(group.begin());
+            _gameMixed.fit(group);
             if (group.empty()) continue;
         }
         if ([self usesFixedSourceReuse]) {
