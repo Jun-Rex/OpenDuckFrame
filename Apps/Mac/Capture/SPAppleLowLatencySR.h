@@ -28,6 +28,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) NSSize liveGenerationSize;
 @property (nonatomic) double liveInputRate;
 @property (nonatomic) double liveOutputRate;
+/// File-only workload. Set both to test the real cadence and phase groups.
+/// Leave unset for live capture and legacy standalone sizing checks.
+@property (nonatomic) double fileInputRate;
+@property (nonatomic) double fileOutputRate;
+@property (nonatomic, readonly, copy, nullable) NSDictionary<NSString *, NSNumber *> *fileTimingDiagnostics;
 /// Called before and after that. Other frame generation has to pause, or two of them run at once.
 @property (nonatomic, copy, nullable) void (^onTiming)(BOOL active);
 /// Measured while preparing a picture that takes two halves, otherwise 0.

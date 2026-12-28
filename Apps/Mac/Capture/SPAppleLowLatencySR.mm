@@ -1,5 +1,7 @@
 #import "SPAppleLowLatencySR.h"
 #import "SPFileColorTransfer.h"
+#import "SPFileLowLatencyEngine.h"
+#include "SPFileSRBudget.hpp"
 #import "SPLowLatencyEngine.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <VideoToolbox/VTFrameProcessor_LowLatencySuperResolutionScaler.h>
@@ -282,11 +284,18 @@ static int SPSRHalfWidth(int width) {
             ++_epoch;
         }
         _secondsPerFrame = _generationSeconds = 0;
+        _fileTimingDiagnostics = nil;
         _generationShare = 0.5;
         if (halves) {
             if (_onTiming) _onTiming(YES);
-            const BOOL measured = [self measure:error];
+            const BOOL measured = _fileInputRate > 0 ? [self measureFile] : [self measure:error];
             if (_onTiming) _onTiming(NO);
+            if (_fileInputRate > 0) @synchronized (self) {
+                if (_epoch != prepareEpoch + 1) {
+                    if (error) *error = SPSRError(9, @"超分结果属于已结束的会话。 ");
+                    return NO;
+                }
+            }
             if (!measured) { [self invalidate]; return NO; }
         }
         return YES;
@@ -313,6 +322,115 @@ static int SPSRHalfWidth(int width) {
     }
     if (failure && error) *error = failure;
     return failure ? 0 : seconds;
+}
+
+// File playback can work ahead. Time a source pair as one unit, including
+// all of its generated phases, against the actual stream of output pictures.
+// Use valid SDR surfaces and keep the user's video out of the timing pass.
+static CVPixelBufferRef SPSRFilePicture(int width, int height, int offset) {
+    CVPixelBufferRef buffer = nullptr;
+    CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}, &buffer);
+    if (!buffer) return nullptr;
+    if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(buffer);
+        return nullptr;
+    }
+    for (int plane : {0, 1}) {
+        auto *p = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+        for (size_t row = 0; row < CVPixelBufferGetHeightOfPlane(buffer, plane); ++row, p += stride) {
+            memset(p, plane ? 128 : 32, width);
+            if (!plane) memset(p + width/3 + offset, 208, width/12);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    return buffer;
+}
+
+static bool SPSRTimePair(id<SPFileFrameProvider> provider, CVPixelBufferRef a, CVPixelBufferRef b,
+                         const sp::FileSRWorkload::Pair &pair, dispatch_time_t deadline) {
+    for (size_t i = 0; i < pair.phases.size(); i += 4) {
+        NSMutableArray *phases = [NSMutableArray array];
+        for (size_t j = i; j < std::min(i + 4, pair.phases.size()); ++j)
+            [phases addObject:@(pair.phases[j])];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL valid = NO;
+        if (![provider submitPrevious:a current:b previousPTSUs:pair.firstUs currentPTSUs:pair.secondUs
+                                phases:phases token:0 completion:^(uint64_t, NSArray *frames, double, NSError *failure) {
+            valid = !failure && frames.count == phases.count;
+            dispatch_semaphore_signal(done);
+        }] || dispatch_semaphore_wait(done, deadline) || !valid) return false;
+    }
+    return true;
+}
+
+- (BOOL)measureFile {
+    @synchronized (self) { if (!_processors) return NO; }
+    const double input = _fileInputRate, output = _fileOutputRate;
+    const auto work = sp::FileSRWorkload::plan(input, output);
+    const BOOL reuse = !_onTiming; // A retry beside actual playback must not start another generator.
+    CVPixelBufferRef a = SPSRFilePicture(_width, _height, 0);
+    CVPixelBufferRef b = reuse ? nullptr : SPSRFilePicture(_width, _height, _width / 32);
+    // The application owns the provider. The media framework can also be loaded alone.
+    id<SPFileFrameProvider> provider = nil;
+    BOOL ok = !work.pairs.empty() && a && (reuse || b);
+    if (ok && !reuse) {
+        Class cls = NSClassFromString(@"SPFileLowLatencyEngine");
+        provider = [[cls alloc] initWithSourceFPS:input pictures:output/input];
+        if (provider) {
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            __block BOOL valid = NO;
+            [provider prepareWithSample:a completion:^(BOOL ready, NSString *) {
+                valid = ready;
+                dispatch_semaphore_signal(done);
+            }];
+            ok = !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC)) && valid;
+        } else ok = NO;
+    }
+    if (ok) ok = [self timePicture:a index:0 rate:output error:nil] > 0;
+    auto pairs = std::make_shared<std::vector<double>>();
+    std::vector<double> scales;
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const auto deadline = dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC);
+    dispatch_group_t group = dispatch_group_create();
+    if (ok && provider) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (const auto &pair : work.pairs) @autoreleasepool {
+            SPSRSleepUntil(start + pair.firstUs * NSEC_PER_USEC);
+            const auto before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            const bool odd = pairs->size() & 1;
+            if (!SPSRTimePair(provider, odd ? b : a, odd ? a : b, pair, deadline)) break;
+            pairs->push_back((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - before) * 1e-9);
+        }
+    });
+    for (int i = 0; ok && i < work.pictures; ++i) {
+        SPSRSleepUntil(start + (uint64_t)llround(i * NSEC_PER_SEC / output));
+        const auto before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (before - start >= NSEC_PER_SEC) break;
+        ok = [self timePicture:a index:i+1 rate:output error:nil] > 0;
+        scales.push_back((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - before) * 1e-9);
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    [provider invalidate];
+    if (a) CVPixelBufferRelease(a);
+    if (b) CVPixelBufferRelease(b);
+    const bool complete = ok && scales.size() == size_t(work.pictures) &&
+                          (reuse || pairs->size() == work.pairs.size());
+    _secondsPerFrame = sp::fileSRServiceSeconds(scales);
+    _generationSeconds = sp::fileSRServiceSeconds(*pairs);
+    _fileTimingDiagnostics = @{
+        @"sourceFPS":@(input), @"requestedFPS":@(output), @"maxBatch":@(work.largestGroup),
+        @"scaleMs":@(_secondsPerFrame*1000), @"generationMs":@(_generationSeconds*1000),
+        @"sampledPairs":@(pairs->size()), @"sampledPictures":@(scales.size()),
+        @"reusePlayback":@(reuse), @"complete":@(complete),
+        @"pressure":@(std::max(output*_secondsPerFrame, input*_generationSeconds)),
+    };
+    // A partial timing run cannot admit enlargement. keepsUpWith: uses
+    // complete together with both service times before committing the plan.
+    return YES;
 }
 
 // Alone, the best of a few pictures is what the size needs: the Neural Engine sleeps in between and may be
@@ -400,6 +518,10 @@ static int SPSRHalfWidth(int width) {
 // them overlap. An M5 Max needs about 0.83 at 60 pictures a second, half of them added, and keeps up. An M3
 // with 1600×900 needs 1.1 and loses a third of the added frames, but plays even 1080p files without a loss.
 - (BOOL)keepsUpWith:(double)picturesPerSecond ahead:(BOOL)ahead {
+    if (_fileTimingDiagnostics) {
+        return [_fileTimingDiagnostics[@"complete"] boolValue] &&
+               sp::fileSRFits(_secondsPerFrame, _generationSeconds, picturesPerSecond, _fileInputRate);
+    }
     if (_secondsPerFrame <= 0) return YES;
     const double share = _secondsPerFrame * picturesPerSecond;
     if (_generationSeconds <= 0) return share <= 0.5;

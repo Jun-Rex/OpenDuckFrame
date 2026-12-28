@@ -115,11 +115,16 @@ int main(int argc,char **argv) { @autoreleasepool {
     const BOOL game=displaySource || [profile hasPrefix:@"game"], spike=[profile isEqual:@"gamespike"];
     const BOOL cycle=[profile isEqual:@"gamecycle"];
     const int gameFPS=displaySource ? 58 : ([profile isEqual:@"game30"] || cycle) ? 30 :
-        [profile isEqual:@"game20"] ? 20 : [profile isEqual:@"game90"] ? 90 : [profile isEqual:@"game40"] ? 40 : 60;
+        [profile isEqual:@"game15"] ? 15 : [profile isEqual:@"game20"] ? 20 :
+        [profile isEqual:@"game90"] ? 90 : [profile isEqual:@"game40"] ? 40 : 60;
     const BOOL adaptive=option("ODF_PROBE_ADAPTIVE",0)!=0;
     const BOOL autoPrediction=option("ODF_PROBE_AUTOPREDICT",0)!=0;
     const BOOL neural=option("ODF_PROBE_NEURAL",0)!=0;
     const int cap=option("ODF_PROBE_GAME_TARGET",0);
+    // Test ordinary 15 FPS captures as integer timestamps. A 60 kHz
+    // fixture alone cannot expose 66,666 / 66,667 us interval rounding.
+    const int captureScale=option("ODF_PROBE_GAME_TIMESCALE",60000);
+    if(captureScale!=60000 && (gameFPS!=15 || (captureScale!=1000000 && captureScale!=1000000000))) return 2;
     const int sourceW=option("ODF_PROBE_WIDTH",game ? 1920 : 2560), sourceH=option("ODF_PROBE_HEIGHT",game ? 1080 : 1410);
     const int multiplier=matchHz ? (matchHz==120 ? 4 : 2) : option("ODF_PROBE_MULTIPLIER",2);
     const int srInput=option("ODF_PROBE_SR_INPUT",0), maximumHz=matchHz ?: option("ODF_PROBE_HZ",game ? 120 : 60);
@@ -159,7 +164,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     }
     [window orderFrontRegardless];
     const double requestedDisplayHz=MIN(maximumHz,window.screen.maximumFramesPerSecond);
-    if ((adaptive || autoPrediction || neural) && (!game || multiplier!=2)) return 2;
+    if (adaptive && (!game || multiplier!=2)) return 2;
+    if ((predict || autoPrediction || neural) && (!game || multiplier<2 || multiplier>4)) return 2;
     if ((autoPrediction || neural) && !predict) return 2;
     if(cycle && (requestedDisplayHz!=60 || multiplier!=2 || !pan || (cap && cap<60))) {
         fprintf(stderr,"gamecycle requires a 60 Hz target, 2x and pan input\n");return 2;
@@ -195,7 +201,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         }
     };
     SPLivePlanRequest *request=[NSClassFromString(@"SPLivePlanRequest") new];
-    request.interpolationEnabled=YES;request.engineID=@"apple.lowlatency";request.modelID=multiplier==4?@"vt.llfi.temporal.2":@"vt.llfi.temporal.1";
+    request.interpolationEnabled=YES;request.engineID=@"apple.lowlatency";request.modelID=multiplier>=3?@"vt.llfi.temporal.2":@"vt.llfi.temporal.1";
     request.rateKind=SPLiveRateMultiplier;request.multiplier=multiplier;request.startsLight=option("ODF_PROBE_LIGHT",0)!=0;request.captureSourceKind=SPLiveCaptureSourceKindWindow;
     if(displaySource) request.captureSourceKind=SPLiveCaptureSourceKindDisplay;
     request.favorsLatency=game && option("ODF_PROBE_GAME",displaySource ? 0 : 1);
@@ -305,10 +311,11 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(!b){fprintf(stderr,"pixel buffer allocation failed\n");exit(1);}
         if(jitter){CVPixelBufferLockBaseAddress(b,0);uint32_t *pixels=(uint32_t*)CVPixelBufferGetBaseAddress(b);for(int x=0;x<32;++x)pixels[x]=0xff000000 | (frame&1?0xffffff:0x888888);CVPixelBufferUnlockBaseAddress(b,0);}
         const int64_t pts=game ? gamePTS(frame) : (int64_t)llround((CACurrentMediaTime()-began)*60000);
+        const int64_t capturePTS=captureScale==60000 ? pts : (pts*captureScale+30000)/60000;
         if(game && !startStats && pts>60000*warmup) startStats=gameBoundary(p);
         const int64_t host=mach_absolute_time();
         if(game) {
-            [p noteRawCapturePTSNum:pts ptsDen:60000 host:host width:sourceW height:sourceH generation:1];
+            [p noteRawCapturePTSNum:capturePTS ptsDen:captureScale host:host width:sourceW height:sourceH generation:1];
             if(startStats) {
                 if(!captures.count){[recordLock lock];firstMeasuredHost=host;[recordLock unlock];}
                 measuredPTS[@(host)]=@(pts);
@@ -319,7 +326,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             if(next>warmup+observationSeconds) [t invalidate];
             else t.fireDate=[NSDate dateWithTimeIntervalSinceNow:began+next-CACurrentMediaTime()];
         }
-        [p pushPixelBuffer:b ptsNum:pts ptsDen:60000 host:host generation:1];++frame;
+        [p pushPixelBuffer:b ptsNum:capturePTS ptsDen:captureScale host:host generation:1];++frame;
         CVPixelBufferRelease(b);
     }];
     [[NSRunLoop mainRunLoop] addTimer:feed forMode:NSRunLoopCommonModes];
@@ -352,7 +359,8 @@ int main(int argc,char **argv) { @autoreleasepool {
             @"gameAdaptiveSourceFPS",@"gameAdaptiveMultiplier",@"gameAdaptivePredicting",
             @"automaticPrediction",@"predictionCurrentTarget",@"motionBackend",@"visualTurnRetractions",@"mouseTurnRetractions",
             @"predictionPercent",@"predictedPresented",@"interpolatedPresented",@"recentPredictedPresented",
-            @"recentInterpolatedPresented",@"mouseToPresentMs",@"gameProcessingMs",@"mouseMonitorActive",@"mouseWarpedFrames"])
+            @"recentInterpolatedPresented",@"mouseToPresentMs",@"gameClickToChangeMs",
+            @"gameClickToChangeP95Ms",@"gameChangeSamples",@"gameProcessingMs",@"mouseMonitorActive",@"mouseWarpedFrames"])
             if(s[k])v[k]=s[k];
         v[@"elapsed"]=@(CACurrentMediaTime()-began);v[@"visible"]=@(view.windowVisibleSnapshot);
         v[@"drawableVisible"]=@(view.drawableVisibleSnapshot);v[@"exposed"]=@(view.exposedSnapshot);
@@ -376,7 +384,10 @@ int main(int argc,char **argv) { @autoreleasepool {
         const double gameRate=adaptive ? MAX(gameFPS,MIN(goal,gameFPS*4)) : gameFPS*multiplier;
         const double target=game ? MIN(requestedDisplayHz,gameRate) : (matchHz ?: (videoFixture?videoFPS:(jitter?24:30))*multiplier);
         const BOOL native=game && gameFPS>=goal;
-        const BOOL midpoint=!adaptive || (!native && fabs(target/(2*gameFPS)-1)<.025);
+        const double ratio=target/gameFPS;
+        const int multiple=adaptive ? int(llround(ratio)) : multiplier;
+        const BOOL predictiveGrid=game && !native && multiple>=2 && multiple<=4 &&
+            (!adaptive || fabs(ratio-multiple)<.01*multiple);
         mach_timebase_info_data_t clock;
         mach_timebase_info(&clock);
         NSMutableDictionary *histogram=[NSMutableDictionary dictionary];
@@ -474,7 +485,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             !sourceAges.empty() && (native ? (syntheticAges.empty() && (!request.favorsLatency || [last[@"delayMs"] doubleValue]==0))
                                            : !syntheticAges.empty()) && rateOK && inputComplete;
         if(predict) ok=ok && [s[@"predictionEnabled"] boolValue] && ![s[@"predictionFailures"] unsignedLongLongValue] &&
-            (native || !midpoint || (!predictedAges.empty() && [s[@"predictedFrames"] unsignedLongLongValue]>0));
+            (!predictiveGrid || (!predictedAges.empty() && [s[@"predictedFrames"] unsignedLongLongValue]>0));
         if(adaptive) ok=ok && [s[@"gameAdaptiveRate"] boolValue] && [s[@"gameAdaptiveAvailable"] boolValue] &&
             [s[@"gameTargetFPS"] intValue]==cap;
         if(autoPrediction) ok=ok && [s[@"automaticPrediction"] boolValue];
@@ -567,8 +578,10 @@ int main(int argc,char **argv) { @autoreleasepool {
                     [s[@"predictionEnabled"] boolValue]==predict &&
                     predictedAges.size()+interpolatedAges.size()==syntheticAges.size();
                 if (native) valid=valid && !predicted && !interpolated;
-                else if(percent==0 || !midpoint) valid=valid && !predicted && interpolated>0 &&
+                else if(percent==0 || !predictiveGrid) valid=valid && !predicted && interpolated>0 &&
                          predictedAges.empty() && !interpolatedAges.empty();
+                else if(multiple>2) valid=valid && predicted>0 && interpolated>0 &&
+                         !predictedAges.empty() && !interpolatedAges.empty();
                 else if(autoPrediction) valid=valid && predicted>0 && !predictedAges.empty();
                 else if(percent==100) valid=valid && predicted>0 && !interpolated &&
                          !predictedAges.empty() && interpolatedAges.empty();
@@ -596,6 +609,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             final[@"captures"]=captures;
             final[@"presentationFailureEvents"]=failuresRecorded;
             final[@"presentationFailureEventCount"]=@(failureTotal);
+            final[@"captureTimescale"]=@(captureScale);
             final[@"inputComplete"]=@(inputComplete);
             final[@"sourceCaptureToDisplay"]=distribution(sourceAges);
             final[@"syntheticCaptureToDisplay"]=distribution(syntheticAges);

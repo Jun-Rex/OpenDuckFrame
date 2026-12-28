@@ -22,7 +22,7 @@ double now() { return seconds(mach_absolute_time()); }
 
 struct Motion { double time; CGPoint delta; };
 struct Frame { double capture, display; };
-struct Click { double time; Frame frame; };
+struct Click { double time, previous; Frame frame; };
 
 // Capture metadata belongs to this frame. Do not reuse the previous
 // window's coordinate scale or infer it from the output screen.
@@ -101,12 +101,82 @@ struct TurnLearning {
     }
 };
 
+// The game can animate without an input. Only time a distinct onset after
+// quiet frames, not during steady motion or for a single blinking pixel. Keep
+// timestamps alone so an AppKit click arriving after presentation can match.
+struct VisualChanges {
+    struct Onset { double quiet, source, capture, displayed = 0; };
+    std::deque<Onset> onsets;
+    uint32_t window = 0;
+    double lastSource = 0, lastCapture = 0, quietStart = 0, quietReady = 0;
+
+    void observe(uint32_t id, double source, double capture,
+                 const uint8_t *previous, const uint8_t *current) {
+        if (id != window || !previous || !current || source <= lastSource || capture <= lastCapture) {
+            *this = {};
+            if (current) { window = id; lastSource = source; lastCapture = capture; }
+            return;
+        }
+        lastCapture = capture;
+        // ContentFrameGate forwards a duplicate just over every 250 ms.
+        // A longer gap invalidates the baseline, not already timed results.
+        if (source - lastSource > 0.5) {
+            lastSource = source;
+            quietStart = quietReady = 0;
+            return;
+        }
+        unsigned total = 0, strong = 0;
+        for (int i = 0; i < 64; ++i) {
+            int difference = std::abs(int(current[i]) - int(previous[i]));
+            total += difference;
+            if (difference >= 24) ++strong;
+        }
+        // Keep the scene detector's quiet threshold. Require at least three
+        // large luma changes across the existing grid for a visible onset.
+        if (total <= 3 * 64 && strong < 2) {
+            if (!quietStart) quietStart = lastSource;
+            if (!quietReady && source-quietStart >= 0.016) quietReady = source;
+        } else {
+            if (quietReady && strong >= 3) {
+                if (onsets.size() >= 128) onsets.pop_front();
+                onsets.push_back({quietReady, source, capture});
+            }
+            quietStart = quietReady = 0;
+        }
+        lastSource = source;
+    }
+
+    void present(double capture, double display) {
+        for (auto it = onsets.rbegin(); it != onsets.rend() && it->capture >= capture; ++it) {
+            if (it->capture == capture) it->displayed = display;
+        }
+    }
+
+    std::vector<double> delays(const std::deque<Click> &clicks, double time) {
+        while (!onsets.empty() && onsets.front().source < time-5) onsets.pop_front();
+        std::vector<double> values;
+        for (const auto &onset : onsets) {
+            if (!onset.displayed) continue;
+            const auto click = std::find_if(clicks.rbegin(), clicks.rend(), [&](const Click &c) {
+                return c.time < onset.source;
+            });
+            // Keep a burst ambiguous even when its first click has just
+            // dropped out of the five-second rolling window.
+            const double start = std::max(onset.quiet, onset.capture-0.25);
+            if (click != clicks.rend() && click->time >= start && click->previous < start &&
+                onset.displayed-click->time <= 0.5) values.push_back(onset.displayed-click->time);
+        }
+        return values;
+    }
+};
+
 struct Samples {
     double since = now();
     std::deque<Motion> moves;
     std::deque<Click> clicks;
     std::deque<Frame> frames;
     TurnLearning camera;
+    VisualChanges changes;
 
     void prune(double time) {
         while (!moves.empty() && moves.front().time < time - 0.15) moves.pop_front();
@@ -121,7 +191,7 @@ struct Samples {
         if (down) {
             if (!clicks.empty() && time <= clicks.back().time) return;
             if (clicks.size() >= 128) clicks.pop_front();
-            Click click{time, {}};
+            Click click{time, clicks.empty() ? 0 : clicks.back().time, {}};
             for (auto frame : frames) if (frame.capture > time) { click.frame = frame; break; }
             clicks.push_back(click);
         } else if (std::isfinite(delta.x) && std::isfinite(delta.y)) {
@@ -187,6 +257,7 @@ struct Samples {
         if (!frames.empty() && (capture <= frames.back().capture || display <= frames.back().display)) return;
         if (frames.size() >= 128) frames.pop_front();
         frames.push_back({capture,display});
+        changes.present(capture,display);
         for (Click &click : clicks) if (!click.frame.capture && capture > click.time)
             click.frame = {capture,display};
     }
@@ -207,7 +278,12 @@ struct Samples {
             capture.push_back(click.frame.capture-click.time);
             display.push_back(click.frame.display-click.time);
         }
-        return @{@"mouseMonitorActive": @([state isEqual:@"active"]), @"gameInputState":state,
+        auto visual = changes.delays(clicks,time);
+        double changeMedian = median(visual); // also sorts for nearest-rank P95
+        double changeP95 = visual.size() < 20 ? -1 : visual[visual.size()-1-visual.size()/20] * 1000;
+        return @{@"gameClickToChangeMs": @(changeMedian), @"gameClickToChangeP95Ms": @(changeP95),
+                 @"gameChangeSamples": @(visual.size()),
+                 @"mouseMonitorActive": @([state isEqual:@"active"]), @"gameInputState":state,
                  @"mouseToPresentMs": @(median(display)), @"gameClickToCaptureMs": @(median(capture)),
                  @"gameClickSamples": @(display.size())};
     }
@@ -356,6 +432,7 @@ struct Samples {
         }
         if (measurement) {
             watch.measure = NO;
+            _samples.changes = {};
             _samples.frames.clear();
             _samples.clicks.clear();
         }
@@ -499,6 +576,22 @@ struct Samples {
         camera.lastHold = received;
         ++camera.holds;
         return YES;
+    }
+}
+
+- (void)observeCaptureHost:(int64_t)capture geometry:(NSDictionary *)geometry
+              previousLuma:(const uint8_t *)previous currentLuma:(const uint8_t *)current {
+    @synchronized(self) {
+        if (!_watch.measure || ![_state isEqual:@"active"]) return;
+        const double arrival = seconds(capture);
+        NSNumber *sourceHost = [geometry isKindOfClass:NSDictionary.class] ? geometry[@"sourceDisplayHost"] : nil;
+        const double source = [sourceHost isKindOfClass:NSNumber.class] ? seconds(sourceHost.longLongValue) : 0;
+        if (source <= 0 || source < _samples.since || source > arrival || arrival-source > 0.25 ||
+            arrival > now() || !pixelScale(geometry, _watch.pid)) {
+            _samples.changes = {};
+            return;
+        }
+        _samples.changes.observe([geometry[@"windowID"] unsignedIntValue], source, arrival, previous, current);
     }
 }
 

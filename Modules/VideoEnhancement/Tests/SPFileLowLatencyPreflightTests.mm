@@ -66,9 +66,10 @@ static CVPixelBufferRef frame(int width, int height) {
 }
 @end
 
-static bool check(bool planned) {
+static bool check(bool planned, bool detail = false) {
     SPFileLowLatencyEngine *provider = planned ? [[SPFileLowLatencyEngine alloc] initWithSourceFPS:24 pictures:5]
                                                : [SPFileLowLatencyEngine new];
+    if (!detail) provider.preserveDetail = NO;
     auto sample = frame(1920, 1080);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     reject = false;
@@ -93,10 +94,12 @@ static bool check(bool planned) {
             dispatch_semaphore_signal(ready);
         }]) abort();
         dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
-        int expected = planned && i < 3 ? 1440 : 1920;
+        int expected = planned && !detail && i < 3 ? 1440 : 1920;
         printf("planned=%d pair=%d valid=%d width=%.0f attempts=%d\n", planned, i, valid, provider.fileInferenceSize.width, attempts);
         // The generator retires a provider on the first error, so never manually retry one.
-        if (!valid || provider.fileInferenceSize.width != expected || attempts != (i == 3 ? 2 : 1)) {
+        // With native detail the second pair already fits the prepared session.
+        // Only the reduced plan needs to retry its rejected native resize.
+        if (!valid || provider.fileInferenceSize.width != expected || attempts != (i == 3 && !detail ? 2 : 1)) {
             pass = false; break;
         }
     }
@@ -136,8 +139,9 @@ static bool nativeSize(BOOL onlyMidpoint) {
 
 // Only the generated pictures may run smaller. A refused smaller session
 // must leave the working native one in place, including at first submission.
-static bool fitted(Smaller choice) {
+static bool fitted(Smaller choice, bool detail = false) {
     auto *provider = [[SPFileLowLatencyEngine alloc] initWithSourceFPS:24 pictures:2.5];
+    if (!detail) provider.preserveDetail = NO;
     auto sample = frame(1920, 1080);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     // A thin caption and its chroma would disappear if we kept the smaller
@@ -174,8 +178,9 @@ static bool fitted(Smaller choice) {
         dispatch_semaphore_signal(ready);
     }]) abort();
     dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
-    bool pass = valid && measuredGroups >= 4 && attempts == 0 && CGSizeEqualToSize(size, provider.fileInferenceSize) &&
-        (choice != Smaller::normal ? size.width == 1920 : (size.width <= 1280 && size.width > 0 && size.width * 9 == size.height * 16));
+    bool pass = (detail ? provider.fileGroupSeconds >= 0.045 : provider.fileGroupSeconds == 0)
+        && valid && measuredGroups >= 4 && attempts == 0 && CGSizeEqualToSize(size, provider.fileInferenceSize) &&
+        (detail || choice != Smaller::normal ? size.width == 1920 : (size.width <= 1280 && size.width > 0 && size.width * 9 == size.height * 16));
     if (choice == Smaller::timeout) {
         pass &= measuredGroups == 5;
         pass &= !dispatch_semaphore_wait(delayed, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
@@ -188,6 +193,6 @@ static bool fitted(Smaller choice) {
 
 int main() { @autoreleasepool {
     alarm(15);
-    return check(false) && check(true) && nativeSize(NO) && nativeSize(YES) &&
-        fitted(Smaller::normal) && fitted(Smaller::refused) && fitted(Smaller::slower) && fitted(Smaller::timeout) ? 0 : 1;
+    return check(false) && check(true) && check(true, true) && nativeSize(NO) && nativeSize(YES) &&
+        fitted(Smaller::normal, true) && fitted(Smaller::normal) && fitted(Smaller::refused) && fitted(Smaller::slower) && fitted(Smaller::timeout) ? 0 : 1;
 } }

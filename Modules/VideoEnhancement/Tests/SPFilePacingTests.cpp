@@ -1,6 +1,7 @@
 #include "SPFilePacing.hpp"
 #include "SPFileCadence.hpp"
 #include "SPFrameBudgetPlanner.hpp"
+#include "SPFrameBudgetGeneratorRate.hpp"
 #include "SPFrameSelectionPolicy.hpp"
 #include <cassert>
 #include <cstdio>
@@ -196,7 +197,36 @@ int main() {
     auto p010 = spFileNV12Plan(8*gib, 1920, 1080, hd, 25, Pressure::Normal, {}, true);
     const auto frameBytes = 2048LL * 1088 * 3 / 2;
     assert(p010.fits && p010.seconds < nv12.seconds);
-    assert((p010.seconds * 25 + 1) * 3 * frameBytes <= 512LL * 1024 * 1024);
+    assert((p010.seconds * 25 * 4 + 3) * frameBytes <= 512LL * 1024 * 1024);
+    auto p010Dense = spFileNV12Plan(8*gib, 1920, 1080, hd, 25, Pressure::Normal, {}, true, 3);
+    assert(p010Dense.fits && p010Dense.seconds < p010.seconds);
+    assert((p010Dense.seconds * 25 * 6 + 4) * frameBytes <= 512LL * 1024 * 1024);
+    assert(!spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 5).fits);
+    // Main10 UHD, native 1080p inference, 8 GiB. A manual multiplier must
+    // not change. Fixed 60 can still show every original plus a midpoint.
+    auto requested = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3);
+    auto adaptive = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3, true);
+    auto doubled = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 2);
+    auto tooSmall = spFileNV12Plan(4*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3, true);
+    auto enough = spFileNV12Plan(16*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3, true);
+    assert(!requested.fits && !requested.fileDoubleLimit && requested.requiredGB > 2);
+    assert(adaptive.fits && adaptive.fileDoubleLimit && adaptive.requiredGB <= 2);
+    assert(adaptive.requiredGB == doubled.requiredGB && adaptive.seconds == doubled.seconds);
+    assert(!tooSmall.fits && !tooSmall.fileDoubleLimit && enough.fits && !enough.fileDoubleLimit);
+    SPFileDisplayBudget display;
+    FileInferenceBudget wait;
+    SPRateRequest rate;
+    rate.kind = SPRateKind::FixedFPS;
+    rate.fps = {60, 1};
+    display.limitToDoubleForMemory(wait, adaptive.fileDoubleLimit);
+    assert(display.reducedFPS(rate, 24) == 48 && !display.played(wait, 30e6));
+    for (int i = 0; i < 2; ++i) display.completed(wait, 80000, 41667, rate, 24);
+    assert(display.reducedFPS(rate, 24) == 24);
+    assert(display.played(wait, 11e6) && display.reducedFPS(rate, 24) == 48);
+    display.limitToDoubleForMemory(wait, enough.fileDoubleLimit);
+    assert(display.reducedFPS(rate, 24) == 0 && display.divisor == 1);
+    printf("UHD Main10 fixed 60 on 8 GiB: %.3f GiB requested, %.3f GiB at 48\n",
+           requested.requiredGB, adaptive.requiredGB);
     auto fitted = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {});
     assert(!old.fits && fitted.fits && fitted.sessions == 1 && fitted.seconds == 1);
     auto normal = spFileNV12Plan(32*gib, 3840, 2160, hd, 24, Pressure::Normal, {});

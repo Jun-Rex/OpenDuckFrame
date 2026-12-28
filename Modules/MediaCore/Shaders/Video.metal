@@ -895,3 +895,38 @@ kernel void doviThumbConvert(texture2d<float> yTex [[texture(0)]],
     float3 pq=clamp(float3(oetfPQ(lin.r),oetfPQ(lin.g),oetfPQ(lin.b)),0.0,1.0);
     outPix[gid.y*W+gid.x]=ushort4(ushort3(pq*65535.0+.5),65535);
 }
+
+// P010 code values are left-aligned. Filter in floating point and quantize
+// once: a half-precision scale can otherwise merge adjacent flat 10-bit codes.
+static float4 spLanczos2Weights(float phase) {
+    const float4 x = (float4(-1.0f, 0.0f, 1.0f, 2.0f) - phase) * M_PI_F;
+    const float4 w = select(2.0f * sin(x) * sin(0.5f * x) / max(x * x, 1.0e-12f),
+                            float4(1.0f), abs(x) < 1.0e-5f);
+    return w / dot(w, float4(1.0f));
+}
+
+kernel void spFileLanczos10(texture2d<float, access::read> input [[texture(0)]],
+                            texture2d<float, access::write> output [[texture(1)]],
+                            constant float2 &firstCenter [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const uint2 size(output.get_width(), output.get_height());
+    if (any(gid >= size)) return;
+    const int2 src(input.get_width(), input.get_height());
+    // Output inherits the input siting, so both origins use the same
+    // centre in plane texels. Left-aligned CbCr starts at (0.25, 0.5).
+    const float2 position = (float2(gid) + firstCenter) * float2(src) / float2(size) - firstCenter;
+    const int2 first = int2(floor(position)) - 1;
+    const float4 wx = spLanczos2Weights(fract(position.x));
+    const float4 wy = spLanczos2Weights(fract(position.y));
+    float2 sum = 0;
+    for (int y = 0; y < 4; ++y) {
+        float2 row = 0;
+        for (int x = 0; x < 4; ++x) {
+            const uint2 pixel = uint2(clamp(first + int2(x,y), int2(0), src - 1));
+            row += input.read(pixel).rg * wx[x];
+        }
+        sum += row * wy[y];
+    }
+    const float2 code = clamp(round(sum * (65535.0f / 64.0f)), 0.0f, 1023.0f);
+    output.write(float4(code * (64.0f / 65535.0f), 0.0f, 1.0f), gid);
+}

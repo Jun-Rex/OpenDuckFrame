@@ -1,4 +1,5 @@
 #include "SPFileSDRInput.hpp"
+#include "SPFilePrecision.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -38,12 +39,12 @@ static CVPixelBufferRef fixture(OSType format, int width, int height) {
     return b;
 }
 
-static void checkPixels(CVPixelBufferRef b, bool tenBit) {
+static void checkPixels(CVPixelBufferRef b, bool tenBit, bool fixturePadding=true) {
     assert(CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
     for (size_t p=0; p<2; ++p) {
         const auto *ptr = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(b,p));
         const auto stride = CVPixelBufferGetBytesPerRowOfPlane(b,p);
-        const auto width = tenBit ? stride/2 : CVPixelBufferGetWidth(b);
+        const auto width = tenBit && fixturePadding ? stride/2 : CVPixelBufferGetWidth(b);
         for (size_t y=0; y<CVPixelBufferGetHeightOfPlane(b,p); ++y) {
             const auto *row = ptr + y*stride;
             for (size_t x=0; x<width; ++x) {
@@ -150,7 +151,87 @@ static void rejected(sp::FileSDRInput &converter) {
     }
 }
 
+static void checkRecovery(OSType format) {
+    sp::FileSDRInput input;
+    sp::FilePrecision precision;
+    auto a=fixture(format,638,358), b=fixture(format,638,358);
+    auto model=input.copy(a);
+    assert(model);
+    auto identical=precision.copy(a,b,model,4);
+    assert(identical && identical!=a && identical!=b && CVPixelBufferGetPixelFormatType(identical)==format);
+    // A new output has no defined padding. The two inputs still include canaries.
+    checkPixels(identical,true,false);
+    checkPixels(a,true); checkPixels(b,true);
+    CVPixelBufferRelease(identical);
+    assert(!precision.copy(a,b,model,0) && !precision.copy(a,b,model,8));
+    auto wrong=fixture(format==video10?full8:video8,638,358);
+    assert(!precision.copy(a,b,wrong,4));
+    CVPixelBufferRelease(wrong);
+    wrong=fixture(format,636,358);
+    assert(!precision.copy(a,wrong,model,4));
+    CVPixelBufferRelease(wrong);
+    // First pixel in both inputs belongs to code 100, second only
+    // in A, third only in B. Fourth pixel has no matching original.
+    const uint16_t first[]={400,401,410,800}, second[]={403,407,403,801};
+    for(auto frame:{a,b,model}) {
+        assert(!CVPixelBufferLockBaseAddress(frame,0));
+        for(int plane=0;plane<2;++plane) {
+            auto *p=CVPixelBufferGetBaseAddressOfPlane(frame,plane);
+            for(int x=0;x<4;++x) {
+                if(frame==model) static_cast<uint8_t *>(p)[x]=100;
+                else static_cast<uint16_t *>(p)[x]=(frame==a?first[x]:second[x])<<6;
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(frame,0);
+    }
+    for(unsigned phase=1;phase<8;++phase){
+        auto out=precision.copy(a,b,model,phase);
+        assert(out && CVPixelBufferGetPixelFormatType(out)==format);
+        assert(!CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
+        const unsigned expected[]={400+(phase*3+4)/8,401,403,400};
+        for(int plane=0;plane<2;++plane){
+            auto *p=static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(out,plane));
+            for(int x=0;x<4;++x)assert(p[x]==(expected[x]<<6));
+        }
+        CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(out);
+    }
+    for(auto frame:{a,b}){
+        assert(!CVPixelBufferLockBaseAddress(frame,kCVPixelBufferLock_ReadOnly));
+        for(int plane=0;plane<2;++plane){
+            auto *p=static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(frame,plane));
+            for(int x=0;x<4;++x)assert(p[x]==((frame==a?first[x]:second[x])<<6));
+        }
+        CVPixelBufferUnlockBaseAddress(frame,kCVPixelBufferLock_ReadOnly);
+    }
+    CVBufferSetAttachment(a,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+                          kCVAttachmentMode_ShouldPropagate);
+    assert(!precision.copy(a,b,model,4));
+    CVPixelBufferRelease(a);CVPixelBufferRelease(b);CVPixelBufferRelease(model);
+}
+
+static void timeRecovery() {
+    sp::FileSDRInput input;
+    sp::FilePrecision precision;
+    auto a=fixture(video10,1920,1080), b=fixture(video10,1920,1080);
+    auto model=input.copy(a);
+    std::array<double,100> times;
+    for (int i=-8; i<100; ++i) {
+        auto t0=std::chrono::steady_clock::now();
+        auto out=precision.copy(a,b,model,4);
+        assert(out);
+        CVPixelBufferRelease(out);
+        if (i>=0) times[i]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    }
+    CVPixelBufferRelease(a);CVPixelBufferRelease(b);CVPixelBufferRelease(model);
+    std::sort(times.begin(),times.end());
+    printf("1080p P010 restoration, 100 CPU calls, median %.3f ms, P95 %.3f ms\n",(times[49]+times[50])/2,times[94]);
+}
+
 int main() { @autoreleasepool {
+    checkRecovery(video10);
+    checkRecovery(full10);
+    timeRecovery();
     sp::FileSDRInput input;
     rejected(input);
     validate(input,video10,1920,1080);

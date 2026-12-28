@@ -4,6 +4,9 @@
 #import <CoreML/CoreML.h>
 #include <initializer_list>
 #include <cmath>
+#include <cstring>
+
+static constexpr unsigned SPDensePan = 65 * 65, SPWidePan = SPDensePan + 33 * 33;
 
 static NSError *SPPredictionError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"app.openduckframe.game-prediction" code:code
@@ -109,8 +112,8 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
     _forecast = pipeline(@"spGameForecast");
     _warp = pipeline(@"spGameWarp");
     _queue = [device newCommandQueue];
-    _panScores = [device newBufferWithLength:65*65*2*sizeof(float) options:MTLResourceStorageModeShared];
-    _pan = [device newBufferWithLength:4*sizeof(float) options:MTLResourceStorageModeShared];
+    _panScores = [device newBufferWithLength:SPWidePan*2*sizeof(float) options:MTLResourceStorageModeShared];
+    _pan = [device newBufferWithLength:8*sizeof(float) options:MTLResourceStorageModeShared];
     _counts = [device newBufferWithLength:3*sizeof(uint32_t) options:MTLResourceStorageModeShared];
     if (_panSearch.threadExecutionWidth != 32 || _panSelect.threadExecutionWidth != 32 || !_panScores || !_pan ||
         _match.threadExecutionWidth != 32 || !_forecast || !_warp || !_queue || !_counts ||
@@ -185,13 +188,21 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
                                 current:(CVPixelBufferRef)current
                             mouseDeltaX:(double)dx mouseDeltaY:(double)dy
                                   error:(NSError **)error {
+    return [self copyPredictionFrom:previous current:current phase:0.5 mouseDeltaX:dx mouseDeltaY:dy error:error];
+}
+
+- (CVPixelBufferRef)copyPredictionFrom:(CVPixelBufferRef)previous
+                                current:(CVPixelBufferRef)current
+                                  phase:(double)phase
+                            mouseDeltaX:(double)dx mouseDeltaY:(double)dy
+                                  error:(NSError **)error {
     const double start = CACurrentMediaTime();
     _lastSceneMotion = CGPointZero;
     _motionBackend = @"metal";
     _lastMouseCompensated = NO;
     _lastMilliseconds = _lastConfidence = 0;
     if (error) *error = nil;
-    if (!previous || !current) return NULL;
+    if (!previous || !current || !(float(phase) > 0 && phase <= 0.5)) return NULL;
     const size_t w = CVPixelBufferGetWidth(current), h = CVPixelBufferGetHeight(current);
     const OSType fmt = CVPixelBufferGetPixelFormatType(current);
     const bool nv12 = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
@@ -201,6 +212,8 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
         CVPixelBufferGetPixelFormatType(previous) != fmt) return NULL;
 
     uint32_t params[4] = {nv12 ? (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ? 1u : 2u) : 0u};
+    const float horizon = (float)phase;
+    std::memcpy(&params[3], &horizon, sizeof(horizon));
     for (CFStringRef key : {kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
                             kCVImageBufferYCbCrMatrixKey, kCVImageBufferChromaLocationTopFieldKey}) {
         id a = CFBridgingRelease(CVBufferCopyAttachment(previous,key,NULL));
@@ -227,12 +240,12 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
         if (error) *error = SPPredictionError(2, @"Could not allocate the game motion field.");
         return NULL;
     }
-    const CVPixelBufferRef buffers[] = {previous, current, output, current};
+    const CVPixelBufferRef buffers[] = {previous, current, output, current, previous};
     const MTLPixelFormat color = MTLPixelFormatBGRA8Unorm;
-    CVMetalTextureRef refs[4] = {};
+    CVMetalTextureRef refs[5] = {};
     bool ready = true;
-    for (int i = 0; i < (nv12 ? 4 : 3); ++i) {
-        const size_t plane = i == 3;
+    for (int i = 0; i < (nv12 ? 5 : 3); ++i) {
+        const size_t plane = i >= 3;
         const MTLPixelFormat type = (i == 2 || !nv12) ? color : (plane ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
         CVMetalTextureCacheCreateTextureFromImage(NULL, _cache, buffers[i], NULL, type, w >> plane,
                                                   h >> plane, plane, &refs[i]);
@@ -242,6 +255,7 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
     counts[0] = counts[1] = counts[2] = 0;
     id<MTLCommandBuffer> commands = ready ? [_queue commandBuffer] : nil;
     id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    const uint32_t searchOptions[] = {(w >= 160 && h >= 160) ? SPWidePan : SPDensePan, params[0]};
     bool attemptedSearch = false;
     if (encoder) {
         const MTLSize tiles = MTLSizeMake(_flow.width,_flow.height,1);
@@ -256,7 +270,8 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
         [encoder setTexture:CVMetalTextureGetTexture(refs[1]) atIndex:1];
         [encoder setBuffer:_panScores offset:0 atIndex:0];
         [encoder setBytes:params length:sizeof(uint32_t) atIndex:1];
-        [encoder dispatchThreadgroups:MTLSizeMake(65*65,1,1) threadsPerThreadgroup:group];
+        [encoder setBytes:searchOptions length:sizeof(searchOptions) atIndex:3];
+        [encoder dispatchThreadgroups:MTLSizeMake(searchOptions[0],1,1) threadsPerThreadgroup:group];
         [encoder setComputePipelineState:_panSelect];
         [encoder setBuffer:_pan offset:0 atIndex:1];
         [encoder setBytes:mouse length:sizeof(mouse) atIndex:2];
@@ -309,6 +324,7 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
         [encoder setTexture:CVMetalTextureGetTexture(refs[nv12 ? 3 : 1]) atIndex:2];
         [encoder setTexture:_flow atIndex:3];
         [encoder setTexture:CVMetalTextureGetTexture(refs[2]) atIndex:4];
+        [encoder setTexture:CVMetalTextureGetTexture(refs[nv12 ? 4 : 0]) atIndex:5];
         [encoder dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
         [encoder endEncoding];
         [commands commit];
@@ -333,9 +349,7 @@ static MLMultiArray *motionArray(id<MTLBuffer> buffer, int depth, int rows, int 
     }
     _lastConfidence = confidence;
     const auto *pan = static_cast<const float *>(_pan.contents);
-    const auto *scores = static_cast<const float *>(_panScores.contents);
-    const int index = (int(pan[1])+32)*65 + int(pan[0])+32;
-    if (index >= 0 && index < 65*65 && scores[index*2+1] >= 0.625f)
+    if (pan[4] >= 0.625f)
         _lastSceneMotion = CGPointMake(-pan[0], -pan[1]);
     _lastMouseCompensated = counts[2] > 0;
     CVBufferRemoveAllAttachments(output);

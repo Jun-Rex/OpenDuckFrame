@@ -118,7 +118,20 @@ int main() { @autoreleasepool {
     assert(!sp::gameTurnContradicted(a.image,mismatch.image,8,0));
     assert(!sp::gameTurnContradicted(a.image,other.image,8,0));
     assert(!sp::gameTurnContradicted(a.image,b.image,1,0));
-    assert(!sp::gameTurnContradicted(a.image,b.image,33,0));
+    assert(!sp::gameTurnContradicted(a.image,b.image,65,0));
     assert(!sp::gameTurnContradicted(a.image,b.image,8,NAN));
+    // The extended GPU search must retain the same late-turn veto.
+    for (auto format : {bgra, video, full}) {
+        Frame wide(format,640,360), otherWide(format,640,360);
+        for (auto pan : {Pan{37,-12},Pan{-42,-21},Pan{0,56},Pan{64,32}}) {
+            wide.paint(0,0,15);
+            otherWide.paint(pan.x,pan.y,15);
+            assert(!sp::gameTurnContradicted(wide.image,otherWide.image,pan.x,pan.y));
+            for (auto turn : {Pan{-pan.y,pan.x},Pan{-pan.x,-pan.y},Pan{0,0}}) {
+                otherWide.paint(turn.x,turn.y,15);
+                assert(sp::gameTurnContradicted(wide.image,otherWide.image,pan.x,pan.y));
+            }
+        }
+    }
     measure(bgra); measure(video);
 } }

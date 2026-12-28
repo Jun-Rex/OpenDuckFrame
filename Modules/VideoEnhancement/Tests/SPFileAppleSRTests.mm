@@ -51,7 +51,7 @@ static BOOL runAutomatic(SPFileLanczosScaler *scaler, CVPixelBufferRef input, in
 static BOOL checkAutomaticDetail(int width, int height) {
     NSSize input=[SPAppleLowLatencySR inputSizeForWidth:width height:height preset:720];
     NSSize output=[SPAppleLowLatencySR automaticOutputForWidth:(int)input.width height:(int)input.height];
-    BOOL native=output.width<=width && output.height<=height;
+    BOOL native=input.width<width || input.height<height || (output.width<=width && output.height<=height);
     SPFileAppleSRScaler *scale=[[SPFileAppleSRScaler alloc] initWithSourceWidth:width sourceHeight:height outputWidth:0 outputHeight:0 error:NULL];
     if (!scale || scale.usesNativePassthrough!=native || scale.outputWidth!=(native?width:output.width) ||
         scale.outputHeight!=(native?height:output.height)) return NO;
@@ -105,7 +105,7 @@ static BOOL checkFull(void) {
         @"slow":@(slow.usesNativePassthrough && slow.tooSlow && slow.outputWidth==1920),
         @"never":@(make(1920,1080,0,0,@"none",INFINITY).tooSlow && make(1280,720,0,0,@"none",INFINITY).outputWidth==1920),
         @"between":@(between.outputWidth==3200 && !between.tooSlow),
-        @"reduced":@(reduced.outputWidth==1920 && !reduced.usesNativePassthrough),
+        @"preserved":@(reduced.outputWidth==1600 && reduced.outputHeight==900 && reduced.usesNativePassthrough && reduced.tooSlow),
         @"larger":@(make(2560,1440,0,0,@"none",1).usesNativePassthrough),
         @"720p":@(make(1280,720,0,0,@"none",1e6).outputWidth==1920),
         @"efficient":@(make(1920,1080,0,0,@"efficient",1).outputWidth<1920),
@@ -152,7 +152,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
     BOOL manual=!explicitSize.usesNativePassthrough && runAutomatic(explicitSize,source,1920,1080);
     printf("{\"factorOrder\":%s,\"efficient\":%s,\"efficientOutput\":\"%dx%d\",\"manualUnchanged\":%s}\n",
            ordering?"true":"false",efficient?"true":"false",light.outputWidth,light.outputHeight,manual?"true":"false");
-    BOOL lowAuto=checkAutomaticDetail(1920,1080);
+    BOOL lowAuto=checkAutomaticDetail(1920,1080) && checkAutomaticDetail(1600,900);
     BOOL detail4K=checkAutomaticDetail(3840,2160);
     BOOL upscaled720=checkAutomaticDetail(1280,720);
     BOOL full=checkFull();

@@ -100,6 +100,124 @@ static void near(double value, double expected) {
     assert(std::abs(value-expected) < .001);
 }
 
+// A fixed scene, then a known four-point bright patch. Test the same
+// presentation timeline both with and without an observable response.
+static void visualResponse(SPGameInputMonitor *monitor) {
+    auto value = [&](NSString *key) { return [[monitor stats][key] doubleValue]; };
+    auto response = [&] { return value(@"gameClickToChangeMs"); };
+    auto count = [&] { return value(@"gameChangeSamples"); };
+    const auto down = NSEventTypeLeftMouseDown;
+    uint8_t dark[64] = {}, bright[64] = {}, noise[64] = {};
+    for (int i : {27,28,35,36}) bright[i] = 230;
+    noise[0] = 200;
+    auto observe = [&](double source, double capture, const uint8_t *a, const uint8_t *b,
+                       int owner = game, int window = 12) {
+        clockTime = capture;
+        NSDictionary *geometry = @{@"windowID":@(window), @"pid":@(owner), @"scaleFactor":@2,
+            @"contentScale":@1, @"sourceDisplayHost":@(tick(source))};
+        [monitor observeCaptureHost:tick(capture) geometry:geometry previousLuma:a currentLuma:b];
+    };
+    auto present = [&](double capture, double display) {
+        clockTime = display + .001;
+        [monitor recordSourceCaptureHost:tick(capture) presentedTime:display];
+    };
+    auto steady = [&] {
+        double t = clockTime + .01;
+        observe(t, t+.001, dark, dark);
+        observe(t+.01, t+.011, dark, dark);
+        observe(t+.02, t+.021, dark, dark);
+        clockTime = t+.03;
+        return clockTime;
+    };
+    [monitor resetSamples];
+    auto click = steady();
+    event(click,down);
+    observe(click+.006, click+.010, dark, dark);
+    present(click+.010,click+.018);
+    near(value(@"mouseToPresentMs"),18);
+    near(response(),-1);
+    observe(click+.033, click+.036, dark, bright);
+    near(response(),-1); // queued originals are not yet visible
+    present(click+.036,click+.060);
+    near(response(),60);
+    near(value(@"mouseToPresentMs"),18);
+    near(count(),1);
+    near(value(@"gameClickToChangeP95Ms"),-1);
+    activate(NO); near(count(),0); near(response(),-1);
+    activate(YES);
+    // Pre-click picture delivered after a click: the arrival metric is still
+    // valid, the onset metric must not use it.
+    click = steady();
+    event(click, down);
+    observe(click-.001, click+.002, dark, bright);
+    present(click+.002,click+.010);
+    near(value(@"mouseToPresentMs"),10);
+    near(response(),-1);
+    [monitor resetSamples];
+    click = steady();
+    observe(click+.020,click+.030,dark,bright);
+    present(click+.030,click+.050);
+    event(click,down);
+    near(response(),50); // late original event still matches the observation
+    event(click+.005,down);
+    near(count(),0); // do not attribute the change to either of two clicks
+    clockTime = click+5.001;
+    near(count(),0); // the first click expiring cannot disambiguate the burst
+    [monitor resetSamples];
+    for (int i = 0; i < 8; ++i) {
+        click = steady();
+        event(click,down);
+        if (i == 0) observe(click+.020, click+.025, dark, noise);
+        if (i == 1) observe(click+.020, click+.025, dark, bright, game+1);
+        if (i == 2) observe(click+.020, click+.025, dark, bright, game, 13);
+        if (i == 3) observe(click+.026, click+.025, dark, bright);
+        if (i == 4) observe(click+.020, click+.025, nullptr, bright);
+        if (i == 5) observe(click+.020, click+.025, dark, bright);
+        if (i == 6) observe(click+.020, click+.025, dark, bright);
+        if (i == 7) observe(0, click+.025, dark, bright);
+        present(click+(i==5 ? .026 : .025),click+(i==6 ? .52 : .045));
+        near(response(),-1);
+        [monitor resetSamples];
+    }
+    // Slow keep-alives from the capture gate still establish a baseline.
+    double t = clockTime+.01;
+    observe(t,t+.002,dark,dark);
+    observe(t+.26,t+.262,dark,dark);
+    click = clockTime; event(click,down);
+    observe(click+.02,click+.024,dark,bright);
+    present(click+.024,click+.045);
+    near(response(),45);
+    observe(click+.6,click+.601,bright,dark);
+    near(response(),45);
+    [monitor resetSamples];
+    // Sustained motion was under way before the click.
+    click = steady()+.03;
+    observe(click-.02,click-.01,dark,bright);
+    clockTime = click; event(click,down);
+    observe(click+.01,click+.02,bright,dark);
+    present(click+.02,click+.04);
+    near(response(),-1);
+    [monitor resetSamples];
+    for (int i = 0; i < 20; ++i) {
+        click = steady();
+        event(click,down);
+        observe(click+.01,click+.02,dark,bright);
+        present(click+.02,click+.04+i*.001);
+    }
+    near(count(),20); near(response(),49.5);
+    near(value(@"gameClickToChangeP95Ms"),58);
+    clockTime += 5.1;
+    near(response(), -1); near(count(), 0);
+    click = steady();
+    event(click,down);
+    observe(click+.01,click+.02,dark,bright);
+    [monitor disableCompensation:NO measurement:YES];
+    present(click+.02,click+.04);
+    near(response(), -1);
+    drainMain();
+    std::puts("Click to next original 18 ms, detected change 60 ms; 20 samples median 49.5 ms P95 58 ms. Synthetic.");
+}
+
 int main() { @autoreleasepool {
     FixtureWorkspace.sharedWorkspace.notificationCenter = [NSNotificationCenter new];
     target = [FixtureGame new];
@@ -553,6 +671,7 @@ int main() { @autoreleasepool {
     [m startWithTargetPID:game compensate:YES measure:YES];
     drainMain();
     assert(active());
+    visualResponse(m);
     m = nil;
     drainMain();
     assert(!handler && installs==removals);

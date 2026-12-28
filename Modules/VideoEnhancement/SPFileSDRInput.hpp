@@ -6,8 +6,8 @@
 
 namespace sp {
 
-// Only the file enhancement engines need an 8-bit copy. Decoding and
-// unenhanced rendering keep the original buffer and its full precision.
+// Adapt SDR inputs for file engines that only accept 8-bit images. Decoding
+// and native P010 enhancement keep the original buffer at full precision.
 class FileSDRInput {
     SPFileOutputPool pool_;
     std::mutex poolLock_;
@@ -93,20 +93,7 @@ public:
             CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
         }
         if (!ok) { CVPixelBufferRelease(target); return nullptr; }
-        CVBufferPropagateAttachments(source, target);
-        // Preserve frame-local image descriptions without promoting unrelated
-        // decoder bookkeeping to propagating attachments.
-        for (auto key : {kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
-                         kCVImageBufferTransferFunctionKey, kCVImageBufferPixelAspectRatioKey,
-                         kCVImageBufferCleanApertureKey, kCVImageBufferPreferredCleanApertureKey,
-                         kCVImageBufferDisplayDimensionsKey, kCVImageBufferChromaLocationTopFieldKey,
-                         kCVImageBufferChromaLocationBottomFieldKey}) {
-            CVAttachmentMode mode;
-            if (CFTypeRef value = CVBufferCopyAttachment(source, key, &mode)) {
-                if (mode == kCVAttachmentMode_ShouldNotPropagate) CVBufferSetAttachment(target, key, value, mode);
-                CFRelease(value);
-            }
-        }
+        SPFileOutputPool::copyImageTags(source, target);
         return target;
     }
 };

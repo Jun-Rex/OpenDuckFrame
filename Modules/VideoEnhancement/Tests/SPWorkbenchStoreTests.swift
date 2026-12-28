@@ -66,9 +66,17 @@ private final class SourceSizeControls {
   var workbenchPlaybackEnded = false
   var workbenchMotionPlusRequested = false
   var workbenchFileLanczosActive = false
+  var workbenchFileScalerID = ""
+  var workbenchSourceSize = (1920, 1080)
+  var workbenchFileLanczosSize = (0, 0)
   var workbenchSourceDetailPreserved = false
+  var workbenchScaleTooSlow = false
+  var workbenchScalerRetrying = false
  }
- var fileScaleNote = ""
+ var fileScaleFailure = ""
+ var fileScaleNote: String {
+  // ACTUAL_FILE_SCALE_NOTE
+ }
  var fileRateNote = ""
  var fileRate: RateRequest?
  final class Label {
@@ -250,7 +258,7 @@ private final class SourceSizeControls {
    preset.applyDualPreset(efficient: false, metalFX: true)
    precondition(preset.matchesDisplay && !preset.canUseSpatialFallback)
    precondition(preset.selectedScaler == (kind == "file" ? "apple.low-sr" : ScalerSelection.metalFX))
-   precondition(preset.effectiveSRInput == (kind == "file" ? 720 : 0))
+   precondition(preset.effectiveSRInput == 0)
    var spatialPreset = try saved(preset)
    precondition(spatialPreset == preset)
    spatialPreset.sourceKind = "file"
@@ -312,6 +320,49 @@ private final class SourceSizeControls {
    VTLowLatencyFrameInterpolationConfiguration.isSupported = true
    try tiers()
    let appleDefault = EnhancementProfile()
+   for kind in ["window", "display"] {
+    for content in [LiveContent.video, .other] {
+     var automatic = appleDefault
+     automatic.sourceKind = kind; automatic.liveContent = content; automatic.scaleEnabled = true
+     precondition(automatic.preservesLiveVideoDetail && automatic.preservesAppleSRInput)
+     precondition(automatic.effectiveSRInput == -1 && automatic.manualSRInput == 0)
+     var sized = automatic
+     sized.outputWidth = 2560; sized.outputHeight = 1440
+     precondition(sized.effectiveSRInput == 0 && sized.preservesAppleSRInput)
+     let visibleInput = sized.effectiveSRInput
+     sized.liveContent = .game
+     sized.readScaler(engineIndex: 0, inputIndex: 0, displayedFor: kind, previousInput: visibleInput)
+     precondition(sized.srInputPreset == -1 && sized.effectiveSRInput == 720)
+     sized.liveContent = content
+     sized.outputWidth = 0; sized.outputHeight = 0
+     precondition(sized == automatic && sized.effectiveSRInput == -1)
+     for cap in [0, 480, 720, 1080] {
+      var manual = automatic; manual.srInputPreset = cap
+      let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(manual), fallbackName: "manual")!
+      precondition(restored.srInputPreset == cap && restored.effectiveSRInput == cap && restored.manualSRInput == cap)
+      precondition(restored.preservesAppleSRInput == (cap == 0))
+     }
+     for change: (inout EnhancementProfile) -> Void in [
+      { $0.liveContent = .game }, { $0.liveContent = .predictiveGame }, { $0.interpolationEnabled = false },
+      { $0.interpolationEngineID = "apple.frc" }, { $0.lowLatencyProcessingPreset = 720 }
+     ] {
+      var adaptive = automatic; change(&adaptive)
+      precondition(!adaptive.preservesLiveVideoDetail && !adaptive.preservesAppleSRInput)
+      precondition(adaptive.effectiveSRInput == -1 && adaptive.manualSRInput == 720)
+     }
+     var light = automatic; light.efficientScaling = true
+     precondition(light.effectiveSRInput == 480 && !light.preservesAppleSRInput)
+    }
+   }
+   var fileSR = appleDefault
+   fileSR.sourceKind = "file"; fileSR.scaleEnabled = true; fileSR.srInputPreset = 720
+   for enabled in [true, false] {
+    fileSR.interpolationEnabled = enabled
+    precondition(!fileSR.preservesLiveVideoDetail && fileSR.preservesAppleSRInput && fileSR.effectiveSRInput == 0)
+    fileSR.efficientScaling = true
+    precondition(!fileSR.preservesAppleSRInput && fileSR.effectiveSRInput == 480)
+    fileSR.efficientScaling = nil
+   }
    precondition(appleDefault.interpolationEngineID == "apple.lowlatency" && appleDefault.modelID == "vt.llfi.temporal.1"
      && appleDefault.interpolationQuality == "normal" && appleDefault.rate == .multiplier(2)
      && !appleDefault.scaleEnabled && appleDefault.usesAutomaticVideoCadence
@@ -334,9 +385,11 @@ private final class SourceSizeControls {
    precondition(restoredODF.interpolationEngineID == "rife.metal" && restoredODF.modelID == "rife-v4.25",
      "Changing factory defaults must preserve an explicit saved ODF engine")
   }
+  precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: false, game: true) == [2])
   precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: false) == [2] &&
                WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: true) == [WorkbenchRate.displayTag, 2])
   for source in ["display", "window"] {
+   precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: false, game: true) == [2,3,4])
    precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: false) == [2,4] &&
                 WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: true) == [WorkbenchRate.displayTag, 2, 4])
   }
@@ -697,6 +750,10 @@ private final class SourceSizeControls {
   live.lastStats["rateEffectiveMultiplier"] = 2
   live.refreshActions()
   precondition(live.statusLabel.stringValue.contains("retry 4×"))
+  live.lastStats["rateRequestedMultiplier"] = 3
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.contains("retry 3×"))
+  live.lastStats["rateRequestedMultiplier"] = 4
   live.lastStats["rateEffectiveMultiplier"] = 4
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Frame generation on")
@@ -798,6 +855,35 @@ private final class SourceSizeControls {
    matchedMovie.updateRateSummary()
    precondition(matchedMovie.rateSummary.stringValue.hasSuffix("→ \(expected) FPS"), matchedMovie.rateSummary.stringValue)
   }
+  matchedMovie.outputHz = 60
+  matchedMovie.filePlayer?.workbenchSourceFPS = 25
+  matchedMovie.profile.interpolationEnabled = true
+  matchedMovie.profile.scaleEnabled = true
+  matchedMovie.fileRate = .fixedFPS(numerator: 60, denominator: 1)
+  matchedMovie.fileApplied = matchedMovie.profile
+  matchedMovie.updateRateSummary()
+  precondition(matchedMovie.rateSummary.stringValue.hasSuffix("25 → 60 FPS"))
+  precondition(matchedMovie.fileScaleNote.isEmpty)
+  matchedMovie.fileScaleFailure = "这个画面尺寸不能超分"
+  precondition(matchedMovie.fileScaleNote == matchedMovie.fileScaleFailure)
+  matchedMovie.fileScaleFailure = ""
+  matchedMovie.filePlayer?.workbenchScaleTooSlow = true
+  precondition(matchedMovie.fileScaleNote.contains("High load") && matchedMovie.fileScaleNote.contains("Favor detail"))
+  matchedMovie.fileApplied?.tierID = "custom"
+  precondition(!matchedMovie.fileScaleNote.contains("Favor detail") && matchedMovie.fileScaleNote.contains("Will retry"))
+  matchedMovie.fileApplied = matchedMovie.profile
+  matchedMovie.profile.filePriorityID = "quality"
+  matchedMovie.updateRateSummary()
+  precondition(matchedMovie.rateSummary.stringValue.hasSuffix("25 → 50 FPS"))
+  precondition(matchedMovie.fileScaleNote.contains("Favor detail"), "A pending preference must not change the active status")
+  matchedMovie.fileApplied = matchedMovie.profile
+  matchedMovie.fileRate = .multiplier(2)
+  precondition(!matchedMovie.fileScaleNote.contains("Favor detail") && matchedMovie.fileScaleNote.contains("Will retry"))
+  matchedMovie.filePlayer?.workbenchScalerRetrying = true
+  precondition(matchedMovie.fileScaleNote == "Retrying upscaling")
+  matchedMovie.filePlayer?.workbenchScaleTooSlow = false
+  matchedMovie.filePlayer?.workbenchScalerRetrying = false
+  precondition(matchedMovie.fileScaleNote.isEmpty)
   matchedMovie.profile.tierID = "custom"
   matchedMovie.filePlayer?.workbenchSourceFPS = 23.9
   matchedMovie.updateRateSummary()
@@ -1006,7 +1092,14 @@ private final class SourceSizeControls {
      precondition(flexible.adaptiveGameTarget == 0)
      flexible.tierID = "custom"
      flexible.rate = .multiplier(4)
-     precondition(flexible.adaptiveGameTarget == nil && !flexible.adaptPrediction && !flexible.useNeuralMotion)
+     precondition(flexible.adaptiveGameTarget == nil && flexible.adaptPrediction && flexible.useNeuralMotion)
+     var manual = flexible
+     manual.pickRate(.multiplier(2), shown: .multiplier(4))
+     precondition(manual.adaptiveGameTarget == nil && manual.gameAdaptiveRate == nil && manual.gameTargetFPS == nil)
+     flexible.chooseGameOutput(120)
+     precondition(flexible.adaptiveGameTarget == 120 && flexible.rate(onDisplayHz: 120) == .multiplier(2))
+     flexible.chooseGameOutput(nil)
+     precondition(flexible.adaptiveGameTarget == nil && flexible.gameTargetFPS == nil && flexible.gameAdaptiveRate == nil)
     }
     applyDefaultPreset(&flexible)
     precondition(flexible.automaticPrediction == nil && flexible.neuralMotion == nil &&
@@ -1034,8 +1127,37 @@ private final class SourceSizeControls {
     precondition(!prediction.usesGamePrediction && prediction.usesLowestLatency == active)
     prediction.scaleEnabled = false
     prediction.tierID = "custom"
-    prediction.rate = .multiplier(4)
-    precondition(!prediction.usesGamePrediction)
+    for factor in [3, 4] {
+     prediction.rate = .multiplier(factor)
+     precondition(prediction.usesGamePrediction == active)
+     if active {
+      var fixed = prediction
+      fixed.predictionPercent = 80
+      let reopened = EnhancementProfileStore.decode(try JSONEncoder().encode(fixed), fallbackName: "fixed")!
+      precondition(reopened.effectivePredictionPercent == 80 && reopened.adaptiveGameTarget == nil)
+      precondition(reopened.rate(onDisplayHz: 60) == .multiplier(factor) && !reopened.followsDisplayRate)
+      precondition(reopened.modelID == "vt.llfi.temporal.2")
+      fixed.scaleEnabled = true
+      fixed.selectedScaler = ScalerSelection.metalFX
+      precondition(fixed.usesGamePrediction)
+      fixed.selectedScaler = "apple.low-sr"
+      precondition(!fixed.usesGamePrediction)
+      fixed = reopened
+      fixed.liveContent = .game
+      LiveEngineSelection.normalize(&fixed)
+      precondition(!fixed.usesGamePrediction && fixed.rate == .multiplier(factor))
+      fixed.liveContent = .video
+      LiveEngineSelection.normalize(&fixed)
+      precondition(fixed.rate == .multiplier(factor == 3 ? 2 : 4))
+      fixed = reopened
+      fixed.sourceKind = "file"
+      LiveEngineSelection.normalize(&fixed)
+      precondition(!fixed.usesGamePrediction && fixed.rate == .multiplier(2))
+      fixed = reopened
+      fixed.predictionPercent = 0
+      precondition(!fixed.usesGamePrediction && !fixed.usesMouseWarp && !fixed.adaptPrediction)
+     }
+    }
     prediction.rate = .multiplier(2)
     precondition(prediction.usesGamePrediction == active)
     prediction.interpolationEnabled = false
@@ -1208,7 +1330,7 @@ private final class SourceSizeControls {
    precondition(dual.scaleEnabled && dual.interpolationEnabled && dual.rate == .multiplier(2))
    precondition(dual.scaleEngineID == "apple.low-sr" && dual.sourceWindowPreset == 0)
    let liveFX = source != "file" && ScalerSelection.supportsMetalFX
-   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == (source == "file" ? 720 : (liveFX ? 0 : -1)))
+   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == (source == "file" || liveFX ? 0 : -1))
    precondition(dual.selectedScaler == (liveFX ? ScalerSelection.metalFX : "apple.low-sr"))
    let automatic = EnhancementProfileStore.decode(try JSONEncoder().encode(dual), fallbackName: "dual")
    precondition(automatic == dual)
@@ -1230,7 +1352,7 @@ private final class SourceSizeControls {
    withSize.selectedScaler = "apple.low-sr"
    withSize.outputWidth = 1920
    withSize.outputHeight = 1080
-   precondition(withSize.effectiveSRInput == 720)
+   precondition(withSize.effectiveSRInput == (source == "file" || dual.interpolationEngineID == "apple.lowlatency" ? 0 : 720))
    withSize.outputWidth = 0
    withSize.outputHeight = 0
    withSize.selectedScaler = "apple.video-sr"
@@ -1276,7 +1398,7 @@ private final class SourceSizeControls {
   noViewMode.removeValue(forKey: "viewMode")
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
-  precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
+  precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == -1 && !EnhancementProfile().scaleEnabled)
   precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos", "integer", "bilinear", "edge-adaptive", "catmull-rom"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
   let takenOver = ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.video-sr")
   precondition(takenOver != "Upscaling" && takenOver.hasPrefix("Upscaling")
@@ -1319,7 +1441,9 @@ private final class SourceSizeControls {
      precondition(restored == combined, "Interpolation and scaling choices must survive together")
      if ScalerSelection.spatial.contains(scaler) {
       if source == "file" {
-       precondition(combined.selectedScaler == "apple.low-sr" && combined.liveSpatialScaler == nil)
+       let compatible = ScalerSelection.fileSpatial.contains(scaler)
+       precondition(combined.selectedScaler == (compatible ? scaler : "apple.low-sr") && combined.liveSpatialScaler == nil)
+       precondition(combined.hasFileSpatialScaler == compatible && !combined.usesSpatialScaler)
       } else {
        precondition(combined.selectedScaler == scaler && combined.effectiveSRInput == 0)
        combined.sourceKind = "file"
@@ -1327,11 +1451,87 @@ private final class SourceSizeControls {
        combined.sourceKind = "display"
        precondition(combined.selectedScaler == scaler && combined.usesSpatialScaler)
        combined.selectedScaler = "apple.low-sr"
-       precondition(combined.liveSpatialScaler == nil && combined.effectiveSRInput == 720)
+       precondition(combined.liveSpatialScaler == nil && combined.effectiveSRInput == -1)
       }
      }
     }
    }
+  }
+  // Do not describe unsupported chroma siting as a playback error or a machine load issue.
+  for (reason, detail) in [
+   ("文件 Lanczos 需要 SDR 的 8 位 NV12 或 10 位 BT.709 视频。", "10-bit BT.709"),
+   ("文件 Lanczos 暂不支持这种色度采样位置，请保留原始画面格式。", "chroma layout"),
+   ("MetalFX 需要完整的 SDR 视频帧、有效时间戳和受支持的色彩标记。", "color metadata"),
+   ("10 位文件插帧需要色彩信息完整的 BT.709 SDR 视频。", "BT.709 SDR"),
+   ("文件缩放需要已呈现的 8 位 SDR 或 10 位 BT.709 SDR 视频帧。", "10-bit BT.709 SDR")
+  ] {
+   let message = EnhancementText.english(reason)
+   precondition(message.contains(detail) && !message.contains("load"))
+   precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: reason).hasSuffix(message))
+  }
+  // Manual MetalFX accepts same-size, 1–2× proportional outputs with even dimensions.
+  let hdFile = (1920, 1080)
+  for output in [(1920, 1080), (2560, 1440), (3840, 2160), (2562, 1442)] {
+   precondition(ScalerSelection.allowsFileMetalFX(source: hdFile, width: output.0, height: output.1))
+  }
+  for output in [(1280, 720), (3840, 2162), (2561, 1440), (2560, 1442), (1920, 1440)] {
+   precondition(!ScalerSelection.allowsFileMetalFX(source: hdFile, width: output.0, height: output.1))
+  }
+  precondition(!ScalerSelection.allowsFileMetalFX(source: (640, 360), width: 1920, height: 1080))
+  precondition(!ScalerSelection.allowsFileMetalFX(source: (1921, 1080), width: 2560, height: 1440))
+  precondition(!ScalerSelection.allowsFileMetalFX(source: (14, 14), width: 28, height: 28))
+  for id in ScalerSelection.fileSpatial {
+   let sameSize = ScalerSelection.fileScaleStatus(interpolating: true, running: id, chosen: id, source: hdFile, output: hdFile)
+   precondition(sameSize == EnhancementText.t("Frame generation", "正在补帧") + " · " + EnhancementText.t("Original size", "保留原尺寸"))
+   let larger = ScalerSelection.fileScaleStatus(interpolating: false, running: id, chosen: id, source: hdFile, output: (2560, 1440))
+   precondition(larger == EnhancementText.t("Upscaling", "正在超分"))
+  }
+  let retryNote = EnhancementText.t("Original size · Will retry when load drops", "保留原尺寸 · 负载降低后自动重试")
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: true, note: retryNote) == retryNote)
+  // New file scaler choices never activate old experimental spatial IDs.
+  for id in ["apple.low-sr", "metalfx.spatial", "lanczos"] {
+   var movie = EnhancementProfile()
+   movie.sourceKind = "file"
+   movie.liveSpatialScaler = ScalerSelection.integer
+   movie.interpolationEngineID = "apple.lowlatency"
+   movie.interpolationEnabled = true
+   movie.scaleEnabled = true
+   movie.selectedScaler = id
+   LiveEngineSelection.normalize(&movie)
+   let match = RateRequest.fixedFPS(numerator: 60, denominator: 1)
+   precondition(movie.canChooseFilePriority && movie.filePriority == "balanced")
+   precondition(movie.fileRate(matching: match, input: 25) == match)
+   for priority in ["quality", "smooth"] {
+    movie.filePriorityID = priority
+    let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(movie), fallbackName: "movie")!
+    precondition(restored == movie && restored.selectedScaler == id)
+    precondition(restored.canPrewarmFileAppleSR == (id == "apple.low-sr"))
+    precondition(restored.filePriority == priority)
+    precondition(restored.fileRate(matching: match, input: 25) == (priority == "quality" ? .multiplier(2) : match))
+    precondition(restored.fileRate(matching: match, input: 40) == match)
+    var other = restored
+    other.sourceKind = "display"
+    precondition(other.selectedScaler == ScalerSelection.integer && !other.canChooseFilePriority)
+    other.sourceKind = "file"
+    precondition(other.selectedScaler == id && other.canChooseFilePriority)
+    other.outputWidth = 2560; other.outputHeight = 1440
+    precondition(other.canChooseFilePriority && other.fileRate(matching: match, input: 25) == (priority == "quality" ? .multiplier(2) : match))
+    precondition(WorkbenchDimensionPolicy.output(other)?.width == 2560)
+    other = restored; other.tierID = "custom"; other.rate = .multiplier(2)
+    precondition(other.canChooseFilePriority && other.fileRate(matching: match, input: 25) == other.rate)
+    other = restored; other.interpolationEnabled = false
+    precondition(!other.canChooseFilePriority)
+    other = restored; other.scaleEnabled = false
+    precondition(other.canChooseFilePriority && other.fileRate(matching: match, input: 25) == (priority == "quality" ? .multiplier(2) : match))
+    other = restored; other.interpolationEngineID = "apple.frc"
+    precondition(!other.canChooseFilePriority)
+    other = restored; other.selectedScaler = "apple.video-sr"
+    precondition(other.canChooseFilePriority && !other.hasFileSpatialScaler)
+   }
+   movie.fileSpatialScaler = "unsupported"
+   movie.filePriorityID = "bad"
+   let legacy = EnhancementProfileStore.decode(try JSONEncoder().encode(movie), fallbackName: "old")!
+   precondition(legacy.fileSpatialScaler == nil && legacy.filePriority == "balanced")
   }
   // A reloaded spatial profile shows an inactive source-size popup. Switching
   // back to Apple must not copy that value over an earlier input limit.
@@ -1347,21 +1547,21 @@ private final class SourceSizeControls {
      let hidden = ScalerSelection.inputSizes.firstIndex(of: restored.effectiveSRInput)!
      precondition(hidden == 0 && restored.selectedScaler == scaler)
      restored.sourceKind = "file"
-     restored.readScaler(engineIndex: ScalerSelection.popupIndex(scaler), inputIndex: hidden)
+     restored.readScaler(engineIndex: ScalerSelection.popupIndex(scaler), inputIndex: hidden, displayedFor: source)
      precondition(restored.selectedScaler == "apple.low-sr" && restored.srInputPreset == input)
      restored.sourceKind = source
      precondition(restored.selectedScaler == scaler)
      let apple = ScalerSelection.popupIndex("apple.low-sr")
-     restored.readScaler(engineIndex: apple, inputIndex: hidden)
+     restored.readScaler(engineIndex: apple, inputIndex: hidden, displayedFor: source)
      precondition(restored.selectedScaler == "apple.low-sr" && restored.effectiveSRInput == input)
      restored.outputWidth = 1920
      restored.outputHeight = 1080
      let shown = ScalerSelection.inputSizes.firstIndex(of: restored.effectiveSRInput)!
-     restored.readScaler(engineIndex: apple, inputIndex: shown)
+     restored.readScaler(engineIndex: apple, inputIndex: shown, displayedFor: source)
      restored.outputWidth = 0
      restored.outputHeight = 0
      precondition(restored.effectiveSRInput == input)
-     restored.readScaler(engineIndex: apple, inputIndex: ScalerSelection.inputSizes.firstIndex(of: 480)!)
+     restored.readScaler(engineIndex: apple, inputIndex: ScalerSelection.inputSizes.firstIndex(of: 480)!, displayedFor: source)
      precondition(restored.effectiveSRInput == 480)
     }
    }
@@ -1492,6 +1692,7 @@ private final class SourceSizeControls {
    var saved = EnhancementProfile(); saved.configID = id
    saved.interpolationEngineID = "rife.metal"; saved.modelID = "rife-v4.25"; saved.interpolationQuality = "fast"
    saved.rate = .multiplier(2); saved.scaleEnabled = true
+   saved.srInputPreset = 720 // Factory input before 0.22.0.
    change(&saved)
    try EnhancementProfileStore.savePreset(saved, id: id)
    if old {
@@ -1517,11 +1718,11 @@ private final class SourceSizeControls {
   precondition(other != nil)
   var animated = EnhancementProfile(); animated.scaleEngineID = ScalerSelection.animation; animated.srInputPreset = 1080
   let animation = animated
-  for apply in [applyDefaultPreset, applyNativeQualityPreset] as [(inout EnhancementProfile) -> Void] {
-   animated = animation
-   apply(&animated)
-   precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720, "Animation upscaling must not follow into other presets")
-  }
+  applyDefaultPreset(&animated)
+  precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == -1)
+  animated = animation
+  applyNativeQualityPreset(&animated)
+  precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720)
   var gate=EnhancementCountdown();let first=gate.begin()!;precondition(gate.remaining==3 && gate.begin()==nil)
   precondition(gate.tick(first)==2);gate.cancel();precondition(gate.tick(first)==nil && !gate.active)
   let second=gate.begin()!;precondition(second != first && gate.tick(second)==2 && gate.tick(second)==1 && gate.tick(second)==0 && !gate.active)

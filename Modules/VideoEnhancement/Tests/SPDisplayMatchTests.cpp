@@ -213,11 +213,76 @@ static void gameFill(int source, int display, int target, int expected, bool red
     }
     assert(originals==10*source+1 && synthetic==10*(expected-source));
     assert(game.midpoint()==(expected==source*2));
+    assert(game.forecastMultiplier()==(expected==source || expected%source ? 0 : expected/source));
     assert(game.originalsOnly==(expected==source));
     assert(std::abs(game.outputFPS()-expected)<.01 && game.burst() <= 4);
     if(expected==source) assert(!game.leadSeconds(1./source));
     else assert(game.workRate(source)==std::min(source,expected-source));
     if(game.grid()) assert(game.leadSeconds(1./source)>0);
+}
+
+// The forecast emitted at B must occupy precisely the first slot that VT
+// would otherwise supply when C arrives. Quantization affects only VT input.
+static void forecastSlots() {
+    for (int m : {2,3,4}) for (bool adaptive : {false,true}) {
+        const int source = 120 / m;
+        const double interval = 1. / source;
+        assert(std::abs(gameForecastLead(interval,m,false) - (m-1)/120.) < 1e-12);
+        assert(std::abs(gameForecastLead(interval,m,true) - (m-2)/120.) < 1e-12);
+        SPRateRequest rate;
+        rate.multiplier = m;
+        SPRateScheduler scheduler;
+        assert(scheduler.reset(adaptive ? SPRateRequest{} : rate, 7, {1,2}));
+        GameCadence game;
+        SPRational reserved{};
+        for (int i=0; i<=source; ++i) {
+            SPScheduleInput input{{i,source},uint64_t(i+1),7};
+            const auto result = adaptive ? game.push(scheduler,input,120,0,false)
+                : spPushDisplayFrame(scheduler,rate,input,false);
+            assert(result.reject==SPScheduleReject::None);
+            assert(result.events.size()==size_t(i ? m : 1));
+            if (!i) continue;
+            if (adaptive) assert(game.forecastMultiplier()==m);
+            if (i>1) assert(!spCmp(result.events.front().pts,reserved));
+            for (int j=1; j<=m; ++j) {
+                const auto &out = result.events[j-1];
+                assert(!spCmp(out.pts,{(i-1)*m+j,120}));
+                if (j==m) assert(out.action==SPScheduleAction::PresentSource && out.sourceIdentity==input.identity);
+                else {
+                    assert(out.action==SPScheduleAction::Interpolate);
+                    assert(spNearestEighth(out.phase)==int(std::round(8.*j/m)));
+                }
+            }
+            assert(gameForecastPTS({i-1,source},input.pts,m,reserved));
+        }
+    }
+    SPRational out{};
+    assert(gameForecastPTS({0,1},{1001,30000},4,out) && !spCmp(out,{5005,120000}));
+    assert(gameForecastPTS({0,1},{1,20},3,out) && !spCmp(out,{1,15}));
+    assert(gameForecastPTS({0,1},{1,15},4,out) && !spCmp(out,{1,12}));
+    // Real captures represent 15 FPS with alternating rounded intervals.
+    // A missed timestamp would submit the whole interpolation group instead.
+    for (int m : {3,4}) for (int64_t scale : {1000000,1000000000}) for (int period : {1000,1001}) {
+        const double display = 60000. / period;
+        auto tick = [=](int n) { return spMake((scale*m*n*period+30000)/60000,scale); };
+        for (int i=0; i<300; ++i) {
+            auto a = tick(i), b = tick(i+1);
+            assert(gameForecastPTS(a,b,m,out,display));
+            SPRational step{}, span{};
+            assert(spSub(out,b,step) && spMul(step,{m,1},step) && spSub(b,a,span));
+            assert(!spCmp(step,span));
+        }
+    }
+    assert(!gameForecastPTS({0,1},{50001,1000000},2,out,59.94));
+    assert(!gameForecastPTS({0,1},{50001,1000000},3,out,60));
+    assert(!gameForecastPTS({0,1},{50051,1000000},3,out,59.94));
+    assert(!gameForecastPTS({0,1},{66668,1000000},4,out,60));
+    assert(!gameForecastPTS({0,1},{66735,1000000},4,out,59.94));
+    assert(!gameForecastPTS({0,1},{1,14},4,out));
+    assert(!gameForecastPTS({0,1},{1,19},3,out));
+    assert(!gameForecastPTS({1,60},{1,60},4,out));
+    assert(!gameForecastPTS({1,60},{0,1},4,out));
+    for (int m : {0,1,5}) assert(!gameForecastPTS({0,1},{1,60},m,out));
 }
 
 static void switchGameRate() {
@@ -296,7 +361,9 @@ static void gameJitter() {
 }
 
 int main() {
+    forecastSlots();
     gameJitter();
+    gameFill(15,60,0,60);
     gameFill(20,120,0,80);
     gameFill(30,120,0,120);
     gameFill(40,120,0,120);

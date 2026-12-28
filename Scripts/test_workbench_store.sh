@@ -33,6 +33,8 @@ test=test.replace('// ACTUAL_FORM_DIFFERENCE',form_difference)
 test=test.replace('// ACTUAL_REFRESH_PLAN_LABEL',refresh_plan)
 rate_summary=source.split('private func updateRateSummary() {',1)[1].split('    private func reloadQualityItems()',1)[0].rsplit('}',1)[0]
 test=test.replace('// ACTUAL_RATE_SUMMARY',rate_summary)
+file_scale_note=source.split('private var fileScaleNote: String {',1)[1].split('    private var fileRateNote:',1)[0].rsplit('}',1)[0]
+test=test.replace('// ACTUAL_FILE_SCALE_NOTE',file_scale_note)
 test=test.replace('// ACTUAL_ENGINE_DISPLAY_NAME',engine_name)
 pathlib.Path(sys.argv[2]).write_text(prefix+'\n'+test)
 PY

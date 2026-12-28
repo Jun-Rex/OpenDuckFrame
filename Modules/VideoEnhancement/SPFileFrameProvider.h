@@ -16,6 +16,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)usesFileEighthPhases;
 /// Inference dimensions of a prepared provider. Original frames remain at source size.
 - (CGSize)fileInferenceSize;
+/// Median seconds for a preflighted group, or zero without a timing hint.
+- (double)fileGroupSeconds;
 /// A temporal model may require the genuine original immediately before A.
 - (BOOL)requiresPrecedingSource;
 - (BOOL)submitPreceding:(CVPixelBufferRef)preceding previous:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current

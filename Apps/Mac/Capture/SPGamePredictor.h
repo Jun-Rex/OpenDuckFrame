@@ -24,6 +24,14 @@ NS_ASSUME_NONNULL_BEGIN
                                         current:(CVPixelBufferRef)current
                                     mouseDeltaX:(double)dx mouseDeltaY:(double)dy
                                           error:(NSError *_Nullable *_Nullable)error CF_RETURNS_RETAINED;
+
+/// Fraction of the preceding capture interval to project, in (0, 0.5].
+/// Mouse deltas remain half-step hints. Older callers request exactly 0.5.
+- (nullable CVPixelBufferRef)copyPredictionFrom:(CVPixelBufferRef)previous
+                                        current:(CVPixelBufferRef)current
+                                          phase:(double)phase
+                                    mouseDeltaX:(double)dx mouseDeltaY:(double)dy
+                                          error:(NSError *_Nullable *_Nullable)error CF_RETURNS_RETAINED;
 @property(nonatomic, readonly) BOOL lastMouseCompensated;
 
 /// Full-step, visually confirmed camera movement in source pixels (right/down).

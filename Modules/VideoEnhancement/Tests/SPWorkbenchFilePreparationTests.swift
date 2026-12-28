@@ -15,6 +15,10 @@ private struct Profile: Equatable {
     let usesSpatialScaler = false
     var interpolationEnabled = true, scaleEnabled = true, outputFullscreen = false
     var interpolationEngineID = "apple.lowlatency", scaleEngineID = "apple.low-sr"
+    var fileSpatialScaler: String?
+    var selectedScaler: String { fileSpatialScaler ?? scaleEngineID }
+    var filePriorityID: String?
+    var filePriority: String { filePriorityID ?? "balanced" }
     var fileScaleVariant = "variant", modelID = "model", interpolationQuality = "normal"
     var outputWidth = 0, outputHeight = 0, outputDisplayID: UInt32 = 0
 }
@@ -32,17 +36,20 @@ private struct Profile: Equatable {
     var providerSync: Bool?, scalerSync: Bool?
     var providerCancels = 0, scalerCancels = 0, commits = 0, outputs = 0
     var commitOK = true, committedScaler: Bool?
-    var variant: String?, pictures: Double?
+    var variant: String?, pictures: Double?, engine: String?, priority: String?
 
-    func workbenchPrepareFileLowLatency(pictures: Double, completion: @escaping Reply) {
+    var retainedDetail: Bool?
+    func workbenchPrepareFileLowLatency(pictures: Double, preserveDetail: Bool, completion: @escaping Reply) {
         precondition(pictures == 2)
+        retainedDetail = preserveDetail
         provider = completion
         if let providerSync { completion(providerSync, "provider") }
     }
     func workbenchPrepareFileRife(modelID: String, quality: String, completion: @escaping Reply) { provider = completion }
     func workbenchPrepareFileDistil(completion: @escaping Reply) { provider = completion }
-    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, completion: @escaping Reply) {
+    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, priority: String, completion: @escaping Reply) {
         self.variant = variant; self.pictures = pictures
+        self.engine = engine; self.priority = priority
         scaler = completion
         if let scalerSync { completion(scalerSync, "scaler") }
     }
@@ -93,6 +100,30 @@ private struct Profile: Equatable {
 
 @main private struct FilePreparationTests {
     @MainActor static func main() {
+        for mode in [nil, "quality", "smooth"] {
+            let workbench = Workbench(), player = Player()
+            workbench.profile.scaleEnabled = false
+            workbench.profile.filePriorityID = mode
+            workbench.apply(player)
+            precondition(player.retainedDetail == (mode != "smooth") && player.scaler == nil)
+            player.provider!(true, "")
+            precondition(player.commits == 1 && player.committedScaler == false)
+        }
+        for choice in ["metalfx.spatial", "lanczos"] {
+            for mode in ["balanced", "quality", "smooth"] {
+                let workbench = Workbench(), player = Player()
+                workbench.profile.fileSpatialScaler = choice
+                workbench.profile.filePriorityID = mode == "balanced" ? nil : mode
+                workbench.apply(player)
+                precondition(player.engine == choice && player.priority == mode)
+                precondition(player.retainedDetail == (mode != "smooth"))
+                player.scaler!(true, "")
+                precondition(player.commits == 0)
+                player.provider!(true, "")
+                precondition(player.commits == 1 && player.committedScaler == true)
+                precondition(workbench.fileApplied?.selectedScaler == choice)
+            }
+        }
         for interpolate in [true, false] {
             let workbench = Workbench(), player = Player()
             workbench.profile.interpolationEnabled = interpolate

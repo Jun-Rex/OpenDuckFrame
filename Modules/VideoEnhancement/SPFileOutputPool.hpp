@@ -1,6 +1,7 @@
 #pragma once
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#include <initializer_list>
 
 // One owner per single-in-flight scaler. CV retains outstanding surfaces across
 // range changes and only recycles outputs after the last consumer releases them.
@@ -31,11 +32,28 @@ public:
         return result;
     }
 
+    static void copyImageTags(CVPixelBufferRef source, CVPixelBufferRef target) {
+        CVBufferPropagateAttachments(source, target);
+        // Preserve frame-local image descriptions without promoting unrelated
+        // decoder bookkeeping to propagating attachments.
+        for (auto key : {kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+                         kCVImageBufferTransferFunctionKey, kCVImageBufferPixelAspectRatioKey,
+                         kCVImageBufferCleanApertureKey, kCVImageBufferPreferredCleanApertureKey,
+                         kCVImageBufferDisplayDimensionsKey, kCVImageBufferChromaLocationTopFieldKey,
+                         kCVImageBufferChromaLocationBottomFieldKey}) {
+            CVAttachmentMode mode;
+            if (CFTypeRef value = CVBufferCopyAttachment(source, key, &mode)) {
+                if (mode == kCVAttachmentMode_ShouldNotPropagate) CVBufferSetAttachment(target, key, value, mode);
+                CFRelease(value);
+            }
+        }
+    }
+
     // Keep source color tags but omit geometry that no longer applies after scaling.
     CVPixelBufferRef create(CVPixelBufferRef source, int width, int height) {
         CVPixelBufferRef result = createRaw(CVPixelBufferGetPixelFormatType(source), width, height);
         if (!result) return nullptr;
-        CVBufferPropagateAttachments(source, result);
+        copyImageTags(source, result);
         CVBufferRemoveAttachment(result, kCVImageBufferCleanApertureKey);
         CVBufferRemoveAttachment(result, kCVImageBufferPreferredCleanApertureKey);
         CVBufferRemoveAttachment(result, kCVImageBufferDisplayDimensionsKey);

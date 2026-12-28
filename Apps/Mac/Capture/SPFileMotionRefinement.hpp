@@ -5,7 +5,7 @@
 #include <cstring>
 #include <cmath>
 
-// File-only midpoint refinement. Coordinates are active NV12 bytes (including
+// File-only refinement for the requested eighths. Coordinates are active NV12 bytes (including
 // both chroma channels), with positive row strides independent of row padding.
 // The caller holds both read locks and the exclusive output lock throughout.
 namespace SPFileMotion {
@@ -27,11 +27,20 @@ struct Shift {
     bool moved() const { return x || y; }
 };
 
+// Shared only by the serial repairs for one original pair. Never reuse
+// correspondence or bounds across a seek, a new pair or a new submission.
+struct PairAnalysis {
+    Rect box{};
+    Shift move{};
+    int delta = 0;
+    bool boundsReady = false, analyzed = false;
+};
+
 // On a flat backdrop a small fast object can disappear in the generated
 // midpoint. Only reconstruct a translation if the displaced image matches
 // exactly, including chroma, and every other pixel is the same background.
-// Steps of four yield integer Y and UV offsets at the half-time position.
-inline void translateSingleObject(Frame a, Frame b, Frame dst, Rect box) {
+// Require whole-pixel offsets on both Y and UV at the requested time.
+inline void translateSingleObject(Frame a, Frame b, Frame dst, Rect box, int eighth) {
     const auto bg = *a.y(box.left, box.top);
     auto allBackground = [&](const uint8_t *pixels) {
         return !vmaxvq_u8(veorq_u8(vld1q_u8(pixels), vdupq_n_u8(bg)));
@@ -60,8 +69,8 @@ inline void translateSingleObject(Frame a, Frame b, Frame dst, Rect box) {
     int dx = v.left - u.left, dy = v.top - u.top;
     if (std::min(u.left, v.left) <= box.left || std::min(u.top, v.top) <= box.top ||
         std::max(u.right, v.right) >= box.right || std::max(u.bottom, v.bottom) >= box.bottom ||
-        u.width() < 8 || u.height() < 8 || u.width() != v.width() || u.height() != v.height() || (dx % 4) ||
-        (dy % 4) || !(dx || dy))
+        u.width() < 8 || u.height() < 8 || u.width() != v.width() || u.height() != v.height() ||
+        (dx * eighth) % 16 || (dy * eighth) % 16 || !(dx || dy))
         return;
     u.left &= ~1;
     u.right = (u.right + 1) & ~1;
@@ -93,21 +102,21 @@ inline void translateSingleObject(Frame a, Frame b, Frame dst, Rect box) {
         for (int y = box.top >> p; y < (box.bottom >> p); y++) {
             auto row = out(0, y);
             for (int x = box.left; x < box.right; x++) row[x] = background[p ? x & 1 : 0];
-            int sy = y - dy / (2 << p);
+            int sy = y - dy * eighth / (8 << p);
             if (sy >= (u.top >> p) && sy < (u.bottom >> p))
-                memcpy(row + u.left + dx / 2, before(u.left, sy), u.width());
+                memcpy(row + u.left + dx * eighth / 8, before(u.left, sy), u.width());
         }
     }
 }
 
-// Horizontal pans with modest vertical motion. Sample 12 independent
-// 16x16 patches, comparing four rows each. Reject weak or ambiguous
-// matches and require an absolute majority for the same even displacement.
+// Sample 12 independent 16x16 patches, comparing four rows each.
+// Reject weak or ambiguous matches and require an absolute majority
+// for the same even displacement.
 inline Shift camera(Plane a, Plane b, int width, int height) {
     if (width < 480 || height < 180) return {};
     Shift shifts[12];
     int votes[12] = {}, count = 0;
-    int xs = std::min(160, width / 6) & ~1, ys = std::min(24, height / 8) & ~1;
+    int xs = std::min(240, width / 5 - 8) & ~1, ys = std::min(64, height / 4 - 8) & ~1;
     for (int i = 0; i < 12; i++) {
         int x = (i % 4 + 1) * width / 5 - 8, y = (i / 4 + 1) * height / 4 - 8;
         if (!memcmp(a(x, y), b(x, y), 16)) continue;
@@ -119,22 +128,33 @@ inline Shift camera(Plane a, Plane b, int width, int height) {
         Shift shift;
         for (int dy = -ys; dy <= ys; dy += 2) {
             const auto *q = b(x, y + dy);
-            for (int dx = -xs; dx <= xs; dx += 2) {
-                if (std::abs(r[0] - q[dx]) > 8 || std::abs(r[15] - q[dx + 15]) > 8 ||
-                    std::abs(r[7] - q[dx + 7]) > 8)
-                    continue;
-                int score = 0;
-                for (int row = 0; row < 16; row += 5) {
-                    auto s = a(x, y + row), t = b(x + dx, y + dy + row);
-                    for (int k = 0; k < 16; k++) score += std::abs(s[k] - t[k]);
-                    if (score > second) break;
+            for (int base = -xs; base <= xs; base += 32) {
+                // Reject 16 even offsets together using the same three
+                // taps as the scalar test. Leave the short tail scalar.
+                int end = std::min(base + 30, xs);
+                if (end == base + 30) {
+                    auto first = vabdq_u8(vld2q_u8(q + base).val[0], vdupq_n_u8(r[0]));
+                    auto mid = vabdq_u8(vld2q_u8(q + base + 6).val[1], vdupq_n_u8(r[7]));
+                    auto last = vabdq_u8(vld2q_u8(q + base + 14).val[1], vdupq_n_u8(r[15]));
+                    if (vminvq_u8(vmaxq_u8(vmaxq_u8(first, mid), last)) > 8) continue;
                 }
-                if (score < best) {
-                    second = best;
-                    best = score;
-                    shift = {dx, dy};
-                } else
-                    second = std::min(second, score);
+                for (int dx = base; dx <= end; dx += 2) {
+                    if (std::abs(r[0] - q[dx]) > 8 || std::abs(r[15] - q[dx + 15]) > 8 ||
+                        std::abs(r[7] - q[dx + 7]) > 8)
+                        continue;
+                    int score = 0;
+                    for (int row = 0; row < 16; row += 5) {
+                        auto s = a(x, y + row), t = b(x + dx, y + dy + row);
+                        score += vaddlvq_u8(vabdq_u8(vld1q_u8(s), vld1q_u8(t)));
+                        if (score > second) break;
+                    }
+                    if (score < best) {
+                        second = best;
+                        best = score;
+                        shift = {dx, dy};
+                    } else
+                        second = std::min(second, score);
+                }
             }
         }
         if (best > maxSAD || second <= best + margin || !shift.moved()) continue;
@@ -208,17 +228,30 @@ inline bool tryStillPair(Frame a, Frame b, Frame dst, int x, int y) {
     return true;
 }
 
-inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box) {
+inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box,
+                   int eighth, PairAnalysis &pair) {
+    if (eighth < 1 || eighth > 7) return;
     // The motion bounds can enclose a fast object's entire trajectory.
     // No general still restoration inside a local object's path.
     if (int64_t(box.width()) * box.height() <= int64_t(width) * height / 4) {
-        translateSingleObject(a, b, dst, box);
+        translateSingleObject(a, b, dst, box, eighth);
         return;
     }
-    int delta = fade(a.y, b.y, width, height);
-    auto move = delta ? Shift{} : camera(a.y, b.y, width, height);
-    int hx = move.x / 2, hy = move.y / 2;
-    int sx = std::abs(hx), sy = std::abs(hy);
+    if (!pair.analyzed) {
+        pair.delta = fade(a.y, b.y, width, height);
+        if (!pair.delta) pair.move = camera(a.y, b.y, width, height);
+        pair.analyzed = true;
+    }
+    const auto move = pair.move;
+    const int delta = pair.delta;
+    // Never round an offset onto the wrong pixel. Leave subpixel motion,
+    // fractional fades and uncertain motion to the interpolation model.
+    if (eighth != 4 && !move.moved()) return;
+    if ((move.x * eighth) % 8 || (move.y * eighth) % 8) return;
+    int hx = move.x * eighth / 8, hy = move.y * eighth / 8;
+    int fx = move.x - hx, fy = move.y - hy;
+    int left = std::max(hx, -fx), top = std::max(hy, -fy);
+    int right = width - std::max(-hx, fx), bottom = height - std::max(-hy, fy);
     // One 8x4 block covers eight 2x2 chroma samples. Leave partial edges
     // to the model. All replacement values come from the two real frames.
     for (int y = box.top; y + 4 <= box.bottom; y += 4) {
@@ -250,6 +283,32 @@ inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box)
             // outlined titles. A new foreground passing over an otherwise
             // fixed pattern must not be painted over by the background.
             bool text = vminv_u8(lowest) < 56 && vmaxv_u8(highest) > 202;
+            if (text && !variation && move.moved()) {
+                // Test polarity within each 2x2 cell. A visible stroke
+                // next door cannot validate a reversed or hidden edge.
+                auto low = vdup_n_u8(255), high = vdup_n_u8(0);
+                for (int j = 0; j < 4; ++j) {
+                    low = vmin_u8(low, vorr_u8(out[j], vcge_u8(ua[j], vdup_n_u8(56))));
+                    high = vmax_u8(high, vand_u8(out[j], vcgt_u8(ua[j], vdup_n_u8(202))));
+                }
+                if (vmaxv_u8(high) - vminv_u8(low) >= 32) {
+                    for (int i = 0; i < 4; i += 2) {
+                        auto dark = [&](int j) { return vand_u8(out[j], vclt_u8(ua[j], vdup_n_u8(56))); };
+                        auto light = [&](int j) { return vorr_u8(out[j], vcle_u8(ua[j], vdup_n_u8(202))); };
+                        auto d = vmax_u8(dark(i), dark(i + 1)), l = vmin_u8(light(i), light(i + 1));
+                        d = vmax_u8(d, vrev16_u8(d));
+                        l = vmin_u8(l, vrev16_u8(l));
+                        auto lo = vmin_u8(out[i], out[i + 1]), hi = vmax_u8(out[i], out[i + 1]);
+                        lo = vmin_u8(lo, vrev16_u8(lo));
+                        hi = vmax_u8(hi, vrev16_u8(hi));
+                        auto visible = vand_u8(vcgt_u8(vsub_u8(hi, lo), vdup_n_u8(4)),
+                                               vcgt_u8(vqsub_u8(l, d), vdup_n_u8(4)));
+                        for (int j = i; j < i + 2; ++j)
+                            vst1_u8(dst.y(x, y + j), vbsl_u8(visible, ua[j], out[j]));
+                    }
+                    continue;
+                }
+            }
             if (text) {
                 // Require a visible edge in the generated frame. Matching
                 // source strokes can be behind a solid foreground, even
@@ -295,7 +354,7 @@ inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box)
             if (move.moved() && variation <= 4) continue;
             // Verify the two projected patches against each other. Reject
             // disocclusions and unreliable matches, never warp one side alone.
-            if ((!delta && !move.moved()) || x < sx || y < sy || x + 8 > width - sx || y + 4 > height - sy)
+            if ((!delta && !move.moved()) || x < left || y < top || x + 8 > right || y + 4 > bottom)
                 continue;
             // Check correspondence before testing stationary foreground.
             // An exposure change still requires an exact match throughout.
@@ -303,7 +362,7 @@ inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box)
             auto worst = vdup_n_u8(0);
             for (int i = 0; i < 4; ++i) {
                 past[i] = vld1_u8(a.y(x - hx, y + i - hy));
-                future[i] = vld1_u8(b.y(x + hx, y + i + hy));
+                future[i] = vld1_u8(b.y(x + fx, y + i + fy));
                 if (delta) {
                     auto change = vreinterpretq_s16_u16(vsubl_u8(future[i], past[i]));
                     residual[i] = vqmovun_s16(vabsq_s16(vsubq_s16(change, vdupq_n_s16(delta))));
@@ -358,7 +417,7 @@ inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box)
             // A half-pixel UV shift stays with the original model output.
             if ((hx | hy) & 1) continue;
             for (int r = y / 2; r < y / 2 + 2; r++) {
-                auto u = vld1_u8(a.uv(x - hx, r - hy / 2)), v = vld1_u8(b.uv(x + hx, r + hy / 2)),
+                auto u = vld1_u8(a.uv(x - hx, r - hy / 2)), v = vld1_u8(b.uv(x + fx, r + fy / 2)),
                      q = vld1_u8(dst.uv(x, r));
                 auto use = vcle_u8(vabd_u8(u, v), vdup_n_u8(4));
                 int i = 2 * r - y;
