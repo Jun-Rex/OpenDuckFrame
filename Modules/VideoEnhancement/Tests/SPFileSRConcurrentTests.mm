@@ -1,13 +1,14 @@
 #import "SPFileAppleSRScaler.h"
 #import "SPAppleLowLatencySR.h"
+#include "SPMotionFrameCompatibility.hpp"
 #include <cassert>
 #include <cstdio>
 
-static void preflight(int source, int target, int expected) {
+static void preflight(int source, int target, int expected, OSType format=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
     __block int began=0, ended=0;
     NSError *error = nil;
     SPFileAppleSRScaler *sr = [[SPFileAppleSRScaler alloc] initWithSourceWidth:1920 sourceHeight:1080
-        outputWidth:0 outputHeight:0 variant:@"none" picturesPerSecond:target sourceFPS:source
+        outputWidth:0 outputHeight:0 variant:@"none" picturesPerSecond:target sourceFPS:source sourceFormat:format
         onTiming:^(BOOL active) { if (active) ++began; else ++ended; } error:&error];
     assert(sr && !error && began == 1 && ended == 1);
     NSDictionary *stats=sr.submissionDiagnostics;
@@ -18,12 +19,13 @@ static void preflight(int source, int target, int expected) {
     assert([stats[@"sourceFPS"] intValue] == source && [stats[@"requestedFPS"] intValue] == target);
     assert([stats[@"sampledPairs"] intValue] && [stats[@"sampledPictures"] intValue]);
     assert([stats[@"generationMs"] doubleValue] > 0 && [stats[@"scaleMs"] doubleValue] > 0);
+    assert([stats[@"p010"] boolValue] == (format!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
     bool sufficient = [stats[@"complete"] boolValue] && [stats[@"pressure"] doubleValue] <= .9;
     assert(sr.tooSlow != sufficient && sr.usesNativePassthrough == !sufficient);
     assert(sr.outputWidth == (sufficient ? 2880 : 1920) && sr.outputHeight == (sufficient ? 1620 : 1080));
 
     CVPixelBufferRef src = nullptr;
-    CVPixelBufferCreate(nullptr,1920,1080,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    CVPixelBufferCreate(nullptr,1920,1080,format,
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}},&src);
     assert(src && !sr.submittedPictures && !sr.failedPictures);
     CVBufferSetAttachment(src,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
@@ -32,6 +34,7 @@ static void preflight(int source, int target, int expected) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     BOOL accepted=[sr submit:src ptsUs:100000 completion:^(CVPixelBufferRef output, NSError *failure) {
         assert(output && !failure && CVPixelBufferGetWidth(output) == size_t(sr.outputWidth));
+        assert(CVPixelBufferGetPixelFormatType(output)==format);
         CVPixelBufferRelease(output);
         dispatch_semaphore_signal(done);
     }];
@@ -75,6 +78,42 @@ static void retryAndCancellation() {
     puts("PASS file SR retry, cancellation and full-source fallback");
 }
 
+// Artificially slow the final restoration callback only. An NV12-only
+// preflight would miss the delay and enable a plan that cannot sustain 50 Hz.
+@interface SPFileAppleSRScaler (PrecisionTrial)
+- (BOOL)restorePrecision:(CVPixelBufferRef)source scaled:(CVPixelBufferRef)scaled
+                  siting:(sp::SPMotionChromaSiting)siting
+              completion:(void (^)(CVPixelBufferRef, NSError *))completion;
+@end
+@interface SlowRestoration : SPFileAppleSRScaler
+@property (nonatomic) NSUInteger restores;
+@end
+@implementation SlowRestoration
+- (BOOL)restorePrecision:(CVPixelBufferRef)source scaled:(CVPixelBufferRef)scaled
+                  siting:(sp::SPMotionChromaSiting)siting
+              completion:(void (^)(CVPixelBufferRef, NSError *))completion {
+    ++_restores;
+    return [super restorePrecision:source scaled:scaled siting:siting completion:^(CVPixelBufferRef result,NSError *error) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,22*NSEC_PER_MSEC),
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ completion(result,error); });
+    }];
+}
+@end
+
+static void lateRestoration() {
+    const OSType ten=kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    SlowRestoration *sr=[[SlowRestoration alloc] initWithSourceWidth:1280 sourceHeight:720 outputWidth:0 outputHeight:0
+        variant:@"none" picturesPerSecond:50 sourceFPS:25 sourceFormat:ten onTiming:nil error:nil];
+    NSDictionary *stats=sr.submissionDiagnostics;
+    assert(sr.restores == [stats[@"sampledPictures"] unsignedIntegerValue]+1 && sr.restores>1);
+    assert([stats[@"p010"] boolValue] && [stats[@"scaleMs"] doubleValue] >= 22);
+    assert(sr.tooSlow && sr.usesNativePassthrough && sr.outputWidth==1280 && !sr.submittedPictures);
+    SlowRestoration *manual=[[SlowRestoration alloc] initWithSourceWidth:1280 sourceHeight:720 outputWidth:1920 outputHeight:1080
+        variant:@"none" picturesPerSecond:50 sourceFPS:25 sourceFormat:ten onTiming:nil error:nil];
+    assert(manual && !manual.restores && !manual.usesNativePassthrough && manual.outputWidth==1920);
+    puts("PASS timed P010 restoration, automatic native fallback and manual override");
+}
+
 int main() {
     @autoreleasepool {
         NSSize size = [SPAppleLowLatencySR automaticOutputForWidth:1920 height:1080];
@@ -87,5 +126,8 @@ int main() {
     @autoreleasepool { preflight(25,50,1); }
     @autoreleasepool { preflight(25,60,3); }
     @autoreleasepool { preflight(24,60,2); }
+    @autoreleasepool { preflight(25,50,1,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange); }
+    @autoreleasepool { preflight(25,60,3,kCVPixelFormatType_420YpCbCr10BiPlanarFullRange); }
+    @autoreleasepool { lateRestoration(); }
     @autoreleasepool { retryAndCancellation(); }
 }

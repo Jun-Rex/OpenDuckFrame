@@ -1,5 +1,6 @@
 #!/bin/bash
 # Standalone Apple low-latency file probe. Requires VT interpolation, no app build.
+# ODF_TEST_DETAIL_25=1 checks 25 to 60 Hz and native edges for 125 pairs.
 # ODF_TEST_DETAIL_2X=1 checks all 121 original buffers and 120 midpoints at 48 Hz.
 # ODF_TEST_DETAIL_BUSY_START=1 requires an overloaded 120 Hz preflight
 # and checks the temporary 48 Hz cadence, not a 120 Hz pass.

@@ -1,4 +1,5 @@
 #pragma once
+#include <arm_neon.h>
 
 #include "SPFileSDRInput.hpp"
 
@@ -42,11 +43,30 @@ class FilePrecision {
             // A chroma row also contains width samples, in Cb/Cr order.
             const size_t rows = CVPixelBufferGetHeightOfPlane(a,plane);
             for (size_t y=0; y<rows; ++y) {
-                for (size_t x=0; x<width; ++x) {
+                size_t x=0;
+                for (; x+8<=width; x+=8) {
+                    const auto u=vshrq_n_u16(vld1q_u16(pa+x),6);
+                    const auto v=vshrq_n_u16(vld1q_u16(pb+x),6);
+                    const auto code=vmovl_u8(vld1_u8(model+x));
+                    const auto aMatch=vceqq_u16(vshrq_n_u16(u,2),code);
+                    const auto bMatch=vceqq_u16(vshrq_n_u16(v,2),code);
+                    const auto blend=vrshrq_n_u16(vmlaq_n_u16(vmulq_n_u16(u,8-eighths),v,eighths),3);
+                    // A moving edge may reveal a third level between the
+                    // originals. Carry a stationary sub-code through that
+                    // change only when both endpoints agree on both bits.
+                    const auto low=vdupq_n_u16(3);
+                    const auto same=vceqq_u16(vandq_u16(veorq_u16(u,v),low),vdupq_n_u16(0));
+                    const auto residual=vandq_u16(vbicq_u16(same,vceqq_u16(u,v)),vandq_u16(u,low));
+                    const auto reconstructed=vorrq_u16(vshlq_n_u16(code,2),residual);
+                    const auto sample=vbslq_u16(aMatch, vbslq_u16(bMatch,blend,u),vbslq_u16(bMatch,v,reconstructed));
+                    vst1q_u16(target+x,vshlq_n_u16(sample,6));
+                }
+                for (; x<width; ++x) {
                     const uint16_t u=pa[x]>>6, v=pb[x]>>6, code=model[x];
                     const bool fromA=(u>>2)==code, fromB=(v>>2)==code;
                     const uint16_t blend=((8-eighths)*u + eighths*v + 4)>>3;
-                    const uint16_t sample=fromA ? (fromB ? blend : u) : (fromB ? v : (code<<2));
+                    const uint16_t common=(u!=v && !((u^v)&3)) ? (u&3) : 0;
+                    const uint16_t sample=fromA ? (fromB ? blend : u) : (fromB ? v : ((code<<2)|common));
                     target[x]=sample<<6;
                 }
                 pa+=sa; pb+=sb; model+=si; target+=so;

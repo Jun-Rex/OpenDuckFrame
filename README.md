@@ -204,6 +204,10 @@ In **Game prediction (Beta)**, **Prediction target** applies to the first
 added frame between two originals at 2×, 3× and 4×. At 3×, for example,
 100% asks to predict the first extra picture and interpolate the second.
 Choose 0% to use only interpolation.
+At a fixed 4× with prediction enabled and **Auto** off, a busy Mac can
+insert fewer frames before dropping the game to 2×. At 100% this can
+happen when scaling is also on and processing reaches its time limit.
+Your saved prediction target stays the same.
 **Auto** can reduce prediction during turns. The predictor tries to keep
 crosshairs and counters steady as the background moves. **Core ML search
 (Beta)** is off by default. If enabled, it can fall back to Metal.
@@ -260,7 +264,9 @@ more time for each picture. A manual 2× stays at 2×.
 To enlarge a local movie, try **Scale → Technology → MetalFX Spatial** or
 **Lanczos**. Both accept and return compatible 10-bit BT.709 SDR frames.
 For 10-bit intermediate frames, try **Apple frame-rate conversion** with
-**Lanczos**.
+**Lanczos**. Apple real-time super resolution uses an 8-bit model. With
+compatible 10-bit files, the player also uses the source to reconstruct
+fine color steps for 10-bit output. The visible result depends on the display.
 
 With automatic output, Apple real-time super resolution tries to enlarge
 the full movie frame. If the Mac can't keep up, the player can show the
@@ -270,8 +276,9 @@ Check the actual size and frame rate in the workbench.
 
 For compatible local movies, Apple low latency and ODF-VFI can hold an
 original frame at a hard cut to avoid blending two shots. Apple low latency
-also checks camera pans and the edges of burned-in subtitles when refining
-intermediate frames. Under sustained load, 2× frame generation may skip
+also checks slow pans and the edges of burned-in subtitles when refining
+intermediate frames. If only a small part of the picture moves, it can
+process that region at the original resolution and copy the unchanged surroundings. Under sustained load, 2× frame generation may skip
 a midpoint to keep the next original on time. Actual output can fall below
 the target.
 

@@ -11,6 +11,9 @@ static Smaller smaller;
 static bool reject, slowNative;
 static dispatch_semaphore_t delayed;
 static int measuredGroups;
+static bool rejectWindow = false;
+static int submittedWidth;
+
 
 static CVPixelBufferRef frame(int width, int height) {
     CVPixelBufferRef b = nullptr;
@@ -43,6 +46,8 @@ static CVPixelBufferRef frame(int width, int height) {
 - (void)invalidate {}
 - (BOOL)submitPrevious:(CVPixelBufferRef)a current:(CVPixelBufferRef)b previousPTS:(CMTime)pa currentPTS:(CMTime)pb
                phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)done {
+    submittedWidth = _width;
+    if (token && rejectWindow && _width<1920) return NO;
     if (token == 0 && phases.count == 2) {
         ++measuredGroups;
         if (slowNative && _width == 1920) usleep(45000);
@@ -191,8 +196,62 @@ static bool fitted(Smaller choice, bool detail = false) {
     return pass;
 }
 
+// A small change can use a different native session. Integrity and
+// cancellation still belong to the same file provider and source pair.
+static bool testRegion() {
+    SPFileLowLatencyEngine *ll=[[SPFileLowLatencyEngine alloc] initWithSourceFPS:24 pictures:2.5];
+    auto a=frame(1920,1080), b=frame(1920,1080), far=frame(1920,1080);
+    reject=false; slowNative=false; smaller=Smaller::normal;
+    auto change=[](CVPixelBufferRef image, int x, int y) {
+        CVPixelBufferLockBaseAddress(image,0);
+        ((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image,0))[y*CVPixelBufferGetBytesPerRowOfPlane(image,0)+x]=137;
+        CVPixelBufferUnlockBaseAddress(image,0);
+    };
+    // No rigid translation. Two independent changes require full-frame inference.
+    change(b,900,500);
+    change(far,10,10); change(far,1900,1060);
+    auto sem=dispatch_semaphore_create(0);
+    [ll prepareWithSample:a completion:^(BOOL ok,NSString *) {
+        if (!ok) abort();
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem,DISPATCH_TIME_FOREVER);
+    int i=0;
+    auto run=[&](CVPixelBufferRef next) {
+        auto token=uint64_t(++i);
+        __block BOOL ok=NO;
+        BOOL accepted=[ll submitPrevious:a current:next previousPTSUs:i*41667 currentPTSUs:(i+1)*41667
+                             phases:@[@0.375,@0.75] token:token completion:^(uint64_t t,NSArray<SPOwnedPixelBuffer*> *out,double,NSError *error) {
+            ok=t==token && !error && out.count==2;
+            for (SPOwnedPixelBuffer *image in out)
+                ok &= CVPixelBufferGetWidth(image.buffer)==1920 && CVPixelBufferGetHeight(image.buffer)==1080;
+            dispatch_semaphore_signal(sem);
+        }];
+        if (!accepted || dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC)) || !ok) abort();
+        return submittedWidth;
+    };
+    auto enable=[&] {
+        [ll setFileRegionAllowed:YES];
+        for (int n=0; n<32 && !ll.fileRegionReady; ++n) run(b);
+        return ll.fileRegionReady && submittedWidth<1920;
+    };
+    bool pass=run(b)==1920 && !ll.fileRegionReady && enable();
+    pass &= [ll canProbeFileRegion:a current:b] && ![ll canProbeFileRegion:a current:far];
+    pass &= run(far)==1920 && !ll.fileRegionReady;
+    [ll setFileRegionAllowed:NO];
+    pass &= run(b)==1920 && !ll.fileRegionReady && enable();
+    rejectWindow=true;
+    pass &= run(b)==1920 && !ll.fileRegionReady;
+    pass &= run(b)==1920;
+    rejectWindow=false;
+    [ll invalidate];
+    CVPixelBufferRelease(a); CVPixelBufferRelease(b); CVPixelBufferRelease(far);
+    printf("Native window, motion growth, memory relief and same-pair fallback valid=%d\n",pass);
+    return pass;
+}
+
 int main() { @autoreleasepool {
     alarm(15);
-    return check(false) && check(true) && check(true, true) && nativeSize(NO) && nativeSize(YES) &&
+    return testRegion() && check(false) && check(true) && check(true, true) && nativeSize(NO) && nativeSize(YES) &&
         fitted(Smaller::normal, true) && fitted(Smaller::normal) && fitted(Smaller::refused) && fitted(Smaller::slower) && fitted(Smaller::timeout) ? 0 : 1;
 } }

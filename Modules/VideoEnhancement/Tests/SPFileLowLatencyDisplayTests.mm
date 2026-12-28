@@ -14,7 +14,7 @@
 using namespace sp;
 
 @interface TimedLowLatency : SPFileLowLatencyEngine
-@property int hz;
+@property int hz, sourceFPS;
 @property unsigned multiPhaseJobs;
 @property dispatch_group_t jobs;
 @end
@@ -30,7 +30,7 @@ using namespace sp;
         completion:^(uint64_t t, NSArray *outputs, double seconds, NSError *error) {
             const double ms = (spNowUs() - start) / 1000.;
             printf("hz=%d pair=%lld requested=%lu returned=%lu group_ms=%.3f vt_ms=%.3f over_period=%d\n",
-                   self.hz, (pa*24+500000)/1000000, phases.count, outputs.count, ms, seconds*1000, ms>1000./24);
+                   self.hz, (pa*self.sourceFPS+500000)/1000000, phases.count, outputs.count, ms, seconds*1000, ms>1000./self.sourceFPS);
             if (error) fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
             done(t, outputs, seconds, error);
             dispatch_group_leave(self.jobs);
@@ -50,7 +50,7 @@ static int offset(int i) {
     return 8 * (120 - std::abs(i % 240 - 120));
 }
 
-static CVPixelBufferRef picture(int i, bool ten = false) {
+static CVPixelBufferRef picture(int i, bool ten = false, bool fullMotion = false) {
     CVPixelBufferRef b = nullptr;
     NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
     const OSType format = ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -81,6 +81,24 @@ static CVPixelBufferRef picture(int i, bool ten = false) {
         if (ten) ((uint16_t *)(y + r*pitch))[column] = (code << 8) | ((column & 3) << 6);
         else y[r*pitch + column] = code;
     }
+    if (fullMotion) {
+        // Keep the overloaded-model fixture separate from the lossless
+        // translation case. Opposite corners have independent chroma motion.
+        auto *uv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b,1);
+        size_t stride=CVPixelBufferGetBytesPerRowOfPlane(b,1);
+        for (int j=0; j<16; ++j) {
+            for (int x=0; x<32; ++x) {
+                int value=104+((x+j+i)%48);
+                if (ten) {
+                    ((uint16_t *)(uv+(j+1)*stride))[x]=value<<8;
+                    ((uint16_t *)(uv+(539-j)*stride))[1919-x]=(256-value)<<8;
+                } else {
+                    uv[(j+1)*stride+x]=value;
+                    uv[(539-j)*stride+1919-x]=256-value;
+                }
+            }
+        }
+    }
     CVPixelBufferUnlockBaseAddress(b, 0);
     return b;
 }
@@ -100,7 +118,7 @@ static bool retainedRamp(CVPixelBufferRef b) {
 }
 
 // Moving checkerboard edges must be as sharp as the submitted originals.
-static bool originalEdges(CVPixelBufferRef b, int index, bool ten) {
+static bool sharpEdges(CVPixelBufferRef b, int displacement, bool ten) {
     if (CVPixelBufferGetWidth(b) != 1920 || CVPixelBufferGetHeight(b) != 1080 ||
         CVPixelBufferGetPixelFormatType(b) != (ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange :
                                                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) ||
@@ -111,7 +129,7 @@ static bool originalEdges(CVPixelBufferRef b, int index, bool ten) {
     for (int r : {199, 200, 203, 204, 878, 879, 880}) {
         const auto *row = base + r*pitch;
         for (int x = 0; x < 1920; ++x) {
-            const int local = x - 100 - offset(index);
+            const int local = x - 100 - displacement;
             const bool inside = r >= 200 && r < 880 && local >= 0 && local < 640;
             const int code = inside ? ((((local/12) ^ (r/12)) & 1) ? 212 : 74) : 32;
             if (ten) ok &= ((const uint16_t *)row)[x] == ((code << 8) | ((x & 3) << 6));
@@ -123,17 +141,23 @@ static bool originalEdges(CVPixelBufferRef b, int index, bool ten) {
 }
 
 static void pace(int64_t target) {
+    // A single 200 ms startup sleep can wake 10 ms late on an Air.
+    // Keep the same deadline and headroom, then finish with a short wait.
+    const auto remaining = target - spNowUs();
+    if (remaining > 20000)
+        std::this_thread::sleep_for(std::chrono::microseconds(remaining - 15000));
     std::this_thread::sleep_for(std::chrono::microseconds(target - spNowUs()));
 }
 
-template <int pairs = 120>
+template <int pairs = 120, int fps = 24>
 static bool probe(int requested, int hz) {
-    TimedLowLatency *provider = [[TimedLowLatency alloc] initWithSourceFPS:24 pictures:requested/24.0];
+    TimedLowLatency *provider = [[TimedLowLatency alloc] initWithSourceFPS:fps pictures:double(requested)/fps];
     const bool ten = enabled("ODF_TEST_MAIN10_SDR");
     const bool smooth = enabled("ODF_TEST_SMOOTHNESS_FIRST");
     if (smooth) provider.preserveDetail = NO;
     if (!smooth && !provider.preserveDetail) return false;
     provider.hz = requested;
+    provider.sourceFPS = fps;
     provider.jobs = dispatch_group_create();
     auto sample = picture(0); // The player also prepares the 8-bit model with NV12.
     if (!sample) { fprintf(stderr, "1080p IOSurface unavailable\n"); return false; }
@@ -158,7 +182,7 @@ static bool probe(int requested, int hz) {
     std::atomic<double> display{double(hz)}, speed{1};
     SPFrameGeneratorLiveState live{&generation, &seek, &mode, &epoch, &first, &running, &paused,
                                     &display, &speed, &active, &late};
-    const int target = pairs*hz/24 + 1;
+    const int target = pairs*hz/fps + 1;
     std::vector<bool> present(target);
     auto *seen = &present;
     std::array<std::atomic<uintptr_t>, pairs + 1> sources{};
@@ -170,12 +194,17 @@ static bool probe(int requested, int hz) {
         logId:21 liveState:live enqueue:^PushResult(CVPixelBufferRef b, int64_t pts, int64_t, BOOL synthetic,
             BOOL generated, CVPixelBufferRef, int64_t sourcePTS, uint64_t, uint64_t) {
             const int64_t due = start + 200000 + pts;
-            lateSlots += spNowUs() > due;
+            const auto lag = spNowUs() - due;
+            if (lag > 0) {
+                ++lateSlots;
+                fprintf(stderr,"late pts=%lld generated=%d delay_us=%lld\n",pts,generated,lag);
+            }
             pace(due);
+            if (!pts) printf("first_sink_wake_us=%lld\n",spNowUs()-due);
             const int k = int((pts*hz + 500000)/1000000);
             // Reduced 2x follows source timestamps, including VFR. Its midpoint
             // is half of the actual integer interval, not a fresh 48 Hz clock.
-            auto sourceUs = [](int i) { return (1000000LL*i + 12)/24; };
+            auto sourceUs = [](int i) { return (1000000LL*i + fps/2)/fps; };
             const auto expected = requested == hz ? (1000000LL*k + hz/2)/hz
                 : (sourceUs(k/2) + sourceUs((k+1)/2)) / 2;
             if (synthetic && !generated) ++held;
@@ -183,10 +212,17 @@ static bool probe(int requested, int hz) {
             else (*seen)[k] = true;
             generatedCount += generated;
             if (!synthetic) {
-                const int index = int((sourcePTS*24 + 500000) / 1000000);
+                const int index = int((sourcePTS*fps + 500000) / 1000000);
                 if (index < 0 || index > pairs || (*originals)[index].exchange(0) != (uintptr_t)b ||
-                    !originalEdges(b, index, ten)) ++sourceErrors;
+                    !sharpEdges(b, offset(index), ten)) ++sourceErrors;
                 ++originalCount;
+            }
+            if (generated && !smooth && requested==hz && hz>48) {
+                // Independent reference at the actual model phase. A fast
+                // stream of repeated originals cannot satisfy this check.
+                const int eighth = int((pts*fps*8 + 500000)/1000000);
+                const int displacement = 960 - std::abs(eighth%1920-960);
+                if (!sharpEdges(b, displacement, ten)) ++sourceErrors;
             }
             if (ten && !retainedRamp(b)) ++rampErrors;
             CVPixelBufferRelease(b);
@@ -195,7 +231,7 @@ static bool probe(int requested, int hz) {
             if (code == int(SPInterpolationPolicyCode::EngineFailed)) fprintf(stderr, "%s\n", s.UTF8String);
         } queueDepth:^size_t{ return 8; }];
     SPFrameGeneratorMediaInfo info;
-    info.videoWidth = 1920; info.videoHeight = 1080; info.videoFps = 24; info.frameIntervalUs = 41667;
+    info.videoWidth = 1920; info.videoHeight = 1080; info.videoFps = fps; info.frameIntervalUs = (1000000+fps/2)/fps;
     [g resetForNewMediaWithInfo:info];
     [g setPendingFileProvider:provider];
     if (![g configureFileCadenceMode:1 numerator:requested denominator:1]) return false;
@@ -206,9 +242,9 @@ static bool probe(int requested, int hz) {
     start = spNowUs();
     for (int i = 0; i <= pairs; ++i) { @autoreleasepool {
         SPFrameGeneratorSubmitContext c;
-        c.ptsUs = (1000000LL*i + 12)/24; c.generation = 1;
+        c.ptsUs = (1000000LL*i + fps/2)/fps; c.generation = 1;
         pace(start + c.ptsUs);
-        auto frame = picture(i, ten);
+        auto frame = picture(i, ten, requested != hz);
         sources[i].store((uintptr_t)frame);
         if (!frame || [g submitSourceBuffer:frame context:c] != PushResult::Pushed) {
             if (frame) CVPixelBufferRelease(frame);
@@ -224,13 +260,13 @@ static bool probe(int requested, int hz) {
     const CGSize size = provider.fileInferenceSize;
     printf("precision=%d preserve_detail=%d originals=%d wrong_source=%d ramp_errors=%d reduced_fps=%.2f\n",
            ten ? 10 : 8, !smooth, originalCount, sourceErrors, rampErrors, reduced);
-    printf("1080p 24->%d inference=%.0fx%.0f pairs=%d target_slots=%d generated=%d missing=%d held=%d off_grid_or_duplicate=%d late=%d\n",
-           hz, size.width, size.height, pairs, target, generatedCount, missing, held, offGrid, lateSlots);
+    printf("1080p %d->%d inference=%.0fx%.0f pairs=%d target_slots=%d generated=%d missing=%d held=%d off_grid_or_duplicate=%d late=%d\n",
+           fps, hz, size.width, size.height, pairs, target, generatedCount, missing, held, offGrid, lateSlots);
     [provider invalidate];
     const bool native = CGSizeEqualToSize(size, CGSizeMake(1920, 1080));
     const bool exactDouble = hz != 48 || (originalCount == pairs + 1 && generatedCount == pairs);
     const bool startOK = requested == hz || (startingRate == hz && reduced == hz);
-    const bool recoveryOK = pairs <= 120 || provider.multiPhaseJobs == 1;
+    const bool recoveryOK = !enabled("ODF_TEST_DETAIL_BUSY_RETRY") || provider.multiPhaseJobs == 1;
     return startOK && recoveryOK && (smooth || native) && !rampErrors && !sourceErrors && exactDouble &&
         CGSizeEqualToSize(preparedSize, size) && !missing && !held && !offGrid && !lateSlots;
 }
@@ -240,6 +276,7 @@ int main() { @autoreleasepool {
     if (enabled("ODF_TEST_DETAIL_2X")) return probe(48,48) ? 0 : 1;
     if (enabled("ODF_TEST_DETAIL_BUSY_RETRY")) return probe<360>(120,48) ? 0 : 1;
     if (enabled("ODF_TEST_DETAIL_BUSY_START")) return probe(120,48) ? 0 : 1;
+    if (enabled("ODF_TEST_DETAIL_25")) return probe<125,25>(60,60) ? 0 : 1;
     const bool sixty = probe(60,60);
     const bool high = probe(120,120);
     return sixty && high ? 0 : 1;

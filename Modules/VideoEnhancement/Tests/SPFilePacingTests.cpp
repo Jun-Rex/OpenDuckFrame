@@ -207,6 +207,10 @@ int main() {
     auto requested = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3);
     auto adaptive = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3, true);
     auto doubled = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 2);
+    assert(spFileNV12Plan(16*gib, 1920, 1080, hd, 24, Pressure::Normal, {}, true, 5, true).fileRegionFits);
+    assert(!spFileNV12Plan(16*gib, 1920, 1080, hd, 24, Pressure::Warn, {}, true, 5, true).fileRegionFits);
+    assert(!spFileNV12Plan(16*gib, 1920, 1080, hd, 24, Pressure::Normal, {}, true, 2, true).fileRegionFits);
+    assert(!adaptive.fileRegionFits && !requested.fileRegionFits);
     auto tooSmall = spFileNV12Plan(4*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3, true);
     auto enough = spFileNV12Plan(16*gib, 3840, 2160, hd, 24, Pressure::Normal, {}, true, 3, true);
     assert(!requested.fits && !requested.fileDoubleLimit && requested.requiredGB > 2);

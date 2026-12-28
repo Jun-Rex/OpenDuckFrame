@@ -151,9 +151,14 @@ subject to time and memory limits. **Game** has no such floor: the buffer follow
 the measured time from capture to a finished picture. On a Mac that can't keep up,
 the app can reduce the detail of generated frames unless the picture is enlarged.
 If reducing detail is unavailable or insufficient, a game running at 3× or 4× can
-drop to 2×. The workbench shows the temporary rate. After 30 consecutive seconds
-of smooth motion with spare processing time, the app tries the higher rate
-again. Your saved choice stays the same.
+drop to 2×. With fixed 4×, prediction on and **Auto** off, the workbench
+can show **High load · Adding fewer frames** before that drop. When
+a prediction is unavailable, the app can keep just the midpoint. When
+scaling has used up the time budget, even at 100% prediction the app can
+keep the predicted first frame and interpolate just the last one. Original
+frames stay eligible for display. After 30 consecutive seconds of smooth
+motion with spare processing time, the app tries the higher rate again.
+Your saved choice stays the same.
 If 2× also falls behind, the app can wait up to 120 ms. If most generated pictures
 are still too late, it plays only the original frames without added delay and tries again
 after a minute. Repeated failures can extend the break to 16 minutes.
@@ -462,9 +467,10 @@ can miss cuts, especially in very dark or nearly uniform shots.
 Apple low latency needs uncropped BT.709 SDR frames with even dimensions.
 It accepts 8-bit NV12 and compatible 10-bit sources tagged with BT.709
 primaries, transfer function and matrix. The motion model works at 8 bits.
-For 10-bit input the player can restore the two lower bits of a sample
-where the generated value matches the upper eight bits of a source sample
-at the same position. HDR and Dolby Vision are outside this path.
+For 10-bit input, the player can use the originals to restore finer
+color steps. It checks the two corresponding source samples, including
+whether their low bits agree across a moving edge. HDR and Dolby Vision
+are outside this path.
 
 It tries the original size first. On macOS 27 or later,
 if the device explicitly rejects that size for exceeding an edge length or
@@ -491,8 +497,16 @@ hardware size limits still apply to all three choices.
 
 With **Balanced** or **Favor detail**, if the measured group takes longer
 than one source frame, playback at a higher fixed rate can start at 2×.
-The player tries the requested rate again after about ten seconds of
-playback. If the full frame queue would exceed the memory limit, it stays
+The player normally tests the requested rate again after about ten
+seconds. A smaller moving region can allow an earlier check. For example,
+if 24 to 120 FPS is too demanding, the player can test 60 FPS while
+continuing to show 48 FPS. When the rest of the picture is unchanged, the player can process just the region
+containing all movement, with space around it, at the original pixel size.
+If a layer simply shifts across a flat background, the player can use
+the original pixels directly when both pictures agree exactly and
+every intermediate position falls on whole pixels.
+
+If the full frame queue would exceed the memory limit, it stays
 at or below 2× while that limit applies. Neither adjustment changes your
 saved rate.
 
@@ -644,6 +658,14 @@ source up to 1920 × 1080 alongside frame generation at the requested rate,
 even for a 24 FPS movie matched to 60 FPS. If the Mac can't handle the
 combination, the player can keep adding frames at the original size. A
 900p movie, for example, keeps all 900 lines even when upscaling is skipped.
+
+On compatible BT.709 SDR movies, Apple real-time SR can accept and
+return 10-bit P010 frames. The Apple model still processes 8-bit frames.
+The player uses the original higher-precision input to restore fine
+gradients after scaling. The automatic size check includes this work
+when frame generation is active. The player requests a 10-bit SDR
+output surface where supported and can fall back to 8-bit output.
+This does not turn on HDR.
 
 If the load stays high during playback, automatic Apple real-time SR can
 return to the original size. It retries when normal playback is stable,

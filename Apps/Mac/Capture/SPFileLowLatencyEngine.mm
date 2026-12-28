@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
-#include "SPFileMotionRefinement.hpp"
+#include "SPFileMotionRegion.hpp"
 #include "SPFileOutputPool.hpp"
 
 static NSError *SPFileLLError(NSInteger code, NSString *message) {
@@ -80,7 +80,12 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 
 @implementation SPFileLowLatencyEngine {
     dispatch_queue_t _queue, _details;
-    SPLowLatencyEngine *_engine;
+    SPLowLatencyEngine *_engine, *_regionEngine;
+    SPFileOutputPool _regionInputs, _regionOutputs;
+    std::atomic<bool> _regionAllowed, _regionReady;
+    std::atomic<uint64_t> _regionSize;
+    unsigned _smallPairs, _regionHits;
+    bool _regionLoading, _regionUnavailable;
     VTPixelTransferSessionRef _toNV12;
     SPFileOutputPool _restored;
     std::vector<uint8_t> _scratch;
@@ -106,58 +111,18 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 + (void)restoreStillFrom:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
                   output:(CVPixelBufferRef)output eighth:(int)eighth analysis:(SPFileMotion::PairAnalysis *)pair {
     const int width=(int)CVPixelBufferGetWidth(output), height=(int)CVPixelBufferGetHeight(output);
-    struct Lock {
-        CVPixelBufferRef buffer;
-        CVPixelBufferLockFlags flags;
-        uint8_t *data[2];
-        size_t stride[2];
-        Lock(CVPixelBufferRef b, CVPixelBufferLockFlags f) : buffer(b), flags(f) {
-            if (CVPixelBufferLockBaseAddress(b,f)!=kCVReturnSuccess) { buffer=NULL; return; }
-            for (int p=0;p<2;p++) {
-                data[p]=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b,p);
-                stride[p]=CVPixelBufferGetBytesPerRowOfPlane(b,p);
-            }
-        }
-        ~Lock() { if (buffer) CVPixelBufferUnlockBaseAddress(buffer,flags); }
-        bool valid() const { return buffer && data[0] && data[1]; }
-    };
-    // Ignore extended pixels and row padding. A UV row has half as many
-    // samples as a Y row, each sample containing two interleaved bytes.
+    using SPFileRegion::Lock;
     Lock a(previous,kCVPixelBufferLock_ReadOnly), b(current,kCVPixelBufferLock_ReadOnly);
     if (!a.valid() || !b.valid()) return;
-    constexpr int tile=32;
     if (!pair->boundsReady) {
-        int left=width, right=0, top=height, bottom=0;
-        auto differs=[&](int x,int y){
-            int bytes=std::min(tile,width-x), end=std::min(y+tile,height);
-            for (int p=0;p<2;p++) {
-                for (int r=y>>p;r<(end>>p);r++) {
-                    if (memcmp(a.data[p]+r*a.stride[p]+x,b.data[p]+r*b.stride[p]+x,bytes)) return true;
-                }
-            }
-            return false;
-        };
-        // A fast object can cross identical background between its endpoints.
-        // Only the outer strips qualify for unconditional restoration. Inside
-        // the bounds, keep the model output unless both inputs support a repair.
-        for (int y=0;y<height;y+=tile) for (int x=0;x<width;x+=tile) {
-            if (!differs(x,y)) continue;
-            left=std::min(left,std::max(0,x-tile));
-            right=std::max(right,std::min(width,x+2*tile));
-            top=std::min(top,std::max(0,y-tile));
-            bottom=std::max(bottom,std::min(height,y+2*tile));
-        }
-        pair->box = {left,top,right,bottom};
+        pair->box = SPFileRegion::bounds(a,b,width,height);
         pair->boundsReady = true;
     }
     const auto [left,top,right,bottom] = pair->box;
     Lock dst(output,0);
     if (!dst.valid()) return;
     if (left<right && top<bottom) {
-        auto frame=[](const Lock &l) -> SPFileMotion::Frame {
-            return {{l.data[0],l.stride[0]}, {l.data[1],l.stride[1]}};
-        };
-        SPFileMotion::refine(frame(a),frame(b),frame(dst),width,height,pair->box,eighth,*pair);
+        SPFileMotion::refine(a.frame(),b.frame(),dst.frame(),width,height,pair->box,eighth,*pair);
         if (!left && !top && right==width && bottom==height) return;
     }
     for (int p=0;p<2;p++) {
@@ -178,6 +143,9 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     if (!(self=[super init])) return nil;
     _queue=dispatch_queue_create("app.openduckframe.file-lowlatency",DISPATCH_QUEUE_SERIAL);
     _details = dispatch_queue_create("app.openduckframe.file-lowlatency.details", DISPATCH_QUEUE_SERIAL);
+    _regionSize.store(0);
+    _regionAllowed.store(false);
+    _regionReady.store(false);
     _preserveDetail = YES;
     _busy.store(false); return self;
 }
@@ -209,16 +177,20 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 - (void)dealloc { if (_toNV12) CFRelease(_toNV12); }
 - (void)invalidate {
     @synchronized(self) { _epoch++; _ready=NO; }
-    dispatch_async(_queue, ^{ [self->_engine invalidate]; self->_engine=nil; });
+    dispatch_async(_queue, ^{
+        [self->_engine invalidate]; self->_engine=nil;
+        [self discardRegion];
+    });
 }
 - (NSArray<SPOwnedPixelBuffer *> *)restore:(NSArray<SPOwnedPixelBuffer *> *)outputs phases:(NSArray<NSNumber *> *)phases
                                   previous:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
-                                    engine:(SPLowLatencyEngine *)engine {
+                                    engine:(SPLowLatencyEngine *)engine bounds:(SPFileMotion::Rect)bounds {
     NSMutableArray *boxes = [NSMutableArray arrayWithCapacity:outputs.count];
     // For fitted groups, restore detail on one output while VT resizes the
     // next. A single serial worker owns the scratch buffer. The boxes and
     // source pair stay alive until all repairs finish, including on error.
     SPFileMotion::PairAnalysis pair;
+    if (bounds.width() != 0) { pair.box = bounds; pair.boundsReady = true; }
     auto *analysis = &pair;
     const int inferenceWidth = engine.width;
     const bool overlap = outputs.count > 1 && (inferenceWidth != (int)CVPixelBufferGetWidth(previous) ||
@@ -267,7 +239,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
             return 0;
         }
         if (result.count != _plannedPhases.count ||
-            [self restore:result phases:_plannedPhases previous:a current:b engine:engine].count != result.count)
+            [self restore:result phases:_plannedPhases previous:a current:b engine:engine bounds:SPFileMotion::Rect{}].count != result.count)
             return -1;
         if (i > 0) elapsed[i-1] = NSProcessInfo.processInfo.systemUptime - start;
     }
@@ -374,6 +346,111 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
         if (!accepted) { [probe invalidate]; CVPixelBufferRelease(sample); completion(NO,@"低延迟预检无法提交。"); }
     });
 }
+- (void)discardRegion {
+    [_regionEngine invalidate];
+    _regionEngine = nil;
+    _regionSize.store(0);
+    _regionInputs.clear();
+    _regionOutputs.clear();
+    _smallPairs = _regionHits = 0;
+    _regionReady.store(false);
+}
+
+- (void)setFileRegionAllowed:(BOOL)allowed {
+    if (_regionAllowed.exchange(allowed) && !allowed) {
+        dispatch_async(_queue, ^{ [self discardRegion]; });
+    }
+}
+
+- (BOOL)fileRegionReady { return _regionReady.load(); }
+
+// Preflight of the whole image remains authoritative. A second session
+// never replaces it. Load at most one shape, outside the playback queue,
+// after several consecutive pairs have a small enough active region.
+- (void)warmRegion:(SPFileMotion::Rect)box epoch:(uint64_t)epoch {
+    if (_regionLoading || _regionUnavailable || _regionEngine) return;
+    _regionLoading = true;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        SPLowLatencyEngine *candidate = [SPLowLatencyEngine new];
+        BOOL ok = [candidate prepareWidth:box.width() height:box.height() frames:3 error:nil];
+        dispatch_async(self->_queue, ^{
+            self->_regionLoading = false;
+            BOOL current;
+            @synchronized(self) { current = epoch == self->_epoch && self->_ready; }
+            if (ok && current && self->_regionAllowed.load()) {
+                self->_regionEngine = candidate;
+                self->_regionSize.store((uint64_t(box.width()) << 32) | box.height());
+            } else {
+                [candidate invalidate];
+                if (!ok) self->_regionUnavailable = true;
+            }
+        });
+    });
+}
+
+// A rigid move on an unchanged background can be reconstructed directly
+// when both real frames agree on every luma and chroma sample. Use the same
+// check at startup and submission. Never base a new image on an earlier one.
+- (BOOL)canProbeFileRegion:(CVPixelBufferRef)a current:(CVPixelBufferRef)b {
+    return [self inspectFrame:a current:b allowRegion:YES];
+}
+- (BOOL)canTranslateFileFrame:(CVPixelBufferRef)a current:(CVPixelBufferRef)b {
+    return [self inspectFrame:a current:b allowRegion:NO];
+}
+- (BOOL)inspectFrame:(CVPixelBufferRef)a current:(CVPixelBufferRef)b allowRegion:(BOOL)allowRegion {
+    if (!_regionAllowed.load() || !_preserveDetail || !_plannedPhases.count ||
+        !SPFileLLCompatible(a,_width,_height,_format) || !SPFileLLCompatible(b,_width,_height,_format)) return NO;
+    SPFileRegion::Lock x(a,kCVPixelBufferLock_ReadOnly), y(b,kCVPixelBufferLock_ReadOnly);
+    if (!x.valid() || !y.valid()) return NO;
+    const auto active = SPFileRegion::bounds(x,y,_width,_height);
+    const auto size = _regionSize.load();
+    if (allowRegion && size && SPFileRegion::fit(active,_width,_height,int(size>>32),int(uint32_t(size))).width()) return YES;
+    SPFileMotion::Translation plan{};
+    return active.width() > 0 && active.height() > 0 &&
+        SPFileMotion::planTranslation(x.frame(),y.frame(),active,0xfe,plan);
+}
+
+- (NSArray<SPOwnedPixelBuffer *> *)translate:(CVPixelBufferRef)a current:(CVPixelBufferRef)b
+                                   phases:(NSArray<NSNumber *> *)phases bounds:(SPFileMotion::Rect *)active {
+    using SPFileRegion::Lock;
+    if (!_regionAllowed.load() || !_preserveDetail || _engine.width!=_width ||
+        _engine.height!=_height || _engine.frames!=3 || !_plannedPhases.count) return nil;
+    Lock x(a,kCVPixelBufferLock_ReadOnly), y(b,kCVPixelBufferLock_ReadOnly);
+    if (!x.valid() || !y.valid()) return nil;
+    *active=SPFileRegion::bounds(x,y,_width,_height);
+    if (active->width()<=0 || active->height()<=0) return nil;
+    unsigned mask = 0;
+    for (NSNumber *phase in phases) mask |= 1u << unsigned(phase.doubleValue*8);
+    SPFileMotion::Translation plan{};
+    if (!SPFileMotion::planTranslation(x.frame(),y.frame(),*active,mask,plan)) return nil;
+    NSMutableArray *result=[NSMutableArray arrayWithCapacity:phases.count];
+    for (NSNumber *phase in phases) {
+        auto out = _regionOutputs.create(b,_width,_height);
+        if (!out) return nil;
+        [result addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:out]];
+        Lock dst(out,0);
+        if (!dst.valid()) return nil;
+        for (int p=0; p<2; ++p) for (int row=0; row<(_height>>p); ++row)
+            memcpy(dst.data[p] + row*dst.stride[p],y.data[p] + row*y.stride[p],_width);
+        SPFileMotion::renderTranslation(x.frame(),dst.frame(),*active,int(phase.doubleValue*8),plan);
+    }
+    return result;
+}
+
+- (SPFileMotion::Rect)regionFor:(SPFileMotion::Rect)active epoch:(uint64_t)epoch {
+    if (!_regionAllowed.load() || _regionUnavailable ||
+        _format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) return {};
+    auto box = SPFileRegion::fit(active,_width,_height,_regionEngine.width,_regionEngine.height);
+    if (!box.width()) {
+        _regionReady.store(false);
+        _smallPairs = _regionHits = 0;
+        return {};
+    }
+    if (_regionEngine) return box;
+    if (++_smallPairs >= 3) [self warmRegion:box epoch:epoch];
+    return {};
+}
+
 - (BOOL)submitPrevious:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
         previousPTSUs:(int64_t)previousPTSUs currentPTSUs:(int64_t)currentPTSUs
                phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)completion {
@@ -437,23 +514,78 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
         }
         // Retry the original geometry after a short cooldown, not on every pair.
         if (!keepFitted) self->_initialWidth = self->_initialHeight = 0;
-        BOOL accepted=[self->_engine submitPrevious:previous current:current previousPTS:CMTimeMake(previousPTSUs,1000000)
-            currentPTS:CMTimeMake(currentPTSUs,1000000) phases:phases token:token completion:^(uint64_t returned,NSArray<SPOwnedPixelBuffer *> *outputs,double seconds,NSError *error){
+        const auto ta = CMTimeMake(previousPTSUs,1000000), tb = CMTimeMake(currentPTSUs,1000000);
+        void (^finish)(NSArray *, double, NSError *) = ^(NSArray *boxes, double seconds, NSError *failure) {
+            BOOL stale;
+            @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
+            if (stale) failure=SPFileLLError(1,@"低延迟结果属于旧会话。");
+            else if (!failure && boxes.count != phases.count) failure=SPFileLLError(2,@"低延迟输出格式转换失败。");
+            CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
+            completion(token,failure ? nil : boxes,seconds,failure);
+        };
+        SPFileMotion::Rect active{};
+        NSArray *translated = [self translate:previous current:current phases:phases bounds:&active];
+        if (translated) {
+            if (++self->_regionHits >= 4) self->_regionReady.store(true);
+            finish(translated,0,nil);
+            return;
+        }
+        void (^full)(void) = ^{
+            BOOL accepted=[self->_engine submitPrevious:previous current:current previousPTS:ta currentPTS:tb
+                phases:phases token:token completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *outputs, double seconds, NSError *error) {
+                dispatch_async(self->_queue, ^{
+                    BOOL currentPlan;
+                    @synchronized(self) { currentPlan=seen==self->_epoch && self->_ready; }
+                    NSArray *boxes = nil;
+                    if (currentPlan && !error && outputs.count == phases.count)
+                        boxes = [self restore:outputs phases:phases previous:previous current:current engine:self->_engine bounds:active];
+                    finish(boxes,seconds,error);
+                });
+            }];
+            if (!accepted) finish(nil,0,SPFileLLError(3,@"低延迟引擎无法接收文件帧。"));
+        };
+        const auto box = [self regionFor:active epoch:seen];
+        if (!box.width()) { full(); return; }
+        SPLowLatencyEngine *local = self->_regionEngine;
+        auto a = SPFileRegion::extract(previous,box,self->_regionInputs);
+        auto b = SPFileRegion::extract(current,box,self->_regionInputs);
+        // On a rejected region, retry this pair using the already prepared
+        // full session. Never present an incomplete or resized crop.
+        void (^retryFull)(void) = ^{
+            if (a) CVPixelBufferRelease(a);
+            if (b) CVPixelBufferRelease(b);
+            BOOL currentPlan;
+            @synchronized(self) { currentPlan=seen==self->_epoch && self->_ready; }
+            if (currentPlan && local==self->_regionEngine && self->_regionAllowed.load()) {
+                self->_regionUnavailable = true;
+                [self discardRegion];
+            }
+            if (currentPlan) full(); else finish(nil,0,nil);
+        };
+        if (!a || !b) { retryFull(); return; }
+        BOOL accepted = [local submitPrevious:a current:b previousPTS:ta currentPTS:tb phases:phases
+            token:token completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *images, double seconds, NSError *error) {
             dispatch_async(self->_queue, ^{
-                BOOL stale; @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
-                NSError *failure=error;
-                NSArray<SPOwnedPixelBuffer *> *boxes = nil;
-                if (!stale && !failure && outputs.count == phases.count) {
-                    boxes = [self restore:outputs phases:phases previous:previous current:current engine:self->_engine];
-                    @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
+                BOOL currentPlan;
+                @synchronized(self) { currentPlan = seen==self->_epoch && self->_ready; }
+                if (!currentPlan || error || images.count!=phases.count || local!=self->_regionEngine) {
+                    retryFull();
+                    return;
                 }
-                if (stale) failure=SPFileLLError(1,@"低延迟结果属于旧会话。");
-                else if (!failure && boxes.count != phases.count) failure=SPFileLLError(2,@"低延迟输出格式转换失败。");
-                CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
-                completion(returned,failure ? nil : boxes,seconds,failure);
+                NSArray<SPOwnedPixelBuffer *> *tiles = [self restore:images phases:phases previous:a current:b engine:local bounds:SPFileMotion::Rect{}];
+                if (tiles.count!=phases.count) { retryFull(); return; }
+                NSMutableArray *out = [NSMutableArray arrayWithCapacity:tiles.count];
+                for (SPOwnedPixelBuffer *image in tiles) {
+                    auto frame = SPFileRegion::expand(current,image.buffer,box,self->_regionOutputs);
+                    if (!frame) { retryFull(); return; }
+                    [out addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:frame]];
+                }
+                CVPixelBufferRelease(a); CVPixelBufferRelease(b);
+                if (++self->_regionHits >= 4) self->_regionReady.store(true);
+                finish(out,seconds,nil);
             });
         }];
-        if (!accepted) { CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false); completion(token,nil,0,SPFileLLError(3,@"低延迟引擎无法接收文件帧。")); }
+        if (!accepted) retryFull();
     }); return YES;
 }
 @end

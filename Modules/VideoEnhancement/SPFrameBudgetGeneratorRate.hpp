@@ -43,6 +43,7 @@ struct SPFileDisplayBudget {
     bool deferredReduction = false;
     bool memoryLimited = false;
     unsigned recoveryPhases = 0;
+    bool compactProbe = false, tryHalfGrid = false;
 
     // A multi-phase preflight includes input conversion and detail repair.
     // Avoid a burst of late frames before the feedback loop has any history.
@@ -61,17 +62,39 @@ struct SPFileDisplayBudget {
     // Test the expensive group on a real pair but keep emitting just the
     // midpoint until it fits. A slow test is not a slow midpoint.
     bool needsProbe() const {
-        return recoveryPhases && divisor == doubled && !memoryLimited && heldUs >= retryUs;
+        return recoveryPhases && divisor == doubled && !memoryLimited && (compactProbe || heldUs >= retryUs);
+    }
+
+    bool canStartFromOriginals() const {
+        return recoveryPhases && divisor == doubled && !memoryLimited && heldUs == 0 && retryUs == 10e6;
+    }
+    void regionReady(bool ready) {
+        // A four-phase region can still fit half the requested grid
+        // (e.g. 60 of 120 Hz). Measure that workload once, on a new
+        // eligible pair, before the ordinary full-rate retry.
+        compactProbe = ready && recoveryPhases && divisor == doubled && !memoryLimited &&
+                       heldUs < retryUs && ((heldUs >= 500000 && retryUs == 10e6) ||
+                                            (tryHalfGrid && heldUs >= 2e6));
+    }
+
+    unsigned probePhases() const {
+        return compactProbe && tryHalfGrid ? 2 : recoveryPhases;
     }
 
     bool finishProbe(FileInferenceBudget &wait, int64_t elapsedUs, double periodUs) {
         if (!needsProbe()) return false;
+        const bool half = compactProbe && tryHalfGrid;
+        // Four preflight phases imply over four output ticks per source interval.
+        // An expired probe has no usable cost and receives no shortcut.
+        tryHalfGrid = compactProbe && recoveryPhases == 4 && retryUs == 10e6 &&
+                      elapsedUs > periodUs && elapsedUs < 2 * periodUs;
+        compactProbe = false;
         heldUs = 0;
         if (elapsedUs <= 0 || !(elapsedUs <= periodUs)) {
-            retryUs = std::min(960e6, retryUs * 2);
+            if (!half) retryUs = std::min(960e6, retryUs * 2);
             return false;
         }
-        divisor = 1;
+        divisor = half ? 2 : 1;
         deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;
         wait.reset();
@@ -83,6 +106,7 @@ struct SPFileDisplayBudget {
     void limitToDoubleForMemory(FileInferenceBudget &wait, bool limited) {
         if (limited == memoryLimited) return;
         memoryLimited = limited;
+        compactProbe = tryHalfGrid = false;
         if (divisor == original) return;
         divisor = limited ? doubled : 1;
         retryUs = limited ? 10e6 : 0;
@@ -123,6 +147,7 @@ struct SPFileDisplayBudget {
         // Compare both rates in media seconds or a 24 FPS movie at 0.25x can drop to 12.
         const bool canDivide = divisor > 0 && sourceFPS > 0 && hz / (divisor + 1) >= 1.98 * sourceFPS;
         if (divisor == 1) retryUs = heldUs >= 60e6 || !retryUs ? 10e6 : std::min(2 * retryUs, 960e6);
+        compactProbe = tryHalfGrid = false;
         if (canDivide) ++divisor;
         // At 30 to 60 doubling is no less work.
         else divisor = divisor != doubled && hz > 2.02 * sourceFPS * divisor ? doubled : original;

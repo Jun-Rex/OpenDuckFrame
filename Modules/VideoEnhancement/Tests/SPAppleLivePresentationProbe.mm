@@ -357,6 +357,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             @"predictionEnabled",@"predictedFrames",@"predictionSkipped",@"predictionFailures",@"predictionLastMs",@"predictionConfidence",
             @"gameAdaptiveRate",@"gameAdaptiveAvailable",@"gameTargetFPS",@"gameAdaptiveFPS",
             @"gameAdaptiveSourceFPS",@"gameAdaptiveMultiplier",@"gameAdaptivePredicting",
+            @"gameMixedRelief",@"gameSinglePhaseRelief",@"gameMixedSkippedPhases",@"rateEffectiveMultiplier",@"rateBudgetLimit",
             @"automaticPrediction",@"predictionCurrentTarget",@"motionBackend",@"visualTurnRetractions",@"mouseTurnRetractions",
             @"predictionPercent",@"predictedPresented",@"interpolatedPresented",@"recentPredictedPresented",
             @"recentInterpolatedPresented",@"mouseToPresentMs",@"gameClickToChangeMs",

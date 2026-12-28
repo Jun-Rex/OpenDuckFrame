@@ -149,18 +149,22 @@ private enum WorkbenchStyle {
             ("超分输入缩放失败", "Couldn't resize the input for super resolution."),
             ("这一段原帧间隔需要超过 3 张插帧，已暂时保持原画面；可降低目标帧率。", "This source interval needs more than 3 interpolated frames, so the original is held; lower the target rate."),
             ("文件缩放当前需要已打开的 SDR 视频。", "File scaling requires an open SDR video."),
-            ("文件缩放需要已呈现的 SDR 8 位 NV12 视频帧。", "File scaling requires a presented SDR 8-bit NV12 frame."),
-            ("文件缩放当前仅支持 SDR 的 8 位 NV12 视频。", "File scaling supports SDR 8-bit NV12 video only."),
             ("文件缩放准备失败。", "File scaling preparation failed."),
             ("文件缩放准备任务繁忙。", "File scaling preparation is busy."),
             ("文件缩放处理失败。", "File scaling failed."),
             ("文件超分需要有效的偶数输出尺寸，最高 3840×2160。", "File super resolution needs even output dimensions up to 3840×2160."),
-            ("文件 Apple 超分需要完整的 SDR 8 位 NV12 视频帧及有效时间戳。", "Apple file super resolution needs a full SDR 8-bit NV12 frame with a valid timestamp."),
+            ("文件 Apple 超分需要完整的 8 位 SDR 或 10 位 BT.709 SDR 视频帧及有效时间戳。", "Apple real-time SR needs a full 8-bit SDR or 10-bit BT.709 SDR frame with a valid timestamp."),
+            ("文件 Apple 超分暂不支持这种色度采样位置，请保留原始画面格式。", "Apple real-time SR doesn't support this chroma layout. Keep the original picture format."),
+            ("Apple 超分需要保持来源宽高比。 ", "Apple real-time SR needs the original aspect ratio."),
+            ("Apple 视频超分需要设备支持的整数倍率和来源宽高比。", "Apple video SR needs a supported whole-number scale factor and the original aspect ratio."),
+            ("无法准备文件超分输出格式转换。 ", "Couldn't prepare the output format conversion for file upscaling."),
+            ("文件 Apple 视频超分（逐帧实验）需要完整的 SDR 8 位 NV12、支持的 601/709 色彩和有效时间戳。", "Experimental frame-by-frame Apple video SR needs full 8-bit NV12 SDR frames, BT.601 or BT.709 color and valid timestamps."),
             ("文件 Apple 超分失败。", "Apple file super resolution failed."),
             ("文件 Apple 超分输出格式转换失败。", "Apple file super resolution output conversion failed."),
             ("文件插帧运行中。", "File frame generation is active."),
             ("文件插帧需要已打开的 SDR 视频帧。", "Open an SDR video frame before applying frame generation."),
             ("文件插帧准备失败。", "File frame generation could not be prepared."),
+            ("文件低延迟插帧当前需要完整的 SDR 8 位 NV12 和 BT.709 色彩。", "Low-latency frame generation needs full 8-bit NV12 SDR frames with BT.709 color."),
             ("文件 RIFE 的视频尺寸最高 1920×1080，且须为偶数。", "File RIFE supports even dimensions up to 1920×1080."),
             ("文件 RIFE 需要完整 SDR 8 位 NV12 帧和已知色彩信息。", "File RIFE needs uncropped SDR 8-bit NV12 and known color information."),
             ("DistilDRBA 文件插帧只支持 1280×720 的视频尺寸。", "DistilDRBA supports 1280×720 files only."),
@@ -184,7 +188,6 @@ private enum WorkbenchStyle {
             ("动画超分需要偶数输入尺寸，2× 输出最高 3840×2160。", "Animation super resolution requires even input dimensions and outputs up to 3840×2160."),
             ("当前安装包的 Real-CUGAN 运行库需要 macOS 27，或模型、运行库缺失。", "This Real-CUGAN runtime requires macOS 27, or its model or runtime is missing."),
             ("文件 Lanczos 当前需要已打开的 SDR 视频。", "File Lanczos requires an open SDR video."),
-            ("文件 Lanczos 需要已呈现的 SDR 8 位 NV12 视频帧。", "File Lanczos requires a presented SDR 8-bit NV12 video frame."),
             ("文件 Lanczos 需要 SDR 的 8 位 NV12 或 10 位 BT.709 视频。", "Lanczos needs 8-bit NV12 or 10-bit BT.709 SDR video."),
             ("10 位文件插帧需要色彩信息完整的 BT.709 SDR 视频。", "10-bit frame generation needs BT.709 SDR video with complete color metadata."),
             ("所选文件缩放引擎尚未接入。", "The selected scaler is unavailable for file playback."),
@@ -201,7 +204,7 @@ private enum WorkbenchStyle {
             ("MetalFX 输出转换失败。", "Couldn't convert the MetalFX output."),
             ("MetalFX GPU 处理失败。", "MetalFX GPU processing failed."),
             ("文件 Lanczos 暂不支持带裁切区域的视频。", "File Lanczos does not yet support cropped video frames."),
-            ("文件 Lanczos 暂不支持这种色度采样位置，请保留原始画面格式。", "File Lanczos can't scale this chroma layout. Keep the original picture size."),
+            ("文件 Lanczos 暂不支持这种色度采样位置，请保留原始画面格式。", "Lanczos doesn't support this chroma layout. Keep the original picture format."),
             ("设备不支持或输出尺寸无效（须为偶数，最高 3840×2160）。", "Device unsupported or invalid output size (even dimensions up to 3840×2160)."),
             ("Lanczos 图像处理器准备失败。", "Lanczos image processor could not be prepared."),
             ("无法分配缩放输出。", "Could not allocate the scaled output."),
@@ -4991,15 +4994,17 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                           lastStats["rateEffectiveMultiplier"] as? Int == 2 {
                     statusLabel.stringValue = EnhancementText.t("Using 2× for now. Will retry \(requested)×.", "暂用 2× 补帧，稳定后重试 \(requested)×。")
                 } else if current && plan.interpolationActive && !native && applied.usesGamePrediction {
-                    if lastStats["predictionEnabled"] as? Bool == true {
+                    if lastStats["predictionEnabled"] as? Bool != true {
+                        statusLabel.stringValue = EnhancementText.runtime("游戏预测已停止，已恢复普通游戏补帧")
+                    } else if lastStats["gameMixedRelief"] as? Bool == true {
+                        statusLabel.stringValue = EnhancementText.t("High load · Adding fewer frames", "负载较高，暂时减少插帧")
+                    } else {
                         let predicted = lastStats["recentPredictedPresented"] as? Int ?? 0
                         let interpolated = lastStats["recentInterpolatedPresented"] as? Int ?? 0
                         statusLabel.stringValue = predicted + interpolated > 0
                             ? String(format: EnhancementText.t("Last 2s · %ld predicted · %ld interpolated",
                                                                "近 2 秒上屏 · 预测 %ld 帧 · 插值 %ld 帧"), predicted, interpolated)
                             : EnhancementText.t("Waiting for predictable motion", "正在等待可预测的运动")
-                    } else {
-                        statusLabel.stringValue = EnhancementText.runtime("游戏预测已停止，已恢复普通游戏补帧")
                     }
                 } else if current && plan.interpolationActive && !native {
                     statusLabel.stringValue = plan.scaleActive

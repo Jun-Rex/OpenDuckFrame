@@ -13,7 +13,8 @@ public:
     SPFileOutputPool() = default;
     SPFileOutputPool(const SPFileOutputPool &) = delete;
     SPFileOutputPool &operator=(const SPFileOutputPool &) = delete;
-    ~SPFileOutputPool() { if (pool) CFRelease(pool); }
+    ~SPFileOutputPool() { clear(); }
+    void clear() { if (pool) CFRelease(pool); pool = nullptr; }
 
     // A conversion buffer can have a different format from the decoded frame.
     // Its caller supplies the current color tags, never those of a previous use.

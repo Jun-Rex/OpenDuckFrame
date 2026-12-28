@@ -286,7 +286,7 @@ static int SPSRHalfWidth(int width) {
         _secondsPerFrame = _generationSeconds = 0;
         _fileTimingDiagnostics = nil;
         _generationShare = 0.5;
-        if (halves) {
+        if (halves || _fileP010Trial) {
             if (_onTiming) _onTiming(YES);
             const BOOL measured = _fileInputRate > 0 ? [self measureFile] : [self measure:error];
             if (_onTiming) _onTiming(NO);
@@ -309,12 +309,18 @@ static int SPSRHalfWidth(int width) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block double seconds = 0;
     __block NSError *failure = nil;
-    const BOOL accepted = [self submitSource:sample pts:CMTimeMakeWithSeconds(index / rate, 60000) token:0 completion:^(uint64_t, CVPixelBufferRef output, double elapsed, NSError *problem) {
+    SPFRCEngineCompletion finish = ^(uint64_t, CVPixelBufferRef output, double elapsed, NSError *problem) {
         if (output) CVPixelBufferRelease(output);
-        else failure = problem ?: SPSRError(7, @"低延迟超分模型准备失败。 ");
+        if (!output || problem) failure = problem ?: SPSRError(7, @"低延迟超分模型准备失败。 ");
         seconds = elapsed;
         dispatch_semaphore_signal(done);
-    }];
+    };
+    const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const BOOL accepted = _fileP010Trial
+        ? _fileP010Trial(llround(index * 1e6 / rate), ^(CVPixelBufferRef frame,NSError *problem) {
+            finish(0, frame, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9, problem);
+        })
+        : [self submitSource:sample pts:CMTimeMakeWithSeconds(index / rate, 60000) token:0 completion:finish];
     if (!accepted || dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
         // The callback can still arrive after timeout and owns its result.
         if (error) *error = SPSRError(7, @"低延迟超分模型准备失败。 ");
@@ -372,13 +378,18 @@ static bool SPSRTimePair(id<SPFileFrameProvider> provider, CVPixelBufferRef a, C
     @synchronized (self) { if (!_processors) return NO; }
     const double input = _fileInputRate, output = _fileOutputRate;
     const auto work = sp::FileSRWorkload::plan(input, output);
+    // A single session didn't need the split workload test. Only sample
+    // the previously unaccounted P010 pipeline here; don't start a second
+    // frame generator or add half a second to small-file startup.
+    const bool single = _sessionWidth == _width;
+    const int pictureCount = single ? 3 : work.pictures;
     const BOOL reuse = !_onTiming; // A retry beside actual playback must not start another generator.
     CVPixelBufferRef a = SPSRFilePicture(_width, _height, 0);
-    CVPixelBufferRef b = reuse ? nullptr : SPSRFilePicture(_width, _height, _width / 32);
+    CVPixelBufferRef b = reuse || single ? nullptr : SPSRFilePicture(_width, _height, _width / 32);
     // The application owns the provider. The media framework can also be loaded alone.
     id<SPFileFrameProvider> provider = nil;
-    BOOL ok = !work.pairs.empty() && a && (reuse || b);
-    if (ok && !reuse) {
+    BOOL ok = !work.pairs.empty() && a && (single || reuse || b);
+    if (ok && !single && !reuse) {
         Class cls = NSClassFromString(@"SPFileLowLatencyEngine");
         provider = [[cls alloc] initWithSourceFPS:input pictures:output/input];
         if (provider) {
@@ -406,8 +417,8 @@ static bool SPSRTimePair(id<SPFileFrameProvider> provider, CVPixelBufferRef a, C
             pairs->push_back((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - before) * 1e-9);
         }
     });
-    for (int i = 0; ok && i < work.pictures; ++i) {
-        SPSRSleepUntil(start + (uint64_t)llround(i * NSEC_PER_SEC / output));
+    for (int i = 0; ok && i < pictureCount; ++i) {
+        if (!single) SPSRSleepUntil(start + (uint64_t)llround(i * NSEC_PER_SEC / output));
         const auto before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (before - start >= NSEC_PER_SEC) break;
         ok = [self timePicture:a index:i+1 rate:output error:nil] > 0;
@@ -417,15 +428,15 @@ static bool SPSRTimePair(id<SPFileFrameProvider> provider, CVPixelBufferRef a, C
     [provider invalidate];
     if (a) CVPixelBufferRelease(a);
     if (b) CVPixelBufferRelease(b);
-    const bool complete = ok && scales.size() == size_t(work.pictures) &&
-                          (reuse || pairs->size() == work.pairs.size());
+    const bool complete = ok && scales.size() == size_t(pictureCount) &&
+                          (single || reuse || pairs->size() == work.pairs.size());
     _secondsPerFrame = sp::fileSRServiceSeconds(scales);
     _generationSeconds = sp::fileSRServiceSeconds(*pairs);
     _fileTimingDiagnostics = @{
         @"sourceFPS":@(input), @"requestedFPS":@(output), @"maxBatch":@(work.largestGroup),
         @"scaleMs":@(_secondsPerFrame*1000), @"generationMs":@(_generationSeconds*1000),
         @"sampledPairs":@(pairs->size()), @"sampledPictures":@(scales.size()),
-        @"reusePlayback":@(reuse), @"complete":@(complete),
+        @"reusePlayback":@(reuse), @"complete":@(complete), @"p010":@(_fileP010Trial != nil),
         @"pressure":@(std::max(output*_secondsPerFrame, input*_generationSeconds)),
     };
     // A partial timing run cannot admit enlargement. keepsUpWith: uses

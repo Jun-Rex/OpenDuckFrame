@@ -33,12 +33,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) double fileInputRate;
 @property (nonatomic) double fileOutputRate;
 @property (nonatomic, readonly, copy, nullable) NSDictionary<NSString *, NSNumber *> *fileTimingDiagnostics;
+/// Only automatic file P010 plans use the adapter's complete conversion and
+/// restoration path in the existing timed window. Cleared after preparation.
+@property (nonatomic, copy, nullable) BOOL (^fileP010Trial)(int64_t ptsUs,
+    void (^completion)(CVPixelBufferRef _Nullable, NSError * _Nullable));
 /// Called before and after that. Other frame generation has to pause, or two of them run at once.
 @property (nonatomic, copy, nullable) void (^onTiming)(BOOL active);
-/// Measured while preparing a picture that takes two halves, otherwise 0.
+/// Measured during split preparation and P010 timing, otherwise 0.
 @property (nonatomic, readonly) double secondsPerFrame;
 /// Whether it can deliver this many pictures a second, live or, for a player, ahead of time.
-/// A single session is not timed and always can.
+/// Ordinary one-session 8-bit plans have no timing cost assigned.
 - (BOOL)keepsUpWith:(double)picturesPerSecond ahead:(BOOL)ahead;
 /// Called off the UI and live scheduling queues. A failed prepare leaves no session.
 - (BOOL)prepareWidth:(int)width height:(int)height scale:(float)scale error:(NSError *_Nullable *_Nullable)error;

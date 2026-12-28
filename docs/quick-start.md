@@ -220,6 +220,9 @@ Performance, latency and artifacts vary with motion, resolution and backend.
 - **Output below target.** Under sustained load, 2× frame generation can skip some
   intermediate frames to keep the movie moving. Try 2× with scaling off.
   A 60 Hz output display cannot present 120 distinct frames per second.
+  During a game, **High load · Adding fewer frames** means the player
+  has temporarily reduced interpolation. Your saved prediction target
+  is unchanged.
 - **Softness or motion artifacts:** compare at the same output size, then switch
   the scaling technology or disable one enhancement to identify the stage that
   changes the picture.
