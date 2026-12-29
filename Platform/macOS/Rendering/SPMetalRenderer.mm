@@ -321,6 +321,7 @@ enum class SPDoviFrameMode : uint8_t {
 
     std::atomic<bool> _outputModeSwitchPending;
     std::atomic<uint64_t> _committedFrames;
+    std::atomic<int64_t> _lastCommittedPTSUs;
     std::atomic<uint64_t> _hardRenderFailures;
     float _peakNits;
     int _outputMode;
@@ -526,6 +527,7 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
     self = [super init];
     if (self) {
         _fileScaleEpoch.store(1);
+        _lastCommittedPTSUs.store(INT64_MIN);
         _fileScaleGlobalBusy.store(false);
         _fileViewMode.store(-1);
         _compareSplit.store(0.5);
@@ -968,6 +970,7 @@ static bool spRenderInlineMode(void) {
         {
             std::lock_guard<std::mutex> fence(_commitMtx);
             _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+            _lastCommittedPTSUs.store(INT64_MIN);
         }
         [self spClearPendingSubmitsLocked];
     }
@@ -991,6 +994,10 @@ static bool spRenderInlineMode(void) {
 
 - (uint64_t)committedFrameCount {
     return _committedFrames.load(std::memory_order_relaxed);
+}
+
+- (int64_t)lastCommittedPTSUs {
+    return _lastCommittedPTSUs.load();
 }
 
 - (uint64_t)hardRenderFailureCount {
@@ -1709,6 +1716,7 @@ static bool spRenderInlineMode(void) {
             _fileViewMode.store(mode);
             _fileScaleEpoch.fetch_add(1);
             _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+            _lastCommittedPTSUs.store(INT64_MIN);
         }
         [self spClearPendingSubmitsLocked];
     }
@@ -2596,7 +2604,10 @@ static bool spRenderInlineMode(void) {
         if (_submitsSuspended.load()) return SPSubmitOutcome::Transient;
         [cmd presentDrawable:drawable];
         [cmd commit];
-        if (!speculative) _committedFrames.fetch_add(1, std::memory_order_relaxed);
+        if (!speculative) {
+            _lastCommittedPTSUs.store(ptsUs);
+            _committedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     if (!speculative && _doviMappingEnabled) {

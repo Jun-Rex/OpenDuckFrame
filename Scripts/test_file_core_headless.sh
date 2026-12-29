@@ -82,7 +82,9 @@ xcrun clang++ -std=c++17 -fobjc-arc -Wno-nullability-completeness -I "$ROOT/Modu
   "$ROOT/Modules/VideoEnhancement/Tests/SPFileCoreHeadlessTests.mm" -F "$PRODUCTS" \
   -framework OpenDuckFrameMediaCore -framework Foundation -framework AppKit -framework CoreVideo -framework QuartzCore \
   -Wl,-rpath,"$PRODUCTS" -o "$TEST_DIR/test"
-if [[ "${ODF_TEST_SPATIAL_CAP:-0}" == 1 ]]; then
+if [[ "${ODF_TEST_SEEK_CLOCK:-0}" == 1 ]]; then
+  "$TEST_DIR/test" "$TEST_DIR/source.mp4" seek-clock
+elif [[ "${ODF_TEST_SPATIAL_CAP:-0}" == 1 ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" spatial-cap
 elif [[ -n "${ODF_TEST_ANIMATION_ENGINE:-}" ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" "$ODF_TEST_ANIMATION_ENGINE" "${ODF_TEST_RESOURCE_APP:?resource app required}"

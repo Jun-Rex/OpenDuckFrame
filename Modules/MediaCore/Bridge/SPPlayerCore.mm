@@ -730,6 +730,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     CGFloat _edrLastPushed;
 
     sp::FilePresentationClock _fileClock;
+    int64_t _seekScaleStartUs; // main thread, video-only precise landing
     int64_t _paceDropped;
     int64_t _paceStarved;
     int64_t _pacePresented;
@@ -2635,6 +2636,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
             ? NSLocalizedString(@"memc.status.waitingCompatibleFrames", nil) : NSLocalizedString(@"memc.status.off", nil);
     }
     _generation.store(0);
+    _seekScaleStartUs = 0;
     _seekBurstBaseGen.store(0);
 
     _audioRingStartGen.store(-1);
@@ -3452,6 +3454,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         return;
     }
     _paused = true;
+    _seekScaleStartUs = 0;
     _fileClock.reset();
     _rebufferHold = NO;
     {
@@ -8912,7 +8915,7 @@ static void spApplyDecodeQoS() {
     }
 }
 
-- (void)clearReachedSeekTargetAtPts:(int64_t)ptsUs direct:(BOOL)direct {
+- (BOOL)clearReachedSeekTargetAtPts:(int64_t)ptsUs direct:(BOOL)direct {
 
     if (_seekDisplayTargetUs.valid()) {
         const int64_t targetUs = _seekDisplayTargetUs.us();
@@ -8935,6 +8938,16 @@ static void spApplyDecodeQoS() {
         }
     }
 
+    // Without an audio master, decode time during a precise seek is
+    // not playback time. Start at the landing picture. Preserve the
+    // sample-trimmed audio anchor for A/V and the paused step clock.
+    const BOOL landed = _seekDisplayTargetUs.valid() && !_audioActive && _state==SPPlayerStatePlaying;
+    if (landed) {
+        [self reanchorClockToPts:ptsUs];
+        _seekScaleStartUs = _fileLanczosActive ? _mediaClockWallUs : 0;
+        _approxMediaNowUs.store(ptsUs);
+        _fileClock.reset();
+    }
     _seekDisplayTargetUs.clear();
     _catchUpTargetUs.clear();
     if (spDebug()) {
@@ -8943,6 +8956,7 @@ static void spApplyDecodeQoS() {
                            direct ? "(直达)" : "", ptsUs / 1e6,
                            (spNowUs() - req) / 1000.0);
     }
+    return landed;
 }
 
 - (BOOL)shouldReanchorForQueueHeadPts:(int64_t)headPtsUs clock:(int64_t)clockUs {
@@ -9163,8 +9177,11 @@ static void spApplyDecodeQoS() {
                 CVPixelBufferRelease(f.buffer);
                 continue;
             }
-            if (decision.reachesSeekTarget) {
-                [self clearReachedSeekTargetAtPts:f.ptsUs direct:NO];
+            if (decision.reachesSeekTarget && [self clearReachedSeekTargetAtPts:f.ptsUs direct:NO]) {
+                // The next iteration must not replace the landing picture
+                // using the timestamp from before the clock was reset.
+                *mediaNowUsInOut = f.ptsUs;
+                *presentUsInOut = f.ptsUs;
             }
             if (got) {
                 if (selectedFrame.generated) _generator.counters->dropped.fetch_add(1);
@@ -9501,6 +9518,21 @@ static void spApplyDecodeQoS() {
         return;
     }
     if (_state != SPPlayerStatePlaying) return;
+
+    // The file scaler accepts a new frame before a previous generation's
+    // GPU job has drained. Protect the precise landing from latest-frame
+    // replacement until its draw commits. Never block the display thread
+    // or wait indefinitely on an unavailable drawable.
+    if (_seekScaleStartUs) {
+        const int64_t now = spNowUs();
+        if (!_audioActive && _fileLanczosActive && !_presentRetryPending && _windowVisibleForRendering.load() &&
+            _lastFrameGeneration == _generation.load() && now - _seekScaleStartUs < 250000 &&
+            _renderer.lastCommittedPTSUs != _lastFramePTSUs) {
+            _mediaClockWallUs = now;
+            return;
+        }
+        _seekScaleStartUs = 0;
+    }
 
     if (_coarseAnchorPendingGen >= 0) [self adoptRingStartAnchorIfPublished];
 
@@ -9877,6 +9909,7 @@ alignToleranceUs:(int64_t)alignToleranceUs {
         [_renderer discardPendingSubmits];
     }
     _seekSettleRetryGen.store(-1);
+    _seekScaleStartUs = 0;
 
     _settledCoarseLandingUs = -1;
     _coarseLandingGen = trimTargetUs < 0 ? newGen : -1;

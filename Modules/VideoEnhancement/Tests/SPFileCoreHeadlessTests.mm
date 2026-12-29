@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#include <cmath>
 #import <QuartzCore/QuartzCore.h>
 #import "SPPlayerCore.h"
 #import "SPFileRifeEngine.h"
@@ -18,6 +19,13 @@
     (void)current;CVPixelBufferRetain(previous);dispatch_after(dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_MSEC),dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{NSMutableArray *outputs=[NSMutableArray array];for(NSNumber *phase in phases){(void)phase;[outputs addObject:[[SPOwnedPixelBuffer alloc] initRetainingBuffer:previous]];}CVPixelBufferRelease(previous);completion(token,outputs,0.020,nil);});return YES;
 }
 - (void)invalidate {}
+@end
+
+// Exercise a pending post-seek frame deterministically: this windowless
+// layer never grants a drawable, so the bounded escape must also work.
+@interface SPSeekClockLayer : CAMetalLayer @end
+@implementation SPSeekClockLayer
+- (id<CAMetalDrawable>)nextDrawable { return nil; }
 @end
 
 @interface SPPlayerCore (FileResourceTest)
@@ -45,7 +53,8 @@ int main(int argc,const char **argv) { @autoreleasepool {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     NSView *view=[[NSView alloc] initWithFrame:NSMakeRect(0,0,320,192)];
-    view.wantsLayer=YES;view.layer=[CAMetalLayer layer];
+    const bool seekClock=argc==3 && strcmp(argv[2],"seek-clock")==0;
+    view.wantsLayer=YES;view.layer=seekClock ? [SPSeekClockLayer layer] : [CAMetalLayer layer];
     SPPlayerCore *core=[[SPPlayerCore alloc] initWithView:view];
     if(!core)return 3;
     [core setMuted:YES];[core setTimelinePreviewSuspended:YES];[core setWindowVisibleForRendering:YES];
@@ -54,6 +63,47 @@ int main(int argc,const char **argv) { @autoreleasepool {
     if(!ready || core.state==SPPlayerStateFailed) {
         fprintf(stderr,"headless media did not reach a renderer admission; state=%ld error=%s\n",(long)core.state,error.localizedDescription.UTF8String?:"");
         [core stop];return 4;
+    }
+    if (seekClock) {
+        // The generated fixture has no audio master. Withhold main-thread
+        // ticks while the decoder queues frames, then inspect the very
+        // first settled tick and the media clock right after it.
+        __block bool ready=false, done=false;
+        [core prepareFileLanczosWidth:core.videoInfo.width*2 height:core.videoInfo.height*2
+            completion:^(BOOL ok,NSString *){ ready=ok; done=true; }];
+        if (!awaitCondition(^BOOL{return done;},10) || !ready || ![core activatePreparedFileLanczos]) {
+            [core stop]; return 13;
+        }
+        bool passed=true;
+        [core play];
+        for (double target : {1.0,.5}) {
+            [core seekTo:target precise:YES];
+            [NSThread sleepForTimeInterval:.35];
+            bool arrived=awaitCondition(^BOOL {
+                [core displayLinkTick:nil];
+                return core.seekSettled || core.state==SPPlayerStateFailed;
+            },3);
+            const double first=core.position;
+            [core displayLinkTick:nil];
+            const double second=core.position;
+            printf("video seek %.3f first %.3f next %.3f\n",target,first,second);
+            passed=passed && arrived && core.state!=SPPlayerStateFailed &&
+                std::abs(first-target)<.05 && std::abs(second-target)<.10;
+            for (int tick=0;tick<6;++tick) {
+                [NSThread sleepForTimeInterval:.02];
+                [core displayLinkTick:nil];
+            }
+            printf("position before drawable %.3f\n",core.position);
+            passed=passed && std::abs(core.position-target)<.05;
+        }
+        // A hidden or broken surface must not freeze playback forever.
+        bool escaped=awaitCondition(^BOOL {
+            [core displayLinkTick:nil];
+            return core.position>.65;
+        },1.5);
+        passed=passed && escaped;
+        [core stop];
+        return passed ? 0 : 12;
     }
     if (argc==3 && strcmp(argv[2],"spatial-cap")==0) {
         const auto size=core.videoInfo;

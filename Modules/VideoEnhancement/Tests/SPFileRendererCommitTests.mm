@@ -100,8 +100,12 @@ int main() { @autoreleasepool {
     [renderer setSubmitsSuspended:NO];
     fprintf(stderr, "Interrupted frames present=%d commit=%d counted=%llu\n", presentations.load(), commits.load(), renderer.committedFrameCount);
     assert(!presentations && !commits && !renderer.committedFrameCount);
+    assert(renderer.lastCommittedPTSUs==INT64_MIN);
     submit(^{});
     assert(presentations == 1 && commits == 1 && renderer.committedFrameCount == 1);
+    assert(renderer.lastCommittedPTSUs==111);
+    [renderer discardPendingSubmits];
+    assert(renderer.lastCommittedPTSUs==INT64_MIN && renderer.committedFrameCount==1);
     [renderer setFileViewMode:0];
     [renderer setFileLanczosScaler:(id)[SPFailingScaler new]];
     submit(^{}); submit(^{});
