@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // A scrolling surface with a fixed overlay has two correspondences:
 // the screen coordinate and a single translated coordinate. A few
@@ -169,15 +172,16 @@ struct Plan {
         return true;
     }
 
-    // Step in quarter samples: 3/8 and 5/8 of a four-pixel move
-    // need half-pixel luma and quarter-pixel chroma. Bound the cubic
-    // result by the central pair, so a hard edge cannot gain a halo.
-    bool render(uint8_t *dst, size_t stride, Point step, std::vector<uint8_t> &scratch) const {
-        auto inside = [](int v, int d) { return v>=std::min(0,4*d) && v<=std::max(0,4*d); };
+    // Signed displacement in thirds (3x), fifths (24 to 60/120), or the
+    // existing quarter samples for VT eighths. Bound the cubic by its
+    // center pair so a hard edge cannot gain a halo.
+    bool render(uint8_t *dst, size_t stride, Point step, std::vector<uint8_t> &scratch, int units=4) const {
+        if (units!=3 && units!=4 && units!=5 && !(units==8 && a.bytes==2)) return false;
+        auto inside = [units](int v,int d) { return v>=std::min(0,units*d) && v<=std::max(0,units*d); };
         const size_t bytes=size_t(width)*a.bytes;
         if (!inside(step.x,move.x) || !inside(step.y,move.y) || stride<bytes) return false;
-        const Point k{step.x/4, step.y/4};
-        const int part=std::abs(step.x%4)+std::abs(step.y%4);
+        const Point k{step.x/units, step.y/units};
+        const int part=std::abs(step.x%units)+std::abs(step.y%units);
         if (!part) {
             if (!motion(dst,stride,k)) return false;
         } else {
@@ -185,6 +189,13 @@ struct Plan {
             Point unit{sign(step.x),sign(step.y)};
             const size_t plane=bytes*height;
             const bool chroma=a.bytes==2;
+            // Catmull-Rom coefficients for t = 1/2, 1/4, 1/3, 1/5 and 2/5.
+            // Mirror the taps about the midpoint for the other phases.
+            struct Taps { int left, first, second, right; };
+            const bool half=2*part==units;
+            Taps taps = half ? Taps{1,9,9,1} : units==4 ? Taps{9,111,29,3} : units==3 ? Taps{2,21,9,1}
+                : std::min(part,units-part)==1 ? Taps{8,114,21,2} : Taps{9,87,53,6};
+            if (2*part>units) taps={taps.right,taps.second,taps.first,taps.left};
             // Color uses a linear tap between the two neighboring samples.
             scratch.resize(chroma ? plane : plane*2);
             auto p=chroma ? dst : scratch.data();
@@ -195,22 +206,64 @@ struct Plan {
                 auto row=dst+y*stride;
                 const auto first=p+y*pitch, second=q+y*bytes;
                 if (chroma) {
-                    for (size_t x=0;x<bytes;++x)
-                        row[x]=uint8_t(((4-part)*first[x]+part*second[x]+2)/4);
+                    // In a chroma plane first and row always alias. A half
+                    // step can use the hardware's rounded byte average.
+                    if (half) {
+                        for (size_t x=0;x<bytes;++x)
+                            row[x]=uint8_t((int(row[x])+second[x]+1)/2);
+                    } else {
+                        for (size_t x=0;x<bytes;++x) {
+                            int sum=(units-part)*row[x]+part*second[x]+units/2;
+                            row[x]=uint8_t(units==3 ? sum/3 : units==5 ? sum/5 : units==8 ? sum/8 : sum/4);
+                        }
+                    }
                     continue;
                 }
-                if (part!=2) return false;
                 const auto prev=p+std::clamp(y+unit.y,0,height-1)*pitch;
                 const auto next=q+std::clamp(y-unit.y,0,height-1)*bytes;
                 const int dx=unit.x*a.bytes;
                 const size_t edge=std::abs(dx);
                 auto blend=[&](size_t x,int l,int r) {
                     int a=first[x], b=second[x];
-                    int v=(9*(a+b)-l-r+8)/16;
+                    const int sum=taps.first*a+taps.second*b-taps.left*l-taps.right*r;
+                    const int v=units==3 ? (sum+13)/27 : units==5 ? (sum+62)/125 : half ? (sum+8)/16 : (sum+64)/128;
                     row[x]=uint8_t(std::clamp(v,std::min(a,b),std::max(a,b)));
                 };
                 for (size_t x=0;x<edge;++x) blend(x,first[x],second[x]);
-                for (size_t x=edge;x<bytes-edge;++x) blend(x,prev[x+dx],next[x-dx]);
+                size_t x=edge;
+#if defined(__ARM_NEON)
+                // Clipping to the center pair also clips to [0,255].
+                // Saturating subtraction before rounding is exact even
+                // for an undershoot against a black edge.
+                for (; x+8<=bytes-edge; x+=8) {
+                    auto a=vld1_u8(first+x), b=vld1_u8(second+x);
+                    auto l=vld1_u8(prev+x+dx), r=vld1_u8(next+x-dx);
+                    uint8x8_t v;
+                    if (half) {
+                        auto centers=vmulq_n_u16(vaddl_u8(a,b),9);
+                        v=vqrshrn_n_u16(vqsubq_u16(centers,vaddl_u8(l,r)),4);
+                    } else {
+                        auto centers=vmlal_u8(vmull_u8(a,vdup_n_u8(taps.first)),b,vdup_n_u8(taps.second));
+                        auto sides=vmlal_u8(vmull_u8(l,vdup_n_u8(taps.left)),r,vdup_n_u8(taps.right));
+                        auto sum=vqsubq_u16(centers,sides);
+                        if (units==4) {
+                            v=vqrshrn_n_u16(sum,7);
+                        } else {
+                            sum=vaddq_u16(sum,vdupq_n_u16(units==3 ? 13 : 62));
+                            // Divide by 27 or 125 using a rounded-up reciprocal.
+                            // The largest biased sums are 7663 and 35762. In
+                            // both cases sum * (multiplier*d - 2^n) < 2^n,
+                            // so truncation is identical to integer division.
+                            const uint16_t multiplier=units==3 ? ((1<<19)+26)/27 : ((1<<22)+124)/125;
+                            auto hi=vcombine_u16(vshrn_n_u32(vmull_n_u16(vget_low_u16(sum),multiplier),16),
+                                                 vshrn_n_u32(vmull_n_u16(vget_high_u16(sum),multiplier),16));
+                            v=units==3 ? vqshrn_n_u16(hi,3) : vqshrn_n_u16(hi,6);
+                        }
+                    }
+                    vst1_u8(row+x,vmax_u8(vmin_u8(a,b),vmin_u8(v,vmax_u8(a,b))));
+                }
+#endif
+                for (;x<bytes-edge;++x) blend(x,prev[x+dx],next[x-dx]);
                 for (size_t x=bytes-edge;x<bytes;++x) blend(x,first[x],second[x]);
             }
         }

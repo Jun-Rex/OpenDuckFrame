@@ -134,6 +134,18 @@ inline bool composite(CVPixelBufferRef full, CVPixelBufferRef tile, Window windo
     return true;
 }
 
+// Called only for a known integer 3x plan. A changing refresh-rate grid
+// can share the same rounded VT positions without representing thirds.
+inline NSArray<NSNumber *> *thirds(NSArray<NSNumber *> *native) {
+    if (native.count==2 && [native[0] isEqual:@.375] && [native[1] isEqual:@.625])
+        return @[@(1./3),@(2./3)];
+    if (native.count==1) {
+        if ([native[0] isEqual:@.625]) return @[@(2./3)];
+        if ([native[0] isEqual:@.375]) return @[@(1./3)];
+    }
+    return native;
+}
+
 // Keep the entire batch transactional. An unsupported subpixel step,
 // an occlusion we cannot reconstruct, or a pool miss returns the
 // *original* pair to the existing engine with its deadlines intact.
@@ -141,7 +153,8 @@ class Pair {
     CVPixelBufferRef a,b;
     LockedPixels x,y;
     Plan luma,chroma;
-    Point shifts[4]{};
+    struct Shift { Point luma, chroma; int units; };
+    Shift shifts[4]{};
     int count=0;
     const OSType format;
     const int w,h;
@@ -153,7 +166,7 @@ public:
         planar(format==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                format==kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {}
 
-    bool inspect(NSArray<NSNumber *> *phases, Window *window=nullptr) {
+    bool inspect(NSArray<NSNumber *> *phases, Window *window=nullptr, double clockError=0) {
         count=0;
         if ((!planar && format!=kCVPixelFormatType_32BGRA) || (planar && ((w|h)&1)) ||
             CVPixelBufferGetPixelFormatType(b)!=format || CVPixelBufferGetWidth(b)!=size_t(w) ||
@@ -166,9 +179,26 @@ public:
         for (NSNumber *value in phases) {
             const double phase=value.doubleValue;
             if (!(phase>0 && phase<1)) return false;
-            Point k{int(2*delta.x*phase),int(2*delta.y*phase)};
-            if (2*delta.x*phase!=k.x || 2*delta.y*phase!=k.y) return false;
-            shifts[index++]=k;
+            // Recognize the scheduler's rational instants after their
+            // conversion to float. Never round a free-running phase to
+            // one of these positions or mix two clocks in the same tile.
+            Shift offset{};
+            for (int units:{3,5}) {
+                int k=int(phase*units+.5);
+                if (k<1 || k>=units) continue;
+                if (float(k)/units!=float(phase) && std::abs(phase-double(k)/units)>clockError) continue;
+                Point y{delta.x*k,delta.y*k};
+                offset={y,{y.x/2,y.y/2},units};
+                break;
+            }
+            if (!offset.units) {
+                // A VT eighth can land on a quarter of a luma pixel.
+                // The same displacement is an eighth on the UV plane.
+                Point k{int(4*delta.x*phase),int(4*delta.y*phase)};
+                if (4*delta.x*phase!=k.x || 4*delta.y*phase!=k.y) return false;
+                offset={k,k,4};
+            }
+            shifts[index++]=offset;
         }
         Region active{}, uvDamage{};
         const bool local=window && format==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -208,18 +238,24 @@ public:
     NSArray<SPOwnedPixelBuffer *> *render(SPFileOutputPool &pool) const {
         if (!count) return nil;
         NSMutableArray<SPOwnedPixelBuffer *> *frames=[NSMutableArray arrayWithCapacity:count];
-        std::vector<uint8_t> scratch;
         for (int i=0; i<count; ++i) {
             auto out=pool.createRaw(format,w,h);
             if (!out) return nil;
             [frames addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:out]];
             SPFileOutputPool::copyImageTags(b,out);
+        }
+        // Outputs are disjoint. Only immutable endpoints and the verified
+        // motion plan are shared while rendering each phase.
+        auto paint=[&](int i, std::vector<uint8_t> &scratch) {
+            auto out=frames[i].buffer;
             LockedPixels locked(out,0);
             auto dst=locked.plane(0);
-            if (!dst.data || !luma.render((uint8_t *)dst.data,dst.stride,shifts[i]+shifts[i],scratch)) return nil;
+            auto shift=shifts[i];
+            if (!dst.data || !luma.render((uint8_t *)dst.data,dst.stride,shift.luma,scratch,shift.units)) return false;
             if (planar) {
                 auto uv=locked.plane(1);
-                if (!uv.data || !chroma.render((uint8_t *)uv.data,uv.stride,shifts[i],scratch)) return nil;
+                const int units=shift.units==4 ? 8 : shift.units;
+                if (!uv.data || !chroma.render((uint8_t *)uv.data,uv.stride,shift.chroma,scratch,units)) return false;
                 // A moving background can momentarily have the same Y
                 // code as a colored overlay. Its chroma boundary still
                 // identifies the fixed edge. Restore only identical Y.
@@ -238,6 +274,22 @@ public:
                     }
                 }
             }
+            return true;
+        };
+        // Bound scratch per batch. Fractional steps can require two
+        // additional luma planes for each concurrently painted picture.
+        const size_t pixels=size_t(w)*h;
+        if (planar && count>1 && pixels>=(1u<<19) && pixels*count<=(8u<<20)) {
+            bool ok[4]={};
+            auto done=ok;
+            dispatch_apply(count,DISPATCH_APPLY_AUTO,^(size_t i) {
+                std::vector<uint8_t> scratch;
+                done[i]=paint(int(i),scratch);
+            });
+            for (int i=0; i<count; ++i) if (!ok[i]) return nil;
+        } else {
+            std::vector<uint8_t> scratch;
+            for (int i=0; i<count; ++i) if (!paint(i,scratch)) return nil;
         }
         return frames;
     }

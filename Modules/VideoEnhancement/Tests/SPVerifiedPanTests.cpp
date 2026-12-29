@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cassert>
+#include <cmath>
 
 using namespace sp::pan;
 namespace {
@@ -76,6 +77,39 @@ void halfSample(Point d) {
     }
 }
 
+// Independent Catmull-Rom oracle. The integer renderer must round to
+// the nearest code after constraining the sample to the inner pair.
+void rational(Point d, int n, int units) {
+    Image a(n,3),b(n,7),out(n,13),expected(n,19);
+    a.draw({},false); b.draw(d,false);
+    Plan plan; std::vector<uint8_t> scratch;
+    assert(plan.verify(a.view(),b.view(),W,H,d));
+    const int distance=std::abs(d.x)+std::abs(d.y);
+    Point unit{d.x/distance,d.y/distance};
+    for (int i=1;i<units;++i) {
+        assert(plan.render(out.pixels.data(),out.pitch,{d.x*i,d.y*i},scratch,units));
+        const int k=(distance*i)/units;
+        const double t=(distance*i)%units/double(units), s=1-t;
+        Image left(n,1),right(n,11);
+        left.draw({unit.x*k,unit.y*k},false);
+        right.draw({unit.x*(k+1),unit.y*(k+1)},false);
+        for(int y=0;y<H;++y) for(int x=0;x<W;++x) for(int c=0;c<n;++c) {
+            auto side=[&](Image &image,int sign) {
+                int u=std::clamp(x+sign*unit.x,0,W-1);
+                int v=std::clamp(y+sign*unit.y,0,H-1);
+                return double(image.pixel(u,v)[c]);
+            };
+            double u=side(left,0), v=side(right,0);
+            double l=side(left,1), r=side(right,-1);
+            if (unit.x && (x==0 || x==W-1)) { l=u; r=v; }
+            double sample=n==2 ? s*u+t*v :
+                s*s*((1+2*t)*u+.5*t*(v-l))+t*t*((1+2*s)*v+.5*s*(u-r));
+            expected.pixel(x,y)[c]=uint8_t(std::round(std::clamp(sample,std::min(u,v),std::max(u,v))));
+        }
+        out.assertMatches(expected);
+    }
+}
+
 void chroma(Point d) {
     Image a(2,4),b(2,6),out(2,7),expected(2,9),left(2,3),right(2,11);
     a.draw({},false); b.draw(d,false);
@@ -92,6 +126,14 @@ void chroma(Point d) {
 int main() {
     for(int n:{1,2,4}) for(Point d:{Point{8,0},{0,-8},{-16,0},{0,16}})
         for(bool hud:{false,true}) run(n,d,hud);
-    for(Point d:{Point{4,0},{-4,0},{0,4},{0,-4}}) { chroma(d); halfSample(d); }
+    for(Point d:{Point{4,0},{-4,0},{0,4},{0,-4}}) {
+        chroma(d); halfSample(d);
+        for(int n:{1,2,4}) for(int units:{3,5}) rational(d,n,units);
+    }
+    for (Point d:{Point{3,0},{-3,0},{0,3},{0,-3}}) {
+        rational(d,1,4);
+        rational(d,4,4);
+        rational(d,2,8);
+    }
     std::puts("Verified pans preserve translated pixels, fixed overlays, padding and chroma taps");
 }
