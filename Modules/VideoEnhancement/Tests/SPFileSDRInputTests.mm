@@ -157,18 +157,19 @@ static void checkRecovery(OSType format) {
     auto a=fixture(format,638,358), b=fixture(format,638,358);
     auto model=input.copy(a);
     assert(model);
-    auto identical=precision.copy(a,b,model,4);
+    auto identical=precision.copyAtPhase(a,b,model,.5);
     assert(identical && identical!=a && identical!=b && CVPixelBufferGetPixelFormatType(identical)==format);
     // A new output has no defined padding. The two inputs still include canaries.
     checkPixels(identical,true,false);
     checkPixels(a,true); checkPixels(b,true);
     CVPixelBufferRelease(identical);
-    assert(!precision.copy(a,b,model,0) && !precision.copy(a,b,model,8));
+    assert(!precision.copyAtPhase(a,b,model,0) && !precision.copyAtPhase(a,b,model,1));
+    assert(!precision.copyAtPhase(a,b,model,NAN) && !precision.copyAtPhase(a,b,model,INFINITY));
     auto wrong=fixture(format==video10?full8:video8,638,358);
-    assert(!precision.copy(a,b,wrong,4));
+    assert(!precision.copyAtPhase(a,b,wrong,.5));
     CVPixelBufferRelease(wrong);
     wrong=fixture(format,636,358);
-    assert(!precision.copy(a,wrong,model,4));
+    assert(!precision.copyAtPhase(a,wrong,model,.5));
     CVPixelBufferRelease(wrong);
     // First pixel in both inputs belongs to code 100, second only
     // in A, third only in B. Fourth pixel has no matching original.
@@ -188,7 +189,7 @@ static void checkRecovery(OSType format) {
         CVPixelBufferUnlockBaseAddress(frame,0);
     }
     for(unsigned phase=1;phase<8;++phase){
-        auto out=precision.copy(a,b,model,phase);
+        auto out=precision.copyAtPhase(a,b,model,phase/8.);
         assert(out && CVPixelBufferGetPixelFormatType(out)==format);
         assert(!CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
         const unsigned expected[]={400+(phase*3+4)/8,401,403,400,403,400};
@@ -207,9 +208,35 @@ static void checkRecovery(OSType format) {
         }
         CVPixelBufferUnlockBaseAddress(frame,kCVPixelBufferLock_ReadOnly);
     }
+    // Every residual pair occurs both in a SIMD group and the last
+    // scalar lane. Compare exact fifths to the ordinary VT eighths.
+    for (auto image : {a,b,model}) {
+        assert(!CVPixelBufferLockBaseAddress(image,0));
+        for (int p=0;p<2;++p) for (int i=0;i<16;++i) {
+            auto *row=static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image,p))+
+                (i+1)*CVPixelBufferGetBytesPerRowOfPlane(image,p);
+            for (int x : {i,637}) {
+                if (image==model) row[x]=100;
+                else reinterpret_cast<uint16_t *>(row)[x]=(400+(image==a ? i/4 : i%4))<<6;
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(image,0);
+    }
+    for (int d : {5,8}) for (int k=1;k<d;++k) {
+        auto out=precision.copyAtPhase(a,b,model,double(k)/d);
+        assert(out && !CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
+        for (int p=0;p<2;++p) for (int i=0;i<16;++i) {
+            auto *row=static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(out,p))+
+                (i+1)*CVPixelBufferGetBytesPerRowOfPlane(out,p)/2;
+            const int residual=((i/4)*(d-k)+(i%4)*k+d/2)/d;
+            for (int x : {i,637}) assert(row[x]==((400+residual)<<6));
+        }
+        CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(out);
+    }
     CVBufferSetAttachment(a,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
                           kCVAttachmentMode_ShouldPropagate);
-    assert(!precision.copy(a,b,model,4));
+    assert(!precision.copyAtPhase(a,b,model,.5));
     CVPixelBufferRelease(a);CVPixelBufferRelease(b);CVPixelBufferRelease(model);
 }
 
@@ -221,7 +248,7 @@ static void timeRecovery() {
     std::array<double,100> times;
     for (int i=-8; i<100; ++i) {
         auto t0=std::chrono::steady_clock::now();
-        auto out=precision.copy(a,b,model,4);
+        auto out=precision.copyAtPhase(a,b,model,.5);
         assert(out);
         CVPixelBufferRelease(out);
         if (i>=0) times[i]=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();

@@ -2,9 +2,23 @@
 #include "SPFileOutputPool.hpp"
 #include "SPDoviFrame.h"
 #include <cstdint>
+#include <dispatch/dispatch.h>
+#include <arm_neon.h>
 #include <mutex>
 
 namespace sp {
+
+// Each worker reads immutable source planes and owns whole output rows.
+// Keep small images on the caller and finish before unlocking the buffers.
+inline void fileSampleRows(size_t width, size_t rows, void (^render)(size_t)) {
+    if (width*rows < (1u<<20)) {
+        for (size_t y=0; y<rows; ++y) render(y);
+        return;
+    }
+    dispatch_apply(4,DISPATCH_APPLY_AUTO,^(size_t i) {
+        for (size_t y=i*rows/4; y<(i+1)*rows/4; ++y) render(y);
+    });
+}
 
 // Adapt SDR inputs for file engines that only accept 8-bit images. Decoding
 // and native P010 enhancement keep the original buffer at full precision.
@@ -41,9 +55,14 @@ class FileSDRInput {
             if (!in || !out || dstStride < width) return false;
             // x420 and xf20 store Y and interleaved CbCr in the high bits of
             // little-endian words. Both planes have width samples per row.
-            for (size_t y = 0; y < rows; ++y)
-                for (size_t x = 0; x < width; ++x)
-                    out[y*dstStride + x] = in[y*srcStride + 2*x + 1];
+            fileSampleRows(width,rows,^(size_t y) {
+                auto *dst=out+y*dstStride;
+                const auto *src=in+y*srcStride;
+                size_t x=0;
+                for (; x+16<=width; x+=16)
+                    vst1q_u8(dst+x,vld2q_u8(src+2*x).val[1]);
+                for (; x<width; ++x) dst[x]=src[2*x+1];
+            });
         }
         return true;
     }

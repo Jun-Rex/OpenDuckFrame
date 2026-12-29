@@ -89,7 +89,7 @@ static CVPixelBufferRef midpoint(CVPixelBufferRef b) {
         }];
     require(ok && !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC)) && frame,"interpolation");
     [provider invalidate];
-    auto out=sp::FilePrecision().copy(b,b,frame,4);
+    auto out=sp::FilePrecision().copyAtPhase(b,b,frame,.5);
     CVPixelBufferRelease(frame); CVPixelBufferRelease(nv12);
     require(out,"midpoint precision");
     return out;

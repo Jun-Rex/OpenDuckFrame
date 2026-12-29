@@ -1722,9 +1722,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
                         generation == strong->_live.generation->load() && policy == strong->_live.policyEpoch->load()) {
                         NSMutableArray *restored = [NSMutableArray arrayWithCapacity:outputs.count];
                         for (NSUInteger i = 0; i < outputs.count; ++i) {
-                            const unsigned eighths = (unsigned)llround(phases[i].doubleValue * 8);
-                            CVPixelBufferRef out = strong->_filePrecision.copy(originalA.buffer, originalB.buffer,
-                                                                              outputs[i].buffer, eighths);
+                            CVPixelBufferRef out = strong->_filePrecision.copyAtPhase(
+                                originalA.buffer, originalB.buffer, outputs[i].buffer, phases[i].doubleValue);
                             if (!out) break;
                             [restored addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:out]];
                         }
