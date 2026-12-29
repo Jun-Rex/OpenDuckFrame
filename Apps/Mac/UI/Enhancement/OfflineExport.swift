@@ -744,7 +744,9 @@ import UniformTypeIdentifiers
                 return
             }
             verdict = describeWhole(movie.info, job)
-            if ["mp4", "mov", "m4v"].contains(movie.url.pathExtension.lowercased()) {
+            // The AVPlayer on the original side cannot decode every HEVC
+            // sample entry. Use the same short comparison copy as for MKV.
+            if !movie.info.hasHEV1Video && ["mp4", "mov", "m4v"].contains(movie.url.pathExtension.lowercased()) {
                 trial?.comparable = true
                 preview.play(movie.url, from: begin, against: clip, slowdown: slowdown)
             } else { copyOriginal(movie, from: begin, against: clip, slowdown: slowdown) }

@@ -139,6 +139,8 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
 
 - (BOOL)hdr { return ![_dynamicRange isEqual:@"sdr"]; }
 
+- (BOOL)hasHEV1Video { return [_tracks.firstObject.codec isEqualToString:@"hev1"]; }
+
 - (BOOL)joined {
     NSUInteger parts = 0;
     for (AVAssetTrackSegment *segment in _video.segments) parts += !segment.empty;

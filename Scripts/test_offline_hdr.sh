@@ -183,6 +183,21 @@ def inspect(path):
             assert "DOVI" not in kind and "HDR10+" not in kind, (path, side)
     return stream, [int(f["pts"])*Fraction(stream["time_base"]) for f in frames], metadata
 
+# An ordinary 10-bit SDR movie with audio first and a leading empty edit.
+# Track zero must not be used for video just because inspection succeeded.
+movie("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=1",
+      "-pix_fmt", "yuv420p10le", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+      "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-tag:v", "hvc1",
+      "-video_track_timescale", "90000", "plain.mp4")
+movie("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.042", "-itsoffset", "0.042", "-i", "plain.mp4",
+      "-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "copy", "-video_track_timescale", "90000",
+      "-tag:v", "hev1", "offset.mp4")
+assert not run("--info", "plain.mp4")["hev1_video"]
+info = run("--info", "offset.mp4")
+assert info["hev1_video"] and info["audio_tracks"] == 1 and info["dynamic_range"] == "sdr"
+video, source_pts, _ = inspect("offset.mp4")
+assert video["index"] == 1 and source_pts[0] == Fraction(42, 1000)
+
 # Exercise the production mux and pre-publication checks without a hardware encoder.
 movie("-stream_loop", "9", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "long.mp4")
 for name in ["hdr10", "hlg"]:
@@ -208,6 +223,21 @@ assert tags == inspect("hdr10.mp4")[2] and pts == [Fraction(i, 30) for i in rang
 print("Offline HDR inspection, P010 decode and mux recovery passed.")
 if cpu:
     sys.exit(0)
+
+# Both sides of Try 10 Seconds must be playable. Keep AAC at time zero,
+# the original video delay and the first eligible tick of the 60 Hz grid.
+for name, extras, pts in [("compare", [], [t for t in source_pts if t < 1]),
+                          ("dual", ["--height", "1440", "--fps", "60"], [Fraction(i, 60) for i in range(3, 60)])]:
+    path = name + ".mp4"
+    stats = run("--in", "offset.mp4", "--out", path, "--seconds", "1", *extras)
+    out, shown, _ = inspect(path)
+    assert shown == pts and stats["output_frames"] == len(pts), (name, shown)
+    assert out["codec_tag_string"] == "hvc1" and out["pix_fmt"] == "yuv420p10le" and out["color_space"] == "bt709"
+    assert out["height"] == (1440 if extras else 720) and bool(stats["generated_frames"]) == bool(extras)
+    audio = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a",
+        "-show_streams", "-of", "json", path]))["streams"]
+    assert len(audio) == 1 and audio[0]["codec_name"] == "aac" and float(audio[0]["start_time"]) == 0
+    assert abs(float(audio[0]["duration"])-1) < .025
 
 def patches(path, width, height):
     # Decode without RGB conversion. Sample the interior of each patch on every plane.

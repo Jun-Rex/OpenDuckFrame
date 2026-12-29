@@ -506,8 +506,10 @@ NSError *writingError(AVAssetWriter *writer) {
 - (NSError *)open:(SPOfflineMediaInfo *)info size:(CGSize)size {
     NSError *cause = nil;
     const CMTimeRange range = CMTimeRangeFromTimeToTime(_rewind, CMTimeRangeGetEnd(_range));
-    // Decode only the HDR base layer. AVFoundation still owns the other tracks, and movies joined from several edits.
-    if (info.matroskaURL || (info.hdr && !info.joined)) {
+    // AVAssetReader can accept an SDR hev1 track, then fail to start
+    // with AVErrorDecoderNotFound. Read its selected stream as for the
+    // HDR base layer. AVFoundation still owns edits, audio and subtitles.
+    if (info.matroskaURL || (!info.joined && (info.hdr || info.hasHEV1Video))) {
         _matroska = [SPOfflineMatroska new];
         cause = [_matroska open:info range:range attributes:@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},
             (id)kCVPixelBufferMetalCompatibilityKey:@YES} cancelled:&_cancelled];

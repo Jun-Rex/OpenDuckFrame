@@ -87,6 +87,9 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 @property (nonatomic, readonly) double nominalFrameRate;
 @property (nonatomic, readonly) double duration;
 @property (nonatomic, readonly) BOOL hasAudio;
+/// The selected HEVC track uses the hev1 sample entry, which a system
+/// reader or comparison player can recognize but fail to decode.
+@property (nonatomic, readonly) BOOL hasHEV1Video;
 /// The exported base layer: "sdr", "hdr10" or "hlg".
 @property (nonatomic, copy, readonly) NSString *dynamicRange;
 @property (nonatomic, readonly) BOOL dropsDynamicMetadata;

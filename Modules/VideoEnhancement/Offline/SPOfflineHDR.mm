@@ -126,12 +126,13 @@ NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, A
 // A movie not labelled HDR stays ordinary when this decoder can't read it: AVFoundation still might.
 NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby) {
     auto unread = [&](NSError *error) { return hdr || dolby ? error : nil; };
+    auto track = info.tracks.firstObject;
+    // A failed probe must not leave stream zero selected by default.
+    if (!info.matroskaURL) track.index = -1;
     Packets packets;
     if (!packets.open(info.matroskaURL ?: info.asset.URL, nullptr, info.matroskaURL ? "matroska" : "mov"))
         return unread(failure(SPOfflineErrorUnreadable, @"Cannot inspect video stream"));
-    auto track = info.tracks.firstObject;
     if (!info.matroskaURL) {
-        track.index = -1;
         for (unsigned i = 0; i < packets.file->nb_streams; ++i)
             if (packets.file->streams[i]->id == info.video.trackID) track.index = i;
     }
