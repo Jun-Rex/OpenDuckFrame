@@ -513,6 +513,7 @@ private struct DelayedSelection {
         game.scaleEnabled = false
         game.liveContent = .predictiveGame
         game.predictionPercent = 65
+        game.chooseGameOutput(48)
         game.mouseWarpEnabled = true
         game.measureMouseLatency = true
         let unbound = AppRule(bundle: browser, name: "Safari", profile: game)
@@ -534,6 +535,8 @@ private struct DelayedSelection {
         precondition(decoded.rule(for: browser)?.quality.fileMetalFXDenoising == nil)
         precondition(decoded.rule(for: browser)?.quality.liveContent == .predictiveGame)
         precondition(decoded.rule(for: browser)?.quality.predictionPercent == 65)
+        precondition(decoded.rule(for: browser)?.quality.gameAdaptiveRate == true)
+        precondition(decoded.rule(for: browser)?.quality.gameTargetFPS == 48)
         precondition(decoded.rule(for: browser)?.quality.mouseWarpEnabled == true)
         precondition(decoded.rule(for: browser)?.quality.measureMouseLatency == true)
         let saved = decoded.rule(for: AppWindow.iina)!.quality

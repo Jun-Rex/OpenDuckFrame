@@ -3658,8 +3658,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         return committed
     }
 
-    func prewarmFileAppleSR(pictures: Double) {
-        core?.prewarmFileAppleSR(pictures: pictures)
+    func prewarmFile(pictures: Double, appleSR: Bool) {
+        core?.prewarmFile(pictures: pictures, appleSR: appleSR)
     }
 
     func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, priority: String, completion: @escaping (Bool, String) -> Void) {
@@ -3719,6 +3719,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     var workbenchScaleTooSlow: Bool { core?.fileScaleTooSlow ?? false }
     var workbenchScalerRetrying: Bool { core?.fileScalerRetrying ?? false }
     var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
+    var workbenchFileMotionGuideActive: Bool { core?.fileMotionGuideActive == true }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
     var workbenchFileScalerDiagnostics: [String: Any] { core?.fileScalerDiagnostics ?? [:] }
     var workbenchFileLanczosSize: (Int, Int) { (Int(core?.fileLanczosWidth ?? 0), Int(core?.fileLanczosHeight ?? 0)) }

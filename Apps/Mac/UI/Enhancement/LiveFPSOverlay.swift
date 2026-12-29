@@ -173,7 +173,7 @@ enum LiveFPSOverlay {
 /// How long the picture takes to reach the screen, and why pictures go missing.
 /// Reads counters the processor already keeps; a cause is named only when they show it.
 struct LiveHealth {
-    enum Cause { case smooth, compute, heat, lowPower }
+    enum Cause { case smooth, compute, heat, lowPower, missingOriginals }
     private struct Sample { let time: TimeInterval, key: String, scheduled: Int, late: Int }
     private var samples: [Sample] = []
 
@@ -181,6 +181,8 @@ struct LiveHealth {
     private(set) var missed = 0.0
     private(set) var cause: Cause?
     private(set) var latencyMs: Double?
+    private var usesOriginals = false
+    private var longGapMs: Double?
 
     init() {}
 
@@ -208,23 +210,54 @@ struct LiveHealth {
                              late: count("epochDeadline") + count("epochTurnedAway")))
         // Keep one sample older than the window so it always spans four seconds.
         while samples.count > 2, now - samples[1].time >= 4 { samples.removeFirst() }
-        let median = stats["captureToDisplayMedianMs"] as? Double ?? -1
-        latencyMs = median.isFinite && median > 0 && stats["outputPresentationUntimed"] as? Bool != true ? median : nil
-        guard let first = samples.first, let last = samples.last, last.time - first.time >= 2,
-              last.scheduled - first.scheduled >= 24 else { missed = 0; cause = nil; return }
-        judge(Double(last.late - first.late) / Double(last.scheduled - first.scheduled),
-              hot: count("processThermalState") >= 2, saving: stats["processLowPowerMode"] as? Bool == true)
+        // Only original frames share the same clock across prediction
+        // settings. Never substitute the old mixed reading while waiting.
+        usesOriginals = stats["favorsLatency"] as? Bool == true
+        let median = stats[usesOriginals ? "gameSourceToDisplayMs" : "captureToDisplayMedianMs"] as? Double ?? -1
+        latencyMs = median.isFinite && median > 0 && stats["outputPresentationUntimed"] as? Bool != true &&
+            stats["snapshotStale"] as? Bool != true ? median : nil
+        // A single long display gap barely moves a four-second loss
+        // percentage. Report the measured interval without attributing
+        // a stall to the GPU, capture source or another application.
+        longGapMs = nil
+        if stats["outputPresentationUntimed"] as? Bool != true, stats["snapshotStale"] as? Bool != true,
+           let p95 = stats["intervalP95Ms"] as? Double, p95 > 0,
+           let longest = stats["intervalMaxMs"] as? Double, longest.isFinite, longest >= max(100, 3*p95) {
+            longGapMs = longest
+        }
+        guard stats["outputPresentationUntimed"] as? Bool != true, stats["snapshotStale"] as? Bool != true else {
+            missed = 0; cause = nil; return
+        }
+        if let first = samples.first, let last = samples.last, last.time - first.time >= 2,
+           last.scheduled - first.scheduled >= 24 {
+            judge(Double(last.late - first.late) / Double(last.scheduled - first.scheduled),
+                  hot: count("processThermalState") >= 2, saving: stats["processLowPowerMode"] as? Bool == true)
+        } else {
+            missed = 0; cause = nil
+        }
+        if usesOriginals, stats["nativeBudgetActive"] as? Bool != true, stats["gameOriginalShortfall"] as? Bool == true {
+            cause = .missingOriginals
+        }
     }
 
     func text(chinese: Bool) -> String {
         var parts: [String] = []
-        if let latencyMs { parts.append((chinese ? "延迟" : "Latency") + String(format: chinese ? " %.0f 毫秒" : " %.0f ms", latencyMs)) }
+        if let latencyMs {
+            let name = usesOriginals ? (chinese ? "原画上屏" : "Original to screen") : (chinese ? "延迟" : "Latency")
+            parts.append(name + String(format: chinese ? " %.0f 毫秒" : " %.0f ms", latencyMs))
+        }
         let share = max(1, Int((missed * 100).rounded()))
         switch cause {
-        case .smooth: parts.append(chinese ? "流畅" : "Smooth")
-        case .compute: parts.append(chinese ? "漏帧 \(share)%，这台 Mac 算不过来" : "\(share)% of frames missed, more than this Mac can compute")
-        case .heat: parts.append(chinese ? "漏帧 \(share)%，机身过热降速" : "\(share)% of frames missed, this Mac is too hot")
-        case .lowPower: parts.append(chinese ? "漏帧 \(share)%，低电量模式限速" : "\(share)% of frames missed in Low Power Mode")
+        case .smooth:
+            if let longGapMs {
+                parts.append(String(format: chinese ? "最长间隔 %.0f 毫秒" : "Longest gap %.0f ms", longGapMs))
+            } else {
+                parts.append(chinese ? "流畅" : "Smooth")
+            }
+        case .missingOriginals: parts.append(chinese ? "部分原帧未上屏" : "Missed originals")
+        case .compute: parts.append(chinese ? "漏帧 \(share)%" : "\(share)% missed")
+        case .heat: parts.append(chinese ? "漏帧 \(share)% · 温度偏高" : "\(share)% missed · High temperature")
+        case .lowPower: parts.append(chinese ? "漏帧 \(share)% · 低电量模式" : "\(share)% missed · Low Power Mode")
         case nil: break
         }
         return parts.joined(separator: " · ")

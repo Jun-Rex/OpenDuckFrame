@@ -81,11 +81,17 @@ private enum WorkbenchStyle {
     }
     static let budgetWarningText = (zh: "电脑跟不上目标帧率，部分画面会保持原画。可降低倍率，或用「框选区域」只增强一部分。",
                                     en: "This Mac can't keep up with the target rate, so some frames stay original. Try a lower multiplier, or Select Area to enhance only a part.")
+    static var gameOriginalSize: String {
+        t("Original size · Upscaling will resume automatically", "暂用原尺寸，稍后自动重试放大。")
+    }
     static let gameRestText = (zh: "电脑暂时跟不上，先放原画面，稍后自动再试。也可以用「框选区域」只增强一部分。",
                                en: "This Mac can't keep up, so it shows the original for now and tries again later. Or use Select Area to enhance only a part.")
     static func runtime(_ value: String) -> String { runtime(value, chinese: chinese) }
     static func english(_ value: String) -> String { runtime(value, chinese: false) }
     private static func runtime(_ value: String, chinese: Bool) -> String {
+        if value == "已暂停放大，稍后自动重试" {
+            return chinese ? value : "Upscaling paused. The app will retry automatically."
+        }
         if value == LiveRuntimeStatus.interactiveBudgetWarning || value == budgetWarningText.zh || value == budgetWarningText.en {
             return chinese ? budgetWarningText.zh : budgetWarningText.en
         }
@@ -363,6 +369,35 @@ enum R7ContentChangeEvidence {
 }
 
 enum FooterMetrics {
+    // Keep each measurement with its label and units. On narrow panels the
+    // output and interpolation sizes share a row, then the rate and coverage.
+    static func fileLines(output: String, processing: String, rate: String, coverage: String, lag: String,
+                          fits: (String) -> Bool) -> (text: String, detail: String) {
+        func row(_ fields: String...) -> String {
+            fields.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        let detail = row(output, processing, rate, coverage, lag)
+        if fits(detail) { return (detail, detail) }
+        let picture = row(output, processing)
+        let cadence = row(rate, coverage)
+        let withDelay = row(picture, lag)
+        let lines = fits(withDelay) ? [withDelay, cadence] : [picture, fits(row(cadence, lag)) ? row(cadence, lag) : cadence]
+        return (lines.filter { !$0.isEmpty }.joined(separator: "\n"), detail)
+    }
+
+    @MainActor static func fileCoverage(_ fraction: Double, guided: Bool, reduced: Double, source: Double) -> String {
+        guard fraction.isFinite, (0...1).contains(fraction), reduced <= 0 || reduced > source else { return "" }
+        let format: String
+        if guided {
+            format = EnhancementText.t("GPU-assisted · %.0f%% coverage", "GPU 辅助 · 覆盖率 %.0f%%")
+        } else if reduced > 0 {
+            format = EnhancementText.t("Current rate · %.0f%% coverage", "当前帧率下覆盖率 %.0f%%")
+        } else {
+            format = EnhancementText.t("Frame generation coverage %.0f%%", "补帧覆盖率 %.0f%%")
+        }
+        return String(format: format, fraction * 100)
+    }
+
     @MainActor static func processing(_ inference: CGSize, source: (Int, Int)) -> String {
         guard inference.width > 0, inference.height > 0, source.0 > 0, source.1 > 0,
               Int(inference.width) < source.0 || Int(inference.height) < source.1 else { return "" }
@@ -862,7 +897,8 @@ enum ScalerSelection {
     static let bilinear = "bilinear"
     static let edgeAdaptive = "edge-adaptive"
     static let catmullRom = "catmull-rom"
-    static let spatial = [metalFX, lanczos, integer, bilinear, edgeAdaptive, catmullRom]
+    static let fsr1 = "fsr1"
+    static let spatial = [metalFX, lanczos, integer, bilinear, edgeAdaptive, catmullRom, fsr1]
     static let shared = ["apple.low-sr", "apple.video-sr", animation]
     static let ids = shared + spatial
     static let fileSpatial = [metalFX, lanczos]
@@ -892,6 +928,7 @@ enum ScalerSelection {
         case bilinear: EnhancementText.t("Bilinear", "双线性缩放")
         case edgeAdaptive: EnhancementText.t("Edge-adaptive", "边缘自适应缩放")
         case catmullRom: EnhancementText.t("Catmull-Rom", "Catmull-Rom 三次缩放")
+        case fsr1: "AMD FSR 1"
         default: EnhancementText.t("Apple real-time super resolution", "苹果实时超分")
         }
     }
@@ -1208,6 +1245,9 @@ struct EnhancementProfile: Codable, Equatable {
         }
         return target
     }
+    var canPrewarmFileInterpolation: Bool {
+        sourceKind == "file" && interpolationEnabled && interpolationEngineID == "apple.lowlatency"
+    }
     var canPrewarmFileAppleSR: Bool {
         sourceKind == "file" && scaleEnabled && selectedScaler == "apple.low-sr" &&
             !usesEfficientScaling && outputWidth == 0 && outputHeight == 0 &&
@@ -1258,11 +1298,19 @@ struct EnhancementProfile: Codable, Equatable {
     }
 
     static let gameTargets = [0, 60, 90, 120, 144, 165, 240]
+    static let gameLimit = 30...240
+    static func gameLimitValue(_ text: String) -> Int? {
+        let digits = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: .widthInsensitive, locale: nil)
+        guard digits.utf8.allSatisfy({ (48...57).contains($0) }),
+              let value = Int(digits), gameLimit.contains(value) else { return nil }
+        return value
+    }
     var adaptiveGameTarget: Int? {
         guard gameAdaptiveRate == true, usesLowestLatency,
               tier != nil || rate == .multiplier(2) else { return nil }
         let target = gameTargetFPS ?? 0
-        return Self.gameTargets.contains(target) ? target : 0
+        return Self.gameLimit.contains(target) ? target : 0
     }
     mutating func chooseGameOutput(_ target: Int?) {
         gameAdaptiveRate = target == nil ? nil : true
@@ -1375,23 +1423,33 @@ private func applyAirBetaPreset(_ profile: inout EnhancementProfile) {
             guard let ms = stats[key] as? Double, ms.isFinite, ms >= 0 else { return nil }
             return String(format: "%.1f ms", ms)
         }
-        let processing = time("gameProcessingMs") ?? "—"
+        guard stats["snapshotStale"] as? Bool != true,
+              stats["outputPresentationUntimed"] as? Bool != true else { return "" }
         // EnhancementText caches translation pairs. Keep live values out of its keys.
-        var result = String(format: EnhancementText.t("Added frame processing (5s median) %@", "补帧处理耗时（近 5 秒中位数）%@"), processing)
+        var lines: [String] = []
+        if let source = time("gameSourceToDisplayMs") {
+            var line = EnhancementText.t("Original to screen", "原画接收 → 上屏") + " " + source
+            if let p95 = time("gameSourceToDisplayP95Ms"), (stats["gameSourceSamples"] as? Int ?? 0) >= 20 {
+                line += " · P95 " + p95
+            }
+            lines.append(line)
+        }
+        let processing = time("gameProcessingMs") ?? "—"
+        lines.append(EnhancementText.t("Added frame processing", "补帧处理") + " " + processing)
+        var note = EnhancementText.t("5s medians", "近 5 秒中位数")
         if measure {
             let sample = stats["mouseMonitorActive"] as? Bool == true
                 ? time("mouseToPresentMs") ?? EnhancementText.t("No recent click", "暂无近期点击")
                 : EnhancementText.t("Inactive", "未采样")
-            result += String(format: EnhancementText.t(
-                "\nClick to next frame (5s median) %@. Game response may come later.",
-                "\n点击至下一张原画上屏（近 5 秒中位数）%@。游戏实际响应可能更晚。"), sample)
+            lines.append(EnhancementText.t("Click → next original", "点击 → 下一张原画") + " " + sample)
             if let change = LiveFPSOverlay.clickChange(stats, chinese: EnhancementText.chinese) {
-                result += "\n" + change + EnhancementText.t(
-                    "\n5s median. The change may be unrelated to the click.",
-                    "\n近 5 秒中位数。画面变化可能与点击无关。")
+                lines.append(change)
+                note += EnhancementText.t(" · The change may be unrelated to the click.", " · 画面变化可能与点击无关。")
+            } else {
+                note += EnhancementText.t(" · Game response may come later.", " · 游戏实际响应可能更晚。")
             }
         }
-        return result
+        return (lines + [note]).joined(separator: "\n")
     }
 }
 
@@ -2398,7 +2456,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 interpolation: plan.interpolationActive, canObserve: canObserve,
                 outputObservable: fpsOutputObservable, chinese: EnhancementText.chinese,
                 automatic: plan.interpolationActive && applied.usesAutomaticVideoCadence)
-            let health = hasPlan && fpsOutputObservable && now - lastStatsReceipt < 1.5 && !lastStats.isEmpty
+            let current = LiveFPSOverlay.fresh(stats: lastStats, now: now, receipt: lastStatsReceipt,
+                generation: capture.currentGeneration, config: plan.configVersion,
+                running: capture.running, paused: capture.paused)
+            let health = hasPlan && fpsOutputObservable && current
                 ? liveHealth.text(chinese: EnhancementText.chinese) : ""
             if !health.isEmpty { text += "\n" + health }
         }
@@ -2493,7 +2554,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         Task { [weak player] in
             let saved = await Task.detached(priority: .utility) { EnhancementProfileStore.load() }.value
             guard let player, player.openMediaPath == path, player.workbenchHasVideo,
-                  saved.canPrewarmFileAppleSR else { return }
+                  saved.canPrewarmFileAppleSR || saved.canPrewarmFileInterpolation else { return }
             var pictures = 1.0
             if saved.interpolationEnabled {
                 let fps = player.workbenchSourceFPS
@@ -2503,7 +2564,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 guard fps > 0, let target = WorkbenchRate.target(rate, input: fps) else { return }
                 pictures = target / fps
             }
-            player.prewarmFileAppleSR(pictures: pictures)
+            player.prewarmFile(pictures: pictures, appleSR: saved.canPrewarmFileAppleSR)
         }
     }
 
@@ -3656,6 +3717,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             gameMetricsLabel.font = WorkbenchStyle.captionFont
             gameMetricsLabel.textColor = .secondaryLabelColor
             gameMetricsLabel.maximumNumberOfLines = 0
+            gameMetricsLabel.toolTip = EnhancementText.t(
+                "Original to screen includes queueing after capture. P95 is the time within which about 95% of samples arrived. Processing counts added frames only.",
+                "原画上屏时间包含接收画面后的排队时间。P95 表示约 95% 的样本在这个时间内完成。补帧处理只统计新增帧。")
             gameMetricsLabel.isHidden = true
             let processing = row(EnhancementText.t("Interpolation detail", "补帧细节"), lowLatencySizePopup)
             lowLatencySizeRow = processing
@@ -3974,6 +4038,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             label.allowsExpansionToolTips = true
             label.isHidden = label.stringValue.isEmpty
         }
+        statsLabel.cell?.usesSingleLineMode = false
+        statsLabel.maximumNumberOfLines = 2
         let statusColumn = column([statusLabel, statsLabel, budgetLabel], spacing: 2)
         statusIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
         statusIcon.setAccessibilityElement(false)
@@ -4136,6 +4202,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                        EnhancementText.t("Smooths curves while limiting bright and dark halos around edges.",
                                          "平滑曲线，同时抑制高对比边缘的亮边和暗边。"),
                        "scale|" + ScalerSelection.catmullRom, symbol: "waveform.path", color: .systemPurple,
+                       enabled: profile.sourceKind != "file"),
+            libraryRow(ScalerSelection.title(ScalerSelection.fsr1),
+                       EnhancementText.t("Follows edges and sharpens fine detail in games. Try it with Sharpness off first.",
+                                         "沿边缘放大并增强游戏细节。建议先关闭额外锐化。"),
+                       "scale|" + ScalerSelection.fsr1, symbol: "scope", color: .systemRed,
                        enabled: profile.sourceKind != "file")
         ])
         let stack = column([title, motion, engines, upscale, scalers], spacing: 8)
@@ -5035,7 +5106,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     WorkbenchRate.liveInput(lastStats, automatic: true) == nil))
                 let native = current && (lastStats["nativeBudgetActive"] as? Bool == true
                     || lastStats["rateEffectiveMultiplier"] as? Int == 1)
-                if plan.sourceDetailPreserved {
+                if current && lastStats["gameScalePaused"] as? Bool == true {
+                    statusLabel.stringValue = EnhancementText.gameOriginalSize
+                } else if plan.sourceDetailPreserved {
                     statusLabel.stringValue = EnhancementText.originalSizeStatus(
                         interpolating: plan.interpolationActive && !native, detecting: detecting, note: plan.scaleNote)
                 } else if current && plan.scaleActive && plan.scaleEngineID == ScalerSelection.metalFX && applied.canUseSpatialFallback {
@@ -5387,7 +5460,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     self.rematchFile(player)
                     let fps = player.workbenchPresentedFPS
                     let rate = fps.isFinite && fps > 0 && player.workbenchFPSVisible ? String(format: EnhancementText.t("Output %.1f FPS", "实际输出 %.1f FPS"), fps) : ""
-                    let coverage = player.workbenchMotionPlusActive && player.workbenchIsPlaying ? String(format: EnhancementText.t("Frame generation coverage %.0f%%", "补帧覆盖率 %.0f%%"), player.workbenchInterpolationCoverage * 100) : ""
+                    let guided = player.workbenchFileMotionGuideActive
+                    let coverage = player.workbenchMotionPlusActive && player.workbenchIsPlaying
+                        ? FooterMetrics.fileCoverage(player.workbenchInterpolationCoverage, guided: guided,
+                                                     reduced: player.workbenchReducedFPS, source: player.workbenchSourceFPS) : ""
                     let lag = player.workbenchFileLanczosActive && player.workbenchVideoDelayMs >= 0
                         ? String(format: EnhancementText.t("Video delay ≈ %.0f ms", "视频延后约 %.0f 毫秒"), player.workbenchVideoDelayMs) : ""
                     let size = player.workbenchFileLanczosSize
@@ -5397,14 +5473,19 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         ? "\(sizeTitle) \(size.0)×\(size.1)" : ""
                     let processing = player.workbenchMotionPlusRequested
                         ? FooterMetrics.processing(player.workbenchFileInferenceSize, source: player.workbenchSourceSize) : ""
-                    let stats = [output, processing, rate, coverage, lag].filter { !$0.isEmpty }.joined(separator: " · ")
-                    if self.statsLabel.stringValue != stats {
-                        self.statsLabel.stringValue = stats
-                        let note = processing.isEmpty ? "" : EnhancementText.t(
-                            "Only the intermediate frames are generated at a smaller size. Moving edges may look softer.",
-                            "仅中间帧采用较小尺寸计算，运动边缘可能略柔和。")
-                        self.statsLabel.toolTip = [stats, note].filter { !$0.isEmpty }.joined(separator: "\n")
+                    let font = self.statsLabel.font ?? .systemFont(ofSize: 11)
+                    let stats = FooterMetrics.fileLines(output: output, processing: processing, rate: rate, coverage: coverage, lag: lag) {
+                        ($0 as NSString).size(withAttributes: [.font: font]).width <= self.statsLabel.bounds.width - 4
                     }
+                    if self.statsLabel.stringValue != stats.text { self.statsLabel.stringValue = stats.text }
+                    let note = processing.isEmpty ? "" : EnhancementText.t(
+                        "Only the intermediate frames are generated at a smaller size. Moving edges may look softer.",
+                        "仅中间帧采用较小尺寸计算，运动边缘可能略柔和。")
+                    let guideNote = guided && !coverage.isEmpty ? EnhancementText.t(
+                        "Apple generates the midpoint. Metal uses it with the two original frames to estimate motion at other times.",
+                        "Apple 生成正中间的一帧，Metal 结合它和前后两张原画，计算其他时刻的画面。") : ""
+                    let detail = [stats.detail, note, guideNote].filter { !$0.isEmpty }.joined(separator: "\n")
+                    self.statsLabel.toolTip = detail.isEmpty ? nil : detail
                     self.budgetLabel.stringValue = self.fpsSwitch.state == .on && player.workbenchFPSVisible
                         ? FooterMetrics.timing(player.workbenchFrameIntervals) : ""
                     self.budgetLabel.textColor = .secondaryLabelColor
@@ -5827,7 +5908,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             privacy.observePerformance(stats, now: lastStatsReceipt, visible: fpsOutputObservable && fresh,
                 active: plan.committed && applied.interpolationEnabled &&
                     (stats["configVersion"] as? UInt64) == plan.configVersion,
-                source: source, scaleActive: plan.scaleActive)
+                source: source, scaleActive: plan.scaleActive && stats["gameScalePaused"] as? Bool != true)
         }
 #endif
 #if ODF_AIR_BETA_DIAGNOSTIC
@@ -5907,6 +5988,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             budget: budgetLimited, stalled: outputStalled, overdue: modelOverdue,
             supplemental: diagnostics ? [coverage, budget, holds, sizeChainLabel.stringValue, hint.trimmingCharacters(in: .whitespaces)]
                 : [hint.trimmingCharacters(in: .whitespaces)])
+        statsLabel.toolTip = nil
         statsLabel.stringValue = capture.running ? lines.primary : ""
         budgetLabel.stringValue = capture.running ? (lines.secondary.isEmpty ? timing : lines.secondary) : ""
         budgetLabel.textColor = budgetLimited.isEmpty ? .secondaryLabelColor : .systemOrange
@@ -7249,8 +7331,67 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         if detailsExpanded, let engineRow { engineRow.scrollToVisible(engineRow.bounds) }
     }
 
+    private final class GameLimitField: NSTextField {
+        weak var confirm: NSButton?
+        var fps: Int? { EnhancementProfile.gameLimitValue(stringValue) }
+
+        override func textDidChange(_ notification: Notification) {
+            super.textDidChange(notification)
+            confirm?.isEnabled = fps != nil
+        }
+    }
+
+    private func gameLimitEditor() -> (NSAlert, GameLimitField) {
+        let alert = NSAlert()
+        alert.messageText = EnhancementText.t("Game output limit", "游戏输出上限")
+        alert.informativeText = EnhancementText.t(
+            "Enter a whole number from 30 to 240 FPS. The limit applies to added frames. The game can still run faster.",
+            "输入 30 到 240 之间的整数。此上限控制补帧后的目标帧率，游戏自身帧率可以更高。")
+        let field = GameLimitField(frame: NSRect(x: 0, y: 0, width: 86, height: 24))
+        field.setAccessibilityLabel(alert.messageText)
+        field.integerValue = profile.adaptiveGameTarget.flatMap { $0 > 0 ? $0 : nil } ?? 60
+        let unit = NSTextField(labelWithString: "FPS")
+        let input = NSStackView(views: [field, unit])
+        input.alignment = .firstBaseline
+        input.spacing = 6
+        field.widthAnchor.constraint(equalToConstant: 86).isActive = true
+        input.setFrameSize(input.fittingSize)
+        alert.accessoryView = input
+        field.confirm = alert.addButton(withTitle: EnhancementText.t("Set Limit", "设定上限"))
+        alert.addButton(withTitle: EnhancementText.t("Cancel", "取消"))
+        alert.window.initialFirstResponder = field
+        return (alert, field)
+    }
+
+    private func selectGameGoal() {
+        let target = profile.adaptiveGameTarget
+        let index = target.flatMap { EnhancementProfile.gameTargets.firstIndex(of: $0) }
+        let custom = index == nil ? target : nil
+        let title = custom.map { EnhancementText.t("Up to ", "上限 ") + String($0) + " FPS…" }
+            ?? EnhancementText.t("Custom limit…", "自定上限…")
+        if gameGoal.lastItem?.title != title { gameGoal.lastItem?.title = title }
+        let selected = custom == nil ? (index.map { $0 + 1 } ?? 0) : gameGoal.numberOfItems - 1
+        if gameGoal.indexOfSelectedItem != selected { gameGoal.selectItem(at: selected) }
+    }
+
     @objc private func gameOptionChanged(_ sender: NSControl) {
         if sender === gameGoal {
+            if gameGoal.indexOfSelectedItem == gameGoal.numberOfItems - 1 {
+                selectGameGoal()
+                guard let window else { return }
+                cancelCountdown()
+                let (alert, field) = gameLimitEditor()
+                let source = profile.sourceKind, id = profile.configID
+                alert.beginSheetModal(for: window) { [weak self] response in
+                    guard response == .alertFirstButtonReturn, let fps = field.fps, let self,
+                          self.profile.sourceKind == source, self.profile.configID == id,
+                          self.profile.usesLowestLatency, self.profile.adaptiveGameTarget != fps else { return }
+                    self.profile.chooseGameOutput(fps)
+                    self.loadRateControls()
+                    self.controlChanged()
+                }
+                return
+            }
             let chosen = gameGoal.indexOfSelectedItem - 1
             profile.chooseGameOutput(EnhancementProfile.gameTargets.indices.contains(chosen)
                 ? EnhancementProfile.gameTargets[chosen] : nil)
@@ -7324,11 +7465,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         mouseWarpSwitch.state = optedIn && profile.usesMouseWarp ? .on : .off
         mouseLatencySwitch.state = optedIn && profile.measuresMouseLatency ? .on : .off
         gameGoalRow?.isHidden = !game
-        if game {
-            let index = profile.adaptiveGameTarget.flatMap { EnhancementProfile.gameTargets.firstIndex(of: $0) }
-            let selectedGoal = index.map { $0 + 1 } ?? 0
-            if gameGoal.indexOfSelectedItem != selectedGoal { gameGoal.selectItem(at: selectedGoal) }
-        }
+        if game { selectGameGoal() }
         adaptForecast.state = profile.automaticPrediction == true ? .on : .off
         adaptForecast.isEnabled = profile.usesGamePrediction
         neuralSearchRow?.isHidden = !detailsExpanded || !profile.usesGamePrediction
@@ -8541,6 +8678,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         case ScalerSelection.bilinear: .bilinear
         case ScalerSelection.edgeAdaptive: .edgeAdaptive
         case ScalerSelection.catmullRom: .catmullRom
+        case ScalerSelection.fsr1: .FSR1
         case "apple.video-sr": .appleVideoSR
         case ScalerSelection.animation: .artCNN16
         default: .appleLowLatencySR
@@ -8652,6 +8790,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             let retained = capture.running && processor.resolvedPlan.committed
                 ? " · " + EnhancementText.t("Still active", "继续生效") + " \(parts)" : ""
             live = EnhancementText.t("Failed", "失败") + " " + reason + retained
+        } else if current && lastStats["gameScalePaused"] as? Bool == true {
+            live = EnhancementText.gameOriginalSize
         } else if capture.running && processor.resolvedPlan.committed && processor.resolvedPlan.sourceDetailPreserved {
             live = EnhancementText.originalSizeStatus(interpolating: processor.resolvedPlan.interpolationActive,
                                                       note: processor.resolvedPlan.scaleNote)
@@ -8779,6 +8919,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             gameGoal.addItem(withTitle: fps == 0 ? EnhancementText.t("Match display", "自适应 · 匹配屏幕")
                 : EnhancementText.t("Up to ", "上限 ") + String(fps) + " FPS")
         }
+        gameGoal.addItem(withTitle: EnhancementText.t("Custom limit…", "自定上限…"))
         predictionSlider.integerValue = profile.predictionTarget
         predictionValue.stringValue = "\(profile.predictionTarget)%"
         enginePopup.selectItem(at: LiveEngineSelection.engines.firstIndex(of: profile.interpolationEngineID) ?? 0)
@@ -10519,7 +10660,7 @@ extension ScalerSelection {
         switch id {
         case metalFX: supportsMetalFX
         case lanczos: true
-        case integer, bilinear, edgeAdaptive, catmullRom: source != "file"
+        case integer, bilinear, edgeAdaptive, catmullRom, fsr1: source != "file"
         case "apple.low-sr": SPAppleLowLatencySR.isSupported()
         case "apple.video-sr": SPAppleVideoSR.isSupported()
         case animation: SPArtCNNSR.isPackagedForThisSystem()

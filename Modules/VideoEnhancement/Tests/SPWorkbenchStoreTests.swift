@@ -304,17 +304,25 @@ private final class SourceSizeControls {
   warm.scaleEngineID = "apple.low-sr"; warm.interpolationEngineID = "apple.lowlatency"
   precondition(warm.canPrewarmFileAppleSR)
   warm.interpolationEnabled = false
-  precondition(warm.canPrewarmFileAppleSR)
+  precondition(warm.canPrewarmFileAppleSR && !warm.canPrewarmFileInterpolation)
   warm.interpolationEnabled = true
   for kind in ["display", "window"] {
-   var other = warm; other.sourceKind = kind; precondition(!other.canPrewarmFileAppleSR)
+   var other = warm; other.sourceKind = kind
+   precondition(!other.canPrewarmFileAppleSR && !other.canPrewarmFileInterpolation)
   }
   var manual = warm; manual.outputWidth = 1920; manual.outputHeight = 1080
   precondition(!manual.canPrewarmFileAppleSR)
   var efficient = warm; efficient.efficientScaling = true
   precondition(!efficient.canPrewarmFileAppleSR)
   var otherEngine = warm; otherEngine.interpolationEngineID = "rife.metal"
-  precondition(!otherEngine.canPrewarmFileAppleSR)
+  precondition(!otherEngine.canPrewarmFileAppleSR && !otherEngine.canPrewarmFileInterpolation)
+  var metalWarm = warm
+  metalWarm.scaleEngineID = "metalfx.spatial"
+  precondition(metalWarm.canPrewarmFileInterpolation && !metalWarm.canPrewarmFileAppleSR)
+  metalWarm.scaleEnabled = false
+  precondition(metalWarm.canPrewarmFileInterpolation && !metalWarm.canPrewarmFileAppleSR)
+  metalWarm.interpolationEnabled = false
+  precondition(!metalWarm.canPrewarmFileInterpolation && !metalWarm.canPrewarmFileAppleSR)
   warm.scaleEnabled = false; precondition(!warm.canPrewarmFileAppleSR)
   warm.scaleEnabled = true; warm.scaleEngineID = "apple.video-sr"
   precondition(!warm.canPrewarmFileAppleSR)
@@ -426,6 +434,46 @@ private final class SourceSizeControls {
   picture.observe(["epochScheduled": 100, "nativeBudgetSkippedPhases": 50], now: 4)
   precondition(picture.cause == .smooth && LiveHealth(missed: 0.1, latencyMs: 80).cause != .smooth)
   precondition(LiveHealth(missed: -1, latencyMs: 80).text(chinese: false) == "Latency 80 ms")
+  var gameHealth = LiveHealth()
+  var gameTimes: [String: Any] = ["captureToDisplayMedianMs": 55.0, "favorsLatency": true]
+  gameHealth.observe(gameTimes, now: 1)
+  precondition(gameHealth.latencyMs == nil)
+  gameTimes["gameSourceToDisplayMs"] = 91.0
+  gameHealth.observe(gameTimes, now: 2)
+  precondition(gameHealth.text(chinese: true) == "原画上屏 91 毫秒")
+  precondition(gameHealth.text(chinese: false) == "Original to screen 91 ms")
+  for key in ["snapshotStale", "outputPresentationUntimed"] {
+   gameTimes[key] = true
+   gameHealth.observe(gameTimes, now: 3)
+   precondition(gameHealth.latencyMs == nil)
+   gameTimes[key] = nil
+  }
+  var missingOriginal = LiveHealth()
+  gameTimes["epochScheduled"] = 20
+  missingOriginal.observe(gameTimes, now: 0)
+  gameTimes["epochScheduled"] = 100
+  gameTimes["gameOriginalShortfall"] = true
+  missingOriginal.observe(gameTimes, now: 3)
+  precondition(missingOriginal.text(chinese: true) == "原画上屏 91 毫秒 · 部分原帧未上屏")
+  precondition(missingOriginal.text(chinese: false) == "Original to screen 91 ms · Missed originals")
+  for key in ["snapshotStale", "outputPresentationUntimed", "nativeBudgetActive"] {
+   gameTimes[key] = true
+   missingOriginal.observe(gameTimes, now: 3.1)
+   precondition(!missingOriginal.text(chinese: false).contains("Missed originals"))
+   gameTimes[key] = nil
+  }
+  gameTimes["epochScheduled"] = nil
+  gameTimes["favorsLatency"] = false
+  gameHealth.observe(gameTimes, now: 4)
+  precondition(gameHealth.text(chinese: false) == "Latency 55 ms")
+  picture.observe(["epochScheduled": 140, "intervalP95Ms": 16.7, "intervalMaxMs": 300.0], now: 4.5)
+  precondition(picture.text(chinese: false) == "Longest gap 300 ms")
+  picture.observe(["epochScheduled": 160, "intervalP95Ms": 66.7, "intervalMaxMs": 100.0], now: 5)
+  precondition(picture.text(chinese: false) == "Smooth")
+  picture.observe(["epochScheduled": 180, "intervalP95Ms": 16.7, "intervalMaxMs": 300.0, "outputPresentationUntimed": true], now: 5.1)
+  precondition(!picture.text(chinese: false).contains("300"))
+  picture.observe(["epochScheduled": 200, "epochDeadline": 20], now: 5.2)
+  precondition(picture.cause == .compute && !picture.text(chinese: true).contains("算不过来"))
   precondition(WorkbenchRate.fileAllows(.multiplier(4), input: 24))
   VTLowLatencyFrameInterpolationConfiguration.isSupported = false
   let unsupported = EnhancementProfile()
@@ -755,6 +803,20 @@ private final class SourceSizeControls {
   live.lastStats = normalStats
   live.applied = ordinary
   let timingSample: [String: Any] = ["gameProcessingMs": 3.2, "mouseToPresentMs": 18.5, "mouseMonitorActive": true]
+  var recent = timingSample
+  recent["gameSourceToDisplayMs"] = 87.1
+  recent["gameSourceToDisplayP95Ms"] = 105.3
+  recent["gameSourceSamples"] = 19
+  precondition(GameFrameMetrics.text(recent, measure: false).contains("87.1 ms"))
+  precondition(!GameFrameMetrics.text(recent, measure: false).contains("P95"))
+  recent["gameSourceSamples"] = 20
+  let timed = GameFrameMetrics.text(recent, measure: false)
+  precondition(timed.contains("P95 105.3 ms") && timed.contains("3.2 ms") && !timed.contains("18.5 ms"))
+  recent["snapshotStale"] = true
+  precondition(GameFrameMetrics.text(recent, measure: true).isEmpty)
+  recent["snapshotStale"] = false
+  recent["outputPresentationUntimed"] = true
+  precondition(GameFrameMetrics.text(recent, measure: true).isEmpty)
   precondition(GameFrameMetrics.text(timingSample, measure: true).contains("18.5 ms"))
   precondition(!GameFrameMetrics.text(timingSample, measure: false).contains("18.5 ms"))
   precondition(GameFrameMetrics.text(["mouseToPresentMs": -1.0, "mouseMonitorActive": true], measure: true).contains("No recent click"))
@@ -1135,6 +1197,23 @@ private final class SourceSizeControls {
      precondition(flexible.adaptiveGameTarget == 120 && flexible.adaptPrediction && flexible.useNeuralMotion)
      precondition(flexible.gameGoalLabel(displayHz: 60)?.contains("60 FPS") == true)
      precondition(flexible.gameGoalLabel(displayHz: 144)?.contains("120 FPS") == true)
+     precondition(EnhancementProfile.gameLimitValue("　４８ ") == 48)
+     precondition(EnhancementProfile.gameLimitValue(" 72\n") == 72)
+     for text in ["", "29", "241", "1e2", "+45", "45.5", "48 FPS", "4 5", "99999999999999999999999"] {
+      precondition(EnhancementProfile.gameLimitValue(text) == nil)
+     }
+     for cap in [30, 45, 48, 72, 119, 239, 240] {
+      flexible.chooseGameOutput(cap)
+      precondition(flexible.adaptiveGameTarget == cap)
+      precondition(flexible.gameGoalLabel(displayHz: 144)?.contains("\(min(144, cap)) FPS") == true)
+      let saved = try JSONEncoder().encode(flexible)
+      let reopened = try JSONDecoder().decode(EnhancementProfile.self, from: saved)
+      precondition(reopened.adaptiveGameTarget == cap && reopened.automaticPrediction == true)
+     }
+     for invalid in [1, 29, 241, Int.max] {
+      flexible.gameTargetFPS = invalid
+      precondition(flexible.adaptiveGameTarget == 0)
+     }
      flexible.gameTargetFPS = -1
      precondition(flexible.adaptiveGameTarget == 0)
      flexible.tierID = "custom"
@@ -1493,7 +1572,7 @@ private final class SourceSizeControls {
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
   precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == -1 && !EnhancementProfile().scaleEnabled)
-  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos", "integer", "bilinear", "edge-adaptive", "catmull-rom"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos", "integer", "bilinear", "edge-adaptive", "catmull-rom", "fsr1"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
   let takenOver = ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.video-sr")
   precondition(takenOver != "Upscaling" && takenOver.hasPrefix("Upscaling")
       && ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.low-sr") == "Upscaling"
@@ -1501,7 +1580,7 @@ private final class SourceSizeControls {
   for (index, id) in ScalerSelection.ids.enumerated() {
    precondition(ScalerSelection.popupIndex(id) == index && ScalerSelection.fromPopup(index) == id)
   }
-  for legacy in ["lanczos", "metalfx.spatial", "integer", "bilinear", "edge-adaptive", "catmull-rom", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
+  for legacy in ["lanczos", "metalfx.spatial", "integer", "bilinear", "edge-adaptive", "catmull-rom", "fsr1", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
    var profile = EnhancementProfile()
    profile.scaleEngineID = legacy; profile.scaleEnabled = true
    profile.srInputPreset = 0; profile.sourceWindowPreset = 1080
@@ -2120,6 +2199,18 @@ private final class SourceSizeControls {
   precondition(FooterMetrics.processing(hd, source: (3840,2160)) == "Interpolation 1920×1080")
   precondition(FooterMetrics.processing(hd, source: (1920,1080)).isEmpty)
   precondition(FooterMetrics.processing(.zero, source: (3840,2160)).isEmpty)
+  precondition(FooterMetrics.fileCoverage(1, guided: true, reduced: 0, source: 24) == "GPU-assisted · 100% coverage")
+  precondition(FooterMetrics.fileCoverage(0.8, guided: false, reduced: 0, source: 24) == "Frame generation coverage 80%")
+  precondition(FooterMetrics.fileCoverage(1, guided: false, reduced: 48, source: 24) == "Current rate · 100% coverage")
+  precondition(FooterMetrics.fileCoverage(1, guided: true, reduced: 24, source: 24).isEmpty)
+  precondition(FooterMetrics.fileCoverage(.nan, guided: false, reduced: 0, source: 24).isEmpty)
+  let compact = FooterMetrics.fileLines(output: "Output 3840×2160", processing: "", rate: "60 FPS",
+      coverage: "GPU-assisted · 100% coverage", lag: "Video delay ≈ 45 ms", fits: { $0.count < 44 })
+  precondition(compact.text == "Output 3840×2160 · Video delay ≈ 45 ms\n60 FPS · GPU-assisted · 100% coverage")
+  precondition(!compact.detail.contains("\n") && compact.detail.contains("Video delay"))
+  let fitted = FooterMetrics.fileLines(output: "Output 3840×2160", processing: "Interpolation 1920×1080", rate: "60 FPS",
+      coverage: "90% coverage", lag: "Video delay ≈ 45 ms", fits: { $0.count < 41 })
+  precondition(fitted.text.contains("Interpolation 1920×1080") && fitted.detail.contains("Video delay"))
   let untimedOutput = FooterMetrics.output(59.5, untimed: true)
   precondition(untimedOutput.contains("—") && !untimedOutput.contains("59.5") && untimedOutput.contains("no frame timing"))
   let untimedPrimary = FooterMetrics.lines(target:"Target ≈120",output:untimedOutput,generation:"",budget:"",stalled:"",overdue:"",supplemental:[]).primary
