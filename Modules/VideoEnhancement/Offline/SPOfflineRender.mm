@@ -139,6 +139,10 @@ struct Prepared {
 // P010 stores each 10-bit value in the high bits. Sample only the scene detector's
 // grid, taking the high byte instead of quantizing the entire source to NV12.
 sp::SPFileSceneSignature signature(CVPixelBufferRef buffer, CGRect aperture) {
+    // Analyze the same active picture as playback when the decoded image
+    // fills the aperture. An authored crop keeps its own sample coordinates.
+    const CGRect full=CGRectMake(0,0,CVPixelBufferGetWidth(buffer),CVPixelBufferGetHeight(buffer));
+    if (CGRectEqualToRect(aperture,full)) return sp::spFileSceneSignature(buffer);
     sp::SPFileSceneSignature s;
     if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly)) return s;
     size_t w = aperture.size.width/2, h = aperture.size.height/2;
