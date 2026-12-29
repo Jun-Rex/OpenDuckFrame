@@ -22,7 +22,7 @@ your Mac, without an account or uploading your picture.
   Available frame-rate and quality settings follow the selected engine and source;
   Apple options require runtime hardware/system support. Watch the actual output rate.
   Achieved performance depends on the source, settings and Mac.
-- **Upscaling.** Try Lanczos or, on supported Macs, MetalFX Spatial with a movie, window or display. Windows and displays also offer Bilinear, Catmull-Rom, Edge-adaptive and Integer for pixel art. Apple real-time and Apple video super resolution require a supported Mac running macOS 26 or later. Larger inputs may be reduced before processing. Turn off frame generation to use Apple video SR with a window or display.
+- **Upscaling.** Try Lanczos or, on supported Macs, MetalFX Spatial with a movie, window or display. Windows and displays also offer AMD FSR 1, Bilinear, Catmull-Rom, Edge-adaptive and Integer for pixel art. Apple real-time and Apple video super resolution require a supported Mac running macOS 26 or later. Larger inputs may be reduced before processing. Turn off frame generation to use Apple video SR with a window or display.
 - **See what it does.** Drag a line between the original and the enhanced picture, and watch the delay and missed pictures.
 - **A workbench for everyday use.** Save profiles for games, films and animation, or enhance part of a window. Remembered apps can start enhancement automatically and stop it when you switch apps.
   Live output follows the source by default. A whole window or local movie can go fullscreen on a selected display.
@@ -155,6 +155,9 @@ Files and live inputs remember separate levels. With automatic sizing, a 3840 ×
 movie stays at its original size. MetalFX and its denoising step are skipped,
 and frame generation can still run.
 
+For a final check of colored edges in a local SDR movie, turn off **Compare
+side by side**. MetalFX can then display its RGB result directly on supported Macs.
+
 **Efficient Duo** uses a smaller input. The result can lose detail or be
 smaller than the source.
 For a custom output, use even dimensions up to 3840×2160 or choose **Automatic**.
@@ -204,7 +207,8 @@ frames. **Use suggestion** fills in the controls. Start enhancement when ready.
 
 For **Game** or **Game prediction (Beta)**, choose a fixed 2×, 3× or 4×
 under **Frame rate**. Alternatively, use **Game output** to match the
-display or set an FPS ceiling. On a 120 Hz screen, a 30 FPS
+display or set an FPS ceiling. Choose **Custom limit…** to enter a whole
+number from 30 to 240 FPS. On a 120 Hz screen, a 30 FPS
 game can target 4×, a 40 FPS game 3× and a 90 FPS game just 30 extra
 frames per second. For prediction or a fixed 3× or 4×, turn **Scale** off
 or choose a spatial scaler with automatic output size.
@@ -225,6 +229,13 @@ For a selected foreground game window, opt in to **Mouse turn assist** or
 **Measure click delay** separately. The latter times the next displayed
 original frame. If you click after a quiet moment, you may also see
 **Click → visual change**. The change could be unrelated to your click.
+**Original to screen** shows the five-second median from receipt of a
+game capture to its actual display. Compare this value at different
+prediction settings. You can leave mouse sampling off. If you see
+**Missed originals**, some game frames are missing even if the output
+FPS looks high. If the problem persists, the app can pause full-input
+MetalFX or FSR 1 to protect originals and retry automatically. You can
+also try a lower multiplier and compare the same scene.
 Press **⌃⌥⌘G** to open
 [Game Controls](docs/features.md#game-prediction-and-mouse-controls).
 
@@ -269,6 +280,20 @@ interpolation size under load. **Favor smoothness** can use a smaller
 size to keep up, which may soften moving edges. For example, when matching
 a 25 FPS movie to a 60 Hz screen, **Favor detail** targets 50 FPS to leave
 more time for each picture. A manual 2× stays at 2×.
+
+When **Match display** needs several pictures between originals, Apple low
+latency and Metal can share the work. Apple produces the midpoint. Metal uses
+that picture and both originals to estimate motion at the display times.
+For [video in a window](docs/features.md#video-timing), this requires
+full-size inference. For [local movies](docs/features.md#local-movies),
+the midpoint can be smaller when the source exceeds a hardware limit.
+Both originals and the final pictures keep the source dimensions.
+Check **GPU-assisted** in the workbench to see when a local movie uses
+this path.
+
+With a saved local file profile that uses Apple low latency, the player can
+warm up interpolation after the first picture appears, including when using
+MetalFX or leaving scaling off. You still choose when to start enhancement.
 
 To enlarge a local movie, try **Scale → Technology → MetalFX Spatial** or
 **Lanczos**. Both accept and return compatible 10-bit BT.709 SDR frames.

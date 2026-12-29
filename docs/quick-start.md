@@ -127,7 +127,9 @@ interpolation. Try the following settings if you want prediction.
    use a spatial scaler with automatic output size.
 2. For quick reactions, start with **Game output → Fixed multiplier** and **2×**.
    To fill more refreshes, choose **Match display**. A 40 FPS game can then
-   target 120 FPS on a 120 Hz screen. You can also fix the rate at 3× or 4×.
+   target 120 FPS on a 120 Hz screen. To leave more headroom, choose
+   **Custom limit…** and enter a whole number from 30 to 240 FPS.
+   For example, try 48 FPS for a 24 FPS source. You can also fix the rate at 3× or 4×.
 3. Set **Prediction target** to 0% for interpolation or 100% to attempt
    prediction for the first added frame of each pair at 2×, 3× or 4×. Other
    added frames use interpolation. Tick **Auto** to let the app reduce prediction
@@ -165,6 +167,17 @@ from a target of 60 FPS to 48 FPS and return to 60 when playback stabilizes.
 You can also limit interpolation to 720p yourself. Games can reduce
 interpolation detail under load.
 
+If you saved a local movie profile with Apple low latency, the player can
+start loading its system model after the first frame. This also works with
+MetalFX or with scaling off. Low Power Mode skips the warmup.
+
+For local movies, **GPU-assisted** means Apple low latency and Metal
+are working together on intermediate frames. A group can contain two to
+four pictures, depending on the source and display. A large movie may use
+a smaller picture to estimate motion. The player keeps both originals
+at full size. Check **Output** to see the measured frame rate. The coverage percentage applies to the current
+rate, including when the player has reduced it under load.
+
 ## Use frame generation and upscaling together
 
 For a 1080p or higher-resolution movie, play the same scene first with
@@ -195,10 +208,15 @@ automatic output size, the real-time one takes over.
 
 For a local movie, open **Scale → Technology** to compare **Lanczos** and
 **MetalFX Spatial** where supported. Start with automatic output size.
+For a final look at thin colored lines in an SDR movie, turn off
+**Compare side by side**. This lets MetalFX use its direct RGB display path
+when available.
 
 To try spatial scaling directly on a window or display, open **Scale → Technology**.
 Compare **MetalFX Spatial** (where supported), **Lanczos**, **Bilinear**,
-**Catmull-Rom** and **Edge-adaptive** at the same window size. For retro games,
+**Catmull-Rom**, **Edge-adaptive** and **AMD FSR 1** at the same window size.
+FSR 1 already sharpens the enlarged image. Start with **Sharpness** off.
+For retro games,
 try **Integer (pixel art)**. It keeps the original size if a full 2× enlargement
 would exceed 3840 × 2160. See [scaling options](features.md#scaling-and-super-resolution).
 
@@ -217,6 +235,11 @@ Performance, latency and artifacts vary with motion, resolution and backend.
 
 ## If the picture or rate is unexpected
 
+- **Missed originals** in a game. Output FPS includes generated pictures.
+  Compare the same scene at a lower multiplier. Check whether the warning
+  clears and whether **Original to screen** improves. If the workbench
+  reports that upscaling has paused, leave your settings in place. The
+  app will retry automatically.
 - **Waiting for a keyframe.** Keep playing. The player uses the original
   frame rate until it can verify the video. If the wait lasts, you can
   drag the timeline back or restart the movie.

@@ -163,6 +163,13 @@ Your saved choice stays the same.
 If 2× also falls behind, the app can wait up to 120 ms. If most generated pictures
 are still too late, it plays only the original frames without added delay and tries again
 after a minute. Repeated failures can extend the break to 16 minutes.
+
+If the display keeps missing originals across two timed samples, the
+app can pause full-input MetalFX or FSR 1 and use the captured resolution.
+Frame generation can continue. The workbench reports the pause. The app
+first retries upscaling about 30 seconds after the last sustained shortfall.
+If the same loss returns right away, the wait grows to a minute, then two.
+An original-only break can postpone the retry further.
 The app tracks how long frames take to process, how many are waiting and
 the Mac's thermal state. A burst of slow frames can add a little delay. The buffer decreases
 gradually after work settles. This affects newly arriving frames and leaves
@@ -196,8 +203,13 @@ with **Match display**, these are the intended rates when processing keeps up.
 | 90 | 120 FPS | Interpolation fills the remaining 30 slots per second |
 | 120 | 120 FPS | Originals only |
 
-A ceiling limits added pictures. It does not throttle the game. Lower input
-rates may fall short of the target even at 4×. Higher multipliers can add
+**Game output → Custom limit…** accepts whole numbers from 30 to 240 FPS.
+Choose **Set Limit** to save the value in this profile. To edit it again,
+select the current custom limit in the menu. The target follows the lower
+of the saved limit and the display refresh rate. An incoming game frame
+can still appear above the limit. Near the original rate or a whole
+multiple, the app can stay at that steady cadence. Lower input rates
+may fall short of the target even at 4×. Higher multipliers can add
 delay. For quick reactions, try fixed 2×. Performance limits can temporarily
 reduce the multiplier or leave the original frames on screen.
 
@@ -213,7 +225,10 @@ pair. At 0% all added frames use interpolation. At 100% and 4×, the app
 tries to predict one of the three added frames in every pair. With **Auto**
 on, the slider sets a ceiling. A sudden change of direction, uncertain
 motion or high processing cost can lower the share. The app can skip a forecast and return to predicting more often as
-motion settles. The status line counts predictions and interpolated frames
+motion settles. If a new capture reveals a camera reversal, the app can
+replace a queued prediction with interpolation. It checks several regions
+when near and distant objects move at different speeds. It never waits
+for the next capture to do this. The status line counts predictions and interpolated frames
 that reached the screen in the last two seconds.
 
 During fast camera pans, the predictor looks farther for matching scenery
@@ -223,6 +238,20 @@ reuse the moving texture and keep fixed details in place. If the foreground
 moves independently, the app can interpolate that region separately. Fast
 turns, changing digits, translucent overlays and newly revealed edges can
 still distort.
+
+For 3× and 4×, the app times two ways to process eligible game captures.
+It can combine an Apple midpoint with motion measured from both
+full-size originals on the GPU. At 3× this can place the two interpolated
+pictures one third and two thirds of the way through an interval.
+Adaptive output can also use the exact display position between captures,
+for example when filling 50 FPS from a 30 FPS game.
+At 4× in enhanced view, if waiting for the full group would miss the
+first slot, Metal can interpolate that first picture directly from both
+captures while Apple calculates the midpoint. This works with prediction
+off and leaves the original frames at capture size.
+If this path runs too slowly in preparation or fails during playback,
+Apple low latency can generate the group directly at supported positions.
+The display schedule and the saved multiplier stay the same.
 
 **Engine & quality → Core ML search (Beta)** is off by default. On a supported
 Mac it can run the initial motion search through Core ML when its compute
@@ -269,10 +298,29 @@ rapid clicks, a very small change or missing timing data can leave this
 readout blank. A change may be unrelated to the click, so neither reading
 establishes the game's actual response time.
 
-The FPS overlay also reports the median processing time of intermediate
-pictures displayed in the last five seconds. This includes preparing and
-scaling each added picture. It excludes original frames and time spent
-waiting for the display. The estimate requires timed presentations.
+In games, **Original to screen** measures the time from receipt of an
+original capture to its actual presentation, including queueing. The FPS
+overlay shows the median of the last five seconds. With at least 20 samples
+the workbench also shows P95. Predictions, interpolated frames and repeated
+pictures are excluded. The timer starts after the game draws the picture,
+so it cannot measure the game's own input delay. Mouse sampling is optional.
+If the recent loss rate is low but one interval takes at least 100 ms and
+three times the recent 95th percentile, the live overlay shows **Longest gap**
+in place of **Smooth**.
+
+At an integer game multiplier that fits the display, **Missed originals**
+means the screen has repeatedly shown fewer original pictures than the
+app received. This can happen even with a high output FPS because that
+number also includes generated pictures. Compare the same scene at a
+lower multiplier. If upscaling is on, try turning it off separately.
+
+The workbench also reports the median processing time of intermediate
+pictures displayed in the last five seconds. Turn on **Measure click delay**
+to see this value in the FPS overlay too. This includes preparing and
+scaling each added picture. When MetalFX or FSR 1 scales during the final
+draw, the estimate includes GPU time for that pass. Original frames and
+time spent waiting for the display are excluded. Frames without the required
+timings do not contribute to the median.
 
 ### Video timing
 
@@ -310,6 +358,12 @@ to reduce false switches, including when page controls keep updating.
 If animations obscure most of the video or the app keeps detecting the wrong rate, try
 choosing **Other**. Changing the source, dimensions, enhancement plan or
 cadence can reset detection.
+
+When generating several pictures per pair is too slow, the app can test
+a full-size Apple midpoint with a Metal motion estimate. The check includes
+input conversion and any output conversion. This option applies to video
+with **Match display** and either spatial scaling or scaling off. Game
+prediction has its own timing controls.
 
 ### Performance tiers
 
@@ -422,6 +476,11 @@ the whole video's size and time at full load. For a batch, the estimate applies 
 the video named in the trial. For example, when resizing a 4K and a 720p video
 to 4K with no other changes, the app previews the 720p video.
 
+Some HEVC files use the `hev1` tag. The exporter can read the video track
+even when macOS cannot decode it directly. It prepares a short temporary
+copy for the original side of the comparison. The source stays untouched.
+Movies joined from multiple edits still depend on the system decoder.
+
 Exports run one after another in the background, together with those added by the
 [`odf` command](command-line.md#background-jobs). They go on after you quit the app.
 When **Pause** is available for a local file, it keeps finished segments and lets
@@ -488,6 +547,40 @@ the whole group, including conversion and detail restoration. Choose how
 the player handles heavier scenes under **Playback priority**, just below
 **Frame rate**.
 
+A 24 FPS movie on a 60 Hz display usually needs two intermediate pictures
+for each pair of originals. At 120 Hz it can need four. When generating
+the whole group directly leaves too little time for decoding and display,
+the player tests GPU assistance. Apple low latency generates one midpoint.
+Metal uses that midpoint and both full-size originals to estimate motion
+and render each picture at the source dimensions. Each pair starts fresh.
+The player uses this path only if it fits the time budget and is faster than
+direct generation.
+
+The midpoint used for motion estimation can be as small as half the source
+width and height if the Mac limits inference size. In a 3840 × 2160 movie,
+for example, the model may run at 1920 × 1080. The original pictures retain
+their full detail. Fine moving textures can still soften. Check the inference
+size and compare the same scene with enhancement stopped.
+
+For example, when the display needs a picture 40% of the way to the next
+original, Metal can render at 40%. The closest time Apple low latency can
+generate directly is 37.5%. The timestamp stays on the display grid in both
+cases. If Metal cannot complete a group, Apple retries the original pair.
+
+For decoded movies, the player can prepare the next midpoint while it
+finishes the current group. It checks both originals and their timestamps
+again before using the result. A seek, a cut or a new movie can break the
+sequence. After a precise seek, the player starts a new schedule at the
+destination and leaves the earlier keyframe preview out of interpolation.
+During video-only playback, the clock can wait up to 250 ms for the renderer
+to submit the first picture at the new position. This keeps the playhead
+from advancing while that picture is still being prepared.
+
+**GPU-assisted** in the workbench refers to the most recently processed
+group. Coverage describes the current playback rate, which can be lower
+than the requested rate. Check **Output** for measured FPS. The workbench
+hides the coverage percentage when playback returns to the original rate.
+
 | Playback priority | Local playback with Apple low latency |
 |---|---|
 | **Balanced** (default) | Use the matched rate and keep the supported interpolation size when processing slows. |
@@ -508,7 +601,9 @@ continuing to show 48 FPS. When the rest of the picture is unchanged, the player
 containing all movement, with space around it, at the original pixel size.
 If a layer simply shifts across a flat background, the player can use
 the original pixels directly when both pictures agree exactly and
-every intermediate position falls on whole pixels.
+every intermediate position falls on whole pixels. **Favor smoothness**
+can also use original pixels for verified translations, even if the motion
+model is running at a smaller size.
 
 If the full frame queue would exceed the memory limit, it stays
 at or below 2× while that limit applies. Neither adjustment changes your
@@ -546,7 +641,7 @@ missing. This option does not enable live enhancement of HDR input.
 Local playback and exported files use their own settings.
 
 Scaling is off by default. Under **Scale → Technology**, windows and
-displays offer six spatial scalers. Each uses the full capture, with or
+displays offer seven spatial scalers. Each uses the full capture, with or
 without frame generation.
 
 | Technology | When to try it |
@@ -556,7 +651,12 @@ without frame generation.
 | Bilinear | A simpler, softer enlargement |
 | Catmull-Rom | Smooth curves with less ringing around strong edges |
 | Edge-adaptive | Slanted edges and line work |
+| AMD FSR 1 | Game textures and HUD text. Turn extra sharpening off first. |
 | Integer (pixel art) | A 2× grid with crisp pixel boundaries |
+
+**AMD FSR 1** runs on Metal. It follows the edges in each captured picture
+(EASU) and sharpens the result according to local contrast (RCAS).
+It also scales generated pictures. It needs no motion data from the game.
 
 Automatic sizing keeps the aspect ratio and limits output to 2× within
 3840 × 2160. For example, a 2560 × 1440 window can grow to 3840 × 2160
@@ -588,6 +688,12 @@ the same output size, especially around subtitles, hair and film grain.
 The setting applies to each picture independently. The profile remembers
 one level for files and another for windows and displays. If the app skips
 enlargement, it skips this filter too.
+
+For supported SDR files, turn off **Compare side by side** to judge small
+colored details. In enhanced view, the player can send the RGB output of
+MetalFX directly to the display shader. This avoids an extra conversion
+that would share color samples between neighboring pixels. Split view
+and fallback rendering use video buffers. The source file stays untouched.
 
 Both file scalers can read and return uncropped 10-bit P010 frames with
 complete BT.709 SDR color tags, in either full or video range. Each stage
