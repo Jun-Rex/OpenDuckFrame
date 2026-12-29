@@ -2,9 +2,11 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <mach/mach_time.h>
 #import <dlfcn.h>
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #import "SPLowLatencyEngine.h"
+#include "SPGameMotionInput.hpp"
 #import "SPLiveProcessor.h"
 
 @interface SPLowLatencyEngine (VerificationTesting)
@@ -278,6 +280,10 @@ static NSDictionary *runDisplayMoves(void) {
 
 @interface SPLowLatencyEngine (UpscaleTesting)
 - (nullable NSError *)verifyPreparedSession:(double *)elapsed phaseCount:(int)count;
+- (void)prepareFittedGameGuideForPhases:(int)count width:(int)width height:(int)height displayHz:(double)hz;
+- (BOOL)retainsLiveMotionPhases;
+- (uint64_t)liveGuidePairs;
+- (CVPixelBufferRef)copyInputForLiveSR:(CVPixelBufferRef)source CF_RETURNS_RETAINED;
 @end
 
 @interface SPLiveProcessor (UpscaleTesting)
@@ -522,6 +528,135 @@ static NSDictionary *runBusyMac(void) {
     const int made=[p.stats[@"syntheticOK"] intValue]-before;
     NSDictionary *result=@{@"case":@"Mac gets busy", @"ok":@(gaveUp && made>40), @"began":@(began), @"lost":lost, @"made":@(made), @"note":plan.scaleNote ?: @""};
     [p stop]; return result;
+}
+
+// The 2x game may filter the motion input at a 3:2 fit. A movie and
+// an explicit matrix conversion on that game must still go through VT.
+static BOOL runFittedGameInput() {
+    constexpr int w=1920,h=1080;
+    auto engine=(SPLowLatencyEngine *)[NSClassFromString(@"SPLowLatencyEngine") new];
+    if (![engine prepareLiveWidth:w height:h frames:1 processingPreset:720 error:nullptr]) return NO;
+    const auto fmt=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    auto a=source(w,h,0,fmt), ref=source(1280,720,0,fmt);
+    if (!a || !ref) {
+        if (a) CVPixelBufferRelease(a);
+        if (ref) CVPixelBufferRelease(ref);
+        [engine invalidate]; return NO;
+    }
+    auto equal=[](CVPixelBufferRef x,CVPixelBufferRef y) {
+        if (!x || !y || CVPixelBufferGetPixelFormatType(x)!=CVPixelBufferGetPixelFormatType(y) ||
+            CVPixelBufferGetWidth(x)!=CVPixelBufferGetWidth(y) || CVPixelBufferGetHeight(x)!=CVPixelBufferGetHeight(y))
+            return false;
+        CVPixelBufferLockBaseAddress(x,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferLockBaseAddress(y,kCVPixelBufferLock_ReadOnly);
+        bool same=true;
+        for (size_t k=0;k<2;++k) {
+            auto p=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(x,k), q=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(y,k);
+            for (size_t j=0;same && j<CVPixelBufferGetHeightOfPlane(x,k);++j)
+                same=memcmp(p+j*CVPixelBufferGetBytesPerRowOfPlane(x,k),
+                            q+j*CVPixelBufferGetBytesPerRowOfPlane(y,k),CVPixelBufferGetWidth(x))==0;
+        }
+        CVPixelBufferUnlockBaseAddress(y,kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferUnlockBaseAddress(x,kCVPixelBufferLock_ReadOnly);
+        return same;
+    };
+    CVBufferSetAttachment(a,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_601_4,kCVAttachmentMode_ShouldPropagate);
+    auto regular=[engine copyInputForLiveSR:a];
+    [engine prepareFittedGameGuideForPhases:1 width:w height:h displayHz:60];
+    auto converted=[engine copyInputForLiveSR:a];
+    bool ok=equal(regular,converted);
+    if (regular) CFRelease(regular);
+    if (converted) CFRelease(converted);
+    CVBufferSetAttachment(a,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+    auto game=[engine copyInputForLiveSR:a];
+    if (game && engine.width==1280 && engine.height==720 && CVPixelBufferGetPixelFormatType(game)==fmt)
+        ok=ok && sp::gameFit::resize(a,ref) && equal(game,ref);
+    ok=ok && game && !engine.retainsLiveMotionPhases;
+    if (game) CFRelease(game);
+    CFRelease(a); CFRelease(ref);
+    [engine invalidate];
+    return ok;
+}
+
+// The measured choice can differ by hardware and concurrent work. In
+// either case a change to BGRA or a conflicting matrix must use VT at
+// the original dimensions and cannot poison the following native pair.
+static NSDictionary *runFittedGameGuide(int rate) {
+    constexpr int w=1920,h=1080;
+    SPLowLatencyEngine *engine=[NSClassFromString(@"SPLowLatencyEngine") new];
+    NSError *error=nil;
+    if (![engine prepareLiveWidth:w height:h frames:rate==3 ? 3 : 2 processingPreset:720 error:&error])
+        return @{@"ok":@NO,@"error":error.localizedDescription ?: @"prepare"};
+    [engine prepareFittedGameGuideForPhases:rate-1 width:w height:h displayHz:60];
+    const BOOL guided=engine.retainsLiveMotionPhases;
+    NSArray<NSNumber *> *phases=rate==4 ? @[@.25,@.5,@.75] :
+        (guided ? @[@(1./3),@(2./3)] : @[@.375,@.625]);
+    const OSType yuv=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    BOOL ok=engine.liveGuidePairs==0 && engine.width<=1280 && engine.height<=720;
+    for (int i=0;i<5 && ok;++i) { @autoreleasepool {
+        OSType format=i==1 ? kCVPixelFormatType_32BGRA : yuv;
+        auto a=source(w,h,i*12,format), b=source(w,h,(i+1)*12,format);
+        if (i==2 && b) {
+            CVBufferRemoveAttachment(b,kCVImageBufferYCbCrMatrixKey);
+            CVBufferSetAttachment(b,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                                  kCVAttachmentMode_ShouldNotPropagate);
+            auto matrix=CVBufferCopyAttachment(b,kCVImageBufferYCbCrMatrixKey,nullptr);
+            ok=matrix && CFEqual(matrix,kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+            if (matrix) CFRelease(matrix);
+        }
+        if (i==3 && a) CVBufferSetAttachment(a,kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_ITU_R_2100_HLG,kCVAttachmentMode_ShouldPropagate);
+        const BOOL expectGuide=guided && (i==0 || i==4);
+        const uint64_t before=engine.liveGuidePairs;
+        const uint64_t token=43+i;
+        __block BOOL valid=NO;
+        __block NSUInteger earlyCount=0;
+        __block SPOwnedPixelBuffer *leading=nil;
+        auto done=dispatch_semaphore_create(0);
+        BOOL sent=a && b && [engine submitPrevious:a current:b previousPTS:CMTimeMake(i,20) currentPTS:CMTimeMake(i+1,20)
+            previousIdentity:0 currentIdentity:0 phases:phases token:token
+            firstQuarter:^(SPOwnedPixelBuffer *frame) { ++earlyCount; leading=frame; }
+            completion:^(uint64_t delivered,NSArray<SPOwnedPixelBuffer *> *images,double,NSError *failure){
+                valid=!failure && delivered==token && images.count==phases.count &&
+                    earlyCount==(expectGuide && rate==4) && (!earlyCount || leading==images.firstObject);
+                for (SPOwnedPixelBuffer *image in images) {
+                    auto frame=image.buffer;
+                    valid=valid && frame && CVPixelBufferGetWidth(frame)==w && CVPixelBufferGetHeight(frame)==h &&
+                        CVPixelBufferGetPixelFormatType(frame)==(expectGuide ? yuv : kCVPixelFormatType_32BGRA);
+                }
+                dispatch_semaphore_signal(done);
+            }];
+        ok=ok && sent && dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))==0 &&
+            valid && engine.liveGuidePairs==before+expectGuide;
+        if (!ok) fprintf(stderr,"Game %dx pair %d submitted=%d valid=%d before=%llu after=%llu expectGuide=%d\n",
+                         rate,i,sent,valid,before,engine.liveGuidePairs,expectGuide);
+        if (a) CVPixelBufferRelease(a);
+        if (b) CVPixelBufferRelease(b);
+    }}
+    uint64_t pairs=engine.liveGuidePairs;
+    // Retiring the engine after the first callback must cancel the tail
+    // exactly once. The first supplied buffer remains owned by the receiver.
+    if (ok && guided && rate==4) {
+        auto a=source(w,h,0,yuv), b=source(w,h,12,yuv);
+        auto done=dispatch_semaphore_create(0);
+        __block unsigned prefix=0;
+        __block SPOwnedPixelBuffer *kept=nil;
+        __block BOOL retired=NO;
+        BOOL sent=a && b && [engine submitPrevious:a current:b previousPTS:CMTimeMake(0,15) currentPTS:CMTimeMake(1,15)
+            previousIdentity:0 currentIdentity:0 phases:phases token:71
+            firstQuarter:^(SPOwnedPixelBuffer *frame) { ++prefix; kept=frame; [engine invalidate]; }
+            completion:^(uint64_t delivered,NSArray<SPOwnedPixelBuffer *> *images,double,NSError *failure){
+                retired=prefix==1 && kept.buffer && CVPixelBufferGetWidth(kept.buffer)==w &&
+                    delivered==71 && failure && !images.count;
+                dispatch_semaphore_signal(done);
+            }];
+        ok=sent && !dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)) && retired;
+        if (a) CVPixelBufferRelease(a);
+        if (b) CVPixelBufferRelease(b);
+    }
+    [engine invalidate];
+    ok=ok && !engine.retainsLiveMotionPhases && !engine.liveGuidePairs;
+    return @{@"ok":@(ok),@"multiplier":@(rate),@"guided":@(guided),@"guidePairs":@(pairs)};
 }
 
 // Exercise identity forwarding through the game plan, not just the engine.
@@ -798,6 +933,59 @@ static NSDictionary *runSpatialPixels() {
              @"rejectsNV12":@(format), @"bilinearAbsoluteError":@(linearError), @"edgeAbsoluteError":@(edgeError)};
 }
 
+// Move the same detail across tile seams. Both sizes leave partial
+// workgroups, where the RCAS neighbors must use the clamped image border.
+static NSDictionary *runFSRTiles() {
+    auto device=MTLCreateSystemDefaultDevice();
+    Class cls=NSClassFromString(@"SPSpatialScaler");
+    constexpr int w=52,h=36;
+    bool flat=true, shifted=true, alpha=true, contrast=true;
+    int worst=0;
+    for (int stride : {3,4}) {
+        const int width=w*stride/2, height=h*stride/2;
+        SPSpatialScaler *scaler=[[cls alloc] initWithDevice:device inputW:w inputH:h
+            outputW:width outputH:height engine:SPLiveScaleFSR1 error:NULL];
+        auto render=[&](int offset) -> CVPixelBufferRef {
+            CVPixelBufferRef input=source(w,h,0);
+            if (!input) return NULL;
+            CVPixelBufferLockBaseAddress(input,0);
+            for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+                auto p=(uint8_t*)CVPixelBufferGetBaseAddress(input)+y*CVPixelBufferGetBytesPerRow(input)+4*x;
+                int u=x-offset, v=y-offset;
+                p[0]=offset<0 ? 0 : (u>v ? 200 : 52);
+                p[1]=offset<0 ? 127 : (uint8_t)(u*19+v*43);
+                p[2]=offset<0 ? 255 : (uint8_t)(u*31-v*23);
+                p[3]=255;
+            }
+            CVPixelBufferUnlockBaseAddress(input,0);
+            CVPixelBufferRef output=[scaler scaleBuffer:input error:NULL];
+            CVPixelBufferRelease(input);
+            return output;
+        };
+        auto solid=render(-1), a=render(0), b=render(2);
+        auto pixel=[](CVPixelBufferRef frame, int x, int y) {
+            return (uint8_t*)CVPixelBufferGetBaseAddress(frame)+y*CVPixelBufferGetBytesPerRow(frame)+4*x;
+        };
+        if (solid && a && b) {
+            for (auto frame:{solid,a,b}) CVPixelBufferLockBaseAddress(frame,kCVPixelBufferLock_ReadOnly);
+            for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+                auto p=pixel(solid,x,y);
+                flat &= !p[0] && abs(p[1]-127)<=1 && p[2]==255;
+                alpha &= p[3]==255 && pixel(a,x,y)[3]==255 && pixel(b,x,y)[3]==255;
+                if (x<6 || y<6 || x+stride>=width-6 || y+stride>=height-6) continue;
+                auto before=pixel(a,x,y), after=pixel(b,x+stride,y+stride);
+                for (int c=0;c<3;++c) worst=std::max(worst,abs(before[c]-after[c]));
+            }
+            contrast &= pixel(a,32,16)[0]>=195 && pixel(a,16,32)[0]<=57;
+            for (auto frame:{solid,a,b}) CVPixelBufferUnlockBaseAddress(frame,kCVPixelBufferLock_ReadOnly);
+        } else shifted=false;
+        for (auto frame:{solid,a,b}) if (frame) CVPixelBufferRelease(frame);
+    }
+    return @{@"case":@"FSR 1 constant colors and translated texture across tile seams",
+             @"ok":@(flat && shifted && alpha && contrast && worst<=2),
+             @"solid":@(flat),@"opaque":@(alpha),@"contrast":@(contrast),@"maxShiftError":@(worst)};
+}
+
 // A sharp step would ring with an unrestricted cubic filter. The transition
 // retains the cubic weights (0.203125 and 0.796875 at quarter positions),
 // while every texel on the flat sides has to stay on its own plateau.
@@ -1009,6 +1197,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
     const BOOL spatial = argc>2 && !strcmp(argv[2],"spatial");
     if(!spatial && ![NSClassFromString(@"SPLowLatencyEngine") isSupported]) { puts("SKIP: Apple low latency is unavailable on this Mac"); return 0; }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {
+        if (argc>2 && !strcmp(argv[2],"guide")) {
+            NSDictionary *fit=@{@"ok":@(runFittedGameInput()),@"multiplier":@2};
+            auto a=runFittedGameGuide(3), b=runFittedGameGuide(4);
+            auto result=[NSJSONSerialization dataWithJSONObject:@[fit,a,b] options:NSJSONWritingSortedKeys error:nil];
+            fwrite(result.bytes,1,result.length,stdout); putchar('\n');
+            exit([fit[@"ok"] boolValue] && [a[@"ok"] boolValue] && [b[@"ok"] boolValue] ? 0 : 1);
+        }
         if (argc>2 && !strcmp(argv[2],"game")) {
             NSMutableDictionary *result=[runGameRate() mutableCopy];
             result[@"slowPrediction"]=runGameRate(true);
@@ -1032,9 +1227,9 @@ int main(int argc,const char **argv) { @autoreleasepool {
                 runVideoDetail(1600,900,SPLiveCaptureSourceKindWindow,SPLiveScaleAppleLowLatencySR,NO),
                 runVideoDetail(2560,1440,SPLiveCaptureSourceKindDisplay,SPLiveScaleAppleLowLatencySR,NO,0),
                 runVideoDetail(1920,1080,SPLiveCaptureSourceKindWindow,SPLiveScaleMetalFX,NO),
-                runLivePlan()] : spatial ? @[runSpatialPixels(), runCubicSteps(),
-                runSpatialResizes(SPLiveScaleInteger), runSpatialResizes(SPLiveScaleBilinear), runSpatialResizes(SPLiveScaleEdgeAdaptive), runSpatialResizes(SPLiveScaleCatmullRom),
-                runSpatialTeardown(SPLiveScaleInteger), runSpatialTeardown(SPLiveScaleBilinear), runSpatialTeardown(SPLiveScaleEdgeAdaptive), runSpatialTeardown(SPLiveScaleCatmullRom)] :
+                runLivePlan()] : spatial ? @[runSpatialPixels(), runCubicSteps(), runFSRTiles(),
+                runSpatialResizes(SPLiveScaleInteger), runSpatialResizes(SPLiveScaleBilinear), runSpatialResizes(SPLiveScaleEdgeAdaptive), runSpatialResizes(SPLiveScaleCatmullRom), runSpatialResizes(SPLiveScaleFSR1),
+                runSpatialTeardown(SPLiveScaleInteger), runSpatialTeardown(SPLiveScaleBilinear), runSpatialTeardown(SPLiveScaleEdgeAdaptive), runSpatialTeardown(SPLiveScaleCatmullRom), runSpatialTeardown(SPLiveScaleFSR1)] :
                 teardown ? @[runSpatialTeardown(SPLiveScaleMetalFX), runSpatialTeardown(SPLiveScaleLanczos)] : runUpscales();
             for (NSDictionary *item in cases) {
                 ok=ok && [item[@"ok"] boolValue];

@@ -271,3 +271,143 @@ kernel void spGuidePhase(texture2d<half> image [[texture(0)]],
     half4 end = t<0 ? firstUV.sample(linear,endpoint*.5f) : lastUV.sample(linear,endpoint*.5f);
     chroma.write(mix(middleUV.sample(linear,center*midScale),end,weight),g);
 }
+
+// A fitted 4x game can owe its first quarter before the three-picture
+// group is ready. Estimate both directions from the original pair while
+// VideoToolbox computes the midpoint. No extrapolation or feedback.
+namespace SPGameQuarter {
+using namespace SPFileGuide;
+
+inline float4 motionAt(texture2d<half> vectors, float2 p) {
+    return float4(vectors.sample(linear,p*.25f));
+}
+
+inline half4 crossSamples(texture2d<half> image, float2 p, float radius, int channel) {
+    float2 x(radius*1.8f,0);
+    return half4(image.sample(linear,p-x)[channel], image.sample(linear,p+x)[channel],
+                 image.sample(linear,p-x.yx)[channel], image.sample(linear,p+x.yx)[channel]);
+}
+
+struct Block {
+    half4 diagonal, axis;
+    float2 p;
+    float radius;
+    int target;
+
+    float error(texture2d<half> image, float2 v) const {
+        half4 a=abs(diagonal-patch(image,p+v,radius,target));
+        half4 b=abs(axis-crossSamples(image,p+v,radius,target));
+        return mix(dot(min(a,.13h),half4(.25h)),dot(min(b,.13h),half4(.25h)),.55h);
+    }
+};
+
+inline float2 search(texture2d<half> image, texture2d<half> parent, float2 p, uint level, bool reverse) {
+    float radius=level ? 1.f : 1.4f;
+    int from=reverse ? 2 : 0;
+    Block block{patch(image,p,radius,from),crossSamples(image,p,radius,from),p,radius,2-from};
+    Match best{float2(0),block.error(image,0)};
+    if (best.cost<.0015f) return 0;
+    if (level==4) {
+        for (int y=-7;y<=7;++y) for (int x=-7;x<=7;++x) {
+            float2 v(x,y);
+            consider(best,v,block.error(image,v)+length(v)*.0009f);
+        }
+        return best.displacement;
+    }
+    float2 at=p*.25f;
+    float4 coarse=motionAt(parent,p)*2.f;
+    float2 prior=reverse ? coarse.zw : coarse.xy;
+    float score=block.error(image,prior);
+    if (score<.0018f && score<.5f*best.cost) return prior;
+    best.cost+=min(8.f,length(prior))*.0016f;
+    consider(best,prior,score);
+    if (level) {
+        for (int y=-1;y<=1;y+=2) for (int x=-1;x<=1;x+=2) {
+            float4 local=float4(parent.sample(nearest,at+float2(x,y)*.49f))*2.f;
+            float2 v=reverse ? local.zw : local.xy;
+            consider(best,v,block.error(image,v)+min(8.f,distance(v,prior))*.0016f);
+        }
+    }
+    for (float step=1.f;step>=.5f;step*=.5f) {
+        if (step<1 && (level>0 || best.cost<.005f)) break;
+        float2 center=best.displacement;
+        for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+            if ((!x && !y) || (x && y && level==0)) continue;
+            float2 v=center+step*float2(x,y);
+            consider(best,v,block.error(image,v)+min(8.f,distance(v,prior))*.0016f);
+        }
+    }
+    // At a motion boundary try neighboring layers without smoothing
+    // their directions together. Search subpixels only after changing layers.
+    if (level<=2 && best.cost>.003f) {
+        constexpr float2 axes[4]={{-1,0},{1,0},{0,-1},{0,1}};
+        float2 old=best.displacement;
+        for (int i=0;i<4;++i) {
+            float4 local=float4(parent.sample(nearest,at+axes[i]))*2.f;
+            float2 v=reverse ? local.zw : local.xy;
+            consider(best,v,block.error(image,v)+min(distance(v,prior),6.f)*.0007f);
+        }
+        if (distance(old,best.displacement)>.5f) {
+            float2 center=best.displacement;
+            for (int i=0;i<4;++i) {
+                float2 v=center+axes[i]*.5f;
+                consider(best,v,block.error(image,v)+min(distance(v,prior),6.f)*.0007f);
+            }
+        }
+    }
+    return best.displacement;
+}
+
+inline float penalty(texture2d<half> image, texture2d<half> vectors, float2 p, float2 v) {
+    float2 a=p-v*.25f, b=a+v;
+    half4 diff=abs(patch(image,a,1.5f,0)-patch(image,b,1.5f,2));
+    float f=distance(v,motionAt(vectors,a).xy);
+    float r=distance(-v,motionAt(vectors,b).zw);
+    return dot(min(.15h,diff),half4(.25h))+.004f*min(f+r,8.f)+.004f*min(min(f,r),10.f);
+}
+
+inline float2 resolve(texture2d<half> image, texture2d<half> vectors, float2 p) {
+    float4 v=motionAt(vectors,p);
+    float2 f=v.xy, r=-v.zw;
+    float2 a=motionAt(vectors,p-.25f*f).xy, b=-motionAt(vectors,p+.75f*r).zw;
+    float2 first=motionAt(vectors,p-.25f*a).xy, last=-motionAt(vectors,p+.75f*b).zw;
+    if (distance(first,last)<.75f) return mix(first,last,.25f);
+    Match best{first,penalty(image,vectors,p,first)};
+    float2 options[5]={last,a,b,f,r};
+    for (int i=0;i<5;++i)
+        consider(best,options[i],penalty(image,vectors,p,options[i])+.0003f);
+    return best.displacement;
+}
+} // namespace SPGameQuarter
+
+kernel void spQuarterSearch(texture2d<half> image [[texture(0)]],
+                            texture2d<half> parent [[texture(1)]],
+                            texture2d<half,access::write> vectors [[texture(2)]],
+                            constant uint &level [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+    float2 p=(float2(g)+.5f)*(level ? 2.f : 4.f);
+    float2 a=SPGameQuarter::search(image,parent,p,level,false);
+    float2 b=SPGameQuarter::search(image,parent,p,level,true);
+    vectors.write(half4(half2(a),half2(b)),g);
+}
+
+kernel void spQuarterPhase(texture2d<half> image [[texture(0)]],
+                           texture2d<half> firstUV [[texture(1)]],
+                           texture2d<half> lastUV [[texture(3)]],
+                           texture2d<half> vectors [[texture(4)]],
+                           texture2d<half,access::write> output [[texture(5)]],
+                           texture2d<half,access::write> chroma [[texture(6)]],
+                           texture2d<half> stability [[texture(7)]],
+                           uint2 g [[thread_position_in_grid]]) {
+    using namespace SPFileGuide;
+    float2 p=float2(g)*2.f+1.f;
+    float2 motion=stability.read(g/4).a==1.h ? float2(0) : SPGameQuarter::resolve(image,vectors,p);
+    float2 a=p-.25f*motion, b=a+motion;
+    auto first=makeCubic(a-.5f), last=makeCubic(b-.5f);
+    for (uint y=0;y<2;++y) for (uint x=0;x<2;++x) {
+        float2 offset(x,y);
+        half u=reconstruct(image,first,offset).r;
+        half v=reconstruct(image,last,offset).b;
+        output.write(half4(mix(u,v,.25h)),g*2+uint2(x,y));
+    }
+    chroma.write(mix(firstUV.sample(linear,a*.5f),lastUV.sample(linear,b*.5f),.25h),g);
+}

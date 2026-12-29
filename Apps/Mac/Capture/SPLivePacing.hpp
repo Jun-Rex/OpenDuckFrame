@@ -60,35 +60,53 @@ struct VideoDetailRetry {
     }
 };
 
+inline bool missingOriginals(uint64_t captured, uint64_t shown) {
+    // Allow two callbacks across a sample boundary and up to 10% jitter.
+    return shown+2<captured && shown*10<captured*9;
+}
+
 struct VideoDetailMonitor {
     double startMs = -1;
     uint64_t startPlanned = 0, startMisses = 0;
     int overloaded = 0, spare = 0;
     int hopeless = 0; // seconds in a row in which a game was hardly better off, or worse, than without
     uint64_t startCaptured = 0, startShown = 0;
+    uint64_t startOriginals = UINT64_MAX;
+    unsigned originalLossWindows = 0;
 
     // `captured` and `shown` count every picture of a game: different ones from the source, and all on
     // the screen. Leave them at zero while the display does not report what it shows.
     DetailChange observe(double nowMs, int fps, uint64_t planned, uint64_t misses,
                          bool reduced, double readyMs, double budgetMs, int thermal,
                          bool matching = false, double groupMs = 0, bool game = false,
-                         uint64_t captured = 0, uint64_t shown = 0) {
+                         uint64_t captured = 0, uint64_t shown = 0, uint64_t originals = UINT64_MAX) {
         const double elapsed = nowMs - startMs;
         if (startMs < 0 || elapsed > 1500 || elapsed < 0 || planned < startPlanned || misses < startMisses ||
             captured < startCaptured || shown < startShown) {
-            *this = {nowMs, planned, misses, 0, 0, 0, captured, shown};
+            *this = {nowMs, planned, misses, 0, 0, 0, captured, shown, originals};
             return DetailChange::keep;
         }
         if (elapsed < 1000) return DetailChange::keep;
         const uint64_t count = planned - startPlanned, lost = misses - startMisses;
-        // Fewer pictures than the game itself makes: worse than no enhancement.
-        const bool worse = startCaptured && (shown - startShown) * 10 < (captured - startCaptured) * 9;
+        // A forecast cannot replace an original. On an integer game
+        // timeline compare both totals and original coverage. Allow two
+        // callbacks across a window boundary. UINT64_MAX means that the
+        // display does not provide a comparable original count.
+        const uint64_t inputs=captured-startCaptured;
+        const bool comparable=game && startOriginals!=UINT64_MAX && originals!=UINT64_MAX &&
+                              originals>=startOriginals;
+        const uint64_t delivered=comparable ? originals-startOriginals : inputs;
+        const bool sourceLoss=missingOriginals(inputs,delivered);
+        const bool worse=startCaptured && ((shown-startShown)*10<inputs*9 || sourceLoss);
         startMs = nowMs;
         startPlanned = planned;
         startMisses = misses;
         startCaptured = captured;
         startShown = shown;
+        startOriginals = originals;
         const bool moving = fps > 0 && count >= 0.65 * fps * elapsed / 1000;
+        originalLossWindows = moving && sourceLoss
+            ? std::min(2u,originalLossWindows+1) : 0;
         // A saturated engine may produce no completed timing samples.
         const bool tooSlow = matching && groupMs * fps > 1000;
         overloaded = moving && (tooSlow || worse || ((!reduced || matching) && lost * 8 >= count)) ? overloaded + 1 : 0;
@@ -97,7 +115,7 @@ struct VideoDetailMonitor {
         // for the odd slow picture either, and one in thirty does not mean pressure.
         const bool roomy = game ? readyMs * fps < 700 : readyMs + 500.0 / fps + 32 < budgetMs;
         const bool calm = game ? lost * 30 <= count : !lost;
-        spare = moving && reduced && !tooSlow && calm && thermal < 2 && readyMs > 0 && roomy ? spare + 1 : 0;
+        spare = moving && reduced && !tooSlow && !worse && calm && thermal < 2 && readyMs > 0 && roomy ? spare + 1 : 0;
         if (overloaded >= 3) return DetailChange::reduce;
         if (spare >= 30) return DetailChange::restore;
         return DetailChange::keep;
@@ -111,12 +129,62 @@ struct GameRelief {
     bool reduced = false;
     bool waitsLonger = false;
     double restMs = 0, restUntilMs = 0;
+    bool pauseScale = false;
+    double retryScaleMs = 0, scaleBreakMs = 0;
+
+    // If the capture itself is disappearing, avoid spending another
+    // overload cycle on enlargement. Keep the existing game cadence.
+    void protectOriginals(double nowMs, unsigned lostWindows) {
+        if (lostWindows>=2) deferScaling(nowMs);
+    }
+
+    void scaledFrame(double nowMs, double hz, double gpuMs, double lateMs) {
+        // A busy CPU alone, a slow draw submitted well in advance, or a
+        // single stall during normal playback must not suspend scaling.
+        if (retryScaleMs<=0 || nowMs<retryScaleMs || nowMs-retryScaleMs>5000 || !(hz>0)) return;
+        const double twoTicks = 2000/hz;
+        if (gpuMs>twoTicks && lateMs>twoTicks) deferScaling(nowMs);
+    }
+
+    void deferScaling(double nowMs) {
+        // A retry can itself cost several originals. Back off if both
+        // sampling windows fail or a scaled frame stalls during the retry.
+        if (nowMs>=retryScaleMs) {
+            scaleBreakMs = scaleBreakMs && nowMs-retryScaleMs<=5000
+                ? std::min(120000.,scaleBreakMs*2) : 30000;
+        }
+        retryScaleMs = nowMs+scaleBreakMs;
+    }
+
+    bool skipScale(double nowMs) const {
+        return nowMs<retryScaleMs || (pauseScale && resting(nowMs));
+    }
+    unsigned originalLossWindows = 0;
+    double watchMs = -1;
+    uint64_t watchCaptured = 0, watchShown = 0;
+
+    // Interpolation stops during a break, so the regular motion budget
+    // no longer samples original losses. Keep measuring the display. An
+    // input faster than its screen is not evidence of missing originals.
+    void observeRest(double nowMs, uint64_t captured, uint64_t shown, double hz) {
+        const double elapsed = nowMs-watchMs;
+        if (watchMs<0 || elapsed<0 || elapsed>1500 || captured<watchCaptured || shown<watchShown) {
+            originalLossWindows = 0;
+        } else {
+            if (elapsed<1000) return;
+            const uint64_t count = captured-watchCaptured;
+            const bool lost = count<=hz*elapsed/1000+2 && missingOriginals(count,shown-watchShown);
+            originalLossWindows = lost ? std::min(2u,originalLossWindows+1) : 0;
+            if (originalLossWindows==2) pauseScale = true;
+        }
+        watchMs=nowMs; watchCaptured=captured; watchShown=shown;
+    }
 
     bool resting(double nowMs) const { return nowMs < restUntilMs; }
     double limitSeconds(double interactive) const { return waitsLonger ? 0.120 : interactive; }
 
     // Returns true when a break starts. After the first call the caller watches afresh.
-    bool overloaded(double nowMs, int hopelessSeconds) {
+    bool overloaded(double nowMs, int hopelessSeconds, unsigned originalLoss = 0) {
         if (!waitsLonger) {
             waitsLonger = true;
             return false;
@@ -124,6 +192,9 @@ struct GameRelief {
         if (hopelessSeconds < 3) return false;
         restMs = nowMs - restUntilMs > restMs ? 60000 : std::min(960000.0, restMs * 2);
         restUntilMs = nowMs + restMs;
+        watchMs = -1;
+        originalLossWindows = 0;
+        pauseScale = originalLoss>=2 || nowMs<retryScaleMs;
         return true;
     }
 };

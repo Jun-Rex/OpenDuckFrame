@@ -25,6 +25,14 @@ inline bool gameForecastPTS(SPRational a, SPRational b, int multiplier, SPRation
            spAdd(b, step, out);
 }
 
+// Compare the time required before the first display slot, in seconds.
+// A separate quarter buys exactly one tick for the midpoint and last
+// quarter. The full group still has to meet its throughput budget.
+inline double gameGroupReadySeconds(double whole, double firstQuarter, double displayHz) {
+    if (!(firstQuarter>0 && firstQuarter<whole && displayHz>0)) return whole;
+    return std::max(firstQuarter,whole-1./displayHz);
+}
+
 // A covered first slot leaves the second phase as the earliest one that
 // still needs the next capture. A missing prediction restores the full lead.
 inline double gameForecastLead(double interval, int multiplier, bool firstCovered) {

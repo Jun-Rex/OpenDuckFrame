@@ -132,6 +132,12 @@ int main(int argc,char **argv) { @autoreleasepool {
     const int percent=option("ODF_PROBE_PREDICTION_PERCENT",option("ODF_PROBE_PREDICT",0)?100:0);
     if(percent<0 || percent>100)return 2;
     const BOOL predict=percent>0;
+    // Reuse the same input timestamps and visibility checks to isolate
+    // the cost of scaling, without submitting any interpolation work.
+    const BOOL scaleOnly=option("ODF_PROBE_SCALE_ONLY",0)!=0;
+    if (scaleOnly && (!([profile isEqual:@"game20"] || [profile isEqual:@"game30"] ||
+                        [profile isEqual:@"game60"]) || predict || adaptive || autoPrediction || neural ||
+                       srInput || gameFPS>maximumHz)) return 2;
     NSData *pan=option("ODF_PROBE_PAN",0) ? panTexture(sourceW,sourceH) : nil;
     const bool turns=option("ODF_PROBE_TURNS",0)!=0;
     const bool layers=option("ODF_PROBE_LAYERS",0)!=0;
@@ -199,15 +205,15 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(productionPresented)productionPresented(event);
         if([event[@"presentedTime"] doubleValue]>0 && [event[@"counts"] boolValue]) {
             NSMutableDictionary *entry=[NSMutableDictionary dictionary];
-            for(NSString *key in @[@"ptsNum",@"ptsDen",@"frameID",@"synthetic",@"captureHost",@"presentedTime",@"logicalTargetHost",@"generation",@"configVersion",@"actualMinusLogicalTargetNs",@"presentRequestMethod",@"metalFXAtDisplay",@"renderInputWidth",@"renderInputHeight"])if(event[key])entry[key]=event[key];
+            for(NSString *key in @[@"ptsNum",@"ptsDen",@"frameID",@"synthetic",@"captureHost",@"presentedTime",@"logicalTargetHost",@"generation",@"configVersion",@"actualMinusLogicalTargetNs",@"presentRequestMethod",@"metalFXAtDisplay",@"fsrAtDisplay",@"displayScalePassNs",@"renderInputWidth",@"renderInputHeight"])if(event[key])entry[key]=event[key];
             [recordLock lock];[presentations addObject:entry];[recordLock unlock];
         }
     };
     SPLivePlanRequest *request=[NSClassFromString(@"SPLivePlanRequest") new];
-    request.interpolationEnabled=YES;request.engineID=@"apple.lowlatency";request.modelID=multiplier>=3?@"vt.llfi.temporal.2":@"vt.llfi.temporal.1";
+    request.interpolationEnabled=!scaleOnly;request.engineID=@"apple.lowlatency";request.modelID=multiplier>=3?@"vt.llfi.temporal.2":@"vt.llfi.temporal.1";
     request.rateKind=SPLiveRateMultiplier;request.multiplier=multiplier;request.startsLight=option("ODF_PROBE_LIGHT",0)!=0;request.captureSourceKind=SPLiveCaptureSourceKindWindow;
     if(displaySource) request.captureSourceKind=SPLiveCaptureSourceKindDisplay;
-    request.favorsLatency=game && option("ODF_PROBE_GAME",displaySource ? 0 : 1);
+    request.favorsLatency=game && !scaleOnly && option("ODF_PROBE_GAME",displaySource ? 0 : 1);
     if(game && request.favorsLatency) {
         if(![request respondsToSelector:@selector(setPredictionPercent:)]) {
             fprintf(stderr,"This build does not support measuring the game prediction mix.\n");return 2;
@@ -246,6 +252,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         else if (strcmp(spatial, "bilinear") == 0) request.scaleEngine = SPLiveScaleBilinear;
         else if (strcmp(spatial, "edge-adaptive") == 0) request.scaleEngine = SPLiveScaleEdgeAdaptive;
         else if (strcmp(spatial, "catmull-rom") == 0) request.scaleEngine = SPLiveScaleCatmullRom;
+        else if (strcmp(spatial, "fsr1") == 0) request.scaleEngine = SPLiveScaleFSR1;
         else return 2;
         if (!game && !request.scaleEnabled) return 2;
         spatialID=request.scaleEngine==SPLiveScaleMetalFX ? @"metalfx.spatial" : @(spatial);
@@ -259,8 +266,9 @@ int main(int argc,char **argv) { @autoreleasepool {
         request.srInputPreset = 0;
         request.efficientSuperResolution = NO;
     }
-    // Exercise a Match display request on a light tier with a strict 2x
-    // expected schedule. The separate match60 probe still requires 60 Hz.
+    if (scaleOnly && (!spatialID || request.scaleEngine!=SPLiveScaleMetalFX)) return 2;
+    // Use a capture whose 4-frame scale burst exceeds the light queue
+    // (e.g. 2048×1152 to 4K). At 1080p it fits and match60 requires 60 Hz.
     const BOOL lightBurst=option("ODF_PROBE_LIGHT_BURST",0);
     if (lightBurst) {
         if (![profile isEqual:@"auto24"] || !request.startsLight || !request.scaleEnabled ||
@@ -385,7 +393,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         NSMutableDictionary *v=[NSMutableDictionary dictionary];
         NSDictionary *display=[view displaySlotDiagnostics];
         v[@"actualSelectionLeadNs"]=@([view selectionGuardNs]);v[@"actualRuleB"]=display[@"ruleB"] ?: @{};
-        for(NSString *k in @[@"overlayInputEstimateFPS",@"overlayPresentedFPS",@"estimatedRequestedFPS",@"matchedTargetFPS",@"syntheticOK",@"syntheticFail",@"presentedSource",@"presentedSynthetic",@"presentationFailuresEpoch",@"sourceGeneration",@"configVersion",@"frcEwmaMs",@"delayMs",@"captureToOutputReadyP95ms",@"outputWidth",@"outputHeight",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"renderDrops",@"nativeBudgetActive",@"snapshotStale",@"automaticVideoCadence",@"detectedVideoFPS",@"videoRetimedFrames",@"videoCoalescedInputs",@"videoPendingInput",@"processingWidth",@"processingHeight",@"lowLatencyProcessingPreset"])
+        for(NSString *k in @[@"overlayInputEstimateFPS",@"overlayPresentedFPS",@"estimatedRequestedFPS",@"matchedTargetFPS",@"syntheticOK",@"syntheticFail",@"presentedSource",@"presentedSynthetic",@"presentationFailuresEpoch",@"sourceGeneration",@"configVersion",@"frcEwmaMs",@"delayMs",@"captureToOutputReadyP95ms",@"outputWidth",@"outputHeight",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"renderDrops",@"nativeBudgetActive",@"snapshotStale",@"automaticVideoCadence",@"detectedVideoFPS",@"liveGuidePairs",@"spatialGroupMs",@"videoRetimedFrames",@"videoCoalescedInputs",@"videoPendingInput",@"processingWidth",@"processingHeight",@"lowLatencyProcessingPreset"])
             if(s[k])v[k]=s[k];
         if(game || matchHz) v[@"displayToSelectionMs"]=@([view presentationSelectionLeadNs]/1e6);
         if(request.scaleEnabled) for(NSString *k in @[@"scaleActive",@"scaleEngineID",@"scaleQualityID",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"scaleNote",@"srInputWidth",@"srInputHeight",
@@ -400,11 +408,13 @@ int main(int argc,char **argv) { @autoreleasepool {
             @"predictionEnabled",@"predictedFrames",@"predictionSkipped",@"predictionFailures",@"predictionLastMs",@"predictionConfidence",
             @"gameAdaptiveRate",@"gameAdaptiveAvailable",@"gameTargetFPS",@"gameAdaptiveFPS",
             @"gameAdaptiveSourceFPS",@"gameAdaptiveMultiplier",@"gameAdaptivePredicting",
-            @"gameMixedRelief",@"gameSinglePhaseRelief",@"gameTailRelief",@"gameMixedSkippedPhases",@"rateEffectiveMultiplier",@"rateBudgetLimit",
+            @"verifiedPanPhases",@"localPanPhases",@"localPanGuidePairs",@"gameOriginalShortfall",
+            @"gameMixedRelief",@"gameSinglePhaseRelief",@"gameTailRelief",@"gameScalePaused",@"gameEarlyQuarters",@"gameMixedSkippedPhases",@"rateEffectiveMultiplier",@"rateBudgetLimit",
             @"automaticPrediction",@"predictionCurrentTarget",@"motionBackend",@"visualTurnRetractions",@"mouseTurnRetractions",
             @"predictionPercent",@"predictedPresented",@"interpolatedPresented",@"recentPredictedPresented",
             @"recentInterpolatedPresented",@"mouseToPresentMs",@"gameClickToChangeMs",
-            @"gameClickToChangeP95Ms",@"gameChangeSamples",@"gameProcessingMs",@"mouseMonitorActive",@"mouseWarpedFrames"])
+            @"gameClickToChangeP95Ms",@"gameChangeSamples",@"gameProcessingMs",@"mouseMonitorActive",@"mouseWarpedFrames",
+            @"gameSourceToDisplayMs",@"gameSourceToDisplayP95Ms",@"gameSourceSamples"])
             if(s[k])v[k]=s[k];
         v[@"elapsed"]=@(CACurrentMediaTime()-began);v[@"visible"]=@(view.windowVisibleSnapshot);
         v[@"drawableVisible"]=@(view.drawableVisibleSnapshot);v[@"exposed"]=@(view.exposedSnapshot);
@@ -425,9 +435,9 @@ int main(int argc,char **argv) { @autoreleasepool {
         std::vector<double> gaps, sourceAges, syntheticAges, predictedAges, interpolatedAges;
         const double goal=adaptive && cap ? MIN(cap,requestedDisplayHz) : requestedDisplayHz;
         // A lower fill goal never discards authentic game frames.
-        const double gameRate=adaptive ? MAX(gameFPS,MIN(goal,gameFPS*4)) : gameFPS*multiplier;
+        const double gameRate=scaleOnly ? gameFPS : adaptive ? MAX(gameFPS,MIN(goal,gameFPS*4)) : gameFPS*multiplier;
         const double target=game ? MIN(requestedDisplayHz,gameRate) : (matchHz ?: (videoFixture?videoFPS:(jitter?24:30))*multiplier);
-        const BOOL native=game && gameFPS>=goal;
+        const BOOL native=scaleOnly || (game && gameFPS>=goal);
         const double ratio=target/gameFPS;
         const int multiple=adaptive ? int(llround(ratio)) : multiplier;
         const BOOL predictiveGrid=game && !native && multiple>=2 && multiple<=4 &&
@@ -436,6 +446,8 @@ int main(int argc,char **argv) { @autoreleasepool {
         mach_timebase_info(&clock);
         NSMutableDictionary *histogram=[NSMutableDictionary dictionary];
         NSMutableSet<NSNumber *> *turnPTS=[NSMutableSet set];
+        NSMutableSet<NSNumber *> *shownOriginals=[NSMutableSet set];
+        NSUInteger exactOriginals=0;
         NSInteger turnsPredicted=0, turnsInterpolated=0;
         if(turns) {
             const int step = 60000/gameFPS;
@@ -458,6 +470,14 @@ int main(int argc,char **argv) { @autoreleasepool {
                 auto &ages=[event[@"synthetic"] boolValue] ? syntheticAges : sourceAges;
                 const double age=1000*([event[@"presentedTime"] doubleValue]-capture);
                 ages.push_back(age);
+                if (game && ![event[@"synthetic"] boolValue]) {
+                    [shownOriginals addObject:event[@"captureHost"]];
+                    // Compare against the exact time submitted, including
+                    // microsecond and nanosecond capture clocks.
+                    const int64_t input=(sourcePTS.longLongValue*captureScale+30000)/60000;
+                    if ((__int128)[event[@"ptsNum"] longLongValue]*captureScale ==
+                        (__int128)input*[event[@"ptsDen"] longLongValue]) ++exactOriginals;
+                }
                 if(cycle) {
                     const int64_t pts=sourcePTS.longLongValue;
                     const bool added=[event[@"synthetic"] boolValue];
@@ -518,9 +538,12 @@ int main(int argc,char **argv) { @autoreleasepool {
             cadenceOK=cadenceOK && rateOK && !duplicates && !gaps.empty() && onTime>=0.95*gaps.size();
         }
         CAMetalLayer *outputLayer=(CAMetalLayer *)view.layer;
-        BOOL ok=cadenceOK && p.resolvedPlan.committed && p.resolvedPlan.interpolationActive &&
+        BOOL ok=cadenceOK && p.resolvedPlan.committed &&
+            p.resolvedPlan.interpolationActive==!scaleOnly &&
             [last[@"syntheticFail"] intValue]==0 && visible && reversals==0 &&
-            (native ? [last[@"nativeBudgetActive"] boolValue] :
+            (scaleOnly ? (![last[@"syntheticOK"] unsignedLongLongValue] && !gaps.empty() &&
+                          onTime>=0.95*gaps.size()) :
+             native ? [last[@"nativeBudgetActive"] boolValue] :
                 ([last[@"syntheticOK"] unsignedLongLongValue]>0 && [last[@"presentedSynthetic"] unsignedLongLongValue]>0 &&
                  [last[@"actualRuleB"][@"enabled"] boolValue] &&
                  [last[@"actualRuleB"][@"decisionCountInContext"] unsignedLongLongValue]>0));
@@ -565,7 +588,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             final[@"allMeasuredScaleActive"]=@(samples.count>0 && scaled==samples.count && [s[@"scaleActive"] boolValue]);
             // Smart dual and the spatial profiles are end-to-end checks:
             // reaching cadence with the scaler off must never pass.
-            if (game && spatialID) {
+            if ((game || automatic) && spatialID) {
                 BOOL full=YES;
                 for(NSDictionary *v in [samples arrayByAddingObject:s]) {
                     full=full && [v[@"scaleActive"] boolValue] && [v[@"scaleEngineID"] isEqual:spatialID] &&
@@ -575,22 +598,32 @@ int main(int argc,char **argv) { @autoreleasepool {
                 }
                 // Count the actual input texture of the final draw, not
                 // just the enabled flag or the planned scale dimensions.
-                NSUInteger checked=0,deferred=0;
+                NSUInteger checked=0,deferred=0,fsr=0;
                 for (NSDictionary *e in ordered) {
-                    if (!measuredPTS[e[@"captureHost"]] || !e[@"renderInputWidth"]) continue;
+                    if (game ? !measuredPTS[e[@"captureHost"]] : [e[@"presentedTime"] doubleValue]<began+warmup) continue;
+                    if (!e[@"renderInputWidth"]) continue;
                     ++checked;
                     if ([e[@"metalFXAtDisplay"] boolValue]) ++deferred;
+                    if ([e[@"fsrAtDisplay"] boolValue]) ++fsr;
                     full=full && [e[@"renderInputWidth"] intValue]==[s[@"srOutputWidth"] intValue] &&
                         [e[@"renderInputHeight"] intValue]==[s[@"srOutputHeight"] intValue];
                 }
+                if (scaleOnly) full=full && checked>0 && checked==deferred &&
+                    [s[@"displayScaleDrawSamples"] unsignedIntegerValue]>0 &&
+                    [s[@"displayScaleDrawP95ms"] doubleValue]>0;
                 final[@"verifiedRenderInputs"]=@(checked);
                 final[@"displayMetalFXFrames"]=@(deferred);
-                if (s[@"verifiedPanPhases"]) full=full && checked>0 && checked==sourceAges.size()+syntheticAges.size();
+                final[@"displayFSRFrames"]=@(fsr);
+                if (s[@"verifiedPanPhases"]) {
+                    full=full && checked>0 && checked==observedPresents;
+                    if (deferred || fsr) full=full && [s[@"presentedWidth"] intValue]==[s[@"srOutputWidth"] intValue] &&
+                        [s[@"presentedHeight"] intValue]==[s[@"srOutputHeight"] intValue];
+                }
                 final[@"requestedSpatialEngine"]=spatialID;
                 final[@"allMeasuredSpatialFullInput"]=@(full);
                 ok=ok && full;
             }
-            if (srInput == -1 || (game && spatialID)) {
+            if (srInput == -1 || ((game || automatic) && spatialID)) {
                 ok = ok && rateOK && [final[@"allMeasuredScaleActive"] boolValue];
                 final[@"ok"] = @(ok);
             }
@@ -611,6 +644,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             final[@"scope"]=@"Fixed synthetic PTS through the live processor and drawable presenter, no ScreenCaptureKit. "
                 "Observation includes captures after warmup and their presentations through drain. Synthetic age starts at B. "
                 "Misses compare delivered captures and requested phases with actual presentations. Reason counters overlap and include pipeline boundary effects.";
+            final[@"scaleOnly"]=@(scaleOnly);
             final[@"favorsLatency"]=@(request.favorsLatency);
             final[@"predictionRequested"]=@(predict);
             final[@"predictionPercentRequested"]=@(percent);
@@ -669,6 +703,16 @@ int main(int argc,char **argv) { @autoreleasepool {
             final[@"presentationFailureEvents"]=failuresRecorded;
             final[@"presentationFailureEventCount"]=@(failureTotal);
             final[@"captureTimescale"]=@(captureScale);
+            // A good average refresh rate cannot hide an original that
+            // never reached the display. Adaptive and jitter profiles can
+            // retime the original without losing its capture identity.
+            const BOOL allOriginals=shownOriginals.count==captures.count && sourceAges.size()==captures.count;
+            const BOOL steady=request.favorsLatency && !adaptive && !cycle && !spike &&
+                gameFPS!=40 && gameFPS<=requestedDisplayHz;
+            final[@"uniqueOriginals"]=@(shownOriginals.count);
+            final[@"exactOriginalPTS"]=@(exactOriginals);
+            final[@"allOriginalsPresented"]=@(allOriginals);
+            if (steady) ok=ok && allOriginals && exactOriginals==captures.count;
             final[@"inputComplete"]=@(inputComplete);
             final[@"sourceCaptureToDisplay"]=distribution(sourceAges);
             final[@"syntheticCaptureToDisplay"]=distribution(syntheticAges);
@@ -696,7 +740,7 @@ int main(int argc,char **argv) { @autoreleasepool {
                 @"engineSubmissionRejectedDropsLifetime",@"clockRetiredPhaseDropsLifetime",@"syntheticFail",@"sceneSkips",@"staticHoldPhases"];
             NSDictionary *failures=s[@"presentationFailuresLifetime"];
             final[@"misses"]=@{@"expectedSource":@(captures.count),@"expectedSynthetic":@(expectedPhases),
-                @"source":@((NSInteger)captures.count-(NSInteger)sourceAges.size()),
+                @"source":@((NSInteger)captures.count-(NSInteger)shownOriginals.count),
                 @"synthetic":@(expectedPhases-(cycle ? beforeAdded+afterAdded : (NSInteger)syntheticAges.size())),
                 @"processorReasons":counterChanges(startStats,s,keys),
                 @"presentationReasons":counterChanges(startStats[@"presentationFailuresLifetime"],failures,failures.allKeys)};

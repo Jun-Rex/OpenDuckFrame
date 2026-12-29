@@ -12,6 +12,15 @@ OBSERVATION_SECONDS="${4:-20}"
 case "$OBSERVATION_SECONDS" in 20|90) ;; *) echo 'expected observation duration 20 or 90 seconds' >&2; exit 2 ;; esac
 case "$PROCESSING_PRESET" in 0|720) ;; *) echo 'expected processing preset 0 or 720' >&2; exit 2 ;; esac
 case "$PROFILE" in steady|jitter|source25|auto24|auto25|auto30|match60|match120|fast120|display58|game90|game60|game40|game30|game20|game15|gamespike|gamecycle) ;; *) echo 'expected steady, jitter, source25, auto24, auto25, auto30, match60, match120, fast120, display58, game90, game60, game40, game30, game20, game15, gamespike or gamecycle' >&2; exit 2 ;; esac
+# Hold the moving input and output size fixed while testing MetalFX alone.
+case "${ODF_PROBE_SCALE_ONLY:-0}" in
+  0) ;;
+  1) [[ "$PROFILE" =~ ^game(20|30|60)$ && "${ODF_PROBE_SPATIAL:-}" == metalfx &&
+       "${ODF_PROBE_SR_INPUT:-0}" == 0 && "${ODF_PROBE_PREDICTION_PERCENT:-0}" == 0 &&
+       "${ODF_PROBE_PREDICT:-0}${ODF_PROBE_ADAPTIVE:-0}${ODF_PROBE_AUTOPREDICT:-0}${ODF_PROBE_NEURAL:-0}" == 0000 ]] ||
+       { echo 'scaling only requires game20/30/60 with full input, MetalFX and no prediction or adaptive rate' >&2; exit 2; } ;;
+  *) echo 'expected ODF_PROBE_SCALE_ONLY=0 or 1' >&2; exit 2 ;;
+esac
 # Adaptive rate uses the live game's timestamps, not the movie detector.
 case "${ODF_PROBE_ADAPTIVE:-0}:${ODF_PROBE_AUTOPREDICT:-0}:${ODF_PROBE_NEURAL:-0}" in
   0:0:0) ;;
@@ -62,8 +71,8 @@ if [[ "${ODF_PROBE_PREDICT-0}" == 1 || -n "${ODF_PROBE_PREDICTION_PERCENT+x}" ]]
      "${ODF_PROBE_ARTCNN-0}" == 0 ]] ||
     { echo 'game prediction requires latency mode, 2x/3x/4x and no animation scaling' >&2; exit 2; }
   case "${ODF_PROBE_SPATIAL-}:${ODF_PROBE_SR_INPUT-0}" in
-    :0|metalfx:0|metalfx:-1|lanczos:0|lanczos:-1|integer:0|integer:-1|bilinear:0|bilinear:-1|edge-adaptive:0|edge-adaptive:-1|catmull-rom:0|catmull-rom:-1) ;;
-    *) echo 'use metalfx, lanczos, integer, bilinear, edge-adaptive or catmull-rom with full-size input, or turn scaling off' >&2; exit 2 ;;
+    :0|metalfx:0|metalfx:-1|lanczos:0|lanczos:-1|integer:0|integer:-1|bilinear:0|bilinear:-1|edge-adaptive:0|edge-adaptive:-1|catmull-rom:0|catmull-rom:-1|fsr1:0|fsr1:-1) ;;
+    *) echo 'use metalfx, lanczos, integer, bilinear, edge-adaptive, catmull-rom or fsr1 with full-size input, or turn scaling off' >&2; exit 2 ;;
   esac
 fi
 if [[ "$PROFILE" == game* || "$PROFILE" == display58 ]]; then

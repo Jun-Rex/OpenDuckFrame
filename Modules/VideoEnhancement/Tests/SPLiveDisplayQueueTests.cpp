@@ -833,6 +833,95 @@ static void testGameOnBaseMac() {
         monitor.observe(5000, 30, 150, 0, true, 60, 90, 0, true, 20, true, 400, 0);
         require(!monitor.hopeless, "took the first count for one second");
     }
+    // Three one-second windows with twenty accepted originals each.
+    // Predictions can keep the total high while many inputs go missing.
+    for (int scenario=0;scenario<5;++scenario) {
+        VideoDetailMonitor monitor;
+        uint64_t shown=50, originals=20;
+        const int totals[3]={32,20,24}, sources[3]={11,11,12};
+        auto change=DetailChange::keep;
+        for (int i=0;i<=3;++i) {
+            if (i) {
+                shown+=totals[i-1];
+                originals+=scenario==1 ? 18 : scenario==2 && i==2 ? 20 : sources[i-1];
+            }
+            const bool game=scenario!=4;
+            change=monitor.observe(i*1000.,20,40*i,0,true,16,90,0,true,16,game,
+                                   20*(i+1),shown,scenario==3 ? UINT64_MAX : originals);
+        }
+        require((monitor.originalLossWindows==2)==(scenario==0),
+                "original warning did not require two consecutive timed windows");
+        require((change==DetailChange::reduce && monitor.hopeless==3)==(scenario==0),
+                "counting generated frames hid consecutive original losses");
+    }
+    // Try making room for the originals without changing the selected
+    // game multiplier, the prediction target or the latency ceiling.
+    {
+        GameRelief game;
+        game.protectOriginals(1000,1);
+        require(!game.skipScale(1000),"a single late window stopped a game scaler");
+        game.protectOriginals(2000,2);
+        require(game.skipScale(2000) && !game.resting(2000) && !game.reduced &&
+                game.limitSeconds(.09)==.09,"original protection changed interpolation or pacing");
+        game.protectOriginals(3000,0);
+        require(game.skipScale(31999) && !game.skipScale(32000),"game scaler did not retry");
+        game.protectOriginals(35000,2);
+        game.protectOriginals(42000,2);
+        require(game.skipScale(101999) && !game.skipScale(102000),"retry ignored renewed loss");
+        game.protectOriginals(105000,2);
+        require(game.skipScale(224999) && !game.skipScale(225000),"short retries kept stalling the game");
+        game.protectOriginals(228000,2);
+        require(game.skipScale(347999) && !game.skipScale(348000),"retry interval exceeded two minutes");
+        game.protectOriginals(410000,2);
+        require(!game.skipScale(440000),"healthy running did not reset the retry interval");
+        game.overloaded(411000,3);
+        require(game.overloaded(414000,3) && game.skipScale(465000) && !game.skipScale(474000),
+                "a break lost the scaler decision or kept it past recovery");
+    }
+    // When a real upscaling retry takes multiple refresh ticks and
+    // misses its actual turn, do not stall the screen for two more seconds.
+    {
+        GameRelief game;
+        game.scaledFrame(1200,60,70,90);
+        require(!game.skipScale(1300),"slowed normal scaling on a single expensive frame");
+        game.protectOriginals(2000,2);
+        game.scaledFrame(32100,60,5,65);
+        game.scaledFrame(32110,60,57,12);
+        game.scaledFrame(32120,0,57,65);
+        require(!game.skipScale(32200),"aborted a retry without physical timing evidence");
+        game.scaledFrame(32300,60,57.9,67.6);
+        require(game.skipScale(32301) && game.skipScale(92299) && !game.skipScale(92300),
+                "stalled retry waited for another extended loss");
+        game.scaledFrame(100000,60,100,100);
+        require(!game.skipScale(100001),"an old retry changed new work");
+    }
+    // Losing predicted frames alone must not turn off a working scaler.
+    // The game can also start missing originals after interpolation stops.
+    {
+        GameRelief game;
+        game.overloaded(0,3);
+        require(game.overloaded(1000,3) && !game.pauseScale, "resting disabled a healthy scaler");
+        game.observeRest(1000,0,0,60);
+        game.observeRest(2000,15,11,60);
+        require(!game.pauseScale,"a single late group suspended scaling");
+        game.observeRest(3000,30,26,60);
+        game.observeRest(4000,45,37,60);
+        require(!game.pauseScale,"a clean window retained earlier losses");
+        game.observeRest(5000,60,48,60);
+        require(game.pauseScale && game.originalLossWindows==2,"rest ignored sustained original loss");
+        game.observeRest(6000,75,63,60);
+        require(game.pauseScale && !game.originalLossWindows,"rest scaled too early or kept a stale warning");
+        require(game.overloaded(62000,3) && !game.pauseScale,"a later rest inherited a previous scaler failure");
+        game.observeRest(64000,80,20,60);
+        game.observeRest(65000,170,80,60);
+        game.observeRest(66000,260,140,60);
+        require(!game.pauseScale,"charged a 90 FPS input to a 60 Hz screen");
+        game.observeRest(67000,275,150,60);
+        game.observeRest(70000,320,181,60);
+        game.observeRest(71000,335,193,60);
+        require(!game.pauseScale,"idle time was counted as consecutive loss");
+        require(game.overloaded(190000,3,2) && game.pauseScale,"lost evidence at entry to rest");
+    }
     // One longer wait comes first. A break after another failure is twice as long, up to 16 minutes,
     // but a game that ran well for longer than its last break starts over.
     GameRelief relief;
@@ -949,6 +1038,77 @@ static void testGameRefreshJitter() {
             "two-period cutoff stopped expiring stale originals");
 }
 
+// When the CPU is ahead of the display, an overdue generated picture
+// must not lock out a newer actual capture. Replay a 30 -> 60 queue.
+static void testGameOriginalAdmission() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    const int64_t now=1000000000;
+    auto pic=[&](int i, int us, bool added) {
+        return DisplayQueueFrame{{i,60},now+1000*us,uint64_t(i),true,false,added};
+    };
+    std::vector<DisplayQueueFrame> q{pic(1,-24500,false),pic(2,-7800,true),
+                                     pic(3,8900,false),pic(4,25500,true)};
+    auto source=pic(5,42200,false);
+    RefreshHistory h;
+    h.observe(now-16666667); h.observe(now);
+    require(admitDisplayFrame(q,source,false,{})==DisplayAdmission::full, "admission fixture must be full");
+    require(!canRetireHead(q,source,now,h), "head is still an eligible original");
+    require(replaceableGamePhase(q,source,now)==1, "blocked a new source behind an overdue phase");
+    require(replaceableGamePhase(q,source,now-7800001)==q.size(), "evicted a future phase");
+    require(replaceableGamePhase(q,source,source.logicalTargetNs)==q.size(), "late replacement");
+    for (int i=0;i<4;++i) {
+        auto work=q;
+        work[i].redraw=true;
+        require(replaceableGamePhase(work,source,now)==q.size(), "evicted across a redraw");
+        work[i].redraw=false; work[i].counts=false;
+        require(replaceableGamePhase(work,source,now)==q.size(), "evicted unmeasured work");
+    }
+    auto incoming=source;
+    incoming.synthetic=true;
+    require(replaceableGamePhase(q,incoming,now)==q.size(), "admitted one phase over another");
+    incoming=source; incoming.redraw=true;
+    require(replaceableGamePhase(q,incoming,now)==q.size(), "redraw took a queue slot");
+    incoming=source; incoming.counts=false;
+    require(replaceableGamePhase(q,incoming,now)==q.size(), "unscored view evicted a phase");
+    incoming=source; incoming.pts=q.back().pts;
+    require(replaceableGamePhase(q,incoming,now)==q.size(), "non-advancing source");
+    incoming=source; incoming.logicalTargetNs=q.back().logicalTargetNs;
+    require(replaceableGamePhase(q,incoming,now)==q.size(), "non-advancing deadline");
+    q[1].synthetic=false;
+    require(replaceableGamePhase(q,source,now)==q.size(), "evicted a viable original");
+    q[0].synthetic=true;
+    require(replaceableGamePhase(q,source,now)==0, "missed an overdue head phase");
+    q.pop_back();
+    require(replaceableGamePhase(q,source,now)==q.size(), "displaced with spare capacity");
+}
+
+static void testGameSourceBacklog() {
+    using namespace sp;
+    using namespace spAirDisplayPolicyB;
+    constexpr int64_t now=1000000000;
+    auto pic=[&](int i) { return DisplayQueueFrame{{i,20},now-202100000+(i-1)*50000000,i+1u,true,false,false}; };
+    std::vector<DisplayQueueFrame> pending{pic(1),pic(2),pic(3),pic(4)};
+    auto incoming=pic(5);
+    require(canRefreshGameSources(pending,incoming,now),"a 200ms backlog blocked the current game source");
+    require(!canRefreshGameSources(pending,incoming,now-3000000),"future capture displaced due work");
+    require(!canRefreshGameSources(pending,pic(4),now),"repeated capture admitted");
+    for (auto &p:pending) {
+        p.redraw=true;
+        require(!canRefreshGameSources(pending,incoming,now),"redraw ignored");
+        p.redraw=false; p.synthetic=true;
+        require(!canRefreshGameSources(pending,incoming,now),"mixed queue treated as plain source");
+        p.synthetic=false;
+    }
+    for (int id=5;id<=18;++id) {
+        auto next=pic(id);
+        require(canRefreshGameSources(pending,next,next.logicalTargetNs),"lost a newer original during the stall");
+        pending.erase(pending.begin());
+        pending.push_back(next);
+        require(chooseDisplayFrame(pending,next.logicalTargetNs)==3,"resumed with old input");
+    }
+}
+
 static void testDisplayInterruption() {
     using namespace sp;
     using namespace spAirDisplayPolicyB;
@@ -1035,6 +1195,22 @@ static void testBurstSelection() {
         pair.apply(d,queue,now+tick,now+tick-36200000,now+tick-41000000);
         require(d.selected==1, "stale prediction displaced the next original");
     }
+    // The previous group was just over one tick late on every slot.
+    // Drop only the old midpoint when its real successor is already due,
+    // after a complete window of early handoffs. A burst still needs proof
+    // of its continuation and cannot use this shorter pair threshold.
+    for (bool burstMode : {false,true}) for (int jitter : {200000,2500000}) {
+        GameBurstSelection steady;
+        for (int i=0;i<8;++i) {
+            const int64_t display=now+i*tick, logical=display-tick-jitter;
+            const bool mid=i%2==1;
+            std::vector<DisplayQueueFrame> queue{
+                {{i+1,60},logical,1,true,false,mid},{{i+2,60},logical+tick,2,true,false,!mid}};
+            auto d=decide(queue,display,history.intervals,history.count,true,!burstMode);
+            steady.apply(d,queue,display,display-41000000,display-41000000-tick,burstMode);
+            require(d.selected==size_t(!burstMode && jitter==2500000 && i==7), "2x carried a full extra tick or moved a burst early");
+        }
+    }
     // CA may select a drawable just before the original's logical target.
     // The original is already in the queue and due by the frozen display.
     const auto sourceTarget = frames.front().logicalTargetNs;
@@ -1088,6 +1264,8 @@ int main() {
     testBurstSelection();
     testNativeSelection();
     testGameRefreshJitter();
+    testGameOriginalAdmission();
+    testGameSourceBacklog();
     testDisplayInterruption();
     testLargeDisplay();
     testGameOnBaseMac();

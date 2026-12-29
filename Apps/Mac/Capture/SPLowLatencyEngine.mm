@@ -11,6 +11,9 @@
 #include <cmath>
 #include <chrono>
 #include "SPLivePacing.hpp"
+#include "SPGameCadence.hpp"
+#include "SPFileMotionGuide.hpp"
+#include "SPGameMotionInput.hpp"
 
 static NSSize SPLLFitLiveSize(int width, int height, NSInteger maxDimension, NSInteger maxPixels) {
     double scale = std::min({1.0, (double)maxDimension / width, (double)maxDimension / height,
@@ -268,6 +271,44 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     return weight > 0 ? sum / weight : -1;
 }
 
+// The VT completion can outlive the active configuration. Keep scratch
+// textures with that submission and use them only on its serial queue.
+struct SPLiveGuide {
+    // The fitted game path uses the faster half-only VT configuration
+    // at the already admitted inference size. It never owns a capture.
+    SPLowLatencyEngine *midpoint=nil;
+    int captureWidth=0, captureHeight=0;
+    std::unique_ptr<SPFileMotionGuide> motion;
+    SPFileOutputPool outputs;
+    std::atomic<bool> enabled{true};
+    std::atomic<uint64_t> pairs{0};
+    ~SPLiveGuide() { [midpoint invalidate]; }
+
+    bool accepts(CVPixelBufferRef frame, OSType format) const {
+        return compatibleInput(frame,format) && CVPixelBufferGetWidth(frame)==size_t(captureWidth) &&
+            CVPixelBufferGetHeight(frame)==size_t(captureHeight);
+    }
+
+    static bool compatibleInput(CVPixelBufferRef frame, OSType format) {
+        if (!frame || CVPixelBufferGetPixelFormatType(frame)!=format || !CVPixelBufferGetIOSurface(frame)) return false;
+        // The midpoint is tagged for the SDR 709 capture configuration.
+        // The originals may omit optional attachments, but never mix
+        // samples from an explicitly different matrix or transfer curve.
+        auto compatible=[frame](CFStringRef key, CFStringRef expected) {
+            auto value=CVBufferCopyAttachment(frame,key,nullptr);
+            if (!value) return true;
+            const bool same=CFEqual(value,expected);
+            CFRelease(value);
+            return same;
+        };
+        return compatible(kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2) &&
+            compatible(kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2) &&
+            compatible(kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2) &&
+            !CVBufferHasAttachment(frame,kCVImageBufferMasteringDisplayColorVolumeKey) &&
+            !CVBufferHasAttachment(frame,kCVImageBufferContentLightLevelInfoKey);
+    }
+};
+
 @interface SPLowLatencyEngine ()
 - (BOOL)submitUncheckedPrevious:(CVPixelBufferRef)previous
                         current:(CVPixelBufferRef)current
@@ -277,12 +318,14 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                 currentIdentity:(uint64_t)currentID
                          phases:(NSArray<NSNumber *> *)phases
                           token:(uint64_t)token
+                   firstQuarter:(SPLiveFirstQuarter)firstQuarter
                      completion:(SPFRCPhasesCompletion)completion;
 @end
 
 @implementation SPLowLatencyEngine {
     VTFrameProcessor *_processor;
     SPLowLatencyEngine *_doubleRate, *_quadRate;
+    std::shared_ptr<SPLiveGuide> _liveGuide;
     VTLowLatencyFrameInterpolationConfiguration *_config;
     VTPixelTransferSessionRef _transfer;
     VTPixelTransferSessionRef _outputTransfer;
@@ -297,7 +340,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     NSString *_modelID;
     NSString *_preparationFallbackReason;
     double _verificationDelayForTesting;
-    BOOL _reuseFileInput;
+    BOOL _reuseFileInput, _fitGameMidpoint;
     SPOwnedPixelBuffer *_fileSource, *_fileInput;
     CMTime _fileInputPTS;
     uint32_t _fileInputSeed;
@@ -493,12 +536,26 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     SPLLPaintBar(b, _width / 3 + _width / 32, _width / 3 + _width / 32 + _width / 16);
     NSArray<NSNumber *> *phases = count == 4 ? @[@0.25, @0.375, @0.625, @0.75] :
         (count == 3 ? @[@0.25, @0.5, @0.75] : (count == 2 ? @[@0.375, @0.75] : @[@0.5]));
+    auto result=[self verifyPrevious:a current:b phases:phases elapsed:elapsed firstQuarter:nullptr];
+    CVPixelBufferRelease(a);
+    CVPixelBufferRelease(b);
+    return result;
+}
+
+- (nullable NSError *)verifyPrevious:(CVPixelBufferRef)a current:(CVPixelBufferRef)b
+                              phases:(NSArray<NSNumber *> *)phases elapsed:(double *)elapsed
+                        firstQuarter:(double *)quarter {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block NSError *failure = nil;
     const double delay = _verificationDelayForTesting;
     const auto start = std::chrono::steady_clock::now();
+    __block double first=0;
+    SPLiveFirstQuarter early=nil;
+    if (quarter) early=^(SPOwnedPixelBuffer *frame) {
+        if (frame) first=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    };
     BOOL submitted = [self submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30) previousIdentity:0 currentIdentity:0
-        phases:phases token:0 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
+        phases:phases token:0 firstQuarter:early completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
             (void)token; (void)seconds;
             failure = callError ?: (frames.count == phases.count ? nil : SPLLError(12, @"低延迟输出数量和相位不一致"));
             if (delay > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
@@ -509,8 +566,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     if (!submitted) result = SPLLError(15, @"低延迟验证推理未能提交");
     else if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) result = SPLLError(SPLLVerifyTimeoutCode, @"低延迟验证推理超时");
     else result = failure;
-    CVPixelBufferRelease(a);
-    CVPixelBufferRelease(b);
+    if (quarter && !result) *quarter = first;
     if (elapsed && !result) *elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return result;
 }
@@ -568,6 +624,8 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
             dispatch_async(_queue, ^{ [previous endSession]; });
         }
         [self clearFileInput];
+        _liveGuide.reset();
+        _fitGameMidpoint = NO;
         _processor = processor;
         _config = config;
         _frames = frames;
@@ -619,6 +677,107 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     return _liveReuseCount + _doubleRate.liveInputReuseCount + _quadRate.liveInputReuseCount;
 }
 
+// A fitted live comparison must include both adaptation and restoration,
+// at the same dimensions and pixel format for the two alternatives.
+static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int shift) {
+    auto b=SPLLCreate(width,height,format);
+    if (!b) return nil;
+    auto owner=[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:b];
+    if (CVPixelBufferLockBaseAddress(b,0)!=kCVReturnSuccess) return nil;
+    for (int p=0;p<2;++p) {
+        auto row=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b,p);
+        auto stride=CVPixelBufferGetBytesPerRowOfPlane(b,p);
+        for (int y=0;y<(height>>p);++y,row+=stride) {
+            if (p) memset(row,128,width);
+            else for (int x=0;x<width;++x) {
+                const bool bar=x>=width/3+shift && x<width/2+shift && y>height/3 && y<2*height/3;
+                row[x]=bar ? 215 : 32+(((x+shift)/7*39+y/11*17)&127);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(b,0);
+    return owner;
+}
+
+// Display-matched video or an independently moving native game crop.
+- (double)prepareLiveGuideForPhases:(int)count direct:(double)direct {
+    if (_restorePool) return direct;
+    return [self prepareGuideForPhases:count direct:direct width:_width height:_height displayHz:0];
+}
+
+- (void)prepareFittedGameGuideForPhases:(int)count width:(int)width height:(int)height displayHz:(double)hz {
+    if (!_restorePool || width<_width || height<_height || width>2*_width || height>2*_height ||
+        ((width|height)&1) || count<1 || count>3) return;
+    // A direct midpoint and a dedicated 2x fallback benefit from the
+    // same input filter. Neither needs an additional VT or Metal session.
+    if (_doubleRate) [_doubleRate prepareFittedGameGuideForPhases:1 width:width height:height displayHz:hz];
+    _fitGameMidpoint = _frames==1 && 2*width==3*_width && 2*height==3*_height;
+    if (count==1 || NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return;
+    [self prepareGuideForPhases:count direct:INFINITY width:width height:height displayHz:hz];
+}
+
+- (double)prepareGuideForPhases:(int)count direct:(double)direct width:(int)width height:(int)height displayHz:(double)hz {
+    // Level two accepts exactly the quarter/half/three-quarter group.
+    if ((_frames!=3 && !(_frames==2 && count==3)) || count<2 || count>4 ||
+        _sourceFormat!=_destFormat ||
+        (_sourceFormat!=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+         _sourceFormat!=kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) return direct;
+    auto device = MTLCreateSystemDefaultDevice();
+    auto library = [device newDefaultLibraryWithBundle:[NSBundle bundleForClass:SPLowLatencyEngine.class] error:nil];
+    auto guide = SPFileMotionGuide::make(device,library,width,height,_restorePool && count==3);
+    if (!guide) return direct;
+    auto plan=std::make_shared<SPLiveGuide>();
+    SPOwnedPixelBuffer *a=nil, *b=nil;
+    NSArray<NSNumber *> *positions=nil;
+    if (_restorePool) {
+        a=SPLLGameSample(width,height,_sourceFormat,0);
+        b=SPLLGameSample(width,height,_sourceFormat,12);
+        if (!a || !b) return direct;
+        positions=count==2 ? @[@.375,@.625] : @[@.25,@.5,@.75];
+        for (int i=0;i<2;++i) {
+            double elapsed=0;
+            if ([self verifyPrevious:a.buffer current:b.buffer phases:positions elapsed:&elapsed firstQuarter:nullptr]) return direct;
+            direct=std::min(direct,elapsed);
+        }
+        plan->midpoint=[SPLowLatencyEngine new];
+        if (![plan->midpoint prepareWidth:_width height:_height frames:1 error:nullptr]) return direct;
+        plan->captureWidth=width; plan->captureHeight=height;
+        if (count==2) positions=@[@(1./3),@(2./3)];
+    }
+    plan->motion=std::move(guide);
+    _liveGuide=plan;
+    // The first quarter can be handed to the presenter before the
+    // group. Time that same path, retaining the full throughput guard.
+    double timings[3], due[3];
+    for (int i=0;i<4;++i) {
+        double elapsed=0, first=0;
+        NSError *failure = positions
+            ? [self verifyPrevious:a.buffer current:b.buffer phases:positions elapsed:&elapsed
+                       firstQuarter:count==3 && hz>0 ? &first : nullptr]
+            : [self verifyPreparedSession:&elapsed phaseCount:count];
+        if (failure || !plan->enabled || plan->pairs.load()!=uint64_t(i+1)) {
+            _liveGuide.reset();
+            return direct;
+        }
+        if (i) {
+            timings[i-1]=elapsed;
+            due[i-1]=sp::gameGroupReadySeconds(elapsed,first,hz);
+        }
+    }
+    std::sort(timings,timings+3);
+    std::sort(due,due+3);
+    if (due[1]>=direct || timings[1]>1./30) {
+        _liveGuide.reset();
+        return direct;
+    }
+    plan->pairs=0;
+    if (positions) _liveVerificationSeconds=timings[1];
+    return timings[1];
+}
+
+- (uint64_t)liveGuidePairs { return _liveGuide ? _liveGuide->pairs.load() : 0; }
+- (BOOL)retainsLiveMotionPhases { return _liveGuide && _liveGuide->enabled; }
+
 - (void)enableAdjacentFileInputReuse { _reuseFileInput = YES; }
 
 - (void)clearFileInput {
@@ -647,6 +806,11 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     }
     CVPixelBufferRef destination = [_inputPool newBuffer];
     if (!destination) return NULL;
+    // This fit is only for motion estimation in a verified game plan.
+    // Leave other ratios, color conversions and file input to VT.
+    if (((_fitGameMidpoint && SPLiveGuide::compatibleInput(source,format)) ||
+         (_liveGuide && _liveGuide->midpoint && _liveGuide->accepts(source,format))) &&
+        sp::gameFit::resize(source,destination)) return destination;
     if (!_transfer && VTPixelTransferSessionCreate(kCFAllocatorDefault, &_transfer) != noErr) {
         CVPixelBufferRelease(destination);
         return NULL;
@@ -709,18 +873,34 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                 phases:(NSArray<NSNumber *> *)phases
                  token:(uint64_t)token
             completion:(SPFRCPhasesCompletion)completion {
+    return [self submitPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
+                previousIdentity:previousID currentIdentity:currentID phases:phases token:token
+                    firstQuarter:nil completion:completion];
+}
+
+- (BOOL)submitPrevious:(CVPixelBufferRef)previous
+               current:(CVPixelBufferRef)current
+           previousPTS:(CMTime)previousPTS
+            currentPTS:(CMTime)currentPTS
+      previousIdentity:(uint64_t)previousID
+       currentIdentity:(uint64_t)currentID
+                phases:(NSArray<NSNumber *> *)phases
+                 token:(uint64_t)token
+          firstQuarter:(SPLiveFirstQuarter)firstQuarter
+            completion:(SPFRCPhasesCompletion)completion {
     if (!CMTIME_IS_NUMERIC(previousPTS) || !CMTIME_IS_NUMERIC(currentPTS) || CMTimeCompare(previousPTS, currentPTS) >= 0) return NO;
     for (NSNumber *phase in phases) {
         float value = phase.floatValue;
         BOOL known = fabsf(value - 0.5f) < 0.0001f || (_frames >= 2 && (fabsf(value - 0.25f) < 0.0001f || fabsf(value - 0.75f) < 0.0001f));
         if (_frames == 3) {
             const float eighth = roundf(value * 8);
-            known = eighth >= 1 && eighth <= 7 && fabsf(value - eighth / 8) < 0.0001f;
+            known = eighth >= 1 && eighth <= 7 && (_liveGuide || fabsf(value - eighth / 8) < 0.0001f);
         }
         if (!known) return NO;
     }
     return [self submitUncheckedPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
-                        previousIdentity:previousID currentIdentity:currentID phases:phases token:token completion:completion];
+                        previousIdentity:previousID currentIdentity:currentID phases:phases token:token
+                            firstQuarter:firstQuarter completion:completion];
 }
 
 - (BOOL)submitUncheckedPrevious:(CVPixelBufferRef)previous
@@ -731,8 +911,15 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
                 currentIdentity:(uint64_t)currentID
                          phases:(NSArray<NSNumber *> *)phases
                           token:(uint64_t)token
+                   firstQuarter:(SPLiveFirstQuarter)firstQuarter
                      completion:(SPFRCPhasesCompletion)completion {
     if (!completion || !_processor || phases.count == 0 || phases.count > (_frames == 3 ? 4u : 3u)) return NO;
+    // A guide can render the true display instant. Keep an independently
+    // valid array for VT if that GPU operation cannot finish.
+    NSArray<NSNumber *> *requested = [phases copy];
+    auto plan = _liveGuide;
+    NSArray<NSNumber *> *native = plan ? SPFileMotionGuide::nativePhases(requested,true) : requested;
+    if (!native) return NO;
     // A fitted movie is processed in order. Reuse B from the last pair as
     // this A, but never infer identity solely from a repeated PTS or address.
     const bool reuse = _reuseFileInput && _fileInput && _fileSource.buffer == previous &&
@@ -779,106 +966,159 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     VTFrameProcessor *processor = _processor;
     SPLLBufferPool *phasePool = _phasePool;
     SPLLBufferPool *restorePool = _restorePool;
-    NSArray<NSNumber *> *phaseCopy = [phases copy];
+    const OSType outputFormat=_destFormat;
+    // Keep the two originals only for this in-flight reconstruction.
+    // A change of source format goes through the normal VT path.
+    SPOwnedPixelBuffer *left=nil, *right=nil;
+    if (plan && plan->midpoint && plan->enabled &&
+        (requested.count>1 || requested.firstObject.doubleValue!=.5) &&
+        plan->accepts(previous,_destFormat) && plan->accepts(current,_destFormat)) {
+        left=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:previous];
+        right=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:current];
+    }
     dispatch_async(_queue, ^{
-        if (seen != self->_epoch || !processor) {
+        const auto started = CFAbsoluteTimeGetCurrent();
+        void (^finish)(NSArray<SPOwnedPixelBuffer *> *, NSError *) = ^(NSArray<SPOwnedPixelBuffer *> *owned, NSError *error) {
             CVPixelBufferRelease(adaptedA);
             CVPixelBufferRelease(adaptedB);
-            completion(token, nil, 0, SPLLError(9, @"低延迟会话已结束"));
-            return;
-        }
-        if (@available(macOS 26.0, *)) {
-            VTFrameProcessorFrame *frameA = [[VTFrameProcessorFrame alloc] initWithBuffer:adaptedA presentationTimeStamp:previousPTS];
-            VTFrameProcessorFrame *frameB = [[VTFrameProcessorFrame alloc] initWithBuffer:adaptedB presentationTimeStamp:currentPTS];
-            NSMutableArray<VTFrameProcessorFrame *> *destinations = [NSMutableArray array];
-            NSMutableArray<SPOwnedPixelBuffer *> *owned = [NSMutableArray array];
-            BOOL built = frameA && frameB;
-            for (NSUInteger i = 0; built && i < phaseCopy.count; ++i) {
-                CVPixelBufferRef dst = [phasePool newBuffer];
-                float phase = phaseCopy[i].floatValue;
-                CMTime delta = CMTimeConvertScale(CMTimeSubtract(currentPTS, previousPTS), 1000000000,
-                                                   kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-                CMTime destinationPTS = CMTimeAdd(previousPTS, CMTimeMultiplyByFloat64(delta, phase));
-                VTFrameProcessorFrame *frame = dst ? [[VTFrameProcessorFrame alloc] initWithBuffer:dst presentationTimeStamp:destinationPTS] : nil;
-                if (!frame) {
-                    if (dst) CVPixelBufferRelease(dst);
-                    built = NO;
-                    break;
-                }
-                [destinations addObject:frame];
-                [owned addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:dst]];
-            }
-            VTLowLatencyFrameInterpolationParameters *params = built
-                ? [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:frameB
-                                                                           previousFrame:frameA
-                                                                      interpolationPhase:phaseCopy
-                                                                       destinationFrames:destinations]
-                : nil;
-            if (!params) {
-                CVPixelBufferRelease(adaptedA);
-                CVPixelBufferRelease(adaptedB);
-                completion(token, nil, 0, SPLLError(10, @"低延迟参数创建失败"));
+            double seconds = MAX(0, CFAbsoluteTimeGetCurrent() - started);
+            if (seen != self->_epoch) {
+                completion(token, nil, seconds, SPLLError(11, @"低延迟结果属于旧会话"));
                 return;
             }
-            auto *once = new std::atomic<int>(0);
-            CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
-            [processor processWithParameters:params completionHandler:^(id<VTFrameProcessorParameters> done, NSError *error) {
-                (void)done;
-                if (once->exchange(1) != 0) return;
-                delete once;
-                CVPixelBufferRelease(adaptedA);
-                CVPixelBufferRelease(adaptedB);
-                double seconds = MAX(0, CFAbsoluteTimeGetCurrent() - started);
+            if (error) {
+                completion(token, nil, seconds, error);
+                return;
+            }
+            if (owned.count != requested.count) {
+                completion(token, nil, seconds, SPLLError(12, @"低延迟输出数量和相位不一致"));
+                return;
+            }
+            if (!restorePool || (left && CVPixelBufferGetPixelFormatType(owned.firstObject.buffer)==outputFormat &&
+                CVPixelBufferGetWidth(owned.firstObject.buffer)==size_t(plan->captureWidth) &&
+                CVPixelBufferGetHeight(owned.firstObject.buffer)==size_t(plan->captureHeight))) {
+                completion(token, owned, seconds, nil);
+                return;
+            }
+            // Keep output geometry equal to the captured source. The output
+            // transfer has its own serial queue/session, separate from adapt:.
+            dispatch_async(self->_queue, ^{
                 if (seen != self->_epoch) {
                     completion(token, nil, seconds, SPLLError(11, @"低延迟结果属于旧会话"));
                     return;
                 }
-                if (error) {
-                    completion(token, nil, seconds, error);
-                    return;
-                }
-                if (owned.count != phaseCopy.count) {
-                    completion(token, nil, seconds, SPLLError(12, @"低延迟输出数量和相位不一致"));
-                    return;
-                }
-                if (!restorePool) {
-                    completion(token, owned, seconds, nil);
-                    return;
-                }
-                // Keep output geometry equal to the captured source. The output
-                // transfer has its own serial queue/session, separate from adapt:.
-                dispatch_async(self->_queue, ^{
-                    if (seen != self->_epoch) {
-                        completion(token, nil, seconds, SPLLError(11, @"低延迟结果属于旧会话"));
+                NSMutableArray<SPOwnedPixelBuffer *> *restored = [NSMutableArray array];
+                if (!self->_outputTransfer) VTPixelTransferSessionCreate(kCFAllocatorDefault, &self->_outputTransfer);
+                for (SPOwnedPixelBuffer *output in owned) {
+                    CVPixelBufferRef dst = [restorePool newBuffer];
+                    if (!dst || !self->_outputTransfer ||
+                        VTPixelTransferSessionTransferImage(self->_outputTransfer, output.buffer, dst) != noErr) {
+                        if (dst) CVPixelBufferRelease(dst);
+                        completion(token, nil, MAX(0, CFAbsoluteTimeGetCurrent() - started),
+                                   SPLLError(13, @"低延迟插帧输出尺寸恢复失败"));
                         return;
                     }
-                    NSMutableArray<SPOwnedPixelBuffer *> *restored = [NSMutableArray array];
-                    if (!self->_outputTransfer) VTPixelTransferSessionCreate(kCFAllocatorDefault, &self->_outputTransfer);
-                    for (SPOwnedPixelBuffer *output in owned) {
-                        CVPixelBufferRef dst = [restorePool newBuffer];
-                        if (!dst || !self->_outputTransfer ||
-                            VTPixelTransferSessionTransferImage(self->_outputTransfer, output.buffer, dst) != noErr) {
-                            if (dst) CVPixelBufferRelease(dst);
-                            completion(token, nil, MAX(0, CFAbsoluteTimeGetCurrent() - started),
-                                       SPLLError(13, @"低延迟插帧输出尺寸恢复失败"));
-                            return;
-                        }
-                        SPLLAttach709(dst);
-                        [restored addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:dst]];
-                    }
-                    completion(token, restored, MAX(0, CFAbsoluteTimeGetCurrent() - started), nil);
-                });
-            }];
+                    SPLLAttach709(dst);
+                    [restored addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:dst]];
+                }
+                completion(token, restored, MAX(0, CFAbsoluteTimeGetCurrent() - started), nil);
+            });
+        };
+        if (seen != self->_epoch || !processor) {
+            finish(nil, SPLLError(9, @"低延迟会话已结束"));
             return;
         }
-        CVPixelBufferRelease(adaptedA);
-        CVPixelBufferRelease(adaptedB);
-        completion(token, nil, 0, SPLLError(8, @"Apple 低延迟插帧需要 macOS 26"));
+        if (@available(macOS 26.0, *)) {
+            typedef void (^Result)(NSArray<SPOwnedPixelBuffer *> *, NSError *);
+            auto process = ^(NSArray<NSNumber *> *phaseCopy, Result result) {
+                VTFrameProcessorFrame *frameA = [[VTFrameProcessorFrame alloc] initWithBuffer:adaptedA presentationTimeStamp:previousPTS];
+                VTFrameProcessorFrame *frameB = [[VTFrameProcessorFrame alloc] initWithBuffer:adaptedB presentationTimeStamp:currentPTS];
+                NSMutableArray<VTFrameProcessorFrame *> *destinations = [NSMutableArray array];
+                NSMutableArray<SPOwnedPixelBuffer *> *owned = [NSMutableArray array];
+                BOOL built = frameA && frameB;
+                for (NSUInteger i = 0; built && i < phaseCopy.count; ++i) {
+                    CVPixelBufferRef dst = [phasePool newBuffer];
+                    float phase = phaseCopy[i].floatValue;
+                    CMTime delta = CMTimeConvertScale(CMTimeSubtract(currentPTS, previousPTS), 1000000000,
+                                                       kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+                    CMTime destinationPTS = CMTimeAdd(previousPTS, CMTimeMultiplyByFloat64(delta, phase));
+                    VTFrameProcessorFrame *frame = dst ? [[VTFrameProcessorFrame alloc] initWithBuffer:dst presentationTimeStamp:destinationPTS] : nil;
+                    if (!frame) {
+                        if (dst) CVPixelBufferRelease(dst);
+                        built = NO;
+                        break;
+                    }
+                    [destinations addObject:frame];
+                    [owned addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:dst]];
+                }
+                VTLowLatencyFrameInterpolationParameters *params = built
+                    ? [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:frameB
+                                                                               previousFrame:frameA
+                                                                          interpolationPhase:phaseCopy
+                                                                           destinationFrames:destinations]
+                    : nil;
+                if (!params) {
+                    result(nil, SPLLError(10, @"低延迟参数创建失败"));
+                    return;
+                }
+                auto once=std::make_shared<std::atomic<bool>>(false);
+                [processor processWithParameters:params completionHandler:^(id<VTFrameProcessorParameters>, NSError *error) {
+                    if (!once->exchange(true)) result(owned,error);
+                }];
+            };
+            if (!plan || !plan->enabled || (plan->midpoint && !left) ||
+                (requested.count==1 && requested.firstObject.doubleValue==.5)) {
+                process(native,finish);
+                return;
+            }
+            // Same two VT-ready inputs, one midpoint and a common field.
+            // An incomplete render gets exactly one direct attempt. Never
+            // resubmit an old pair to a new session or its adaptation cache.
+            __block SPOwnedPixelBuffer *early=nil;
+            Result ready=^(NSArray<SPOwnedPixelBuffer *> *middle, NSError *error) {
+                dispatch_async(self->_queue, ^{
+                    if (seen!=self->_epoch) { finish(nil,nil); return; }
+                    NSArray<SPOwnedPixelBuffer *> *frames=nil;
+                    if (!error && middle.count==1 && plan->enabled) {
+                        frames=plan->motion->render(left ? left.buffer : adaptedA,middle.firstObject,
+                            right ? right.buffer : adaptedB,early ? @[@.5,@.75] : requested,plan->outputs,
+                            left ? SPFileMotionGuide::Midpoint::fittedGame : SPFileMotionGuide::Midpoint::native);
+                        if (early && frames.count==2) frames=@[early,frames[0],frames[1]];
+                    }
+                    if (frames.count==requested.count) {
+                        ++plan->pairs;
+                        finish(frames,nil);
+                    } else if (seen==self->_epoch) {
+                        plan->enabled=false;
+                        process(native,finish);
+                    } else finish(nil,nil);
+                });
+            };
+            if (!left) {
+                process(@[@.5],ready);
+            } else if (![plan->midpoint submitPrevious:adaptedA current:adaptedB
+                previousPTS:previousPTS currentPTS:currentPTS phases:@[@.5] token:token
+                completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *middle, double, NSError *error) {
+                    ready(middle,error);
+                }]) {
+                plan->enabled=false;
+                process(native,finish);
+            } else if (firstQuarter && [requested isEqualToArray:@[@.25,@.5,@.75]]) {
+                // The midpoint runs on its own VT queue. Its callback joins
+                // this serial queue after the early pass releases the field.
+                early=plan->motion->firstQuarter(left.buffer,right.buffer,plan->outputs);
+                if (early && seen==self->_epoch) firstQuarter(early);
+            }
+            return;
+        }
+        finish(nil, SPLLError(8, @"Apple 低延迟插帧需要 macOS 26"));
     });
     return YES;
 }
 
 - (void)invalidate {
+    _liveGuide.reset();
+    _fitGameMidpoint = NO;
     [_doubleRate invalidate]; _doubleRate = nil;
     [_quadRate invalidate]; _quadRate = nil;
     _epoch += 1;
@@ -916,7 +1156,7 @@ static double SPLLCenter(CVPixelBufferRef buffer) {
     __block NSError *error = nil;
     __block double latency = 0;
     BOOL submitted = unchecked
-        ? [engine submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30) previousIdentity:0 currentIdentity:0 phases:phases token:1 completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
+        ? [engine submitUncheckedPrevious:a current:b previousPTS:CMTimeMake(0, 30) currentPTS:CMTimeMake(1, 30) previousIdentity:0 currentIdentity:0 phases:phases token:1 firstQuarter:nil completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *frames, double seconds, NSError *callError) {
         (void)token;
         outputs = frames;
         error = callError;

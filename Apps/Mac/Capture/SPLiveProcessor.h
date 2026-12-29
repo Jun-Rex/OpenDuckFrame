@@ -37,6 +37,7 @@ typedef NS_ENUM(NSInteger, SPLiveScaleEngine) {
     SPLiveScaleBilinear = 10,
     SPLiveScaleEdgeAdaptive = 11,
     SPLiveScaleCatmullRom = 12,
+    SPLiveScaleFSR1 = 13,
 };
 
 typedef NS_ENUM(NSInteger, SPLiveViewMode) {

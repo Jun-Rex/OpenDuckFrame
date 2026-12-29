@@ -28,6 +28,42 @@ SPOwnedPixelBuffer *picture(SPFileOutputPool &pool, OSType format, int offset, i
     return [[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:b];
 }
 
+void earlyGame(SPFileMotionGuide &ordinary, SPFileMotionGuide &game, OSType fmt) {
+    SPFileOutputPool inputs,outputs;
+    auto a=picture(inputs,fmt,0), b=picture(inputs,fmt,16);
+    auto wrong=picture(inputs,fmt==video ? full : video,16);
+    assert(!ordinary.firstQuarter(a.buffer,b.buffer,outputs));
+    assert(!game.firstQuarter(a.buffer,wrong.buffer,outputs));
+    auto first=game.firstQuarter(a.buffer,b.buffer,outputs);
+    auto mid=picture(inputs,fmt,8);
+    auto group=game.render(a.buffer,mid,b.buffer,@[@.5,@.75],outputs);
+    assert(first && group.count==2 && group.firstObject==mid);
+    auto buffer=first.buffer;
+    assert(buffer!=a.buffer && buffer!=b.buffer && CVPixelBufferGetPixelFormatType(buffer)==fmt);
+    assert(!CVPixelBufferLockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly));
+    auto base=(const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer,0);
+    const auto stride=CVPixelBufferGetBytesPerRowOfPlane(buffer,0);
+    int total=0,repeat=0;
+    for(int y=16;y<h-16;++y) for(int x=20;x<w-20;++x) {
+        const int target=pattern(x+4,y);
+        total+=abs(base[y*stride+x]-target);
+        repeat+=abs(pattern(x,y)-target);
+    }
+    CVPixelBufferUnlockBaseAddress(buffer,kCVPixelBufferLock_ReadOnly);
+    printf("Game first quarter %08x absolute error %d vs hold %d\n",fmt,total,repeat);
+    assert(total<repeat/2);
+    auto still=game.firstQuarter(a.buffer,a.buffer,outputs);
+    assert(still && !CVPixelBufferLockBaseAddress(still.buffer,kCVPixelBufferLock_ReadOnly));
+    for(int p=0;p<2;++p) {
+        auto row=(const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(still.buffer,p);
+        for(int y=0;y<(h>>p);++y) {
+            for(int x=0;x<w;++x) assert(row[x]==(p ? ((x&1) ? 161 : 101) : pattern(x,y)));
+            row+=CVPixelBufferGetBytesPerRowOfPlane(still.buffer,p);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(still.buffer,kCVPixelBufferLock_ReadOnly);
+}
+
 void fitted(SPFileMotionGuide &guide, OSType format) {
     SPFileOutputPool inputs,outputs;
     auto a=picture(inputs,format,-1,2), b=picture(inputs,format,-1,2);
@@ -248,6 +284,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     run(*guide,full);
     fittedGame(*guide,video);
     fittedGame(*guide,full);
+    auto game=SPFileMotionGuide::make(device,library,w,h,true);
+    assert(game);
+    for (auto fmt:{video,full}) earlyGame(*guide,*game,fmt);
     auto large=SPFileMotionGuide::make(device,library,2*w,2*h);
     assert(large);
     fitted(*large,video);

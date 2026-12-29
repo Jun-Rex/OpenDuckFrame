@@ -257,6 +257,13 @@ static void fractionalGamePhases(int source, int cap) {
 // The forecast emitted at B must occupy precisely the first slot that VT
 // would otherwise supply when C arrives. Quantization affects only VT input.
 static void forecastSlots() {
+    // A 28 ms group, leading frame in 12 ms, beats a 19 ms direct
+    // group at 60 Hz, but not at 120 Hz. No early delivery, no credit.
+    assert(gameGroupReadySeconds(.028,.012,60)==.012);
+    assert(gameGroupReadySeconds(.028,.012,120)>.019);
+    assert(gameGroupReadySeconds(.028,.020,60)==.020);
+    assert(gameGroupReadySeconds(.028,0,60)==.028);
+    assert(gameGroupReadySeconds(.028,.012,0)==.028);
     for (int m : {2,3,4}) for (bool adaptive : {false,true}) {
         const int source = 120 / m;
         const double interval = 1. / source;

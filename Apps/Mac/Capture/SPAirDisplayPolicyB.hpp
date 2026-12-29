@@ -157,8 +157,13 @@ struct GameBurstSelection {
                 --d.selected;
             return;
         }
+        // At 2x the due successor is the next original. A full extra
+        // refresh can persist even after every picture has been ready
+        // a tick early. Leave an eighth of a tick for phase jitter. A
+        // longer burst still needs the wider margin and continuation.
+        const __int128 lag = requireContinuation ? tick * 3 / 2 : tick * 9 / 8;
         if (spareSlots < window || slot + 1 >= d.prefixCount ||
-            frame.logicalTargetNs >= displayNs - tick * 3 / 2) return;
+            frame.logicalTargetNs >= displayNs - lag) return;
         const auto &next = frames[slot + 1];
         // A mixed burst can have two early groups and then no forecast.
         // Jumping to the original now would merely leave the next display
@@ -216,6 +221,40 @@ inline bool canRetireHead(const std::vector<sp::DisplayQueueFrame> &pending,
     if (incoming.logicalTargetNs <= last) return false;
     const auto choice = decide(pending, nowNs, refresh.intervals, refresh.count, true, false, 0, minimumNs);
     return choice.refreshPeriodNs > 0 && choice.prefixCount >= 2 && choice.selected > 0;
+}
+
+// If a live game's oldest original still has a display slot, leave
+// it alone. Make room for the next on-time original only by retiring
+// the earliest synthetic picture whose own target has already passed.
+inline std::size_t replaceableGamePhase(const std::vector<sp::DisplayQueueFrame> &pending,
+                                        sp::DisplayQueueFrame source, int64_t nowNs) {
+    const auto none = pending.size();
+    if (none != sp::displayQueueCapacity || !source.counts || source.redraw || source.synthetic ||
+        source.logicalTargetNs <= nowNs || sp::spCmp(source.pts, pending.back().pts) <= 0) return none;
+    std::size_t candidate = none;
+    int64_t last = 0;
+    for (std::size_t i = 0; i < none; ++i) {
+        const auto &p = pending[i];
+        if (p.redraw || !p.counts || p.logicalTargetNs <= last) return none;
+        if (candidate == none && p.synthetic && p.logicalTargetNs <= nowNs) candidate = i;
+        last = p.logicalTargetNs;
+    }
+    return source.logicalTargetNs > last ? candidate : none;
+}
+
+// While interpolation rests, the presenter uses the latest due
+// original. Once all four sources and the next one are already due,
+// the oldest cannot win another display slot, even after a stall.
+inline bool canRefreshGameSources(const std::vector<sp::DisplayQueueFrame> &pending,
+                                  sp::DisplayQueueFrame incoming, int64_t nowNs) {
+    if (pending.size() != sp::displayQueueCapacity || incoming.redraw || incoming.synthetic || !incoming.counts ||
+        incoming.logicalTargetNs > nowNs || sp::spCmp(incoming.pts, pending.back().pts) <= 0) return false;
+    int64_t last = 0;
+    for (const auto &p : pending) {
+        if (!p.counts || p.redraw || p.synthetic || p.logicalTargetNs <= last) return false;
+        last = p.logicalTargetNs;
+    }
+    return last < incoming.logicalTargetNs;
 }
 
 } // namespace spAirDisplayPolicyB
