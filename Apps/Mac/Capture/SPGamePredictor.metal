@@ -335,8 +335,9 @@ kernel void spGameWarp(texture2d<float> previous [[texture(0)]],
                        texture2d<float,access::write> output [[texture(4)]],
                        texture2d<float> previousUV [[texture(5)]],
                        constant uint4 &settings [[buffer(0)]],
-                       device const float4 &pan [[buffer(2)]],
+                       device const GamePan &cameraMatch [[buffer(2)]],
                        uint2 pixel [[thread_position_in_grid]]) {
+    float4 pan = cameraMatch.motion;
     float2 p = float2(pixel) + 0.5f;
     // The motion field, mouse correction and matching checks use the same
     // half-step units for every rate. Scale only the actual projection.
@@ -510,6 +511,26 @@ kernel void spGameWarp(texture2d<float> previous [[texture(0)]],
         float y = video ? (result.x * 255 - 16) / 219 : result.x;
         float2 pos = (p + float2(settings.z * 0.5f,0)) * 0.5f;
         float2 chroma = recover ? previousUV.sample(linearPixels,pos).rg : uv.sample(linearPixels,pos).rg;
+        // NV12's first plane carries only luma. A color pattern can
+        // still move across a flat tone. Require a well-supported pan
+        // and two matching chroma correspondences before projecting it.
+        if (here.r == last.r && cameraMatch.support >= .625f && any(pan.xy != 0)) {
+            float2 old = previousUV.sample(linearPixels,pos).rg;
+            float change = distance(chroma,old);
+            if (change > 2.f/255) {
+                float2 q = p + (pan.xy*.5f + pan.zw)*stepScale;
+                float2 a = p + pan.xy, b = q + pan.xy;
+                float2 limit = float2(current.get_width(),current.get_height()) - .5f;
+                if (all(min(min(q,a),b) >= .5f) && all(max(max(q,a),b) <= limit) &&
+                    abs(current.sample(linearPixels,q).r - here.r) <= 1.f/255) {
+                    float2 back = pan.xy*.5f, to = pos + (q-p)*.5f;
+                    float2 candidate = uv.sample(linearPixels,to).rg;
+                    float error = max(distance(chroma,previousUV.sample(linearPixels,pos+back).rg),
+                                      distance(candidate,previousUV.sample(linearPixels,to+back).rg));
+                    if (error < min(3.f/255,change*.25f)) chroma = candidate;
+                }
+            }
+        }
         float2 c = (chroma * 255 - 128) / (video ? 224.0f : 255.0f);
         float3 rgb = settings.y ? float3(1.402f*c.y, -0.344136f*c.x - 0.714136f*c.y, 1.772f*c.x)
                                 : float3(1.5748f*c.y, -0.187324f*c.x - 0.468124f*c.y, 1.8556f*c.x);

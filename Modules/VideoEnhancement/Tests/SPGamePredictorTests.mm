@@ -310,6 +310,65 @@ static void testCrossing(SPGamePredictor *predictor, bool textured) {
     assert(entering/edge < 36.);
 }
 
+// The colored strip moves with the textured background but has
+// constant luma. The block on its left is a fixed HUD of the same
+// brightness. Compare the red or blue channel to the actual future position.
+static void testIsoluminantPan(SPGamePredictor *predictor, OSType format, bool left, int dx, int rate,
+                               bool red, bool sd) {
+    const int w=640, h=360;
+    const bool limited = format==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    auto stripe=[](int x) { return 128 + int(std::round(37*std::sin(x*.47)+12*std::cos(x*.19))); };
+    auto input=[&](int at) {
+        auto b=frame(format,w,h,at,0);
+        if (sd) CVBufferSetAttachment(b,kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_601_4,kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(b,kCVImageBufferChromaLocationTopFieldKey,
+            left ? kCVImageBufferChromaLocation_Left : kCVImageBufferChromaLocation_Center,
+            kCVAttachmentMode_ShouldPropagate);
+        assert(!CVPixelBufferLockBaseAddress(b,0));
+        auto plane=[&](int p,int y) {
+            return static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(b,p))+
+                y*CVPixelBufferGetBytesPerRowOfPlane(b,p);
+        };
+        for (int y=80;y<144;++y) {
+            memset(plane(0,y),128,w);
+            if (y&1) continue;
+            for (int x=0;x<w;x+=2)
+                plane(1,y/2)[x+red]=(x>=48 && x<128) ? stripe(x/2+83) : stripe((x-at)/2);
+        }
+        CVPixelBufferUnlockBaseAddress(b,0);
+        return b;
+    };
+    auto a=input(-dx), b=input(0);
+    NSError *error=nil;
+    auto output=[predictor copyPredictionFrom:a current:b phase:1./rate mouseDeltaX:0 mouseDeltaY:0 error:&error];
+    assert(output && !error && std::abs(predictor.lastSceneMotion.x-dx)<.1);
+    assert(!CVPixelBufferLockBaseAddress(output,kCVPixelBufferLock_ReadOnly));
+    const auto row=static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(output))+
+        110*CVPixelBufferGetBytesPerRow(output);
+    auto channel=[&](int x,int shift) {
+        double p=(x+.5+(left?.5:0)-shift)*.5-.5;
+        int i=int(std::floor(p));
+        double u=stripe(i)+(p-i)*(stripe(i+1)-stripe(i));
+        double luma=limited ? (128.-16)/219 : 128./255;
+        double gain=red ? (sd ? 1.402 : 1.5748) : (sd ? 1.772 : 1.8556);
+        return int(std::lround(255*(luma+gain*(u-128)/(limited?224:255))));
+    };
+    double hold=0, predicted=0;
+    int hudError=0;
+    for (int x=176;x<608;++x) {
+        hold+=std::abs(channel(x,dx/rate)-channel(x,0));
+        predicted+=std::abs(channel(x,dx/rate)-row[x*4+(red?2:0)]);
+    }
+    for (int x=52;x<124;++x) hudError=std::max(hudError,std::abs(channel(x,-166)-row[x*4+(red?2:0)]));
+    CVPixelBufferUnlockBaseAddress(output,kCVPixelBufferLock_ReadOnly);
+    for (auto p:{a,b,output}) CVPixelBufferRelease(p);
+    std::printf("Same luma, %u %s %d left=%d move=%d %dx hold %.3f predicted %.3f HUD max %d\n",
+               format,red?"Cr":"Cb",sd?601:709,left,dx,rate,hold/432,predicted/432,hudError);
+    fflush(stdout);
+    assert(hold>432*10 && predicted<hold*.15 && hudError<=1);
+}
+
 int main() { @autoreleasepool {
     NSError *error=nil;
     auto *predictor = [[SPGamePredictor alloc] initWithDevice:MTLCreateSystemDefaultDevice() error:&error];
@@ -320,6 +379,10 @@ int main() { @autoreleasepool {
     test(predictor,kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,640,364,-4,-8);
     test(predictor,kCVPixelFormatType_32BGRA,640,360,12,-12,3);
     test(predictor,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,640,360,-12,12,4);
+    for (auto format:{kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,kCVPixelFormatType_420YpCbCr8BiPlanarFullRange})
+        for (int rate:{2,3,4}) for (bool left:{false,true})
+            for (bool red:{false,true}) for (bool sd:{false,true})
+                testIsoluminantPan(predictor,format,left,left ? -12 : 12,rate,red,sd);
     testDisocclusion(predictor);
     testCrossing(predictor,false);
     testCrossing(predictor,true);

@@ -132,7 +132,17 @@ static void testBudgetRecovery(SPGamePredictor *p) {
         CVPixelBufferRelease(scene.predict(p));
         assert([p.motionBackend isEqual:backend]);
     };
-    check(@"coreml");
+    // The quality samples above may already have consumed part of the
+    // eight-search window or increased the retry interval. Establish the
+    // initial state with measured on-time Core ML results, including warp.
+    int onTime=0;
+    for(int i=0;i<160 && onTime<8;++i) @autoreleasepool {
+        CVPixelBufferRelease(scene.predict(p));
+        const bool neural=[p.motionBackend isEqual:@"coreml"];
+        onTime=neural && p.lastMilliseconds<=p.motionBudgetMilliseconds ? onTime+1 : 0;
+        if(!neural) [NSThread sleepForTimeInterval:.05];
+    }
+    assert(onTime==8);
     p.motionBudgetMilliseconds=.001;
     for(int i=0;i<3;++i) check(@"coreml");
     p.motionBudgetMilliseconds=50;
