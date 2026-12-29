@@ -120,7 +120,8 @@ inline SPRateRequest spLiveDisplayRate(int fps, double hz, double ratio, int mul
 // Keep the nearest original on the grid even at a cut. Only the intervening
 // motion samples become holds. A pause starts a new grid without a backlog.
 inline SPSchedulePushResult spPushDisplayFrame(SPRateScheduler &scheduler, SPRateRequest rate,
-                                               SPScheduleInput input, bool discontinuity) {
+                                               SPScheduleInput input, bool discontinuity,
+                                               bool retainMotionPhase = false) {
     if (discontinuity) scheduler.reset(rate, input.generation, {1, 2});
     const bool cut = input.sceneCutBefore;
     input.sceneCutBefore = false;
@@ -135,7 +136,7 @@ inline SPSchedulePushResult spPushDisplayFrame(SPRateScheduler &scheduler, SPRat
             event.frameA = event.sourceIdentity;
             event.frameB = 0;
             event.phase = {};
-        } else {
+        } else if (!retainMotionPhase) {
             event.phase = spMake(eighth, 8);
         }
     }

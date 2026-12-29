@@ -12,7 +12,7 @@ static void target(double fps, double hz, double ratio, int64_t n, int64_t d) {
         assert(false);
     }
 }
-static void timeline(int source, int hz, double limit, int expected) {
+static void timeline(int source, int hz, double limit, int expected, bool motion) {
     VideoCadenceClock clock;
     clock.start(source, 123456789000LL, 123456789000LL);
     SPRateScheduler scheduler;
@@ -23,7 +23,7 @@ static void timeline(int source, int hz, double limit, int expected) {
     for (int i = 0; i <= source; ++i) {
         SPScheduleInput input{clock.pts(i), uint64_t(i + 1), 7};
         auto result = rate.kind == SPRateKind::FixedFPS
-            ? spPushDisplayFrame(scheduler, rate, input, false) : scheduler.push(input);
+            ? spPushDisplayFrame(scheduler, rate, input, false, motion) : scheduler.push(input);
         assert(result.reject == SPScheduleReject::None);
         int previous = 0, phases = 0, originals = 0;
         for (const auto &event : result.events) {
@@ -32,10 +32,11 @@ static void timeline(int source, int hz, double limit, int expected) {
             assert(spCmp(offset, {tick++, expected}) == 0);
             if (event.action == SPScheduleAction::Interpolate) {
                 const auto phase = spNearestEighth(event.phase);
-                assert(spCmp(event.phase, {phase, 8}) == 0);
                 SPRational into;
                 assert(spSub(event.pts, clock.pts(i-1), into));
-                assert(phase == spNearestEighth({into.num * source, into.den}));
+                const SPRational exact{into.num*source,into.den};
+                assert(phase == spNearestEighth(exact));
+                assert(spCmp(event.phase, motion ? exact : SPRational{phase,8}) == 0);
                 ++phases;
                 assert(phase > previous && phase < 8);
                 assert(event.frameA == input.identity - 1 && event.frameB == input.identity);
@@ -211,6 +212,9 @@ static void gameFill(int source, int display, int target, int expected, bool red
             }
         }
     }
+    if (originals!=10*source+1 || synthetic!=10*(expected-source))
+        std::fprintf(stderr,"%d fps on %d Hz, cap %d: %d originals + %d generated, wanted %d fps\n",
+                     source,display,target,originals,synthetic,expected);
     assert(originals==10*source+1 && synthetic==10*(expected-source));
     assert(game.midpoint()==(expected==source*2));
     assert(game.forecastMultiplier()==(expected==source || expected%source ? 0 : expected/source));
@@ -219,6 +223,35 @@ static void gameFill(int source, int display, int target, int expected, bool red
     if(expected==source) assert(!game.leadSeconds(1./source));
     else assert(game.workRate(source)==std::min(source,expected-source));
     if(game.grid()) assert(game.leadSeconds(1./source)>0);
+}
+
+// The exact time matters for an adaptive grid too. Keep the same
+// original slots and an independently valid eighth for direct VT.
+static void fractionalGamePhases(int source, int cap) {
+    SPRateScheduler hardware, guided;
+    assert(hardware.reset({},1,{1,2}) && guided.reset({},1,{1,2}));
+    GameCadence vt, gpu;
+    int finer=0;
+    for (int i=0;i<=source*3;++i) {
+        const SPScheduleInput input{{i,source},uint64_t(i+1),1};
+        const auto a=vt.push(hardware,input,240,cap,false);
+        const auto b=gpu.push(guided,input,240,cap,false,false,true);
+        assert(a.reject==SPScheduleReject::None && b.reject==a.reject && a.events.size()==b.events.size());
+        int previous=0;
+        for (size_t j=0;j<a.events.size();++j) {
+            const auto &x=a.events[j], &y=b.events[j];
+            assert(x.action==y.action && !spCmp(x.pts,y.pts) && x.sourceIdentity==y.sourceIdentity);
+            if (y.action!=SPScheduleAction::Interpolate) continue;
+            SPRational offset{};
+            assert(spSub(y.pts,{i-1,source},offset));
+            assert(!spCmp(y.phase,{offset.num*source,offset.den}));
+            const int eighth=spNearestEighth(y.phase);
+            assert(eighth>previous && eighth<8 && !spCmp(x.phase,{eighth,8}));
+            previous=eighth;
+            if (spCmp(x.phase,y.phase)) ++finer;
+        }
+    }
+    assert(finer>0);
 }
 
 // The forecast emitted at B must occupy precisely the first slot that VT
@@ -482,10 +515,26 @@ int main() {
     gameFill(40,60,0,60);
     gameFill(120,120,0,120);
     gameFill(60,120,90,90);
+    gameFill(15,60,45,45);
+    gameFill(30,60,45,45);
+    gameFill(24,60,48,48);
+    gameFill(30,60,50,50);
+    gameFill(40,120,72,72);
+    gameFill(30,60,72,60);
+    gameFill(120,240,239,239);
+    gameFill(80,240,239,239);
+    gameFill(60,240,239,239);
+    gameFill(120,240,200,200);
+    gameFill(40,120,35,40);
     gameFill(60,120,30,60);
     gameFill(30,60,120,60);
     gameFill(30,120,0,60,true);
     gameFill(90,120,0,120,true);
+    fractionalGamePhases(30,45);
+    fractionalGamePhases(30,50);
+    fractionalGamePhases(40,72);
+    fractionalGamePhases(24,60);
+    fractionalGamePhases(60,239);
     switchGameRate();
     transitions();
     assert(!spFastVideoMultiplier(0, 60, 2) && !spFastVideoMultiplier(24, 60, 2));
@@ -517,7 +566,8 @@ int main() {
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 4; ++j)
             for (int k = 0; k < 2; ++k)
-                timeline(sources[i], displays[j], k ? 5 : 2.5, expected[i][j][k]);
+                for (bool motion : {false,true})
+                    timeline(sources[i], displays[j], k ? 5 : 2.5, expected[i][j][k], motion);
     target(24, 60, 2.5, 60, 1);
     target(24000.0 / 1001, 60, 2.5, 60, 1);
     target(25, 60, 2.5, 60, 1);

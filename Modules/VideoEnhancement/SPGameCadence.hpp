@@ -117,13 +117,15 @@ public:
     }
 
     SPSchedulePushResult push(SPRateScheduler &scheduler, const SPScheduleInput &input,
-                              double refreshHz, int capFPS, bool limited, bool midpointOnly = false) {
+                              double refreshHz, int capFPS, bool limited, bool midpointOnly = false,
+                              bool retainMotionPhase = false) {
         if (input.generation != scheduler.generation()) return {SPScheduleReject::GenerationMismatch, {}};
         if (!input.identity || input.pts.den <= 0) return {SPScheduleReject::BadRate, {}};
         if (havePrevious_ && spCmp(input.pts, previous_) <= 0)
             return {spCmp(input.pts, previous_) ? SPScheduleReject::OutOfOrder : SPScheduleReject::DuplicatePTS, {}};
         const auto display = spDisplayRate(refreshHz);
-        const auto target = capFPS > 0 && capFPS * display.den < display.num ? SPRational{capFPS, 1} : display;
+        const bool capped = capFPS > 0 && capFPS * display.den < display.num;
+        const auto target = capped ? SPRational{capFPS, 1} : display;
         const double hz = double(target.num) / target.den;
         bool restart = false;
         SPRational delta{};
@@ -154,7 +156,12 @@ public:
 
         const double ratio = inputFPS > 0 ? hz / inputFPS : 2;
         // The goal limits added pictures, not the game itself.
-        originalsOnly = ratio <= (originalsOnly ? 1.05 : 1.015) || (midpointOnly && ratio < 1.95);
+        // Fractional refresh rates can sit slightly below an integer
+        // multiple. An explicit lower cap must not round up to that
+        // multiple. Allow only timestamp rounding at the chosen limit.
+        const double minimumRatio = capped ? .9999 : .995;
+        originalsOnly = ratio <= (originalsOnly ? 1.05 : 1.015) ||
+            (midpointOnly && ratio < (capped ? 2 * minimumRatio : 1.95));
         SPRateRequest next;
         if (!originalsOnly && !midpointOnly) {
             const int maximum = limited ? 2 : 4;
@@ -162,7 +169,7 @@ public:
             // Fractional displays (e.g. 119.88 Hz) keep a matching
             // integer path, but a 62 FPS game may not aim at 124 on 120.
             const double tolerance = !grid() && nearest == rate_.multiplier ? .02 : .01;
-            if (ratio >= maximum || (ratio >= .995 * nearest && ratio <= nearest * (1 + tolerance))) {
+            if (ratio >= maximum || (ratio >= minimumRatio * nearest && ratio <= nearest * (1 + tolerance))) {
                 next.multiplier = nearest;
             } else {
                 next.kind = SPRateKind::FixedFPS;
@@ -187,7 +194,9 @@ public:
         if (rate_.kind != next.kind || rate_.multiplier != next.multiplier ||
             (grid() && spCmp(rate_.fps, next.fps))) scheduler.retargetLive(next);
         rate_ = next;
-        auto result = spPushDisplayFrame(scheduler, rate_, input, restart);
+        // Preserve the desired instant only on non-integral grids
+        // with a working guide. Fixed 3x already handles true thirds.
+        auto result = spPushDisplayFrame(scheduler, rate_, input, restart, grid() && retainMotionPhase);
         if (result.reject == SPScheduleReject::None) {
             // A rate jump can deliver several originals within half of
             // the old grid period. A tick already used by the previous
