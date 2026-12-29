@@ -9,5 +9,5 @@ run() {
 }
 export -f run
 printf '%s\n' air_beta_sizing air_window_optimization display_match file_display_match file_pacing \
-  live_display_queue output_geometry presentation_budget presentation_order shared_geometry untimed_presentation |
+  live_display_queue output_geometry presentation_budget presentation_order shared_geometry untimed_presentation verified_pan |
   xargs -P 4 -I{} bash -c 'run {}'

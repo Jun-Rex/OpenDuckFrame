@@ -130,6 +130,46 @@ static void testNV12(SPStaticTileRestorer *restorer, OSType format) {
 
 // Repeat a thin white stroke with a black outline on two different
 // backgrounds. Every tile moves. No full-tile counter can keep the output alive.
+static void testVerifiedMask(SPStaticTileRestorer *restorer) {
+    const OSType bgra = kCVPixelFormatType_32BGRA;
+    // Last row of tiles is only three pixels tall. One changed byte, in
+    // any channel and even in the last row, must keep the generated tile.
+    constexpr int w=96, h=35;
+    auto value = [](int x,int y){return uint8_t(32+((x+3*y)&15));};
+    auto a=makeBuffer(w,h,bgra,value), b=makeBuffer(w,h,bgra,value);
+    CVPixelBufferLockBaseAddress(b,0);
+    for (int c=0;c<4;++c) {
+        int row=c==3 ? h-1 : 15;
+        auto base=(uint8_t *)CVPixelBufferGetBaseAddress(b);
+        base[row*CVPixelBufferGetBytesPerRow(b)+4*(16*c+15)+c]^=1;
+    }
+    CVPixelBufferUnlockBaseAddress(b,0);
+    NSIndexSet *mask=[restorer staticMaskForPrevious:a current:b];
+    expect(mask && mask.count==14, "BGRA mask verifies partial tiles and all channels");
+    restorer.detail=0;
+    for (int i=0;i<3;++i) {
+        auto frame=makeBuffer(w,h,bgra,[&](int,int){return uint8_t(111+i);});
+        uint32_t restored=0,total=0,count=0;
+        auto gpu=[restorer copyRestoringGenerated:frame previous:a current:b staticTiles:&restored totalTiles:&total];
+        bool same=gpu && restored==mask.count && total==18 &&
+            [restorer restoreMask:mask current:b toPrivate:frame totalTiles:&count] && count==total;
+        if (same) {
+            for (auto p:{frame,gpu}) CVPixelBufferLockBaseAddress(p,kCVPixelBufferLock_ReadOnly);
+            for (int y=0;y<h;++y) for (int x=0;x<w;++x) same &= samePixel(frame,gpu,x,y);
+            for (auto p:{frame,gpu}) CVPixelBufferUnlockBaseAddress(p,kCVPixelBufferLock_ReadOnly);
+        }
+        expect(same, "verified motion matches Metal restoration byte for byte");
+        if (gpu) CVPixelBufferRelease(gpu);
+        CVPixelBufferRelease(frame);
+    }
+    auto odd=makeBuffer(w-1,h,bgra,value);
+    expect(![restorer staticMaskForPrevious:odd current:b] &&
+        ![restorer staticMaskForPrevious:odd current:odd], "partial vectors require Metal restoration");
+    CVPixelBufferRelease(odd);
+    CVPixelBufferRelease(a);
+    CVPixelBufferRelease(b);
+}
+
 static void testOutlinedStroke(SPStaticTileRestorer *restorer, OSType format) {
     const bool planar = format != kCVPixelFormatType_32BGRA;
     constexpr int W = 32, H = 16;
@@ -170,6 +210,7 @@ static void testOutlinedStroke(SPStaticTileRestorer *restorer, OSType format) {
         return buffer;
     };
     auto a = make(0), b = make(1), g = make(2), cover = make(3), next = make(4), patterned = make(5);
+    if (!planar) expect(![restorer staticMaskForPrevious:a current:b], "outlined text requires Metal restoration");
     auto run = [&](CVPixelBufferRef current, CVPixelBufferRef midpoint) {
         uint32_t restored = 99, total = 0;
         auto result = planar
@@ -260,6 +301,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     SPStaticTileRestorer *restorer = [[restorerClass alloc] initWithDevice:device error:&error];
     expect(restorer != nil, "restorer loads its kernel from the app library");
     if (!restorer) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
+    testVerifiedMask(restorer);
     const int tile = [restorerClass tileSize];
 
     // Width/height are not tile multiples, so edge tiles are partial.

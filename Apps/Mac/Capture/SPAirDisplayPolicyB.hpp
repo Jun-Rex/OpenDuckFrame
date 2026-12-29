@@ -117,14 +117,15 @@ inline Decision decide(const std::vector<sp::DisplayQueueFrame> &pending,
 }
 
 // A display link can hand out a target two refreshes ahead of its
-// submission deadline. At 3x/4x a late callback can then discard a
+// submission deadline. A late callback at any game multiplier can discard a
 // just-ready original in favour of a prediction still in the future.
 struct GameBurstSelection {
     unsigned spareSlots = 0;
     int64_t lastDisplayNs = 0;
 
     void apply(Decision &d, const std::vector<sp::DisplayQueueFrame> &frames,
-               int64_t displayNs, int64_t selectionNs, int64_t enqueuedNs) {
+               int64_t displayNs, int64_t selectionNs, int64_t enqueuedNs,
+               bool requireContinuation = false) {
         if (d.branch != Branch::boundedLag || d.selected >= d.prefixCount) {
             *this = {};
             return;
@@ -159,6 +160,16 @@ struct GameBurstSelection {
         if (spareSlots < window || slot + 1 >= d.prefixCount ||
             frame.logicalTargetNs >= displayNs - tick * 3 / 2) return;
         const auto &next = frames[slot + 1];
+        // A mixed burst can have two early groups and then no forecast.
+        // Jumping to the original now would merely leave the next display
+        // slot empty. A later PTS alone cannot prove the next tick is ready.
+        if (requireContinuation) {
+            if (slot+2 >= frames.size()) return;
+            const auto &after = frames[slot+2];
+            if (!after.counts || after.redraw || after.logicalTargetNs <= next.logicalTargetNs ||
+                after.logicalTargetNs > next.logicalTargetNs + tick*5/4 ||
+                after.logicalTargetNs > displayNs + tick) return;
+        }
         if (!next.synthetic && !next.redraw && next.counts &&
             next.logicalTargetNs > frame.logicalTargetNs && next.logicalTargetNs <= displayNs) {
             ++d.selected;

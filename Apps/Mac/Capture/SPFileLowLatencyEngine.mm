@@ -1,7 +1,7 @@
 #import "SPFileLowLatencyEngine.h"
 #import "SPLowLatencyEngine.h"
 #import "SPFileColorTransfer.h"
-#import <Accelerate/Accelerate.h>
+#include "SPInterpolationDetail.hpp"
 #import <VideoToolbox/VideoToolbox.h>
 #include <atomic>
 #include <cmath>
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 #include "SPFileMotionRegion.hpp"
+#include "SPPanInterpolation.hpp"
 #include "SPFileOutputPool.hpp"
 
 static NSError *SPFileLLError(NSInteger code, NSString *message) {
@@ -58,24 +59,6 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     }
     CVBufferPropagateAttachments(original, result);
     return result;
-}
-
-// Interpolation softens moving detail, so generated pictures would alternate with sharper
-// originals. Add back what a small blur removes, more when inference ran at a smaller size.
-// This runs before the repairs below, which copy original pixels and need no help.
-static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth, std::vector<uint8_t> &scratch) {
-    if (inferenceWidth <= 0 || CVPixelBufferLockBaseAddress(generated, 0) != kCVReturnSuccess) return;
-    const size_t width = CVPixelBufferGetWidthOfPlane(generated, 0), height = CVPixelBufferGetHeightOfPlane(generated, 0);
-    vImage_Buffer luma = {CVPixelBufferGetBaseAddressOfPlane(generated, 0), height, width, CVPixelBufferGetBytesPerRowOfPlane(generated, 0)};
-    scratch.resize(width * height);
-    vImage_Buffer copy = {scratch.data(), height, width, width};
-    const double reduction = double(width) / inferenceWidth;
-    // Strength 16 / divisor: 0.4 at the original size.
-    const int divisor = std::max(16, (int)lround(40 / (reduction * reduction)));
-    const int16_t kernel[9] = {-1, -2, -1, -2, (int16_t)(divisor + 12), -2, -1, -2, -1};
-    if (vImageCopyBuffer(&luma, &copy, 1, kvImageNoFlags) == kvImageNoError)
-        vImageConvolve_Planar8(&copy, &luma, NULL, 0, 0, kernel, 3, 3, divisor, 0, kvImageEdgeExtend);
-    CVPixelBufferUnlockBaseAddress(generated, 0);
 }
 
 @implementation SPFileLowLatencyEngine {
@@ -141,8 +124,11 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 
 - (instancetype)init {
     if (!(self=[super init])) return nil;
-    _queue=dispatch_queue_create("app.openduckframe.file-lowlatency",DISPATCH_QUEUE_SERIAL);
-    _details = dispatch_queue_create("app.openduckframe.file-lowlatency.details", DISPATCH_QUEUE_SERIAL);
+    // VT returns on its own queue. File frame repair still has the same
+    // playback deadline as submission, including after that hand-off.
+    auto qos = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    _queue = dispatch_queue_create("app.openduckframe.file-lowlatency", qos);
+    _details = dispatch_queue_create("app.openduckframe.file-lowlatency.details", qos);
     _regionSize.store(0);
     _regionAllowed.store(false);
     _regionReady.store(false);
@@ -201,7 +187,7 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
         if (!result) break;
         [boxes addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:result]];
         void (^restore)(void) = ^{
-            SPFileLLRestoreDetail(result, inferenceWidth, _scratch);
+            sp::restoreLumaDetail(result, inferenceWidth, _scratch);
             const int eighth = (int)lround(phases[i].doubleValue * 8);
             [SPFileLowLatencyEngine restoreStillFrom:previous current:current output:result
                                                eighth:eighth analysis:analysis];
@@ -400,6 +386,9 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
 - (BOOL)inspectFrame:(CVPixelBufferRef)a current:(CVPixelBufferRef)b allowRegion:(BOOL)allowRegion {
     if (!_regionAllowed.load() || !_preserveDetail || !_plannedPhases.count ||
         !SPFileLLCompatible(a,_width,_height,_format) || !SPFileLLCompatible(b,_width,_height,_format)) return NO;
+    // A scroll on a textured background has no flat border. Verify the
+    // original pair at the same resolution, without warming a new model.
+    if (sp::pan::Pair(a,b).inspect(@[@0.125,@0.375,@0.625,@0.875])) return YES;
     SPFileRegion::Lock x(a,kCVPixelBufferLock_ReadOnly), y(b,kCVPixelBufferLock_ReadOnly);
     if (!x.valid() || !y.valid()) return NO;
     const auto active = SPFileRegion::bounds(x,y,_width,_height);
@@ -415,6 +404,10 @@ static void SPFileLLRestoreDetail(CVPixelBufferRef generated, int inferenceWidth
     using SPFileRegion::Lock;
     if (!_regionAllowed.load() || !_preserveDetail || _engine.width!=_width ||
         _engine.height!=_height || _engine.frames!=3 || !_plannedPhases.count) return nil;
+    {
+        sp::pan::Pair pair(a,b);
+        if (pair.inspect(phases)) return pair.render(_regionOutputs);
+    }
     Lock x(a,kCVPixelBufferLock_ReadOnly), y(b,kCVPixelBufferLock_ReadOnly);
     if (!x.valid() || !y.valid()) return nil;
     *active=SPFileRegion::bounds(x,y,_width,_height);

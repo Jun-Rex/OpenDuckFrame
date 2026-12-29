@@ -39,6 +39,9 @@ struct SPFileDisplayBudget {
     int divisor = 1;
     int64_t anchorUs = 0;
     double heldUs = 0, retryUs = 0;
+    // A failed high-rate probe must not keep a much cheaper midpoint
+    // disabled for the entire (possibly long) high-rate retry interval.
+    double midpointRetryUs = 0, midpointUs = 0;
     double deficitUs = 0, earnedUs = 0, spikeUs = 0;
     bool deferredReduction = false;
     bool memoryLimited = false;
@@ -109,6 +112,7 @@ struct SPFileDisplayBudget {
         compactProbe = tryHalfGrid = false;
         if (divisor == original) return;
         divisor = limited ? doubled : 1;
+        midpointUs = midpointRetryUs = 0;
         retryUs = limited ? 10e6 : 0;
         heldUs = deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;
@@ -128,9 +132,10 @@ struct SPFileDisplayBudget {
         // Two slightly late groups can still fit in the frames already queued.
         // Count only lost time, retire it with faster groups, and never spend
         // more than one source period or borrow from a future presentation.
-        if (divisor == 1) {
-            // At startup the queued pictures can be originals from the old
-            // mode. Only count time earned by this provider on this grid.
+        if (divisor == 1 || divisor == doubled) {
+            // At startup the queue can contain originals from the old
+            // plan. Spend only time earned by this provider on the current
+            // cadence. The same bound protects the midpoint during retries.
             earnedUs = std::min(wallPeriodUs, earnedUs + std::max(0., -balance));
             // Small overruns can clear the pressure counter without ever
             // making back the time borrowed from the queue.
@@ -151,6 +156,10 @@ struct SPFileDisplayBudget {
         if (canDivide) ++divisor;
         // At 30 to 60 doubling is no less work.
         else divisor = divisor != doubled && hz > 2.02 * sourceFPS * divisor ? doubled : original;
+        if (divisor == original && (recoveryPhases || memoryLimited)) {
+            midpointRetryUs = midpointUs >= 60e6 || !midpointRetryUs ? 10e6 : std::min(2*midpointRetryUs,960e6);
+            midpointUs = 0;
+        }
         heldUs = 0;
         deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;
@@ -161,9 +170,12 @@ struct SPFileDisplayBudget {
     // after ten, and wait twice as long whenever that proves too much again within a minute.
     bool played(FileInferenceBudget &wait, double periodUs) {
         heldUs += periodUs;
-        if (divisor == 1 || (memoryLimited && divisor == doubled) || heldUs < retryUs) return false;
-        if (needsProbe()) return false;
-        divisor = memoryLimited || (recoveryPhases && divisor == original) ? doubled : 1;
+        if (divisor == 1) return false;
+        if (divisor == doubled) midpointUs += periodUs;
+        const bool resumeMidpoint = divisor == original && (recoveryPhases || memoryLimited);
+        const double interval = resumeMidpoint && midpointRetryUs ? midpointRetryUs : retryUs;
+        if ((memoryLimited && divisor == doubled) || heldUs < interval || needsProbe()) return false;
+        divisor = resumeMidpoint ? doubled : 1;
         heldUs = 0;
         deficitUs = earnedUs = spikeUs = 0;
         deferredReduction = false;

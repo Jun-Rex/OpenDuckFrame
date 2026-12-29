@@ -12,6 +12,7 @@ if [[ -n "${ODF_TEST_ANIMATION_ENGINE:-}" ]]; then VIDEO_SIZE="160x96"; fi
 if [[ -n "${ODF_LOW_TEST_SIZE:-}" ]]; then VIDEO_SIZE="$ODF_LOW_TEST_SIZE"; fi
 if [[ "${ODF_TEST_FILE_VIDEO_SR:-0}" == 1 ]]; then VIDEO_SIZE="480x270"; fi
 DURATION=3
+if [[ "${ODF_TEST_SPATIAL_CAP:-0}" == 1 ]]; then VIDEO_SIZE="3840x2160"; DURATION=2; fi
 GOP_ARGS=(-g 12)
 X265_PARAMS=pools=2:log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709
 TAG=hvc1
@@ -81,7 +82,9 @@ xcrun clang++ -std=c++17 -fobjc-arc -Wno-nullability-completeness -I "$ROOT/Modu
   "$ROOT/Modules/VideoEnhancement/Tests/SPFileCoreHeadlessTests.mm" -F "$PRODUCTS" \
   -framework OpenDuckFrameMediaCore -framework Foundation -framework AppKit -framework CoreVideo -framework QuartzCore \
   -Wl,-rpath,"$PRODUCTS" -o "$TEST_DIR/test"
-if [[ -n "${ODF_TEST_ANIMATION_ENGINE:-}" ]]; then
+if [[ "${ODF_TEST_SPATIAL_CAP:-0}" == 1 ]]; then
+  "$TEST_DIR/test" "$TEST_DIR/source.mp4" spatial-cap
+elif [[ -n "${ODF_TEST_ANIMATION_ENGINE:-}" ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" "$ODF_TEST_ANIMATION_ENGINE" "${ODF_TEST_RESOURCE_APP:?resource app required}"
 elif [[ "${ODF_TEST_FILE_VIDEO_SR:-0}" == 1 ]]; then
   "$TEST_DIR/test" "$TEST_DIR/source.mp4" videosr

@@ -339,6 +339,17 @@ static uint64_t spVtWarmKey(const AVCodecParameters *par) {
 }
 }
 
+// A spatial preset can already be at its size limit. Keep that choice
+// in the same cancellable, generation-checked transaction as a scaler.
+// This plan never submits work or enters the renderer.
+@interface SPOriginalSpatialSize : SPFileLanczosScaler
+@property(nonatomic) CGSize size;
+@end
+@implementation SPOriginalSpatialSize
+- (int)outputWidth { return (int)_size.width; }
+- (int)outputHeight { return (int)_size.height; }
+@end
+
 // Built entirely on the serial prepare queue, then published to UI-visible
 // ivars only by the generation-checked main-queue finish block.  Keeping this
 // immutable transfer object separate prevents stop()/menu getters from racing
@@ -4188,7 +4199,16 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
     dispatch_async(dispatch_get_global_queue(recovering ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         SPFileLanczosScaler *candidate = nil;
-        if ([engine isEqualToString:@"apple.low-sr"]) {
+        const int sourceWidth = (int)CVPixelBufferGetWidth(sample);
+        const int sourceHeight = (int)CVPixelBufferGetHeight(sample);
+        const BOOL autoSpatial = !width && !height &&
+            ([engine isEqualToString:@"metalfx.spatial"] || [engine isEqualToString:@"lanczos"]);
+        if (autoSpatial && sourceWidth >= 16 && sourceHeight >= 16 && !((sourceWidth | sourceHeight) & 1) &&
+            [SPFileMetalFXScaler automaticOutputForWidth:sourceWidth height:sourceHeight].width == 0) {
+            SPOriginalSpatialSize *original = [SPOriginalSpatialSize new];
+            original.size = CGSizeMake(sourceWidth,sourceHeight);
+            candidate = original;
+        } else if ([engine isEqualToString:@"apple.low-sr"]) {
             candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant picturesPerSecond:rate sourceFPS:sourceFPS sourceFormat:CVPixelBufferGetPixelFormatType(sample) onTiming:timing error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
             SPFileAppleVideoSRScaler *video=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
@@ -4197,9 +4217,11 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
                 candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate sourceFPS:sourceFPS sourceFormat:CVPixelBufferGetPixelFormatType(sample) onTiming:timing error:&error];
             else candidate=video;
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
-            candidate=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height sourceFormat:CVPixelBufferGetPixelFormatType(sample) error:&error];
+            SPFileMetalFXScaler *spatial=[[SPFileMetalFXScaler alloc] initWithDevice:device
+                sourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:width outputHeight:height
+                sourceFormat:CVPixelBufferGetPixelFormatType(sample) error:&error];
+            if ([spatial prepareDenoising:variant error:&error]) candidate=spatial;
         } else if ([engine isEqualToString:@"anime4k"] || [engine isEqualToString:@"realcugan"] || [engine isEqualToString:@"artcnn.c4f16"] || [engine isEqualToString:@"artcnn.c4f32"]) {
-            int sourceWidth=(int)CVPixelBufferGetWidth(sample), sourceHeight=(int)CVPixelBufferGetHeight(sample);
             if (width==0 && height==0) {
                 // Doubled frames must leave half of the time free. Otherwise Apple's upscaler takes over.
                 SPFileAnimationScaler *animation=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:nil];
@@ -4257,6 +4279,11 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
             finish(NO, error.localizedDescription ?: @"文件缩放准备失败。");
             return;
         }
+        if ([candidate isKindOfClass:SPOriginalSpatialSize.class]) {
+            CVPixelBufferRelease(sample);
+            finish(YES, @"");
+            return;
+        }
         const int expectedWidth = width == 0 ? candidate.outputWidth : width;
         const int expectedHeight = height == 0 ? candidate.outputHeight : height;
         // Exercise the same working format as the renderer. The playback
@@ -4299,15 +4326,16 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
     }
     _fileScaleAdmission = [scaler isKindOfClass:SPFileAppleSRScaler.class]
         ? ((SPFileAppleSRScaler *)scaler).submissionDiagnostics : nil;
-    _fileSourceDetailPreserved = [scaler isKindOfClass:SPFileAppleSRScaler.class] &&
-                                 ((SPFileAppleSRScaler *)scaler).usesNativePassthrough;
-    _fileScaleTooSlow = _fileSourceDetailPreserved && ((SPFileAppleSRScaler *)scaler).tooSlow;
+    SPOriginalSpatialSize *original = [scaler isKindOfClass:SPOriginalSpatialSize.class] ? (SPOriginalSpatialSize *)scaler : nil;
+    SPFileAppleSRScaler *apple = [scaler isKindOfClass:SPFileAppleSRScaler.class] ? (SPFileAppleSRScaler *)scaler : nil;
+    _fileSourceDetailPreserved = original != nil || apple.usesNativePassthrough;
+    _fileScaleTooSlow = apple.usesNativePassthrough && apple.tooSlow;
     _fileLanczosActive = scaler && !_fileSourceDetailPreserved;
     _fileScalerID = [scaler isKindOfClass:SPFileAnimationScaler.class] ? @"artcnn.c4f16"
         : ([scaler isKindOfClass:SPFileAppleVideoSRScaler.class] ? @"apple.video-sr"
         : ([scaler isKindOfClass:SPFileAppleSRScaler.class] ? @"apple.low-sr"
         : ([scaler isKindOfClass:SPFileMetalFXScaler.class] ? @"metalfx.spatial"
-        : (scaler ? @"lanczos" : nil))));
+        : (scaler && !original ? @"lanczos" : nil))));
     _fileLanczosWidth = scaler.outputWidth;
     _fileLanczosHeight = scaler.outputHeight;
     [_renderer setFileLanczosScaler:_fileLanczosActive ? scaler : nil];

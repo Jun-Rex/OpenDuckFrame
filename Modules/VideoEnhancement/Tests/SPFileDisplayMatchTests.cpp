@@ -57,6 +57,41 @@ static void checkBudget() {
     SPRateRequest rate;
     rate.kind = SPRateKind::FixedFPS;
     {
+        // Slow 24 -> 60 preflight. Two failed retries must not make
+        // a later midpoint hiccup look like a 40-second outage.
+        rate.fps = {60,1};
+        SPFileDisplayBudget trial;
+        FileInferenceBudget wait;
+        trial.start(rate,24,1,0.060);
+        for (int seconds : {10,20}) {
+            assert(!trial.played(wait, seconds*1e6) && trial.needsProbe());
+            assert(!trial.finishProbe(wait,65000,film));
+        }
+        assert(trial.retryUs==40e6 && trial.divisor==trial.doubled);
+        assert(!trial.played(wait,2e6));
+        for (int i=0;i<8;++i) trial.completed(wait,35000,film,rate,24,24000);
+        auto noHeadroom=trial;
+        auto empty=wait;
+        for(int i=0;i<2;++i) {
+            trial.completed(wait,45000,film,rate,24,24000);
+            noHeadroom.completed(empty,45000,film,rate,24,0);
+        }
+        assert(noHeadroom.divisor==trial.original);
+        assert(trial.divisor==trial.doubled);
+        trial.completed(wait,32000,film,rate,24,24000);
+        assert(trial.divisor==trial.doubled && trial.deficitUs==0);
+        for(int i=0;i<5;++i) trial.completed(wait,50000,film,rate,24,24000);
+        assert(trial.divisor==trial.original);
+        // A 48 FPS retry is independent of the 60 FPS probe.
+        assert(!trial.played(wait,9999999) && trial.played(wait,1));
+        assert(trial.divisor==trial.doubled && !trial.needsProbe());
+        assert(!trial.played(wait,10e6) && !trial.needsProbe());
+        for(int i=0;i<2;++i) trial.completed(wait,50000,film,rate,24,0);
+        assert(trial.divisor==trial.original);
+        assert(!trial.played(wait,19999999) && trial.played(wait,1));
+        assert(trial.divisor==trial.doubled && trial.retryUs==40e6);
+    }
+    {
         SPFileDisplayBudget first;
         FileInferenceBudget wait;
         rate.fps = {120, 1};

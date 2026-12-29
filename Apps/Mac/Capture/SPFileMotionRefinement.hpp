@@ -1,5 +1,7 @@
 #pragma once
 #include <arm_neon.h>
+#include <array>
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -338,20 +340,25 @@ inline void horizontalEighth(Plane a, Plane b, Plane dst, int x, int y, int hx, 
     }
 }
 
-inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box,
-                   int eighth, PairAnalysis &pair) {
-    if (eighth < 1 || eighth > 7) return;
-    // The motion bounds can enclose a fast object's entire trajectory.
-    // No general still restoration inside a local object's path.
-    if (int64_t(box.width()) * box.height() <= int64_t(width) * height / 4) {
-        translateSingleObject(a, b, dst, box, eighth);
-        return;
+// The outlined-text check below can read one output row above and
+// below a 4-row group. Split only where neither adjacent group can
+// need that check, regardless of the contents of the interpolated frame.
+inline bool canSplitRows(Plane a, Plane b, Rect box, int at) {
+    for (int y : {at-4,at}) for (int x=box.left; x+8<=box.right; x+=8) {
+        auto low=vdup_n_u8(255), high=vdup_n_u8(0);
+        for (int r=y;r<y+4;++r) {
+            auto first=vld1_u8(a(x,r)), second=vld1_u8(b(x,r));
+            auto stable=vcle_u8(vabd_u8(first,second),vdup_n_u8(4));
+            low=vmin_u8(low,vorr_u8(first,vmvn_u8(stable)));
+            high=vmax_u8(high,vand_u8(first,stable));
+        }
+        if (vminv_u8(low)<56 && vmaxv_u8(high)>202) return false;
     }
-    if (!pair.analyzed) {
-        pair.delta = fade(a.y, b.y, width, height);
-        if (!pair.delta) pair.move = camera(a.y, b.y, width, height);
-        pair.analyzed = true;
-    }
+    return true;
+}
+
+inline void refineRows(Frame a, Frame b, Frame dst, int width, int height, Rect box,
+                       int eighth, const PairAnalysis &pair) {
     const auto move = pair.move;
     const int delta = pair.delta;
     // Fixed screen text can survive even when the background has no
@@ -562,5 +569,44 @@ inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box,
             }
         }
     }
+}
+
+inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box,
+                   int eighth, PairAnalysis &pair) {
+    if (eighth < 1 || eighth > 7) return;
+    // The motion bounds can enclose a fast object's entire trajectory.
+    // No general still restoration inside a local object's path.
+    if (int64_t(box.width()) * box.height() <= int64_t(width) * height / 4) {
+        translateSingleObject(a, b, dst, box, eighth);
+        return;
+    }
+    if (!pair.analyzed) {
+        pair.delta = fade(a.y, b.y, width, height);
+        if (!pair.delta) pair.move = camera(a.y, b.y, width, height);
+        pair.analyzed = true;
+    }
+    if (int64_t(box.width())*box.height() < 1920*1080) {
+        refineRows(a,b,dst,width,height,box,eighth,pair);
+        return;
+    }
+    // One analysis for the original pair. Each worker owns complete
+    // groups of luma rows and their corresponding chroma rows.
+    std::array<Rect,4> ranges{};
+    size_t count=0;
+    int first=box.top;
+    for (int i=1;i<4;++i) {
+        const int target=box.top+(box.height()*i/16)*4;
+        for (int y=target;y<target+32 && y+4<=box.bottom;y+=4) {
+            if (y<first+4 || !canSplitRows(a.y,b.y,box,y)) continue;
+            ranges[count++]={box.left,first,box.right,y};
+            first=y;
+            break;
+        }
+    }
+    ranges[count++]={box.left,first,box.right,box.bottom};
+    const PairAnalysis *analysis=&pair;
+    dispatch_apply(count,DISPATCH_APPLY_AUTO,^(size_t i) {
+        refineRows(a,b,dst,width,height,ranges[i],eighth,*analysis);
+    });
 }
 } // namespace SPFileMotion

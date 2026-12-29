@@ -1,5 +1,7 @@
 #import "SPStaticTileRestorer.h"
 #include <initializer_list>
+#include <arm_neon.h>
+#include <algorithm>
 
 static const int SPStaticTile = 16;
 
@@ -76,6 +78,68 @@ static const int SPStaticTile = 16;
         planar ? CVPixelBufferGetWidthOfPlane(buffer, plane) : CVPixelBufferGetWidth(buffer),
         planar ? CVPixelBufferGetHeightOfPlane(buffer, plane) : CVPixelBufferGetHeight(buffer), plane, &ref);
     return ref;
+}
+
+// The shader can restore a stroke only when a changing tile contains
+// stable dark *and* light pixels. Check a superset on the green channel.
+// If it might contain a stroke, use the full classifier for the pair.
+- (NSIndexSet *)staticMaskForPrevious:(CVPixelBufferRef)a current:(CVPixelBufferRef)b {
+    if (!a || !b || CVPixelBufferGetPixelFormatType(a)!=kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetPixelFormatType(b)!=kCVPixelFormatType_32BGRA) return nil;
+    const size_t w=CVPixelBufferGetWidth(a), h=CVPixelBufferGetHeight(a);
+    if (w%SPStaticTile || CVPixelBufferGetWidth(b)!=w || CVPixelBufferGetHeight(b)!=h) return nil;
+    if (CVPixelBufferLockBaseAddress(a,kCVPixelBufferLock_ReadOnly)) return nil;
+    if (CVPixelBufferLockBaseAddress(b,kCVPixelBufferLock_ReadOnly)) {
+        CVPixelBufferUnlockBaseAddress(a,kCVPixelBufferLock_ReadOnly);
+        return nil;
+    }
+    NSMutableIndexSet *mask = [NSMutableIndexSet indexSet];
+    const auto p=(const uint8_t *)CVPixelBufferGetBaseAddress(a);
+    const auto q=(const uint8_t *)CVPixelBufferGetBaseAddress(b);
+    const size_t sa=CVPixelBufferGetBytesPerRow(a), sb=CVPixelBufferGetBytesPerRow(b);
+    NSUInteger tile=0;
+    for (size_t y=0; mask && y<h; y+=SPStaticTile) for (size_t x=0; x<w; x+=SPStaticTile,++tile) {
+        auto changed=vdupq_n_u8(0), low=vdupq_n_u8(255), high=vdupq_n_u8(0);
+        for (size_t r=y; r<std::min(y+SPStaticTile,h); ++r) {
+            auto u=vld4q_u8(p+r*sa+x*4), v=vld4q_u8(q+r*sb+x*4);
+            for (int c=0; c<4; ++c) changed=vorrq_u8(changed,veorq_u8(u.val[c],v.val[c]));
+            low=vminq_u8(low,vmaxq_u8(u.val[1],v.val[1]));
+            high=vmaxq_u8(high,vminq_u8(u.val[1],v.val[1]));
+        }
+        if (!vmaxvq_u8(changed)) [mask addIndex:tile];
+        else if (vminvq_u8(low)<=25 && vmaxvq_u8(high)>=230) { mask=nil; break; }
+    }
+    CVPixelBufferUnlockBaseAddress(b,kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(a,kCVPixelBufferLock_ReadOnly);
+    return mask;
+}
+
+- (BOOL)restoreMask:(NSIndexSet *)mask current:(CVPixelBufferRef)current
+          toPrivate:(CVPixelBufferRef)generated totalTiles:(uint32_t *)total {
+    if (!mask || !current || !generated || current==generated ||
+        CVPixelBufferGetPixelFormatType(current)!=kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetPixelFormatType(generated)!=kCVPixelFormatType_32BGRA) return NO;
+    const size_t w=CVPixelBufferGetWidth(current), h=CVPixelBufferGetHeight(current);
+    if (w%SPStaticTile || CVPixelBufferGetWidth(generated)!=w || CVPixelBufferGetHeight(generated)!=h) return NO;
+    const size_t columns=w/SPStaticTile;
+    *total=(uint32_t)(columns*((h+SPStaticTile-1)/SPStaticTile));
+    if (!mask.count) return YES;
+    if (mask.lastIndex>=*total || CVPixelBufferLockBaseAddress(current,kCVPixelBufferLock_ReadOnly)) return NO;
+    if (CVPixelBufferLockBaseAddress(generated,0)) {
+        CVPixelBufferUnlockBaseAddress(current,kCVPixelBufferLock_ReadOnly);
+        return NO;
+    }
+    auto src=(const uint8_t *)CVPixelBufferGetBaseAddress(current);
+    auto dst=(uint8_t *)CVPixelBufferGetBaseAddress(generated);
+    const size_t read=CVPixelBufferGetBytesPerRow(current), write=CVPixelBufferGetBytesPerRow(generated);
+    [mask enumerateIndexesUsingBlock:^(NSUInteger index, BOOL *) {
+        const size_t x=(index%columns)*SPStaticTile*4, y=(index/columns)*SPStaticTile;
+        for (size_t r=y; r<std::min(h,y+SPStaticTile); ++r)
+            memcpy(dst+r*write+x,src+r*read+x,SPStaticTile*4);
+    }];
+    CVPixelBufferUnlockBaseAddress(generated,0);
+    CVPixelBufferUnlockBaseAddress(current,kCVPixelBufferLock_ReadOnly);
+    return YES;
 }
 
 - (CVPixelBufferRef)copyRestoringGenerated:(CVPixelBufferRef)generated

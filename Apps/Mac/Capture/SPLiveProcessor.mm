@@ -2,6 +2,7 @@
 
 #import "SPFRCEngine.h"
 #import "SPFrameBudgetMetal.h"
+#import "SPMetalFXDenoiser.h"
 #import "SPLowLatencyEngine.h"
 #import "SPGamePredictor.h"
 #include "SPGamePredictionPolicy.hpp"
@@ -24,6 +25,7 @@
 #include "SPVideoCadence.hpp"
 #include "SPDisplayMatch.hpp"
 #include "SPGameCadence.hpp"
+#include "SPPanInterpolation.hpp"
 #include "SPLiveSceneCut.hpp"
 #import "SPLiveDisplayQueue.h"
 #include "SPLiveSRTime.hpp"
@@ -760,6 +762,8 @@ static NSSize SPLiveAutomaticAppleOutput(NSSize input, SPLivePlanRequest *reques
 @property (nonatomic) int chosenSRInput;
 // An automatic live X2 plan is first measured conservatively, before cadence locks.
 @property (nonatomic) int timedDuoFPS;
+// Measured on the prepared level-three session. Recheck after a resize.
+@property (nonatomic) double spatialGroupSeconds;
 @property (nonatomic) NSSize spatialFallbackOutput;
 // Why the picture keeps its size although upscaling was asked for. Nil when it is large enough already.
 @property (nonatomic, copy) NSString *scaleNote;
@@ -1075,6 +1079,8 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
     id<MTLComputePipelineState> _vertical;
     id<MTLComputePipelineState> _singlePass;
     id<MTLFXSpatialScaler> _metalFX;
+    SPMetalFXDenoiser *_denoiser;
+    SPSpatialScaler *_previewPeer, *_outputPeer;
     CVMetalTextureCacheRef _cache;
     CVPixelBufferPoolRef _outputPool;
     id<MTLTexture> _scratch;
@@ -1166,7 +1172,7 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
 // All encodes use the same serial Metal queue, which orders scratch
 // reads and writes. Output surfaces can remain in the presentation queue.
 // Don't allocate either for the unused comparison scaler.
-- (CVPixelBufferRef)copyScaleDestination {
+- (BOOL)prepareScratch {
     if (!_singlePass && !_scratch) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:(_metalFX ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA16Float)
@@ -1175,9 +1181,59 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         if (_metalFX) desc.usage |= _metalFX.outputTextureUsage;
         _scratch = [_device newTextureWithDescriptor:desc];
-        if (!_scratch) return NULL;
+        if (!_scratch) return NO;
         if (_metalFX) _metalFX.outputTexture = _scratch;
     }
+    return YES;
+}
+
+- (NSString *)denoisingLevel { return _denoiser.level; }
+
+- (BOOL)prepareDenoising:(NSString *)level error:(NSError **)error {
+    if (!_metalFX || !level.length || [level isEqual:@"none"] ||
+        (_inputW == _outputW && _inputH == _outputH)) return YES;
+    NSError *cause = nil;
+    _denoiser = [[SPMetalFXDenoiser alloc] initWithDevice:_device width:_inputW height:_inputH
+        format:MTLPixelFormatBGRA8Unorm usage:_metalFX.colorTextureUsage level:level error:&cause];
+    if (!_denoiser && error) *error = cause ?: SPLiveError(34, @"缩放创建失败");
+    return _denoiser != nil;
+}
+
+// Each presenter encodes and draws on its own serial Metal command queue.
+// It must not overwrite the scratch texture of the other view or of the
+// normal scaler used for comparison, recording and timing.
+- (SPSpatialScaler *)presentationPeer:(BOOL)output {
+    SPSpatialScaler *peer = output ? _outputPeer : _previewPeer;
+    if (!peer && _metalFX) {
+        peer = [[SPSpatialScaler alloc] initWithDevice:_device inputW:_inputW inputH:_inputH
+            outputW:_outputW outputH:_outputH engine:_engine error:nil];
+        if (![peer prepareScratch] ||
+            (_denoiser && ![peer prepareDenoising:_denoiser.level error:nil])) return nil;
+        if (output) _outputPeer = peer;
+        else _previewPeer = peer;
+    }
+    return peer;
+}
+
+- (BOOL)acceptsDisplayInput:(CVPixelBufferRef)source {
+    return _metalFX && source && (_outputW > _inputW || _outputH > _inputH) &&
+        CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA &&
+        CVPixelBufferGetWidth(source) == size_t(_inputW) && CVPixelBufferGetHeight(source) == size_t(_inputH);
+}
+
+- (id<MTLTexture>)encodeDisplayInput:(id<MTLTexture>)input command:(id<MTLCommandBuffer>)command {
+    if (_denoiser) {
+        input = [_denoiser encode:input command:command];
+        if (!input) return nil;
+    }
+    _metalFX.colorTexture = input;
+    [_metalFX encodeToCommandBuffer:command];
+    _metalFX.colorTexture = nil;
+    return _scratch;
+}
+
+- (CVPixelBufferRef)copyScaleDestination {
+    if (![self prepareScratch]) return NULL;
     if (!_outputPool) {
         NSDictionary *attrs = @{(id)kCVPixelBufferWidthKey:@(_outputW), (id)kCVPixelBufferHeightKey:@(_outputH),
             (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
@@ -1205,6 +1261,10 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
         kCFAllocatorDefault, _cache, buffer, (__bridge CFDictionaryRef)attributes, MTLPixelFormatBGRA8Unorm, width, height, 0, &ref);
     if (result != kCVReturnSuccess || !ref) return NULL;
     return ref;
+}
+
+- (CVMetalTextureRef)createDisplayTexture:(CVPixelBufferRef)buffer {
+    return [self createTextureForBuffer:buffer attributes:_inputAttributes];
 }
 
 // The caller serializes encoding. The live path retains each source in
@@ -1252,10 +1312,15 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
         return NO;
     }
     if (_engine == SPLiveScaleMetalFX) {
-        _metalFX.colorTexture = input;
-        [_metalFX encodeToCommandBuffer:command];
-        id<MTLBlitCommandEncoder> blitOut = [command blitCommandEncoder];
-        [blitOut copyFromTexture:_scratch sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+        id<MTLTexture> scaled = [self encodeDisplayInput:input command:command];
+        id<MTLBlitCommandEncoder> blitOut = scaled ? [command blitCommandEncoder] : nil;
+        if (!blitOut) {
+            CFRelease(inputRef); CFRelease(outputRef);
+            CVPixelBufferRelease(destination);
+            if (error) *error = SPLiveError(26, @"缩放 GPU 失败");
+            return NO;
+        }
+        [blitOut copyFromTexture:scaled sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                       sourceSize:MTLSizeMake((NSUInteger)_outputW, (NSUInteger)_outputH, 1)
                        toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blitOut endEncoding];
@@ -1314,7 +1379,6 @@ static uint64_t SPLiveQueueByteBudget(SPLivePlanRequest *request, int burst) {
         }];
     }
     [command commit];
-    if (_metalFX) _metalFX.colorTexture = nil;
     if (completion) return YES;
     [command waitUntilCompleted];
     CFRelease(inputRef); CFRelease(outputRef);
@@ -1393,6 +1457,7 @@ static BOOL SPTargetGeometryValue(NSDictionary *d, sp::GeometryTarget &t) {
     uint64_t _measurementLeaseID;
 }
 @property(nonatomic, assign) CVPixelBufferRef enhanced;
+@property(nonatomic, strong) SPSpatialScaler *displayScale;
 @property(nonatomic, assign) CVPixelBufferRef original;
 @property(nonatomic) SPLiveViewMode mode;
 @property(nonatomic) int64_t captureHost;
@@ -2080,6 +2145,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     std::atomic<bool> _lowLatencyPresentationEnabled;
     std::atomic<SPGameDisplayMode> _gamePresentation;
     std::atomic<int64_t> _minimumDisplayPeriodNs, _gameSelectionReserveNs;
+    std::atomic<bool> _drawScaleActive;
     spAirDisplayPolicyB::GameSelectionReserve _gameSelectionReserve;
     std::atomic<int64_t> _selectionGuardNs;
     int64_t _diagnosticSelectionGuardNs;
@@ -2113,6 +2179,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     _airPerformanceEnabled.store(false);
     _lowLatencyPresentationEnabled.store(false);
     _gamePresentation.store(SPGameDisplayMode::none);
+    _drawScaleActive.store(false);
     _minimumDisplayPeriodNs.store(0); _gameSelectionReserveNs.store(0);
     const BOOL legacyAirRecipe = SPAirBetaEnabled() ||
         (strcmp(getenv("ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC") ?: "", "1") == 0 &&
@@ -2336,8 +2403,12 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     const auto game = _gamePresentation.load();
     const bool timed = _lowLatencyPresentationEnabled.load() && game != SPGameDisplayMode::nativeOriginal;
     const auto base = sp::presentationSelectionGuardNs(timed, _selectionGuardNs.load());
-    return timed && (game == SPGameDisplayMode::pair || game == SPGameDisplayMode::burst)
-        ? std::max(base, _gameSelectionReserveNs.load()) : base;
+    if (!timed || (game != SPGameDisplayMode::pair && game != SPGameDisplayMode::burst)) return base;
+    // Reserve part of the refresh for the MetalFX pass on the same
+    // command buffer. Preserve the actual CA deadline and playout PTS.
+    const int64_t render = _drawScaleActive.load() && game == SPGameDisplayMode::pair
+        ? _minimumDisplayPeriodNs.load()/2 : 0;
+    return std::max({base,_gameSelectionReserveNs.load(),render});
 }
 
 - (void)setPresentedVideoReadbackEnabled:(BOOL)enabled {
@@ -3006,7 +3077,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
                  reason:(NSString **)reason {
     return [self presentEnhanced:enhanced original:original mode:mode captureHost:captureHost generation:generation
                           ptsNum:ptsNum ptsDen:ptsDen synthetic:synthetic frameID:frameID counts:counts
-                 captureGeometry:captureGeometry presentationHost:presentationHost redraw:NO reason:reason];
+                 captureGeometry:captureGeometry presentationHost:presentationHost redraw:NO displayScale:nil reason:reason];
 }
 
 - (BOOL)presentEnhanced:(CVPixelBufferRef)enhanced
@@ -3022,6 +3093,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
          captureGeometry:(NSDictionary *)captureGeometry
        presentationHost:(int64_t)presentationHost
                  redraw:(BOOL)redraw
+           displayScale:(SPSpatialScaler *)displayScale
                  reason:(NSString **)reason {
     if (generation != _generation.load()) { if (reason) *reason = @"generation"; return NO; }
     if (!_pipeline || !_displayLink) { if (reason) *reason = @"pipeline"; return NO; }
@@ -3030,6 +3102,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     BOOL warmSurface = _surfaceToken.load() != 0 && _windowVisible.load() && !_exposed.load();
     if (!warmSurface && (!_windowVisible.load() || !_drawableVisible.load())) { if (reason) *reason = @"display-invisible"; return NO; }
     SPDisplayFrameRequest *frame = [SPDisplayFrameRequest new];
+    frame.displayScale = displayScale;
+    _drawScaleActive.store(displayScale != nil);
     frame.enhanced = enhanced ? CVPixelBufferRetain(enhanced) : NULL;
     frame.original = original ? CVPixelBufferRetain(original) : NULL;
     frame.mode = mode; frame.captureHost = captureHost; frame.generation = generation;
@@ -3177,7 +3251,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         }
         CVPixelBufferRef primary = frame.mode == SPLiveViewOriginal ? (frame.original ?: frame.enhanced) : frame.enhanced;
         CVPixelBufferRef secondary = frame.original ?: frame.enhanced;
-        CVMetalTextureRef aRef = [self createTexture:primary];
+        CVMetalTextureRef aRef = frame.displayScale ? [frame.displayScale createDisplayTexture:primary] : [self createTexture:primary];
         CVMetalTextureRef bRef = frame.mode == SPLiveViewCompare ? [self createTexture:secondary] : NULL;
         id<MTLTexture> a = aRef ? CVMetalTextureGetTexture(aRef) : nil, b = bRef ? CVMetalTextureGetTexture(bRef) : nil;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -3185,6 +3259,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         desc.usage = MTLTextureUsageRenderTarget;
         SPProbeDrawable *surface = [SPProbeDrawable new]; surface.texture = [_device newTextureWithDescriptor:desc];
         id<MTLCommandBuffer> command = [_commandQueue commandBuffer];
+        if (frame.displayScale && a && surface.texture && command)
+            a = [frame.displayScale encodeDisplayInput:a command:command];
         if (!a || !surface.texture || !command) {
             if (aRef) CFRelease(aRef); if (bRef) CFRelease(bRef);
             _warmSurfacePending.store(false); [self reportPendingPresentation:frame reason:@"display-warm-surface"]; return;
@@ -3195,7 +3271,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         [[command renderCommandEncoderWithDescriptor:clear] endEncoding];
         MTLViewport full = {0,0,(double)surface.texture.width,(double)surface.texture.height,0,1};
         const BOOL fill = _followTargetContent.load();
-        [self drawTexture:a frameWidth:CVPixelBufferGetWidth(primary) frameHeight:CVPixelBufferGetHeight(primary)
+        [self drawTexture:a frameWidth:a.width frameHeight:a.height
             viewport:full buffer:command drawable:(id<CAMetalDrawable>)surface fill:fill];
         if (frame.mode == SPLiveViewCompare && b)
             [self drawOriginal:b buffer:secondary viewport:full command:command drawable:(id<CAMetalDrawable>)surface fill:fill geometry:nullptr];
@@ -3210,8 +3286,7 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
                 @"clockEpoch": @(frame.clockEpoch), @"surfaceToken": @(frame.surfaceToken), @"captureHost": @(frame.captureHost),
                 @"frameID": @(frame.frameID), @"counts": @(frame.counts), @"windowVisible": @(self->_windowVisible.load()),
                 @"gpuCompleted": @(completed.status == MTLCommandBufferStatusCompleted), @"surfacePreparationOnly": @YES,
-                @"viewMode": @(frame.mode), @"enhancedWidth": @(frame.enhanced ? CVPixelBufferGetWidth(frame.enhanced) : 0),
-                @"enhancedHeight": @(frame.enhanced ? CVPixelBufferGetHeight(frame.enhanced) : 0),
+                @"viewMode": @(frame.mode), @"enhancedWidth": @(a.width), @"enhancedHeight": @(a.height),
                 @"originalWidth": @(frame.original ? CVPixelBufferGetWidth(frame.original) : 0),
                 @"originalHeight": @(frame.original ? CVPixelBufferGetHeight(frame.original) : 0) });
         }];
@@ -3265,7 +3340,13 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     return YES;
 }
 
-- (int64_t)presentationPreparationLeadNs { return _displayPreparationLeadNs.load(); }
+- (int64_t)presentationPreparationLeadNs {
+    const auto normal = _displayPreparationLeadNs.load();
+    if (_gamePresentation.load() != SPGameDisplayMode::burst || !_drawScaleActive.load()) return normal;
+    // Hand off already-ready pictures before the next display callback.
+    // Late interpolation retains its existing cutoff and logical targets.
+    return std::max(normal, _displayDeadlineLeadNs.load() + _minimumDisplayPeriodNs.load());
+}
 - (int64_t)presentationSelectionLeadNs {
     int64_t lead = _displayDeadlineLeadNs.load();
     return lead > 0 ? lead + sp::presentationSelectionGuardNs(true, [self selectionGuardNs]) : 0;
@@ -3415,7 +3496,16 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
                     _displaySlotRetired.fetch_add(1);
                 }
             }
-            slot->timing = {++_nextDisplaySlotToken, context, (int64_t)(deadline * 1e9), (int64_t)(displayTime * 1e9), [self selectionGuardNs]};
+            int64_t guard = [self selectionGuardNs];
+            if (game == SPGameDisplayMode::burst && period > 0) {
+                // Start an available draw-time scaler early. A phase still
+                // waiting for its second capture keeps the full deadline.
+                SPDisplayFrameRequest *head = _pendingPresentations.firstObject;
+                if (head.displayScale && head.counts && !head.redraw && head.logicalTargetHost > 0 &&
+                    SPHostToNs(head.logicalTargetHost) <= (int64_t)(displayTime * 1e9))
+                    guard = std::max(guard, period/2);
+            }
+            slot->timing = {++_nextDisplaySlotToken, context, (int64_t)(deadline * 1e9), (int64_t)(displayTime * 1e9), guard};
             slot->ruleBEnabled = [self boundedPresentationEnabled];
             if (slot->ruleBEnabled) {
                 _airDisplayRefreshHistory.observe(slot->timing.displayNs);
@@ -3506,10 +3596,11 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
                 slot->ruleBHistory.intervals, slot->ruleBHistory.count, ruleBEnabled, game == SPGameDisplayMode::pair,
                 game == SPGameDisplayMode::nativeOriginal ? lockAcquiredNs : 0,
                 game == SPGameDisplayMode::none ? 0 : slot->minimumPeriodNs);
-            if (game == SPGameDisplayMode::burst) {
+            if (game == SPGameDisplayMode::burst || game == SPGameDisplayMode::pair) {
                 const int64_t enqueuedNs = ruleB.selected < timings.size()
                     ? SPHostToNs(_pendingPresentations[ruleB.selected].enqueueHost) : 0;
-                _gameBurstSelection.apply(ruleB, timings, target, lockAcquiredNs, enqueuedNs);
+                _gameBurstSelection.apply(ruleB, timings, target, lockAcquiredNs, enqueuedNs,
+                                          game == SPGameDisplayMode::burst);
             } else _gameBurstSelection = {};
             const auto selected = ruleB.selected;
             if (ruleBEnabled) {
@@ -3753,7 +3844,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
 #endif
     int64_t primaryAPIStarted = 0, primaryAPIEnded = 0, secondaryAPIStarted = 0, secondaryAPIEnded = 0;
     const uint64_t measurementInlineBegin = frame->_measurementTrace && !preparedLease ? SPHostNow() : 0;
-    CVMetalTextureRef aRef = preparedLease ? NULL : (timingDiagnostic ? [self createTexture:primary apiStartedHostTicks:&primaryAPIStarted apiEndedHostTicks:&primaryAPIEnded] : [self createTexture:primary]);
+    CVMetalTextureRef aRef = frame.displayScale ? [frame.displayScale createDisplayTexture:primary] :
+        preparedLease ? NULL : (timingDiagnostic ? [self createTexture:primary apiStartedHostTicks:&primaryAPIStarted apiEndedHostTicks:&primaryAPIEnded] : [self createTexture:primary]);
     CVMetalTextureRef bRef = !preparedLease && mode == SPLiveViewCompare ? (timingDiagnostic ? [self createTexture:secondary apiStartedHostTicks:&secondaryAPIStarted apiEndedHostTicks:&secondaryAPIEnded] : [self createTexture:secondary]) : NULL;
     if (frame->_measurementTrace && !preparedLease) {
         auto event = SPAirMeasurementFrame(frame, spAirMeasurement::Kind::inlineMap);
@@ -3778,8 +3870,13 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         return;
     }
     id<MTLCommandBuffer> command = [self->_commandQueue commandBuffer];
-    if (!command) {
-        reportFailure(@"command");
+    if (frame.displayScale && command) {
+        a = [frame.displayScale encodeDisplayInput:a command:command];
+        enhancedWidth = (int)a.width;
+        enhancedHeight = (int)a.height;
+    }
+    if (!command || !a) {
+        reportFailure(!command ? @"command" : @"display-scale");
         if (aRef) CFRelease(aRef);
         if (bRef) CFRelease(bRef);
         [preparedLease complete];
@@ -3793,8 +3890,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
     id<MTLRenderCommandEncoder> enc = [command renderCommandEncoderWithDescriptor:clear];
     [enc endEncoding];
     CGSize size = CGSizeMake(drawable.texture.width, drawable.texture.height);
-    float fw = (float)CVPixelBufferGetWidth(primary);
-    float fh = (float)CVPixelBufferGetHeight(primary);
+    float fw = (float)a.width;
+    float fh = (float)a.height;
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
     auto fusedGeometry = sp::airFusedPresentationGeometry({0,0,size.width,size.height}, width, height,
         fillTarget, fusedPresentation);
@@ -3931,7 +4028,9 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         }
 #endif
 #if ODF_AIR_RIFE_PRESCALE_DIAGNOSTIC
-        if (physicallyPresented && counts && !frame.redraw && mode == SPLiveViewEnhanced
+        // A frame already queued when the quality window opened can
+        // still be GPU-only. Never publish its unscaled input.
+        if (physicallyPresented && counts && !frame.redraw && !frame.displayScale && mode == SPLiveViewEnhanced
 #if ODF_AIR_FUSED_RIFE_PRESENT_DIAGNOSTIC
             && !fusedPresentation
 #endif
@@ -3967,6 +4066,8 @@ static void SPForgetReconfiguredDisplay(CGDirectDisplayID display, CGDisplayChan
         NSDictionary *info = @{
             @"captureHost": @(captureHost),
             @"presentedHost": @(SPHostNow()),
+            @"metalFXAtDisplay": @(frame.displayScale != nil),
+            @"renderInputWidth": @(enhancedWidth), @"renderInputHeight": @(enhancedHeight),
             @"presentedTime": @(presentedDrawable.presentedTime),
             @"handlerMediaTime": @(CACurrentMediaTime()),
             @"drawableWaitNs": @(drawableWaitNs),
@@ -4132,6 +4233,7 @@ struct SPLiveJob {
     uint64_t frameA = 0;
     uint64_t frameB = 0;
     uint64_t inflightEpoch = 0;
+    bool verifiedPan = false;
     uint64_t probeRound = 0;
     int probeIndex = -1;
     CVPixelBufferRef probeSourceA = nullptr, probeSourceB = nullptr;
@@ -4454,6 +4556,13 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     sp::VideoDetailRetry _detailRetry;
     sp::GameRelief _gameRelief;
     sp::GameMixedRelief _gameMixed;
+    SPFileOutputPool _panPool;
+    uint64_t _verifiedPanPhases, _localPanPhases;
+    SPFileOutputPool _panInputs;
+    SPFileOutputPool _displayConversionPool;
+    SPLowLatencyEngine *_panEngine;
+    int _panCandidates;
+    bool _panUnavailable, _panLoading;
     sp::GameCadence _gameCadence;
     BOOL _predictionBusy;
     SPGameInputMonitor *_gameInput;
@@ -5437,7 +5546,11 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"rateBudgetSkippedPhases": @(_rateBudgetSkippedPhases + _gameMixed.skipped),
         @"gameMixedRelief": @(_gameMixed.active()),
         @"gameSinglePhaseRelief": @(_gameMixed.mode == sp::GameMixedRelief::single),
+        @"gameTailRelief": @(_gameMixed.mode == sp::GameMixedRelief::trailing),
         @"gameMixedSkippedPhases": @(_gameMixed.skipped),
+        @"verifiedPanPhases": @(_verifiedPanPhases),
+        @"localPanPhases": @(_localPanPhases),
+        @"localPanWidth": @(_panEngine.width), @"localPanHeight": @(_panEngine.height),
         @"rateBudgetDowngrades": @(_rateBudget.snapshot().downgrades),
         @"rateBudgetUpgrades": @(_rateBudget.snapshot().upgrades),
         @"rateBudgetPhaseCostMs": @(_rateBudget.snapshot().phaseCostMs),
@@ -5497,6 +5610,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         @"fixedFPSDenominator": @(_request.fpsDenominator),
         @"estimatedRequestedFPS": @(requestedFPS),
         @"matchedTargetFPS": @(matched),
+        @"spatialGroupMs": @(_request.spatialGroupSeconds*1000),
         @"requestedFPSIsEstimated": @(_request.rateKind == SPLiveRateMultiplier),
         @"captureCapFPS": @(_request.captureCapFPS),
         @"displayRefreshHz": @(_request.displayRefreshHz),
@@ -6765,6 +6879,17 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             }
         }
         if (!error && lowLatency.frames == 3) {
+            if (SPLiveDisplayMatching(copy) && !copy.favorsLatency && copy.multiplier == 2 &&
+                copy.scaleEnabled && !copy.sourceDetailPreserved && SPLiveIsSpatialScaleEngine(copy.scaleEngine) &&
+                copy.displayMatchRatio > 2 && lowLatency.liveVerificationSeconds > 1.0 / 30) {
+                // The normal size check times four eighths. A 24 -> 60
+                // group needs two. Test that cost, without reducing either
+                // the scale input or the interpolation dimensions.
+                double first = 0, second = 0;
+                if (![lowLatency verifyPreparedSession:&first phaseCount:2] && first > 1.0 / 30 &&
+                    ![lowLatency verifyPreparedSession:&second phaseCount:2])
+                    copy.spatialGroupSeconds = std::min(first,second);
+            }
             if (copy.gameAdaptiveRate || (copy.favorsLatency && copy.multiplier == 3)) {
                 // Level 3 can handle every supported position itself. Use
                 // the lower-cost midpoint session when it fits alongside it.
@@ -7273,6 +7398,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         const double pixels = double(_width) * _height + output.width * output.height;
         if (pixels * 4 * burst > SPQueueByteBudget) ratio = 2;
     }
+    if (_request.scaleEnabled && !_request.sourceDetailPreserved && _request.spatialGroupSeconds > 0)
+        _displayBudget.startSpatial(_videoDetectedFPS, _request.displayRefreshHz, ratio, _request.spatialGroupSeconds);
     _displayRate = sp::spLiveDisplayRate(_videoDetectedFPS ?: _fastVideoFPS, _request.displayRefreshHz,
         ratio, (int)_request.multiplier, _displayBudget.below);
     _resolved.targetNumerator = [self matchedTargetFPS] ? _displayRate.fps.num : ([self fastVideoMultiplier] ?: _request.multiplier);
@@ -7347,7 +7474,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         case SPLiveScaleCatmullRom: _resolved.scaleEngineID = @"catmull-rom"; break;
         default: _resolved.scaleEngineID = @"lanczos"; break;
     }
-    _resolved.scaleQualityID = _request.scaleEngine == SPLiveScaleRealCUGAN ? (_request.scaleQualityID ?: @"none") : @"";
+    _resolved.scaleQualityID = _request.scaleEngine == SPLiveScaleRealCUGAN
+        ? (_request.scaleQualityID ?: @"none") : (_scaler.denoisingLevel ?: @"");
     _resolved.sourceDetailPreserved = _request.scaleEnabled && _request.sourceDetailPreserved;
     _resolved.scaleNote = _resolved.sourceDetailPreserved ? _request.scaleNote ?: @"" : @"";
     const NSSize output = _request.scaleEnabled ? SPLiveScaleOutput(SPLiveSRInputSizeForRequest(_width, _height, _request), _request)
@@ -7408,6 +7536,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
         [self revokeGameInputOnQueue];
         [self airRetireResidentKeeperForBridge:self->_rife reason:@"plan_stopped"];
         self->_stopped = YES;
+        [self clearPanSession];
         self->_r9FRCBudgetGate.reset();
         self->_r9RequiredBudgetMs = 0; self->_r9AllowedBudgetMs = 0;
         self->_r9GeneratedFPS = -1; self->_r9OnTimeSyntheticFPS = -1; self->_r9RateHost = 0;
@@ -7899,7 +8028,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     OSStatus status = noErr;
     // The dual-engine SR worker may still be reading this exact input.
     CVPixelBufferRef result = SPAirTransferWithSession(_transfer, source, format,
-        SPAirBetaEnabled() || _airPerformanceRequested || (_lowLatency && [self hasPacedScaler]), began, ended, status);
+        SPAirBetaEnabled() || _airPerformanceRequested || (_lowLatency && [self hasPacedScaler]), began, ended, status,
+        _lowLatency && _request.favorsLatency && format == kCVPixelFormatType_32BGRA ? &_displayConversionPool : nullptr);
     if (began) SPPushSample(_transferNs, SPHostToNs(ended - began));
 #if ODF_AIR_BETA_DIAGNOSTIC
     if (!result && began && SPAirBetaEnabled()) {
@@ -7947,21 +8077,25 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             // still requires exact dimensions.
             if (source && (CVPixelBufferGetWidth(source) & ~(size_t)1) == width &&
                 (CVPixelBufferGetHeight(source) & ~(size_t)1) == height) {
-                // An unscaled source in the output queue already holds the exact
-                // BGRA conversion. Borrow it only for this restore pass.
-                if (_lowLatency && ([self automaticVideoCadenceActive] || _request.favorsLatency || SPLiveRawPair(_request)) && SPLiveUnscaledOutput(_request) &&
-                    !_request.sharedInterpolationInput && _request.viewMode != SPLiveViewOriginal) {
+                // Unscaled and draw-time MetalFX originals are already BGRA
+                // in the queue. Never use a pre-scaled original, even during
+                // a transition from native cadence or a comparison view.
+                const BOOL unchanged = SPLiveUnscaledOutput(_request);
+                const BOOL fullInput = _request.favorsLatency && _scaler.engine == SPLiveScaleMetalFX && !_srInputScaler;
+                if (_lowLatency && ([self automaticVideoCadenceActive] || _request.favorsLatency || SPLiveRawPair(_request)) &&
+                    (unchanged || fullInput) && !_request.sharedInterpolationInput && _request.viewMode != SPLiveViewOriginal) {
                     const auto &input = found->second;
+                    auto eligible = [&](CVPixelBufferRef p) { return p && (unchanged || [_scaler acceptsDisplayInput:p]); };
                     for (const auto &slot : _slots) {
                         if (!slot.synthetic && slot.sourceGeneration == _sourceGeneration &&
                             slot.configVersion == _configVersion && slot.clockEpoch == _clockEpoch &&
                             slot.measurementEpoch == _measurementEpoch && slot.captureHost == input.host &&
-                            sp::spCmp(slot.pts, input.pts) == 0 && slot.enhanced) {
+                            sp::spCmp(slot.pts, input.pts) == 0 && eligible(slot.enhanced)) {
                             candidate = CVPixelBufferRetain(slot.enhanced);
                             break;
                         }
                     }
-                    if (!candidate && _lastEnhanced && !_lastSynthetic && _haveLastPts &&
+                    if (!candidate && eligible(_lastEnhanced) && !_lastSynthetic && _haveLastPts &&
                         _lastRedrawGeometryHost == input.host && sp::spCmp(_lastRedrawPts, input.pts) == 0)
                         candidate = CVPixelBufferRetain(_lastEnhanced);
                 }
@@ -8007,7 +8141,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     SPStaticTileRestorer *restorer = [self staticTileRestorer];
     uint32_t restored = 0, total = 0;
     const int64_t began = SPHostNow();
-    restorer.detail = [self lostDetailFor:generated];
+    restorer.detail = job->verifiedPan ? 0 : [self lostDetailFor:generated];
     CVPixelBufferRef output = [restorer copyRestoringNV12Generated:generated previous:previous current:current
                                                         staticTiles:&restored totalTiles:&total];
     if (!total) return NULL;
@@ -8020,12 +8154,19 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 // reduced size soften text and controls that did not change. Tiles whose
 // submitted pair is bit-identical keep the captured pixels. Consumes
 // `generated`; returns the buffer to use.
-- (CVPixelBufferRef)restoreStaticTiles:(CVPixelBufferRef)generated previous:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current {
+- (CVPixelBufferRef)restoreStaticTiles:(CVPixelBufferRef)generated previous:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
+                              verified:(BOOL)verified mask:(NSIndexSet *)mask {
     if (!generated) return generated;
     SPStaticTileRestorer *restorer = [self staticTileRestorer];
     uint32_t restored = 0, total = 0;
     const int64_t began = SPHostNow();
-    restorer.detail = [self lostDetailFor:generated];
+    if (mask && [restorer restoreMask:mask current:current toPrivate:generated totalTiles:&total]) {
+        SPPushSample(_staticTileRestoreNs, SPHostToNs(SPHostNow() - began));
+        ++_staticTileFrames; _staticTilesRestored += mask.count; _staticTilesTotal += total;
+        return generated;
+    }
+    total = 0;
+    restorer.detail = verified ? 0 : [self lostDetailFor:generated];
     CVPixelBufferRef output = restorer && previous && current
         ? [restorer copyRestoringGenerated:generated previous:previous current:current staticTiles:&restored totalTiles:&total]
         : NULL;
@@ -8832,6 +8973,16 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     return cap;
 }
 
+- (void)clearPanSession {
+    [_panEngine invalidate];
+    _panEngine = nil;
+    _panPool.clear();
+    _panInputs.clear();
+    _displayConversionPool.clear();
+    _panCandidates = 0;
+    _panUnavailable = _panLoading = false;
+}
+
 - (void)beginMeasurementEpoch {
     _forecastFrom = 0;
     _forecastCredit = 0;
@@ -8847,6 +8998,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
                                measure:_request.measureMouseLatency];
     } else [_gameInput stop];
     _predictedFrames = _predictionSkipped = _predictionFailures = 0;
+    _verifiedPanPhases = _localPanPhases = 0;
+    [self clearPanSession];
     _visualTurnRetractions = _mouseTurnRetractions = 0;
     _predictionLastMs = _predictionConfidence = 0;
     [self cancelVideoDetailChange];
@@ -8993,6 +9146,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     [self cancelVideoDetailChange];
     _livePacing.reset();
     ++_clockEpoch;
+    _gameMixed.observeTail(false);
     [self.preview setPresentationClockEpoch:_clockEpoch];
     [self.outputPreview setPresentationClockEpoch:_clockEpoch];
     _fpsMeter.resetOutput();
@@ -9330,8 +9484,12 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
             _haveLastPts = NO;
             _arrivalSlack.reset();
         } else {
-            _anchorHost += _arrivalSlack.observe(traceError, _haveInterval ? _intervalHost : 0,
-                                                 SPRationalToHost(sp::spMake(4, 1000)));
+            const bool limited = _request.favorsLatency && _livePacing.active && [self videoBurst] > 2 &&
+                _livePacing.ceilingMs > 0 && _livePacing.delayMs >= _livePacing.ceilingMs;
+            const int64_t shift = _arrivalSlack.observe(traceError, _haveInterval ? _intervalHost : 0,
+                                                       SPRationalToHost(sp::spMake(4, 1000)),limited);
+            _anchorHost += shift;
+            if (shift > 0) traceError -= shift;
         }
     } else {
         _anchorPts = pts;
@@ -9429,6 +9587,21 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     return wait;
 }
 
+// Late scaling uses the full requested MetalFX output. Skip the readback
+// to an IOSurface and scale only pictures actually selected for display.
+- (BOOL)deferGameScale:(CVPixelBufferRef)input {
+    if (!_lowLatency || !_request.favorsLatency || _nativeBudgetActive || _srInputScaler ||
+        _request.viewMode != SPLiveViewEnhanced || !_resolved.scaleActive || _pixelDiagnosticsEnabled ||
+        ![_scaler acceptsDisplayInput:input]) return NO;
+#if ODF_AIR_RIFE_PRESCALE_DIAGNOSTIC
+    // The buffer recorder requires the scaled IOSurface, not the input
+    // retained for GPU-only presentation.
+    if (self.outputPreview.presentedVideoRecorder) return NO;
+#endif
+    return (!self.preview || [_scaler presentationPeer:NO]) &&
+           (!self.outputPreview || [_scaler presentationPeer:YES]);
+}
+
 - (CVPixelBufferRef)scaleBuffer:(CVPixelBufferRef)bgra with:(SPSpatialScaler *)scaler {
     if (!bgra) return NULL;
     if (!scaler) {
@@ -9500,6 +9673,10 @@ presentationHost:(int64_t)presentationHost
     }
     _scoreOutput = outputVisible;
     uint64_t generation = _sourceGeneration;
+    // The processor only defers a verified full-size input. Already
+    // scaled pictures retain their original route across a rate change.
+    const BOOL deferred = [_scaler acceptsDisplayInput:enhanced] && _request.favorsLatency &&
+        _request.viewMode != SPLiveViewOriginal && !_srInputScaler;
     BOOL previewCounts = redraw ? NO : !outputVisible;
     BOOL outputCounts = redraw ? NO : outputVisible;
     if (self.preview) {
@@ -9507,7 +9684,8 @@ presentationHost:(int64_t)presentationHost
         BOOL accepted = [self.preview presentEnhanced:enhanced original:original mode:_request.viewMode
                                           captureHost:captureHost generation:generation
                                                ptsNum:pts.num ptsDen:pts.den synthetic:synthetic
-                                              frameID:frameID counts:previewCounts captureGeometry:nil presentationHost:presentationHost redraw:redraw reason:&reason];
+                                              frameID:frameID counts:previewCounts captureGeometry:nil presentationHost:presentationHost redraw:redraw
+                                                displayScale:deferred ? [_scaler presentationPeer:NO] : nil reason:&reason];
         if (!accepted && previewCounts) { _renderDrops += 1; [self recordPresentationFailure:reason endpoint:@"preview" generation:generation config:_configVersion epoch:_measurementEpoch frame:frameID
             details:@{ @"ptsNum": @(pts.num), @"ptsDen": @(pts.den), @"logicalTargetHost": @(presentationHost), @"synthetic": @(synthetic) }]; }
     }
@@ -9531,7 +9709,8 @@ presentationHost:(int64_t)presentationHost
         BOOL accepted = [self.outputPreview presentEnhanced:enhanced original:original mode:_request.viewMode
                                                 captureHost:captureHost generation:generation
                                                      ptsNum:pts.num ptsDen:pts.den synthetic:synthetic
-                                                    frameID:frameID counts:outputCounts captureGeometry:_geometryInputs[@(captureHost)] presentationHost:presentationHost redraw:redraw reason:&reason];
+                                                    frameID:frameID counts:outputCounts captureGeometry:_geometryInputs[@(captureHost)] presentationHost:presentationHost redraw:redraw
+                                                displayScale:deferred ? [_scaler presentationPeer:YES] : nil reason:&reason];
         if (_pixelPendingOutput && [_pixelPendingOutput[@"frameID"] unsignedLongLongValue] == frameID) {
             NSMutableDictionary *submitted = [_pixelPendingOutput mutableCopy];
             submitted[@"submissionState"] = accepted ? @"accepted" : @"rejected";
@@ -9735,9 +9914,18 @@ presentationHost:(int64_t)presentationHost
             // A forecast and the preceding real midpoint can share the
             // same capture. Only the midpoint has to beat the earlier
             // deadline. Sampling the first completion hides its higher cost.
-            if (!forecastFrom || [self forecastOnly])
+            if (!forecastFrom) {
                 [self recordPacingForPTS:pts captured:captureHost ready:readyHost];
+            } else if (_livePacing.active && [self forecastOnly]) {
+                auto source = _held.find(forecastFrom);
+                const int64_t target = source == _held.end() ? 0 : [self targetHostForPTS:source->second.pts];
+                const int64_t extra = target > 0 && deadlineHost > target ? deadlineHost - target : 0;
+                _livePacing.recordForecastReady(SPHostToNs(captureHost) / 1e6,
+                    SPHostToNs(readyHost - captureHost) / 1e6, SPHostToNs(extra) / 1e6);
+            }
         }
+    } else if (!held && _request.gamePredictor && [self forecastOnly]) {
+        [self recordPacingForPTS:pts captured:captureHost ready:SPHostNow()];
     }
     if (synthetic && _lowLatency && !_request.favorsLatency && [self requestUsesLowPrescale:_request width:_width height:_height]) {
         [self recomputeInteractiveDelay];
@@ -10394,7 +10582,8 @@ presentationHost:(int64_t)presentationHost
     }
     CVPixelBufferRef scaleInput = [self scaleBuffer:bgra with:_request.scaleEnabled ? _srInputScaler : nil];
     if (!scaleInput && _srInputScaler) { CVPixelBufferRelease(bgra); [self publishStatus:@"超分输入缩放失败" failed:YES]; return; }
-    CVPixelBufferRef enhanced = [self scaleBuffer:scaleInput with:_request.scaleEnabled ? _scaler : nil];
+    CVPixelBufferRef enhanced = [self deferGameScale:scaleInput] ? CVPixelBufferRetain(scaleInput) :
+        [self scaleBuffer:scaleInput with:_request.scaleEnabled ? _scaler : nil];
     if (scaleInput) CVPixelBufferRelease(scaleInput);
     CVPixelBufferRef original = nil;
     if (_request.viewMode != SPLiveViewEnhanced) {
@@ -10478,6 +10667,108 @@ presentationHost:(int64_t)presentationHost
     const int64_t now = SPHostNow();
     if (self.outputPreview.drawableVisibleSnapshot || self.preview.drawableVisibleSnapshot) _lastSeenHost = now;
     return _lastSeenHost > 0 && SPHostToNs(now - _lastSeenHost) > 1000000000;
+}
+
+// Preflight at most one native crop per plan. Startup, a larger scene or
+// a failed attempt always leaves the original full-frame engine available.
+- (void)warmPanSession:(SPFileMotion::Rect)box {
+    if (_panUnavailable || _panLoading || _panEngine || !box.width() ||
+        2LL*box.width()*box.height() > int64_t(_lowLatency.width)*_lowLatency.height ||
+        ++_panCandidates < 3) return;
+    _panLoading = true;
+    const uint64_t epoch = _measurementEpoch, config = _configVersion;
+    const NSInteger levels = _lowLatency.frames;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        SPLowLatencyEngine *candidate = [SPLowLatencyEngine new];
+        BOOL valid = [candidate prepareLiveWidth:box.width() height:box.height() frames:levels error:nil] &&
+            candidate.width==box.width() && candidate.height==box.height();
+        dispatch_async(self->_q, ^{
+            if (config != self->_configVersion || epoch != self->_measurementEpoch || self->_stopped) {
+                [candidate invalidate];
+                return;
+            }
+            self->_panLoading = false;
+            if (valid) self->_panEngine = candidate;
+            else { [candidate invalidate]; self->_panUnavailable = true; }
+        });
+    });
+}
+
+- (BOOL)submitPanFrom:(CVPixelBufferRef)a to:(CVPixelBufferRef)b phases:(NSArray<NSNumber *> *)phases
+          previousPTS:(CMTime)ta currentPTS:(CMTime)tb job:(SPLiveJob *)job
+                retry:(BOOL (^)(void))full finish:(SPFRCPhasesCompletion)finish {
+    const double start = CACurrentMediaTime();
+    SPLowLatencyEngine *local = _panEngine;
+    sp::pan::Window window{local.width,local.height};
+    sp::pan::Pair pair(a,b);
+    if (!pair.inspect(phases,_panUnavailable ? nullptr : &window)) {
+        if (window.box.width()) [self warmPanSession:window.box];
+        else _panCandidates = 0;
+        return NO;
+    }
+    __block NSArray<SPOwnedPixelBuffer *> *outer = nil;
+    if (!window.box.width()) {
+        outer = pair.render(_panPool);
+        if (!outer) return NO;
+        job->verifiedPan = true;
+        _verifiedPanPhases += outer.count;
+        finish(job->diagnosticID, outer, CACurrentMediaTime()-start, nil);
+        return YES;
+    }
+    auto left = pair.crop(false,window.box,_panInputs);
+    auto right = pair.crop(true,window.box,_panInputs);
+    BOOL submitted = left && right && [local submitPrevious:left current:right previousPTS:ta currentPTS:tb
+        phases:phases token:job->diagnosticID completion:^(uint64_t token, NSArray<SPOwnedPixelBuffer *> *tiles, double, NSError *error) {
+            dispatch_async(self->_q, ^{
+                const bool current = !self->_stopped && self->_sessionReady &&
+                    self->_sourceGeneration == job->generation && self->_configVersion == job->configVersion &&
+                    self->_measurementEpoch == job->measurementEpoch && self->_clockEpoch == job->clockEpoch;
+                bool ok = current && self->_panEngine == local && !error && outer && tiles.count == outer.count;
+                sp::pan::LocalDetail detail;
+                const bool simple = ok && detail.prepare(left,right);
+                for (NSUInteger i=0; ok && i<tiles.count; ++i) {
+                    CVPixelBufferRef tile = [self transfer:tiles[i].buffer format:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange];
+                    if (!tile || CVPixelBufferGetWidth(tile)!=CVPixelBufferGetWidth(left) ||
+                        CVPixelBufferGetHeight(tile)!=CVPixelBufferGetHeight(left)) {
+                        if (tile) CVPixelBufferRelease(tile);
+                        ok = false;
+                        break;
+                    }
+                    if (simple) {
+                        ok = detail.apply(tile,right);
+                    } else {
+                        SPStaticTileRestorer *restorer = [self staticTileRestorer];
+                        restorer.detail = 0.4f;
+                        auto restored = [restorer copyRestoringNV12Generated:tile previous:left current:right
+                            staticTiles:nullptr totalTiles:nullptr];
+                        if (restored) { CVPixelBufferRelease(tile); tile = restored; }
+                    }
+                    ok = ok && sp::pan::composite(outer[i].buffer,tile,window);
+                    CVPixelBufferRelease(tile);
+                }
+                CVPixelBufferRelease(left);
+                CVPixelBufferRelease(right);
+                if (ok) {
+                    job->verifiedPan = true;
+                    self->_localPanPhases += outer.count;
+                } else if (current) {
+                    if (self->_panEngine == local) {
+                        [local invalidate]; self->_panEngine = nil; self->_panUnavailable = true;
+                    }
+                    if (full()) return;
+                }
+                finish(token,ok ? outer : nil,CACurrentMediaTime()-start,error);
+            });
+        }];
+    if (submitted) {
+        // The callback rejoins _q and cannot read the background before
+        // this finishes. Make the other pixels while VT works on the crop.
+        outer = pair.render(_panPool);
+    } else {
+        if (left) CVPixelBufferRelease(left);
+        if (right) CVPixelBufferRelease(right);
+    }
+    return submitted;
 }
 
 - (void)submitEventGroup:(const std::vector<sp::SPScheduleOutput> &)events generation:(uint64_t)generation {
@@ -10742,10 +11033,18 @@ presentationHost:(int64_t)presentationHost
                 if (_displayBudget.below.num && [self matchedTargetFPS] == 2 * _videoDetectedFPS &&
                     phases.count == 1 && phases.firstObject.doubleValue == 0.5)
                     session = [_lowLatency engineForMultiplier:2] ?: _lowLatency;
-                submitted = [session submitPrevious:a current:b
-                    previousPTS:CMTimeMake(pa.num, (int32_t)pa.den) currentPTS:CMTimeMake(pb.num, (int32_t)pb.den)
-                    previousIdentity:reuseInput ? job->frameA : 0 currentIdentity:reuseInput ? job->frameB : 0
-                    phases:phases token:token completion:finish];
+                const CMTime ta = CMTimeMake(pa.num, (int32_t)pa.den), tb = CMTimeMake(pb.num, (int32_t)pb.den);
+                BOOL (^full)(void) = ^BOOL {
+                    return [session submitPrevious:a current:b previousPTS:ta currentPTS:tb
+                        previousIdentity:reuseInput ? job->frameA : 0 currentIdentity:reuseInput ? job->frameB : 0
+                        phases:phases token:token completion:finish];
+                };
+                if (_request.favorsLatency && !_request.sharedInterpolationInput &&
+                    ![self requestUsesLowPrescale:_request width:_width height:_height] &&
+                    !SPBufferIsHDR(a) && !SPBufferIsHDR(b))
+                    submitted = [self submitPanFrom:a to:b phases:phases previousPTS:ta currentPTS:tb
+                        job:job retry:full finish:finish];
+                if (!submitted) submitted = full();
             }
         }
     }
@@ -10987,9 +11286,13 @@ presentationHost:(int64_t)presentationHost
     // The fused window-optimization presentation is the budget-miss path; it
     // keeps its frame cost even when its processing size equals the capture.
     BOOL submittedPairTried = _rife && _rife.fusedRifePresentEnabled;
+    NSIndexSet *verifiedMask = nil;
     const BOOL protectOriginal = (_request.favorsLatency || (_lowLatency && SPLiveRawPair(_request))) &&
         ![self requestUsesLatestPresentation:_request];
     const int64_t displayLead = protectOriginal ? [self displayLeadHost] : 0;
+    const BOOL mixedBurst = _request.favorsLatency && _request.gamePredictor && _request.multiplier==4 &&
+        !_request.automaticPrediction && !_request.gameAdaptiveRate && !_gameMixed.active();
+    unsigned timely = 0;
     BOOL skipped = NO;
     NSUInteger index = 0;
     for (SPOwnedPixelBuffer *box in outputs) {
@@ -11021,8 +11324,11 @@ presentationHost:(int64_t)presentationHost
             if (!submittedPairTried && phase) {
                 submittedPairTried = YES;
                 [self copySubmittedPairForJob:job generated:phase previous:&submittedA current:&submittedB];
+                if (job->verifiedPan && submittedA && submittedB)
+                    verifiedMask = [[self staticTileRestorer] staticMaskForPrevious:submittedA current:submittedB];
             }
-            phase = [self restoreStaticTiles:phase previous:submittedA current:submittedB];
+            phase = [self restoreStaticTiles:phase previous:submittedA current:submittedB
+                                    verified:job->verifiedPan mask:verifiedMask];
         }
         if (queueScale) {
             if (_request.sharedInterpolationInput && phase) ++_sharedSRPhases;
@@ -11043,7 +11349,8 @@ presentationHost:(int64_t)presentationHost
         if (bgra && _scaler && [_request.engineID isEqualToString:@"apple.lowlatency"] && [self requestUsesLowPrescale:_request width:_width height:_height]) _lowSyntheticNoRescale++;
         if (bgra && _scaler && !([_request.engineID isEqualToString:@"apple.lowlatency"] && [self requestUsesLowPrescale:_request width:_width height:_height])) {
             CVPixelBufferRef scaleInput = [self scaleBuffer:bgra with:_srInputScaler];
-            scaled = scaleInput ? [_scaler scaleBuffer:scaleInput error:NULL] : NULL;
+            scaled = [self deferGameScale:scaleInput] ? CVPixelBufferRetain(scaleInput) :
+                (scaleInput ? [_scaler scaleBuffer:scaleInput error:NULL] : NULL);
             if (scaleInput) CVPixelBufferRelease(scaleInput);
             CVPixelBufferRelease(bgra);
         }
@@ -11070,9 +11377,14 @@ presentationHost:(int64_t)presentationHost
             if (a>=0 && b>=0) { if (abs(a-b)<=2) _testBaselineMatches++; else _testBaselineMismatches++; }
         }
         int64_t geometryHost = sourceA != _held.end() ? sourceA->second.host : 0;
+        if (mixedBurst && displayLead > 0 && sp::reachesScreen(SPHostNow(),displayLead,job->targetHost[phaseIndex+1])) {
+            if (!sp::spCmp(job->phase[phaseIndex],{1,2})) timely |= 1;
+            if (!sp::spCmp(job->phase[phaseIndex],{3,4})) timely |= 2;
+        }
         [self enqueueReadyEnhanced:scaled original:original pts:pts synthetic:YES held:NO
                       captureHost:job->captureHost generation:job->generation deadlineHost:phaseDeadline jobID:job->diagnosticID geometryHost:geometryHost];
     }
+    if (mixedBurst && job->clockEpoch == _clockEpoch) _gameMixed.observeTail(timely==3);
     // The original behind a skipped picture may be waiting for it.
     if (skipped) [self drainDue];
     if (submittedA) CVPixelBufferRelease(submittedA);
@@ -11192,7 +11504,7 @@ presentationHost:(int64_t)presentationHost
     if (change == sp::DetailChange::keep) return;
     const BOOL down = change == sp::DetailChange::reduce;
     if (!down && game && _gameMixed.active()) {
-        _gameMixed.mode = sp::GameMixedRelief::full;
+        _gameMixed.resume();
         _videoDetail = {};
         return;
     }
@@ -11272,7 +11584,7 @@ presentationHost:(int64_t)presentationHost
 // The higher-rate sessions also accept a midpoint. Keep the last source and
 // all frozen timestamps, including the phases just submitted for this pair.
 - (void)setGameRateReduced:(BOOL)reduced {
-    _gameMixed.mode = sp::GameMixedRelief::full;
+    _gameMixed.resume();
     _gameRelief.reduced = reduced;
     _gameRelief.waitsLonger = false;
     _videoDetail = {};
@@ -11497,7 +11809,8 @@ presentationHost:(int64_t)presentationHost
                     if (forecastOnly) [self noteUniqueSyntheticDrop:pts];
                 } else {
                     SPSpatialScaler *scale = self->_resolved.scaleActive ? self->_scaler : nil;
-                    CVPixelBufferRef enhanced = [self scaleBuffer:output with:scale];
+                    CVPixelBufferRef enhanced = scale && [self deferGameScale:output] ?
+                        CVPixelBufferRetain(output) : [self scaleBuffer:output with:scale];
                     CVPixelBufferRef original = NULL;
                     if (enhanced && self->_request.viewMode == SPLiveViewCompare) {
                         CVPixelBufferRef base = [self bgraFromSource:latest];
@@ -11689,6 +12002,7 @@ presentationHost:(int64_t)presentationHost
         if (![self requestUsesAsyncScale:_request]) {
             _scaler = [[SPSpatialScaler alloc] initWithDevice:device inputW:inputW inputH:inputH outputW:outW outputH:outH
                                                        engine:_request.scaleEngine error:&local];
+            if (_scaler && ![_scaler prepareDenoising:_request.scaleQualityID error:&local]) _scaler = nil;
         }
         if (_request.scaleEngine == SPLiveScaleLanczos && !_srInputScaler) _baselineScaler = _scaler;
         else _baselineScaler = [[SPSpatialScaler alloc] initWithDevice:device inputW:_width inputH:_height outputW:outW outputH:outH

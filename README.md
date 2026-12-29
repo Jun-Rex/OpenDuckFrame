@@ -129,7 +129,7 @@ create, rename or delete a profile.
 | Profile | Starting settings |
 |---|---|
 | **Default** or **Film** | Frame generation matched to the display, with scaling off. [High-tier Macs](docs/features.md#performance-tiers) can target 120 FPS on a 120 Hz display. For 1080p or higher, try Film and compare with the original picture first. |
-| **Frames + Upscale** | For windows and displays, use MetalFX Spatial where available. Local file playback uses Apple real-time super resolution. |
+| **Frames + Upscale** | Use MetalFX Spatial where available for local files, windows and displays. The preset leaves denoising off. |
 | **Efficient Duo** | Apple real-time super resolution with input capped at 480p and the smallest supported scale factor. For windows and displays, Apple low-latency interpolation also has a separate 720p processing limit. |
 
 With a new or reset default profile, turning on **Scale** for a window or
@@ -148,6 +148,12 @@ Apple low latency and automatic detail for video,
 size rounded down to multiples of four. If upscaling is
 skipped, frame generation can continue at the original size. Check the
 status line for the active scaler.
+
+For a grainy source, try **Scale → MetalFX Spatial → Denoising** on **Low**.
+Compare fine texture at the same output size before increasing the strength.
+Files and live inputs remember separate levels. With automatic sizing, a 3840 × 2160
+movie stays at its original size. MetalFX and its denoising step are skipped,
+and frame generation can still run.
 
 **Efficient Duo** uses a smaller input. The result can lose detail or be
 smaller than the source.

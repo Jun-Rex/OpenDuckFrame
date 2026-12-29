@@ -39,6 +39,7 @@ struct AppRule: Codable, Equatable {
         copy.scaleEnabled = profile.scaleEnabled
         copy.scaleEngineID = profile.scaleEngineID
         copy.liveSpatialScaler = profile.liveSpatialScaler
+        copy.liveMetalFXDenoising = profile.liveMetalFXDenoising
         copy.scaleQualityID = profile.scaleQualityID
         copy.liveLook = profile.liveLook
         copy.srInputPreset = profile.srInputPreset

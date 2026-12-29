@@ -852,6 +852,11 @@ enum ScalerSelection {
     /// Lines and flat colors stay clean. A Mac that can't follow playback gets Apple's instead.
     static let animation = "artcnn.c4f16"
     static let metalFX = "metalfx.spatial"
+    static let denoisingLevels = ["none", "light", "medium", "strong"]
+    static func denoising(_ value: String?) -> String? {
+        guard let value, value != "none", denoisingLevels.contains(value) else { return nil }
+        return value
+    }
     static let lanczos = "lanczos"
     static let integer = "integer"
     static let bilinear = "bilinear"
@@ -871,8 +876,8 @@ enum ScalerSelection {
               width <= 2 * w, height <= 2 * h, (w | h | width | height) & 1 == 0 else { return false }
         return abs(width * h - height * w) <= max(w, h)
     }
-    static func supportsDuo(source: String, efficient: Bool, realtime: Bool, metalFX: Bool) -> Bool {
-        realtime || (!efficient && source != "file" && metalFX)
+    static func supportsDuo(efficient: Bool, realtime: Bool, metalFX: Bool) -> Bool {
+        realtime || (!efficient && metalFX)
     }
     static func contains(_ id: String) -> Bool { ids.contains(id) }
     static func fromPopup(_ index: Int) -> String { ids.indices.contains(index) ? ids[index] : ids[0] }
@@ -912,6 +917,8 @@ enum ScalerSelection {
         // Older versions stored experimental IDs in the shared field.
         if let spatialID = profile.liveSpatialScaler, !spatial.contains(spatialID) { profile.liveSpatialScaler = nil }
         if let id = profile.fileSpatialScaler, !fileSpatial.contains(id) { profile.fileSpatialScaler = nil }
+        profile.fileMetalFXDenoising = denoising(profile.fileMetalFXDenoising)
+        profile.liveMetalFXDenoising = denoising(profile.liveMetalFXDenoising)
         if let id = profile.filePriorityID, !["quality", "smooth"].contains(id) { profile.filePriorityID = nil }
         if !shared.contains(profile.scaleEngineID) {
             profile.scaleEngineID = ids[0]
@@ -996,6 +1003,13 @@ struct EnhancementProfile: Codable, Equatable {
     var fileSpatialScaler: String?
     var filePriorityID: String?
     var scaleQualityID = "none"
+    // Never apply a legacy animation model's noise setting to a game or movie.
+    var fileMetalFXDenoising: String?
+    var liveMetalFXDenoising: String?
+    var metalFXDenoising: String {
+        guard selectedScaler == ScalerSelection.metalFX else { return "none" }
+        return ScalerSelection.denoising(sourceKind == "file" ? fileMetalFXDenoising : liveMetalFXDenoising) ?? "none"
+    }
     var liveLook: LiveLook?
     var hasLiveLook: Bool { sourceKind != "file" && liveLook?.active == true }
     var hasEnhancement: Bool { interpolationEnabled || scaleEnabled || hasLiveLook }
@@ -1041,7 +1055,7 @@ struct EnhancementProfile: Codable, Equatable {
     // Never grant an unrelated foreground app the last game's mouse settings.
     var mouseSettingsBundle: String?
     /// The presets this was saved with. Absent before 0.22.0.
-    static let currentPresetRevision = 2
+    static let currentPresetRevision = 3
     var presetRevision: Int? = currentPresetRevision
     var lowLatencyProcessingPreset = 0
     // "auto" follows this Mac, "custom" keeps a frame rate chosen by hand.
@@ -1121,13 +1135,20 @@ struct EnhancementProfile: Codable, Equatable {
 
     /// The input popup still belongs to the previous scaler when the technology
     /// changes. Spatial scalers hide it and report a source-size input.
-    mutating func readScaler(engineIndex: Int, inputIndex: Int, displayedFor source: String, previousInput: Int? = nil) {
+    mutating func readScaler(engineIndex: Int, inputIndex: Int, displayedFor source: String,
+                             previousInput: Int? = nil, denoisingIndex: Int? = nil) {
         // A technology available to both sources must not leak across tabs.
         guard source == sourceKind else { return }
         let next = ScalerSelection.fromPopup(engineIndex)
         if next != selectedScaler {
             selectedScaler = next
             return
+        }
+        if selectedScaler == ScalerSelection.metalFX, scaleEnabled, let index = denoisingIndex,
+           ScalerSelection.denoisingLevels.indices.contains(index) {
+            let level = ScalerSelection.denoising(ScalerSelection.denoisingLevels[index])
+            if sourceKind == "file" { fileMetalFXDenoising = level }
+            else { liveMetalFXDenoising = level }
         }
         guard sourceKind != "file", !usesSpatialScaler, !usesEfficientScaling,
               ScalerSelection.inputSizes.indices.contains(inputIndex) else { return }
@@ -1192,7 +1213,7 @@ struct EnhancementProfile: Codable, Equatable {
             !usesEfficientScaling && outputWidth == 0 && outputHeight == 0 &&
             (!interpolationEnabled || interpolationEngineID == "apple.lowlatency")
     }
-    var fileScaleVariant: String { usesEfficientScaling ? "efficient" : scaleQualityID }
+    var fileScaleVariant: String { usesEfficientScaling ? "efficient" : metalFXDenoising }
 
     mutating func applyDualPreset(efficient: Bool, metalFX: Bool = ScalerSelection.supportsMetalFX) {
         applyDefaultPreset(&self)
@@ -1203,9 +1224,10 @@ struct EnhancementProfile: Codable, Equatable {
         outputWidth = 0
         outputHeight = 0
         srInputPreset = efficient ? 720 : -1
-        // Keep the file-compatible choice even when this preset is first
-        // selected on a live source. Spatial scaling can follow the display.
+        // The two tabs keep independent selections after choosing the preset.
+        // Efficient still asks Apple SR for a deliberately smaller input.
         liveSpatialScaler = !efficient && metalFX ? ScalerSelection.metalFX : nil
+        fileSpatialScaler = liveSpatialScaler
         if !efficient && !metalFX && sourceKind != "file" {
             tierID = "custom"
             rate = .multiplier(2)
@@ -1308,6 +1330,8 @@ private func applyDefaultPreset(_ profile: inout EnhancementProfile) {
     profile.liveSpatialScaler = ScalerSelection.supportsMetalFX ? ScalerSelection.metalFX : nil
     profile.scaleEngineID = defaults.scaleEngineID
     profile.fileSpatialScaler = nil
+    profile.liveMetalFXDenoising = nil
+    profile.fileMetalFXDenoising = nil
     profile.filePriorityID = nil
     profile.srInputPreset = defaults.srInputPreset
     profile.efficientScaling = nil
@@ -1331,6 +1355,8 @@ private func applyAirBetaPreset(_ profile: inout EnhancementProfile) {
     profile.scaleEnabled = false
     profile.liveSpatialScaler = nil
     profile.fileSpatialScaler = nil
+    profile.liveMetalFXDenoising = nil
+    profile.fileMetalFXDenoising = nil
     profile.filePriorityID = nil
     profile.scaleEngineID = "apple.low-sr"
     profile.srInputPreset = 720
@@ -1496,6 +1522,14 @@ enum EnhancementProfileStore {
         if id == "preset:dual", (profile.presetRevision ?? 0) < EnhancementProfile.currentPresetRevision {
             // Only replace a saved copy whose options still match the old factory preset.
             var factory = profile
+            if profile.presetRevision == 2 {
+                // The previous built-in pair used MetalFX for capture and
+                // Apple SR for files. Leave named and modified plans intact.
+                guard ScalerSelection.supportsMetalFX else { return false }
+                factory.applyDualPreset(efficient: false, metalFX: true)
+                factory.fileSpatialScaler = nil
+                return factory == profile
+            }
             factory.applyDualPreset(efficient: false, metalFX: false)
             factory.srInputPreset = 720
             factory.tierID = "auto"
@@ -1685,6 +1719,8 @@ private func applyNativeQualityPreset(_ profile: inout EnhancementProfile) {
     profile.scaleEnabled = false
     profile.liveSpatialScaler = nil
     profile.fileSpatialScaler = nil
+    profile.liveMetalFXDenoising = nil
+    profile.fileMetalFXDenoising = nil
     profile.filePriorityID = nil
     profile.scaleEngineID = "apple.low-sr"
     profile.srInputPreset = 720
@@ -4368,6 +4404,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             profile.tierID = "auto"
             if ScalerSelection.supported(ScalerSelection.animation) {
                 profile.liveSpatialScaler = nil
+                profile.fileSpatialScaler = nil
                 profile.scaleEngineID = ScalerSelection.animation
                 profile.srInputPreset = 1080
             }
@@ -4397,10 +4434,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             item.identifier = NSUserInterfaceItemIdentifier(id)
             if id == "preset:dual" || id == "preset:efficient" {
                 let efficient = id == "preset:efficient"
-                item.isEnabled = ScalerSelection.supportsDuo(source: profile.sourceKind, efficient: efficient,
+                item.isEnabled = ScalerSelection.supportsDuo(efficient: efficient,
                     realtime: SPAppleLowLatencySR.isSupported(), metalFX: ScalerSelection.supportsMetalFX)
                 if !item.isEnabled {
-                    item.toolTip = !efficient && profile.sourceKind != "file"
+                    item.toolTip = !efficient
                         ? EnhancementText.t("Requires MetalFX Spatial or Apple real-time super resolution.", "需要设备支持 MetalFX 空间缩放或苹果实时超分。")
                         : EnhancementText.t("Requires Apple real-time super resolution.", "需要设备支持苹果实时超分。")
                 } else {
@@ -7617,7 +7654,17 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         sizePopup.item(at: 5)?.title = profile.usesSpatialScaler || profile.hasFileSpatialScaler
             ? EnhancementText.t("Automatic (up to 2×)", "自动（最高 2 倍）")
             : EnhancementText.t("Automatic (supported factor)", "自动（支持的倍率）")
-        scaleQualityRow?.isHidden = true
+        let showDenoising = profile.scaleEnabled && profile.selectedScaler == ScalerSelection.metalFX
+        scaleQualityRow?.isHidden = !showDenoising
+        if showDenoising {
+            // An automatic plan already at the 4K limit keeps the source,
+            // so there is no MetalFX pass to filter. Keep the saved level.
+            let automatic = profile.usesSpatialScaler || (profile.outputWidth == 0 && profile.outputHeight == 0)
+            let capped = automatic && (scaleSourceSize().map { $0.width >= 3840 || $0.height >= 2160 } ?? false)
+            scaleQualityPopup.isEnabled = !capped
+            scaleQualityPopup.toolTip = capped ? srInputHint.stringValue : nil
+        }
+        scaleQualityPopup.selectItem(at: ScalerSelection.denoisingLevels.firstIndex(of: profile.metalFXDenoising) ?? 0)
         filePriorityRow?.isHidden = !profile.canChooseFilePriority
         filePriorityHint.isHidden = !profile.canChooseFilePriority
         if profile.canChooseFilePriority {
@@ -8486,7 +8533,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             request.multiplier = value
         }
         request.scaleEnabled = profile.scaleEnabled
-        request.scaleQualityID = profile.scaleQualityID
+        request.scaleQualityID = profile.metalFXDenoising
         request.scaleEngine = switch profile.selectedScaler {
         case ScalerSelection.metalFX: .metalFX
         case ScalerSelection.lanczos: .lanczos
@@ -8638,7 +8685,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             || profile.scaleEnabled != baseline.scaleEnabled
             || profile.selectedScaler != baseline.selectedScaler
             || (profile.canChooseFilePriority && profile.filePriority != baseline.filePriority)
-            || profile.scaleQualityID != baseline.scaleQualityID
+            || (profile.scaleEnabled && profile.metalFXDenoising != baseline.metalFXDenoising)
             || profile.srInputPreset != baseline.srInputPreset
             || (profile.scaleEnabled && profile.usesEfficientScaling != baseline.usesEfficientScaling)
             || profile.sourceWindowPreset != baseline.sourceWindowPreset
@@ -8742,7 +8789,6 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         scaleSwitch.state = profile.scaleEnabled ? .on : .off
         sourceWindowPopup.selectItem(at: [0,480,720,1080].firstIndex(of: profile.sourceWindowPreset) ?? 0)
         srInputPopup.selectItem(at: ScalerSelection.inputSizes.firstIndex(of: profile.effectiveSRInput) ?? 2)
-        scaleQualityPopup.selectItem(at: ["none", "light", "medium", "strong"].firstIndex(of: profile.scaleQualityID) ?? 0)
         updateSRCapability()
         scalePopup.selectItem(at: ScalerSelection.popupIndex(profile.selectedScaler))
         sizePopup.item(at: 5)?.isEnabled = true
@@ -9004,7 +9050,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         profile.scaleEnabled = scaleSwitch.state == .on
         if profile.sourceKind == "window" { profile.sourceWindowPreset = [0,480,720,1080][max(0,min(3,sourceWindowPopup.indexOfSelectedItem))] }
         profile.readScaler(engineIndex: scalePopup.indexOfSelectedItem, inputIndex: srInputPopup.indexOfSelectedItem,
-                           displayedFor: previousSource, previousInput: previousInput)
+                           displayedFor: previousSource, previousInput: previousInput,
+                           denoisingIndex: scaleQualityPopup.indexOfSelectedItem)
         profile.scaleQualityID = "none"
         if profile.usesSpatialScaler || previousSource != profile.sourceKind {
             // The visible controls still describe the source we just left.

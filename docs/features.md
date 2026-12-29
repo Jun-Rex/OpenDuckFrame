@@ -78,8 +78,9 @@ becomes 60 on a 60 Hz display, and up to 120 on a 120 Hz one. Every picture then
 on screen equally long, which 48 FPS on a 60 Hz display can't do. If this Mac falls
 behind, the target drops to the next even rate instead of losing single pictures. A movie
 file with no even rate left, such as 24 FPS on a 60 Hz display, runs at 2× instead, or at
-its own rate if that is still too much. The full target is tried again after ten seconds, then
-after longer waits. During slow playback, the app compares targets using the file's
+its own rate if that is still too much. The player retries after about ten seconds.
+Repeated slowdowns extend the wait. When it steps back up through 2×,
+a failed attempt at the full rate no longer delays the return to 2×. During slow playback, the app compares targets using the file's
 own timeline. For example, a 24 FPS movie at quarter speed has six original pictures
 per second of playback. The workbench shows the current target and the reason.
 
@@ -217,8 +218,11 @@ that reached the screen in the last two seconds.
 
 During fast camera pans, the predictor looks farther for matching scenery
 and tries to keep stationary crosshairs and counters in place. This works
-automatically. Fast turns, changing digits, translucent overlays and newly
-revealed edges can still distort.
+automatically. When both captures confirm a uniform pan, interpolation can
+reuse the moving texture and keep fixed details in place. If the foreground
+moves independently, the app can interpolate that region separately. Fast
+turns, changing digits, translucent overlays and newly revealed edges can
+still distort.
 
 **Engine & quality → Core ML search (Beta)** is off by default. On a supported
 Mac it can run the initial motion search through Core ML when its compute
@@ -574,6 +578,17 @@ MetalFX size, keep the aspect ratio and choose even dimensions between
 same output size. A file and a captured window can use different spatial
 scalers in the same profile.
 
+At the automatic size limit, a file keeps its original size. For example,
+a 3840 × 2160 movie can still use frame generation. The scaler stays idle.
+
+With **MetalFX Spatial**, **Denoising** filters the picture before enlargement.
+It starts at **Off**. Try **Low** first on visible noise. **Medium** and
+**Strong** can smooth more of the noise and some fine texture. Compare at
+the same output size, especially around subtitles, hair and film grain.
+The setting applies to each picture independently. The profile remembers
+one level for files and another for windows and displays. If the app skips
+enlargement, it skips this filter too.
+
 Both file scalers can read and return uncropped 10-bit P010 frames with
 complete BT.709 SDR color tags, in either full or video range. Each stage
 has its own precision limits. For 10-bit intermediate frames, try **Apple
@@ -618,15 +633,16 @@ while MetalFX enlarges the picture from 2560 × 1440 to 3840 × 2160.
 | Initial setting | Frames + Upscale | Efficient Duo |
 |---|---|---|
 | Windows and displays | MetalFX Spatial where supported, using the full capture | Apple real-time SR, up to 480p input |
-| Local file playback | Apple real-time SR, [up to 1080p input when possible](#1080p-input) | Apple real-time SR, up to 480p input |
+| Local file playback | MetalFX Spatial where supported, using the full frame | Apple real-time SR, up to 480p input |
 | Automatic enlargement | Up to 2× for MetalFX, largest supported factor that fits for Apple real-time SR | Smallest supported factor that fits |
 | Apple low-latency interpolation for windows and displays | Automatic detail | 720p processing budget |
 | Apple low-latency interpolation for files | [Original size first](#local-movies) | [Original size first](#local-movies) |
 
-On a window or display, **Frames + Upscale** pairs MetalFX with **Match display**
-when using Apple low latency for video. Without MetalFX, the preset starts at
-a fixed 2× frame rate and uses Apple real-time SR with automatic input.
-Saved manual settings take priority.
+**Frames + Upscale** pairs MetalFX with **Match display** when using
+Apple low latency for video. Without MetalFX, the preset uses Apple
+real-time SR with automatic input and starts at a fixed 2× frame rate
+for windows and displays. Saved manual settings take priority.
+For files you can also select [Apple real-time SR](#1080p-input) manually.
 
 Apple real-time SR requires a supported Mac with macOS 26 or later. It rounds
 input dimensions down to multiples of four. Output dimensions must be even

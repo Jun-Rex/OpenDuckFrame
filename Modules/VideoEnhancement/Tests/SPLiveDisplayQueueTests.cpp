@@ -242,6 +242,21 @@ static void testPacing() {
                 before.p95, after.p95, before.longest, after.longest, before.averageDelay, after.averageDelay);
         }
     }
+    for (double prediction : {18., 30., 38.}) {
+        sp::LivePacing pure;
+        for (int i = 1; i <= 16; ++i) {
+            pure.recordReady(i * 32, 12);
+            pure.recordForecastReady(i * 32, prediction, 16);
+            pure.recordForecastReady((i - 1) * 32, 120, 0); // stale
+        }
+        const double work = std::max(12., prediction - 16);
+        require(pure.advance(544,0,90,0,25,18,16,0,0,false,0,true) == work + 20 &&
+                pure.readyP90ms == work, "forecast spent the later deadline twice or hid a slow original");
+        pure.reset();
+        for (int i = 1; i <= 8; ++i) pure.recordForecastReady(i * 32, prediction, 16);
+        require(pure.advance(288,0,90,0,25,18,16,0,0,false,0,true) == prediction + 20,
+                "unseen source received deadline credit");
+    }
     sp::LivePacing pacing;
     for (int i = 1; i <= 16; ++i) {
         pacing.recordReady(i * 40, 43);
@@ -346,6 +361,14 @@ static void testLateStart() {
     for (int i = 0; i < 15; ++i) require(slack.observe(-50 * ms, 16 * ms, 4 * ms) == 0, "moved before a full window");
     require(slack.observe(-50 * ms, 0, 4 * ms) == 0, "moved without a known interval");
     require(slack.observe(0, 16 * ms, 4 * ms) == 0, "ignored an arrival that needs the delay");
+    slack.reset();
+    for (int i=0; i<64; ++i)
+        require(slack.observe((i%16 ? 12 : 3)*ms, 64*ms, 4*ms, true)==0,
+                "sporadic late arrivals shifted a game clock");
+    for (int i=0; i<16; ++i)
+        require(slack.observe(10*ms,64*ms,4*ms)==0, "ordinary video followed late capture");
+    require(slack.observe(10*ms,64*ms,4*ms,true)==8*ms, "burst did not reclaim the bounded offset");
+    require(slack.observe(2*ms,64*ms,4*ms,true)==0, "burst counted the same offset twice");
 }
 
 static void testVideoArrivalLag() {
@@ -995,6 +1018,23 @@ static void testBurstSelection() {
     require(decide(frames, now, history.intervals, history.count, true).selected == 1, "control drifted");
     require(run(frames, now, selection) == 0, "burst prediction displaced a just-ready source");
     require(run(frames, now, selection, false) == 2, "disabled policy changed");
+    // A 30 -> 60 pair with only the next prediction ready. The original
+    // is 4.50 ms old at selection, despite a nominal lateness of 40.70 ms.
+    {
+        GameBurstSelection pair;
+        std::vector<DisplayQueueFrame> queue{
+            {{2,60}, now-40699875, 1, true, false, false},
+            {{3,60}, now-40699875+tick, 2, true, false, true}};
+        auto d=decide(queue,now,history.intervals,history.count,true,true);
+        require(d.selected==1, "pair control drifted");
+        pair.apply(d,queue,now,now-36200000,now-47000000);
+        require(d.selected==0, "forecast displaced the just-due original at 2x");
+        queue.erase(queue.begin());
+        queue.push_back({{4,60},now-40699875+2*tick,3,true,false,false});
+        d=decide(queue,now+tick,history.intervals,history.count,true,true);
+        pair.apply(d,queue,now+tick,now+tick-36200000,now+tick-41000000);
+        require(d.selected==1, "stale prediction displaced the next original");
+    }
     // CA may select a drawable just before the original's logical target.
     // The original is already in the queue and due by the frozen display.
     const auto sourceTarget = frames.front().logicalTargetNs;
@@ -1023,7 +1063,20 @@ static void testBurstSelection() {
         require(slot(i) == 0, "reused stale readiness evidence");
     for (int i = 16; i < 23; ++i)
         require(slot(i) == 0, "missed display callback did not reset readiness");
-    require(slot(23) == 1, "late burst did not drain before a due source");
+    require(slot(23) == 1, "late pair did not drain before a due source");
+    // After two early groups, a first phase needing another capture can
+    // still be missing. Keep the last visible phase until it has a successor.
+    {
+        GameBurstSelection mixed;
+        for (int i=0;i<11;i++) {
+            auto queue=frames;
+            for (auto &item:queue) item.logicalTargetNs+=i*tick;
+            if (i>=8) queue.push_back({{4,60},queue.back().logicalTargetNs+(i==8?2:1)*tick,4,true,i==9,true});
+            auto d=decide(queue,now+i*tick,history.intervals,history.count,true);
+            mixed.apply(d,queue,now+i*tick,selection+i*tick,selection+(i-1)*tick,true);
+            require(d.selected==size_t(i==10),"advanced without a timely next picture or missed a safe recovery");
+        }
+    }
     require(slot(24) == 0, "consecutive pairs lost a phase");
     for (int i = 25; i < 31; ++i)
         require(slot(i) == 0, "consecutive groups lost a phase");

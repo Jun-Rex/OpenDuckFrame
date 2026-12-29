@@ -250,19 +250,23 @@ private final class SourceSizeControls {
    var preset = EnhancementProfile()
    preset.sourceKind = kind
    for light in [false, true] {
-    precondition(ScalerSelection.supportsDuo(source: kind, efficient: light, realtime: true, metalFX: false))
-    precondition(!ScalerSelection.supportsDuo(source: kind, efficient: light, realtime: false, metalFX: false))
-    precondition(ScalerSelection.supportsDuo(source: kind, efficient: light, realtime: false, metalFX: true)
-        == (!light && kind != "file"))
+    precondition(ScalerSelection.supportsDuo(efficient: light, realtime: true, metalFX: false))
+    precondition(!ScalerSelection.supportsDuo(efficient: light, realtime: false, metalFX: false))
+    precondition(ScalerSelection.supportsDuo(efficient: light, realtime: false, metalFX: true)
+        == !light)
    }
    preset.applyDualPreset(efficient: false, metalFX: true)
    precondition(preset.matchesDisplay && !preset.canUseSpatialFallback)
-   precondition(preset.selectedScaler == (kind == "file" ? "apple.low-sr" : ScalerSelection.metalFX))
+   precondition(preset.selectedScaler == ScalerSelection.metalFX)
    precondition(preset.effectiveSRInput == 0)
    var spatialPreset = try saved(preset)
    precondition(spatialPreset == preset)
    spatialPreset.sourceKind = "file"
-   precondition(spatialPreset.selectedScaler == "apple.low-sr")
+   precondition(spatialPreset.selectedScaler == ScalerSelection.metalFX)
+   spatialPreset.selectedScaler = "apple.low-sr"
+   let explicitFile = try saved(spatialPreset)
+   precondition(explicitFile.selectedScaler == "apple.low-sr" && explicitFile.liveSpatialScaler == ScalerSelection.metalFX)
+   precondition(!EnhancementProfileStore.isReplacedPreset(explicitFile,"preset:dual"))
    spatialPreset.sourceKind = "display"
    precondition(spatialPreset.selectedScaler == ScalerSelection.metalFX)
    spatialPreset.selectedScaler = "apple.low-sr"
@@ -1372,12 +1376,59 @@ private final class SourceSizeControls {
    dual.applyDualPreset(efficient: false)
    precondition(dual.scaleEnabled && dual.interpolationEnabled && dual.rate == .multiplier(2))
    precondition(dual.scaleEngineID == "apple.low-sr" && dual.sourceWindowPreset == 0)
-   let liveFX = source != "file" && ScalerSelection.supportsMetalFX
+   let liveFX = ScalerSelection.supportsMetalFX
    precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == (source == "file" || liveFX ? 0 : -1))
    precondition(dual.selectedScaler == (liveFX ? ScalerSelection.metalFX : "apple.low-sr"))
    let automatic = EnhancementProfileStore.decode(try JSONEncoder().encode(dual), fallbackName: "dual")
    precondition(automatic == dual)
+   var cleanup = dual
+   cleanup.applyDualPreset(efficient: false, metalFX: true)
+   let index = ScalerSelection.popupIndex(ScalerSelection.metalFX)
+   let other = source == "file" ? "window" : "file"
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: other, denoisingIndex: 3)
+   precondition(cleanup.metalFXDenoising == "none")
+   let baseline = cleanup
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: source, denoisingIndex: 1)
+   precondition(cleanup.metalFXDenoising == "light" && cleanup.fileScaleVariant == "light")
+   let edited = WorkbenchActionControls()
+   edited.profile = cleanup
+   precondition(edited.hasChanges(relativeTo: baseline))
+   let decodedNoise = EnhancementProfileStore.decode(try JSONEncoder().encode(cleanup), fallbackName: "dual")
+   precondition(decodedNoise == cleanup)
+   cleanup.sourceKind = other
+   precondition(cleanup.metalFXDenoising == "none")
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: other, denoisingIndex: 2)
+   cleanup.sourceKind = source
+   precondition(cleanup.metalFXDenoising == "light")
+   cleanup.readScaler(engineIndex: ScalerSelection.popupIndex(ScalerSelection.lanczos),
+                      inputIndex: 0, displayedFor: source, denoisingIndex: 3)
+   precondition(cleanup.fileScaleVariant == "none")
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: source, denoisingIndex: 0)
+   precondition(cleanup.metalFXDenoising == "light")
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: source, denoisingIndex: 0)
+   precondition(cleanup.metalFXDenoising == "none")
+   cleanup.sourceKind = other
+   precondition(cleanup.metalFXDenoising == "medium")
+   cleanup.applyDualPreset(efficient: false, metalFX: true)
+   precondition(cleanup.fileMetalFXDenoising == nil && cleanup.liveMetalFXDenoising == nil)
+   cleanup.scaleQualityID = "strong"
+   cleanup.liveMetalFXDenoising = "bad"
+   cleanup.fileMetalFXDenoising = "bad"
+   ScalerSelection.normalize(&cleanup)
+   precondition(cleanup.metalFXDenoising == "none" && cleanup.fileScaleVariant == "none")
    var oldDual = dual
+   oldDual.fileSpatialScaler = nil
+   oldDual.presetRevision = 2
+   if ScalerSelection.supportsMetalFX {
+    precondition(EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"))
+    precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "custom:dual"))
+    var manual = oldDual
+    manual.fileSpatialScaler = ScalerSelection.lanczos
+    precondition(!EnhancementProfileStore.isReplacedPreset(manual, "preset:dual"))
+    manual = oldDual
+    manual.filePriorityID = "quality"
+    precondition(!EnhancementProfileStore.isReplacedPreset(manual, "preset:dual"))
+   }
    oldDual.presetRevision = 1
    oldDual.liveSpatialScaler = nil
    oldDual.srInputPreset = 720
@@ -1619,6 +1670,7 @@ private final class SourceSizeControls {
     toggle.applyDualPreset(efficient: false, metalFX: true)
     toggle.selectedScaler = scaler
     toggle.sourceKind = "file"
+    toggle.selectedScaler = "apple.low-sr"
     toggle.outputWidth = efficient ? 0 : 1920
     toggle.outputHeight = efficient ? 0 : 1080
     toggle.efficientScaling = efficient ? true : nil

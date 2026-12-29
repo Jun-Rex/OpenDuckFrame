@@ -53,6 +53,16 @@ struct SPLiveDisplayBudget {
     int quietSeconds = 10;
     double lastRaiseMs = -1;
 
+    // Start on a midpoint when even the faster of two warmed, full-size
+    // movie groups already takes longer than one source interval. Keep
+    // the requested grid available for the regular playback retry.
+    void startSpatial(int fps, double hz, double ratio, double groupSeconds) {
+        if (below.num || lastRaiseMs >= 0 || (fps!=24 && fps!=25 && fps!=30) ||
+            !std::isfinite(groupSeconds) || groupSeconds*fps <= 1) return;
+        const auto target = spDisplayTarget(fps,hz,ratio);
+        if (target.num > 2.02*fps*target.den) below=target;
+    }
+
     bool lower(double nowMs, int fps, SPRational current) {
         // A 59.94 Hz grid for 30 FPS is already effectively double.
         if (current.num <= 2.02 * fps * current.den) return false;

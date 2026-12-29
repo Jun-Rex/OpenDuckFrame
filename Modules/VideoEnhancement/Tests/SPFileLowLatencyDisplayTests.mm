@@ -50,6 +50,21 @@ static int offset(int i) {
     return 8 * (120 - std::abs(i % 240 - 120));
 }
 
+// Keep a fixed overlay on a textured scroll, without a flat border.
+// The reference at each requested eighth is an independent slice.
+static const uint8_t *scrollRow(int row, int displacement) {
+    static const auto world=[] {
+        std::vector<uint8_t> texture(2880*1080);
+        for (unsigned y=0;y<1080;y++) for (unsigned x=0;x<2880;x++) {
+            uint32_t v=(x/3)*0x9e3779b9u+(y/3)*0xc2b2ae35u;
+            v=(v^(v>>16))*0x85ebca6bu;
+            texture[y*2880+x]=uint8_t(40+((v^(v>>13))%144));
+        }
+        return texture;
+    }();
+    return world.data()+row*2880+960-displacement;
+}
+
 static CVPixelBufferRef picture(int i, bool ten = false, bool fullMotion = false) {
     CVPixelBufferRef b = nullptr;
     NSDictionary *attrs = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES};
@@ -99,6 +114,13 @@ static CVPixelBufferRef picture(int i, bool ten = false, bool fullMotion = false
             }
         }
     }
+    if (enabled("ODF_TEST_DETAIL_SCROLL")) {
+        for (int r=0;r<1080;r++) {
+            auto row=y+r*pitch;
+            memcpy(row,scrollRow(r,offset(i)),1920);
+            if (r>=32 && r<55) memset(row+55,228,257);
+        }
+    }
     CVPixelBufferUnlockBaseAddress(b, 0);
     return b;
 }
@@ -126,6 +148,20 @@ static bool sharpEdges(CVPixelBufferRef b, int displacement, bool ten) {
     const auto *base = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b, 0);
     const size_t pitch = CVPixelBufferGetBytesPerRowOfPlane(b, 0);
     bool ok = true;
+    if (enabled("ODF_TEST_DETAIL_SCROLL")) {
+        const auto uv=(const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b,1);
+        const auto stride=CVPixelBufferGetBytesPerRowOfPlane(b,1);
+        uint8_t row[1920];
+        for (int r=0;r<1080 && ok;r++) {
+            memcpy(row,scrollRow(r,displacement),sizeof(row));
+            if (r>=32 && r<55) memset(row+55,228,257);
+            ok=!memcmp(base+r*pitch,row,sizeof(row));
+        }
+        memset(row,128,sizeof(row));
+        for (int r=0;r<540 && ok;r++) ok=!memcmp(uv+r*stride,row,sizeof(row));
+        CVPixelBufferUnlockBaseAddress(b,kCVPixelBufferLock_ReadOnly);
+        return ok;
+    }
     for (int r : {199, 200, 203, 204, 878, 879, 880}) {
         const auto *row = base + r*pitch;
         for (int x = 0; x < 1920; ++x) {
@@ -273,6 +309,9 @@ static bool probe(int requested, int hz) {
 
 int main() { @autoreleasepool {
     alarm(90);
+    if (enabled("ODF_TEST_DETAIL_SCROLL") &&
+        (enabled("ODF_TEST_MAIN10_SDR") || enabled("ODF_TEST_SMOOTHNESS_FIRST") ||
+         enabled("ODF_TEST_DETAIL_BUSY_RETRY") || enabled("ODF_TEST_DETAIL_BUSY_START"))) return 2;
     if (enabled("ODF_TEST_DETAIL_2X")) return probe(48,48) ? 0 : 1;
     if (enabled("ODF_TEST_DETAIL_BUSY_RETRY")) return probe<360>(120,48) ? 0 : 1;
     if (enabled("ODF_TEST_DETAIL_BUSY_START")) return probe(120,48) ? 0 : 1;

@@ -522,12 +522,16 @@ private struct DelayedSelection {
         precondition(differentApp.quality.mouseWarpEnabled == nil && differentApp.quality.measureMouseLatency == nil)
         precondition(differentApp.quality.mouseSettingsBundle == nil)
         game.liveSpatialScaler = ScalerSelection.metalFX
+        game.liveMetalFXDenoising = "light"
+        game.fileMetalFXDenoising = "strong"
         rules.set(AppRule(bundle: browser, name: "Safari", profile: game))
         try AppRules.save(rules)
         let decoded = AppRules.load()
         precondition(decoded == rules && !decoded.paused && decoded.apps.count == 2)
         precondition(decoded.rule(for: browser)?.quality.scaleEnabled == false && decoded.rule(for: "other") == nil)
         precondition(decoded.rule(for: browser)?.quality.liveSpatialScaler == ScalerSelection.metalFX)
+        precondition(decoded.rule(for: browser)?.quality.liveMetalFXDenoising == "light")
+        precondition(decoded.rule(for: browser)?.quality.fileMetalFXDenoising == nil)
         precondition(decoded.rule(for: browser)?.quality.liveContent == .predictiveGame)
         precondition(decoded.rule(for: browser)?.quality.predictionPercent == 65)
         precondition(decoded.rule(for: browser)?.quality.mouseWarpEnabled == true)

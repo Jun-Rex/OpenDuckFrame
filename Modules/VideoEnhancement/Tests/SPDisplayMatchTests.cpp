@@ -328,6 +328,45 @@ static void mixedRelief(bool limited, int percent) {
     assert(next.events.size()==3 && budget.skipped==skipped);
 }
 
+static void preserveTimelyTail() {
+    for (bool limited : {false,true}) {
+        for (int n : {0,7,8,20}) {
+            GameMixedRelief budget;
+            for (int i=0;i<n;++i) budget.observeTail(true);
+            if (n<8) {
+                assert(budget.begin(4,60,limited) && budget.mode!=GameMixedRelief::trailing);
+                continue;
+            }
+            auto late=budget;
+            late.observeTail(false);
+            assert(late.begin(4,60,limited) && late.mode!=GameMixedRelief::trailing);
+            auto allPredicted=budget;
+            assert(allPredicted.begin(4,100,true) && allPredicted.mode==GameMixedRelief::single);
+            assert(budget.begin(4,60,limited) && budget.mode==GameMixedRelief::trailing);
+            SPRateRequest request; request.multiplier=4;
+            SPRateScheduler scheduler;
+            assert(scheduler.reset(request,1,{1,2}));
+            scheduler.push({{0,15},1,1});
+            for (int i=1;i<=10;++i) {
+                auto events=scheduler.push({{i,15},uint64_t(i+1),1}).events;
+                assert(events.size()==4 && events.back().action==SPScheduleAction::PresentSource);
+                events.pop_back();
+                if (i%2==0) events.erase(events.begin());
+                budget.fit(events);
+                assert(events.size()==2);
+                for (int p=0;p<2;++p) {
+                    assert(!spCmp(events[p].phase,{2+p,4}));
+                    assert(!spCmp(events[p].pts,{4*(i-1)+2+p,60}));
+                }
+            }
+            assert(budget.skipped==5);
+            assert(budget.begin(4,60,true) && budget.mode==GameMixedRelief::single);
+            budget.resume();
+            assert(!budget.active() && !budget.readyPairs && budget.skipped==5);
+        }
+    }
+}
+
 static void switchGameRate() {
     SPRateScheduler scheduler;
     assert(scheduler.reset({}, 7, {1,2}));
@@ -403,12 +442,36 @@ static void gameJitter() {
     }
 }
 
+static void spatialPreflight() {
+    for (int fps : {24,25,30}) for (double hz : {59.94,60.0,120.0}) {
+        SPLiveDisplayBudget plan;
+        for (double sample : {0.0,1.0/fps,double(NAN),double(INFINITY)}) {
+            plan.startSpatial(fps,hz,2.5,sample);
+            assert(!plan.below.num);
+        }
+        plan.startSpatial(fps,hz,2,0.055);
+        assert(!plan.below.num);
+        plan.startSpatial(fps,hz,2.5,0.055);
+        if (fps==30) { assert(!plan.below.num); continue; }
+        assert(plan.below.num && !spCmp(plan.below,spDisplayTarget(fps,hz,2.5)));
+        auto rate=spLiveDisplayRate(fps,hz,2.5,2,plan.below);
+        assert(rate.kind==SPRateKind::FixedFPS && !spCmp(rate.fps,{2*fps,1}));
+        assert(!plan.raise(9000,9,fps,hz,2.5));
+        assert(plan.raise(10000,10,fps,hz,2.5));
+        plan.startSpatial(fps,hz,2.5,0.055);
+        assert(!plan.below.num); // a successful retry must not be immediately undone
+        assert(plan.lower(14000,fps,spDisplayTarget(fps,hz,2.5)) && plan.quietSeconds==20);
+    }
+}
+
 int main() {
+    spatialPreflight();
     forecastSlots();
     gameJitter();
     mixedRelief(false,60);
     mixedRelief(true,60);
     mixedRelief(true,100);
+    preserveTimelyTail();
     gameFill(15,60,0,60);
     gameFill(20,120,0,80);
     gameFill(30,120,0,120);

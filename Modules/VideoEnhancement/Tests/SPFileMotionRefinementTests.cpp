@@ -321,7 +321,43 @@ void object() {
 }
 } // namespace
 
+static void compareRowGroups() {
+    constexpr int width=2050,height=1086,pitch=width+19;
+    constexpr Rect box{0,0,width,height};
+    std::vector<uint8_t> left(pitch*height*3/2,0x5a), right=left, generated=left;
+    auto frame=[](std::vector<uint8_t> &v) -> Frame {
+        return {{v.data(),pitch},{v.data()+pitch*height,pitch}};
+    };
+    for (int y=0;y<height+height/2;++y) for (int x=0;x<width;++x) {
+        const int i=y*pitch+x;
+        left[i]=texture(x,y);
+        right[i]=x<width/2 ? left[i] : texture(x-12,y);
+        generated[i]=uint8_t((left[i]+right[i])/2+3);
+    }
+    // A hard subtitle straddles the first proposed boundary. The next
+    // candidate runs through a solid occluder. Keep the original ordering
+    // at both edges and accept another seam when the outline is gone.
+    const int seam=height/16*4;
+    for (int y=seam-4;y<seam+8;++y) for(int x=0;x<48;++x) {
+        const int i=y*pitch+x;
+        left[i]=right[i]=(x%4<2 ? 20 : 226);
+        generated[i]=y>=seam+4 ? 100 : (x%4<2 ? 50 : 180);
+    }
+    Frame a=frame(left),b=frame(right);
+    assert(!canSplitRows(a.y,b.y,box,seam));
+    assert(!canSplitRows(a.y,b.y,box,seam+8));
+    assert(canSplitRows(a.y,b.y,box,seam+12));
+    for (int eighth=1;eighth<=7;++eighth) {
+        auto serial=generated,parallel=generated;
+        PairAnalysis pair;
+        refine(a,b,frame(parallel),width,height,box,eighth,pair);
+        refineRows(a,b,frame(serial),width,height,box,eighth,pair);
+        assert(serial==parallel);
+    }
+}
+
 int main() {
+    compareRowGroups();
     pan(192, 48);
     pan(-136, -40);
     pan(24, 0);  // Odd luma offsets must not be rounded to whole UV pixels.

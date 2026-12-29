@@ -34,23 +34,40 @@ inline double gameForecastLead(double interval, int multiplier, bool firstCovere
 // On a mixed 4x timeline a predicted quarter leaves only two real
 // phases due after the next capture. Without it, asking for all three
 // can repeatedly miss the first deadline. Before stepping down the whole
-// game, try one midpoint on just those pairs. No prediction is added.
+// game, keep the two later interpolations when both have consistently
+// made their deadlines. No prediction is added.
 struct GameMixedRelief {
-    enum Mode { full, mixed, single } mode = full;
+    enum Mode { full, trailing, mixed, single } mode = full;
     uint64_t skipped = 0;
+    unsigned readyPairs = 0;
     bool active() const { return mode != full; }
+    void resume() { mode=full; readyPairs=0; }
+    void observeTail(bool ready) {
+        readyPairs = !active() && ready ? std::min(8u,readyPairs+1) : 0;
+    }
 
     // Select a step only on sustained pressure. A single fast pair never
     // upgrades the plan. The normal stable-playback window handles recovery.
     bool begin(int multiplier, int percent, bool atLimit) {
         if (multiplier != 4 || percent <= 0 || percent > 100 || (percent == 100 && !atLimit)) return false;
-        if (active() && !(mode == mixed && atLimit)) return false;
-        mode = atLimit ? single : mixed;
+        if (active() && mode != trailing && !(mode == mixed && atLimit)) return false;
+        mode = !active() && readyPairs == 8 && percent < 100 ? trailing : (atLimit ? single : mixed);
+        readyPairs = 0;
         return true;
     }
 
     void fit(std::vector<SPScheduleOutput> &phases) {
         if (!active()) return;
+        if (mode == trailing) {
+            // A covered pair already starts at the midpoint. Keep both
+            // exact PTS. Only remove the quarter on an uncovered pair.
+            if (phases.size()==3 && !spCmp(phases[0].phase,{1,4}) &&
+                !spCmp(phases[1].phase,{1,2}) && !spCmp(phases[2].phase,{3,4})) {
+                phases.erase(phases.begin());
+                ++skipped;
+            }
+            return;
+        }
         // With a forecast at 1/4, a single 3/4 interpolation keeps the
         // maximum gap at half an interval when scaling has no time left.
         if (phases.size() == 3) {

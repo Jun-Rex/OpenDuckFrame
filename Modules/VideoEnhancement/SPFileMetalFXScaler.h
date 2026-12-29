@@ -10,5 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
                            sourceWidth:(int)sourceWidth sourceHeight:(int)sourceHeight
                            outputWidth:(int)outputWidth outputHeight:(int)outputHeight
                           sourceFormat:(OSType)format error:(NSError **)error;
+/// Optional. Configure before the first submission. Off by default.
+- (BOOL)prepareDenoising:(NSString *)level error:(NSError **)error;
 @end
 NS_ASSUME_NONNULL_END

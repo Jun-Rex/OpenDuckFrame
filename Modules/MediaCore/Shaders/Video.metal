@@ -965,3 +965,47 @@ kernel void spFileAppleSR10(texture2d<float> source [[texture(0)]],
     const float2 code = clamp(round(v), 0.0f, 1023.0f);
     output.write(float4(code * (64.0f / 65535.0f), 0.0f, 1.0f), gid);
 }
+
+// Optional SDR cleanup before MetalFX. Distances are in the input's
+// perceptual RGB space. Reject unrelated neighboring colors, including
+// thin text and line art, and preserve alpha and out-of-gamut headroom.
+kernel void spCleanBeforeScaling(texture2d<float, access::read> source [[texture(0)]],
+                                 texture2d<float, access::write> output [[texture(1)]],
+                                 constant float2 &settings [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    const float4 center = source.read(gid);
+    const int2 last = int2(source.get_width(),source.get_height()) - 1;
+    float3 change = 0;
+    float weight = 1;
+    float3 deltas[9];
+    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+        if (!x && !y) continue;
+        const uint2 p = uint2(clamp(int2(gid)+int2(x,y),int2(0),last));
+        float3 d = source.read(p).rgb - center.rgb;
+        deltas[(y+1)*3+x+1] = d;
+        float near = saturate(1.0f - dot(d*d,float3(0.25f,0.5f,0.25f))*settings.x);
+        float w = near*near*(x && y ? 0.65f : 1.0f);
+        change += w*d;
+        weight += w;
+    }
+    // Mixed differences at two radii reject flat fields, linear ramps
+    // and repeating one-pixel patterns. Check chroma as well as luma.
+    float span = 0;
+    float local = 0, wide = 0;
+    for (int y=-1;y<=1;y+=2) for (int x=-1;x<=1;x+=2) {
+        float3 corner = deltas[4+3*y+x];
+        float3 side = deltas[4+x], top = deltas[4+3*y];
+        float3 largest = max(abs(corner),max(abs(side),abs(top)));
+        span = max(span,max(largest.r,max(largest.g,largest.b)));
+        float3 a = source.read(uint2(clamp(int2(gid)+int2(2*x,2*y),int2(0),last))).rgb;
+        float3 b = source.read(uint2(clamp(int2(gid)+int2(2*x,0),int2(0),last))).rgb;
+        float3 c = source.read(uint2(clamp(int2(gid)+int2(0,2*y),int2(0),last))).rgb;
+        const float3 weights = float3(0.0625f,0.125f,0.0625f);
+        local += dot(min(abs(corner-side-top),float3(16.0f/255.0f)),weights);
+        wide += dot(min(abs(a-b-c+center.rgb),float3(16.0f/255.0f)),weights);
+    }
+    float noise = min(local,wide);
+    float mixAmount = smoothstep(2.5f/255.0f,6.0f/255.0f,noise) *
+        (1.0f-smoothstep(20.0f/255.0f,31.0f/255.0f,span));
+    output.write(float4(center.rgb + change*(mixAmount*settings.y/weight),center.a),gid);
+}

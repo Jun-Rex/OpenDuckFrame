@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach_time.h>
@@ -133,6 +134,8 @@ int main(int argc,char **argv) { @autoreleasepool {
     const BOOL predict=percent>0;
     NSData *pan=option("ODF_PROBE_PAN",0) ? panTexture(sourceW,sourceH) : nil;
     const bool turns=option("ODF_PROBE_TURNS",0)!=0;
+    const bool layers=option("ODF_PROBE_LAYERS",0)!=0;
+    if (layers && (!game || !pan || turns)) return 2;
     if(turns && (!pan || !([profile isEqual:@"game30"] || [profile isEqual:@"game60"]) || multiplier!=2)) {
         fprintf(stderr,"turns require game30 or game60, pan and multiplier 2\n");return 2;
     }
@@ -196,7 +199,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         if(productionPresented)productionPresented(event);
         if([event[@"presentedTime"] doubleValue]>0 && [event[@"counts"] boolValue]) {
             NSMutableDictionary *entry=[NSMutableDictionary dictionary];
-            for(NSString *key in @[@"ptsNum",@"ptsDen",@"frameID",@"synthetic",@"captureHost",@"presentedTime",@"logicalTargetHost",@"generation",@"configVersion",@"actualMinusLogicalTargetNs",@"presentRequestMethod"])if(event[key])entry[key]=event[key];
+            for(NSString *key in @[@"ptsNum",@"ptsDen",@"frameID",@"synthetic",@"captureHost",@"presentedTime",@"logicalTargetHost",@"generation",@"configVersion",@"actualMinusLogicalTargetNs",@"presentRequestMethod",@"metalFXAtDisplay",@"renderInputWidth",@"renderInputHeight"])if(event[key])entry[key]=event[key];
             [recordLock lock];[presentations addObject:entry];[recordLock unlock];
         }
     };
@@ -248,6 +251,11 @@ int main(int argc,char **argv) { @autoreleasepool {
         spatialID=request.scaleEngine==SPLiveScaleMetalFX ? @"metalfx.spatial" : @(spatial);
         request.scaleEnabled=YES;
         request.scaleQualityID=@"none";
+        if (const char *level = getenv("ODF_PROBE_DENOISE"); level && *level && strcmp(level,"none")) {
+            if (request.scaleEngine!=SPLiveScaleMetalFX ||
+                (strcmp(level,"light") && strcmp(level,"medium") && strcmp(level,"strong"))) return 2;
+            request.scaleQualityID = @(level);
+        }
         request.srInputPreset = 0;
         request.efficientSuperResolution = NO;
     }
@@ -271,6 +279,17 @@ int main(int argc,char **argv) { @autoreleasepool {
         (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA),
         (id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES}, &pool)) return 2;
     id poolOwner = CFBridgingRelease(pool);
+    // Window capture prefers video-range NV12. Convert the same fixture
+    // before stamping capture time, so the input cost stays measurable.
+    const BOOL nv12 = option("ODF_PROBE_NV12",0) != 0;
+    CVPixelBufferPoolRef yuv = nullptr;
+    VTPixelTransferSessionRef convert = nullptr;
+    if (nv12 && (!game || !pan || CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)@{
+        (id)kCVPixelBufferWidthKey:@(sourceW), (id)kCVPixelBufferHeightKey:@(sourceH),
+        (id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferIOSurfacePropertiesKey:@{}, (id)kCVPixelBufferMetalCompatibilityKey:@YES}, &yuv)
+        || VTPixelTransferSessionCreate(NULL,&convert))) return 2;
+    id yuvOwner = CFBridgingRelease(yuv), transferOwner = CFBridgingRelease(convert);
     NSTimeInterval began=CACurrentMediaTime();
     const double observationSeconds=argc==6 ? atof(argv[5]) : 20;
     if(observationSeconds!=20 && observationSeconds!=90)return 2;
@@ -310,6 +329,30 @@ int main(int argc,char **argv) { @autoreleasepool {
         CVPixelBufferRef b=image(sourceW,sourceH,video,videoFixture,(__bridge CVPixelBufferPoolRef)poolOwner,pan,turns);
         if(!b){fprintf(stderr,"pixel buffer allocation failed\n");exit(1);}
         if(jitter){CVPixelBufferLockBaseAddress(b,0);uint32_t *pixels=(uint32_t*)CVPixelBufferGetBaseAddress(b);for(int x=0;x<32;++x)pixels[x]=0xff000000 | (frame&1?0xffffff:0x888888);CVPixelBufferUnlockBaseAddress(b,0);}
+        if (layers) {
+            // Moving foreground at a different speed. Expose and hide
+            // texture on both sides while the rest of the camera pans.
+            CVPixelBufferLockBaseAddress(b,0);
+            uint8_t *base=(uint8_t *)CVPixelBufferGetBaseAddress(b);
+            const size_t stride=CVPixelBufferGetBytesPerRow(b);
+            const int distance=sourceW*2/3;
+            const int left=sourceW/16+abs((frame*11)%(2*distance)-distance);
+            for (int y=sourceH/6;y<sourceH*5/12;y++) {
+                auto row=(uint32_t *)(base+stride*y);
+                for (int x=0;x<sourceW/5;x++)
+                    row[left+x]=((x/9+y/11)&1) ? 0xffde6c32u : 0xff004f77u;
+            }
+            CVPixelBufferUnlockBaseAddress(b,0);
+        }
+        if (nv12) {
+            CVPixelBufferRef input = NULL;
+            if (CVPixelBufferPoolCreatePixelBuffer(NULL,(__bridge CVPixelBufferPoolRef)yuvOwner,&input)
+                || VTPixelTransferSessionTransferImage((__bridge VTPixelTransferSessionRef)transferOwner,b,input)) {
+                fprintf(stderr,"NV12 fixture conversion failed\n");exit(1);
+            }
+            CVPixelBufferRelease(b);
+            b = input;
+        }
         const int64_t pts=game ? gamePTS(frame) : (int64_t)llround((CACurrentMediaTime()-began)*60000);
         const int64_t capturePTS=captureScale==60000 ? pts : (pts*captureScale+30000)/60000;
         if(game && !startStats && pts>60000*warmup) startStats=gameBoundary(p);
@@ -345,7 +388,7 @@ int main(int argc,char **argv) { @autoreleasepool {
         for(NSString *k in @[@"overlayInputEstimateFPS",@"overlayPresentedFPS",@"estimatedRequestedFPS",@"matchedTargetFPS",@"syntheticOK",@"syntheticFail",@"presentedSource",@"presentedSynthetic",@"presentationFailuresEpoch",@"sourceGeneration",@"configVersion",@"frcEwmaMs",@"delayMs",@"captureToOutputReadyP95ms",@"outputWidth",@"outputHeight",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"renderDrops",@"nativeBudgetActive",@"snapshotStale",@"automaticVideoCadence",@"detectedVideoFPS",@"videoRetimedFrames",@"videoCoalescedInputs",@"videoPendingInput",@"processingWidth",@"processingHeight",@"lowLatencyProcessingPreset"])
             if(s[k])v[k]=s[k];
         if(game || matchHz) v[@"displayToSelectionMs"]=@([view presentationSelectionLeadNs]/1e6);
-        if(request.scaleEnabled) for(NSString *k in @[@"scaleActive",@"scaleEngineID",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"scaleNote",@"srInputWidth",@"srInputHeight",
+        if(request.scaleEnabled) for(NSString *k in @[@"scaleActive",@"scaleEngineID",@"scaleQualityID",@"lowLatencyProcessingWidth",@"lowLatencyProcessingHeight",@"scaleNote",@"srInputWidth",@"srInputHeight",
             @"srOutputWidth",@"srOutputHeight",@"sourceDetailPreserved",@"resolvedOutputWidth",@"resolvedOutputHeight"])
             if(s[k])v[k]=s[k];
         if(fast) {
@@ -357,7 +400,7 @@ int main(int argc,char **argv) { @autoreleasepool {
             @"predictionEnabled",@"predictedFrames",@"predictionSkipped",@"predictionFailures",@"predictionLastMs",@"predictionConfidence",
             @"gameAdaptiveRate",@"gameAdaptiveAvailable",@"gameTargetFPS",@"gameAdaptiveFPS",
             @"gameAdaptiveSourceFPS",@"gameAdaptiveMultiplier",@"gameAdaptivePredicting",
-            @"gameMixedRelief",@"gameSinglePhaseRelief",@"gameMixedSkippedPhases",@"rateEffectiveMultiplier",@"rateBudgetLimit",
+            @"gameMixedRelief",@"gameSinglePhaseRelief",@"gameTailRelief",@"gameMixedSkippedPhases",@"rateEffectiveMultiplier",@"rateBudgetLimit",
             @"automaticPrediction",@"predictionCurrentTarget",@"motionBackend",@"visualTurnRetractions",@"mouseTurnRetractions",
             @"predictionPercent",@"predictedPresented",@"interpolatedPresented",@"recentPredictedPresented",
             @"recentInterpolatedPresented",@"mouseToPresentMs",@"gameClickToChangeMs",
@@ -526,9 +569,23 @@ int main(int argc,char **argv) { @autoreleasepool {
                 BOOL full=YES;
                 for(NSDictionary *v in [samples arrayByAddingObject:s]) {
                     full=full && [v[@"scaleActive"] boolValue] && [v[@"scaleEngineID"] isEqual:spatialID] &&
+                        [v[@"scaleQualityID"] isEqual:([request.scaleQualityID isEqual:@"none"] ? @"" : request.scaleQualityID)] &&
                         [v[@"srInputWidth"] intValue]==sourceW && [v[@"srInputHeight"] intValue]==sourceH &&
                         [v[@"srOutputWidth"] intValue]>sourceW && [v[@"srOutputHeight"] intValue]>sourceH;
                 }
+                // Count the actual input texture of the final draw, not
+                // just the enabled flag or the planned scale dimensions.
+                NSUInteger checked=0,deferred=0;
+                for (NSDictionary *e in ordered) {
+                    if (!measuredPTS[e[@"captureHost"]] || !e[@"renderInputWidth"]) continue;
+                    ++checked;
+                    if ([e[@"metalFXAtDisplay"] boolValue]) ++deferred;
+                    full=full && [e[@"renderInputWidth"] intValue]==[s[@"srOutputWidth"] intValue] &&
+                        [e[@"renderInputHeight"] intValue]==[s[@"srOutputHeight"] intValue];
+                }
+                final[@"verifiedRenderInputs"]=@(checked);
+                final[@"displayMetalFXFrames"]=@(deferred);
+                if (s[@"verifiedPanPhases"]) full=full && checked>0 && checked==sourceAges.size()+syntheticAges.size();
                 final[@"requestedSpatialEngine"]=spatialID;
                 final[@"allMeasuredSpatialFullInput"]=@(full);
                 ok=ok && full;
@@ -594,7 +651,8 @@ int main(int argc,char **argv) { @autoreleasepool {
                     @(double(predictedAges.size())/syntheticAges.size());
                 ok=ok && valid;
             }
-            final[@"gameFixture"]=pan ? @"pan4-hud-pooled" : @"moving-bar";
+            final[@"fixturePixelFormat"]=nv12 ? @"420v" : @"BGRA";
+            final[@"gameFixture"]=layers ? @"pan-hud-occlusion" : pan ? @"pan4-hud-pooled" : @"moving-bar";
             final[@"predictedCaptureToDisplay"]=distribution(predictedAges);
             final[@"interpolatedCaptureToDisplay"]=distribution(interpolatedAges);
             std::vector<double> inputGaps, drawTimes;

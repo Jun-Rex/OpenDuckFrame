@@ -28,6 +28,17 @@ fi
 if [[ "$PROFILE" == gamecycle ]]; then
   export ODF_PROBE_HZ="${ODF_PROBE_HZ:-60}" ODF_PROBE_PAN=1
 fi
+case "${ODF_PROBE_DENOISE:-none}" in
+  none) ;;
+  light|medium|strong) [[ "${ODF_PROBE_SPATIAL:-}" == metalfx ]] || { echo 'denoising requires MetalFX' >&2; exit 2; } ;;
+  *) echo 'expected ODF_PROBE_DENOISE=none, light, medium or strong' >&2; exit 2 ;;
+esac
+# Optional game fixtures: add ODF_PROBE_NV12=1 for video-range input and
+# ODF_PROBE_LAYERS=1 for independent foreground motion with occlusion.
+for flag in "${ODF_PROBE_NV12:-0}" "${ODF_PROBE_LAYERS:-0}"; do
+  [[ "$flag" == 0 || ( "$flag" == 1 && "$PROFILE" == game* && "${ODF_PROBE_PAN:-0}" == 1 ) ]] ||
+    { echo 'NV12 and layers need a game profile and ODF_PROBE_PAN=1' >&2; exit 2; }
+done
 # Compare the same moving texture with ODF_PROBE_PAN=1 on both runs.
 case "${ODF_PROBE_PAN-0}:${ODF_PROBE_PREDICT-0}" in
   0:0) ;;
@@ -77,6 +88,6 @@ if [[ "${ODF_PROBE_NEURAL:-0}" == 1 && -d "$MODEL" ]]; then
 fi
 xcrun clang++ -O2 -std=c++17 -fobjc-arc -I "$ROOT/Apps/Mac/Capture" -I "$ROOT/Modules/VideoEnhancement" \
   "$ROOT/Modules/VideoEnhancement/Tests/SPAppleLivePresentationProbe.mm" \
-  -framework AppKit -framework CoreVideo -framework CoreMedia -framework QuartzCore \
+  -framework AppKit -framework CoreVideo -framework VideoToolbox -framework CoreMedia -framework QuartzCore \
   -Wl,-rpath,"$PRODUCTS" -o "$PROBE/MacOS/probe"
 "$PROBE/MacOS/probe" "$DYLIB" "$1" "$PROFILE" "$PROCESSING_PRESET" "$OBSERVATION_SECONDS"

@@ -55,6 +55,36 @@ int main(int argc,const char **argv) { @autoreleasepool {
         fprintf(stderr,"headless media did not reach a renderer admission; state=%ld error=%s\n",(long)core.state,error.localizedDescription.UTF8String?:"");
         [core stop];return 4;
     }
+    if (argc==3 && strcmp(argv[2],"spatial-cap")==0) {
+        const auto size=core.videoInfo;
+        bool ok=size.width==3840 && size.height==2160;
+        for (NSString *spatial in @[@"metalfx.spatial", @"lanczos"]) {
+            for (bool both : {false,true}) {
+                __block bool ready=false, finished=false;
+                if (both) {
+                    [core prepareFileFrameProvider:[HeadlessFileProvider new] completion:^(BOOL result,NSString *) {
+                        ready=result; finished=true;
+                    }];
+                    ok=ok && awaitCondition(^BOOL{return finished;},5) && ready;
+                }
+                ready=finished=false;
+                [core prepareFileScalerWidth:0 height:0 engine:spatial variant:@"none" completion:^(BOOL result,NSString *) {
+                    ready=result; finished=true;
+                }];
+                ok=ok && awaitCondition(^BOOL{return finished;},5) && ready &&
+                    [core commitFilePlanWithInterpolation:both usePreparedProvider:both cadence:2
+                         numerator:0 denominator:1 usePreparedScaler:YES] &&
+                    !core.fileLanczosActive && core.fileSourceDetailPreserved && !core.fileScaleTooSlow &&
+                    !core.fileScalerID.length && core.fileLanczosWidth==size.width && core.fileLanczosHeight==size.height &&
+                    core.frameInterpolationMode==(both ? SPFrameInterpolationModeDoubleRate : SPFrameInterpolationModeOff);
+                if (!ok) break;
+            }
+            if (!ok) break;
+        }
+        [core stop];
+        printf("automatic MetalFX and Lanczos at 4K, original size alone and with test interpolation: %s\n",ok?"PASS":"FAIL");
+        return ok ? 0 : 11;
+    }
     if (apple) {
         // A hint is asynchronous and never installs an engine. Exercise the
         // display-match path as well as cancellation before the actual plan.

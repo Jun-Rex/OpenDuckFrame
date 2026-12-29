@@ -172,11 +172,11 @@ For a 1080p or higher-resolution movie, play the same scene first with
 subtitles at the same window size. If you also want to upscale, open the
 menu next to **Enhancement** and try one of these profiles.
 
-- **Frames + Upscale** on a window or display starts with **MetalFX Spatial**
-  where supported. It enlarges the full captured picture. Apple low latency
-  matches the video to the display. Macs without Apple low latency use
-  ODF-VFI fast at 2×. For local playback the profile starts with Apple
-  real-time super resolution.
+- **Frames + Upscale** starts with **MetalFX Spatial** where supported for
+  local files, windows and displays. It enlarges the full picture. Apple
+  low latency matches video to the display. Macs without Apple low latency
+  use ODF-VFI fast at 2×. For visible noise, try **Denoising → Low** and
+  compare at the same size. Leave it off to preserve film grain.
 - **Efficient Duo** limits Apple real-time super resolution to 480p input and
   picks the smallest supported enlargement. On windows and displays it also
   limits Apple low-latency interpolation to a 720p processing budget.

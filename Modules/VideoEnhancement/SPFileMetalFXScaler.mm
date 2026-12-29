@@ -1,5 +1,6 @@
 #import "SPFileMetalFXScaler.h"
 #import "SPFrameBudgetMetal.h"
+#import "SPMetalFXDenoiser.h"
 #include "SPFileSDRInput.hpp"
 #import <MetalFX/MetalFX.h>
 #include <algorithm>
@@ -40,6 +41,8 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
 @implementation SPFileMetalFXScaler {
     id<MTLDevice> _device;
     id<MTLFXSpatialScaler> _scaler;
+    SPMetalFXDenoiser *_denoiser;
+    id<MTLTexture> _input;
     SPFrameBudgetMetal *_convert8, *_convert10;
     BOOL _uses601;
     SPFileOutputPool _fileOutputPool;
@@ -106,7 +109,8 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
         t.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | usage;
         return [device newTextureWithDescriptor:t];
     };
-    _scaler.colorTexture = texture(sourceWidth, sourceHeight, _scaler.colorTextureUsage);
+    _input = texture(sourceWidth, sourceHeight, _scaler.colorTextureUsage);
+    _scaler.colorTexture = _input;
     _scaler.outputTexture = texture(outputWidth, outputHeight, _scaler.outputTextureUsage);
     _scaler.inputContentWidth = sourceWidth;
     _scaler.inputContentHeight = sourceHeight;
@@ -115,6 +119,23 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
         return nil;
     }
     return self;
+}
+
+- (BOOL)prepareDenoising:(NSString *)level error:(NSError **)error {
+    if (!level.length || [level isEqual:@"none"]) {
+        _denoiser = nil;
+        _scaler.colorTexture = _input;
+        return YES;
+    }
+    NSError *cause = nil;
+    SPMetalFXDenoiser *filter = [[SPMetalFXDenoiser alloc] initWithDevice:_device width:_inputWidth height:_inputHeight
+        format:_input.pixelFormat usage:_scaler.colorTextureUsage level:level error:&cause];
+    if (!filter) {
+        if (error) *error = cause ?: SPFileMetalFXError(2, @"MetalFX 文件缩放准备失败。");
+        return NO;
+    }
+    _denoiser = filter;
+    return YES;
 }
 
 - (BOOL)acceptsNativeFile10Bit { return YES; }
@@ -170,8 +191,13 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
     id<MTLCommandBuffer> command = [converter.commandQueue commandBuffer];
     if (!command) return SPFileMetalFXError(9, @"MetalFX 指令创建失败。");
     __attribute__((objc_precise_lifetime)) NSMutableArray *owners = [NSMutableArray array];
-    if (![converter encodeConvertFrame:source toRGBATexture:_scaler.colorTexture commandBuffer:command owners:owners])
+    if (![converter encodeConvertFrame:source toRGBATexture:_input commandBuffer:command owners:owners])
         return SPFileMetalFXError(7, @"MetalFX 输入转换失败。");
+    if (_denoiser) {
+        id<MTLTexture> filtered = [_denoiser encode:_input command:command];
+        if (!filtered) return SPFileMetalFXError(7, @"MetalFX 输入转换失败。");
+        _scaler.colorTexture = filtered;
+    }
     [_scaler encodeToCommandBuffer:command];
     if (![converter encodeConvertRGBATexture:_scaler.outputTexture toFrame:result commandBuffer:command owners:owners])
         return SPFileMetalFXError(11, @"MetalFX 输出转换失败。");

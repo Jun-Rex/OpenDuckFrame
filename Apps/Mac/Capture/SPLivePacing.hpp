@@ -135,12 +135,16 @@ struct GameRelief {
 struct ArrivalSlack {
     // `late` is arrival minus the anchored clock. Returns the change for the anchor.
     // An eighth of a source interval keeps the next target after the previous one.
-    int64_t observe(int64_t late, int64_t interval, int64_t tolerance) {
+    int64_t observe(int64_t late, int64_t interval, int64_t tolerance, bool limitedGame = false) {
         recent[count++ % recent.size()] = late;
         if (count < recent.size() || interval <= 0) return 0;
-        const int64_t latest = *std::max_element(recent.begin(), recent.end());
-        if (latest >= -tolerance) return 0;
-        const int64_t step = std::max(latest, -interval / 8);
+        const auto [first,last] = std::minmax_element(recent.begin(), recent.end());
+        // At the ceiling, a sustained capture offset otherwise takes time
+        // away from every later phase. Use only the delay common to all
+        // 16 arrivals. Never put the anchor ahead of the earliest one.
+        const bool behind = limitedGame && *first > tolerance;
+        if (!behind && *last >= -tolerance) return 0;
+        const int64_t step = behind ? std::min(*first, interval / 8) : std::max(*last, -interval / 8);
         for (auto &value : recent) value -= step;
         return step;
     }
@@ -223,6 +227,18 @@ struct LivePacing {
         lastSampleMs = captureMs;
         ready[sampleCount++ % ready.size()] = ageMs;
         pendingMediaAgeMs = std::max(pendingMediaAgeMs, mediaAgeMs);
+    }
+
+    // In forecast-only 2x the prediction is due *after* its source.
+    // Budget the slower deadline-relative path once for this capture.
+    // An unavailable original gives no proof that its deadline was met.
+    void recordForecastReady(double captureMs, double ageMs, double extraMs) {
+        if (sampleCount && captureMs == lastSampleMs) {
+            double &work = ready[(sampleCount - 1) % ready.size()];
+            work = std::max(work, ageMs - std::max(0., extraMs));
+        } else {
+            recordReady(captureMs, ageMs);
+        }
     }
 
     // A 4× batch hands three phases to SR at once. Allow room for the
