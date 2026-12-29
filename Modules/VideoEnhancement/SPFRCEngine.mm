@@ -554,8 +554,7 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
                     }
                 }
                 if (err) [s completeToken:token output:nullptr error:err];
-                else if ([s shouldRemakeToken:token]) [s processToken:token];
-                else [s convertBackToken:token];
+                else [s validateOutputForToken:token];
             });
         }];
         return;
@@ -563,21 +562,29 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
     [self completeToken:token output:nullptr error:SPFRCError(1, @"unavailable")];
 }
 
-// Once per pair, when a picture has the brightness of other pictures.
-- (BOOL)shouldRemakeToken:(uint64_t)token {
+- (void)validateOutputForToken:(uint64_t)token {
     SPFRCSlot slot;
-    if (![self lookupToken:token slot:&slot]) return NO;
-    BOOL again = NO;
-    if (!slot.remade) {
-        const SPFRCPairLevels pair = {spFRCLevels(slot.rgbaA), spFRCLevels(slot.rgbaB)};
-        for (int i = 0; i < (slot.phaseMode ? slot.phaseCount : 1) && !again; ++i)
-            again = spFRCTookPrevious(spFRCLevels(slot.phaseMode ? slot.phaseRGBA[i] : slot.rgbaOut),
-                                      slot.phaseMode ? slot.phaseValues[i] : 0.5, pair, slot.levels);
-        slot.levels = pair;
+    if (![self lookupToken:token slot:&slot]) return;
+    const auto pair = slot.remade ? slot.levels : SPFRCPairLevels{spFRCLevels(slot.rgbaA), spFRCLevels(slot.rgbaB)};
+    SPFRCAction action = SPFRCAction::accept;
+    for (int i = 0; i < (slot.phaseMode ? slot.phaseCount : 1); ++i) {
+        auto made = spFRCLevels(slot.phaseMode ? slot.phaseRGBA[i] : slot.rgbaOut);
+        action = spFRCCheck(made, slot.phaseMode ? slot.phaseValues[i] : 0.5, pair, slot.levels, slot.remade);
+        if (action != SPFRCAction::accept) break;
     }
-    std::lock_guard<std::mutex> lock(_mtx);
-    for (auto &s : _slots) if (s.busy && s.token == token) { s.levels = slot.levels; s.remade = again; break; }
-    return again;
+    if (!slot.remade) {
+        std::lock_guard<std::mutex> lock(_mtx);
+        for (auto &s : _slots) if (s.busy && s.token == token) {
+            s.levels = pair;
+            s.remade = action == SPFRCAction::retry;
+            break;
+        }
+    }
+    if (action == SPFRCAction::retry) [self processToken:token];
+    else if (action == SPFRCAction::fail)
+        [self completeToken:token output:nullptr error:SPFRCError(13, @"Invalid FRC output after retry")];
+    else if (slot.phaseMode) [self convertPhaseToken:token];
+    else [self convertBackToken:token];
 }
 
 - (void)convertBackToken:(uint64_t)token {
@@ -845,7 +852,8 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
             [destinations addObject:fo];
             [phases addObject:@(slot.phaseValues[i])];
         }
-        const VTFrameRateConversionParametersSubmissionMode mode = slot.sequential && !slot.remade
+        const bool sequential = slot.sequential && !slot.remade;
+        const VTFrameRateConversionParametersSubmissionMode mode = sequential
             ? VTFrameRateConversionParametersSubmissionModeSequential
             : VTFrameRateConversionParametersSubmissionModeRandom;
         VTFrameRateConversionParameters *params = fa && fb ? [[VTFrameRateConversionParameters alloc]
@@ -859,14 +867,14 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
             std::lock_guard<std::mutex> lock(_mtx);
             for (auto &s : _slots) if (s.busy && s.token == token) {
                 s.frcStartUs = spNowUs();
-                if (slot.sequential) _sequentialModes++; else _randomModes++;
+                if (sequential) _sequentialModes++; else _randomModes++;
                 break;
             }
         }
         SPFRCEngine *s = self;
         const BOOL trace = [[[NSProcessInfo processInfo] environment][@"CHUANFLOW_THROUGHPUT_TRACE"] isEqualToString:@"1"];
         const os_signpost_id_t signpost = trace ? os_signpost_id_generate(SPFRCTrace()) : OS_SIGNPOST_ID_INVALID;
-        if (trace) os_signpost_interval_begin(SPFRCTrace(), signpost, "FRC VT", "mode=%{public}s", slot.sequential ? "sequential" : "random");
+        if (trace) os_signpost_interval_begin(SPFRCTrace(), signpost, "FRC VT", "mode=%{public}s", sequential ? "sequential" : "random");
         [(VTFrameProcessor *)slot.processor processWithParameters:params
                                                completionHandler:^(id<VTFrameProcessorParameters> p, NSError *err) {
             (void)p;
@@ -884,8 +892,7 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
                     }
                 }
                 if (err) [s completeToken:token output:nullptr error:err];
-                else if ([s shouldRemakeToken:token]) [s processToken:token];
-                else [s convertPhaseToken:token];
+                else [s validateOutputForToken:token];
             });
         }];
         return;

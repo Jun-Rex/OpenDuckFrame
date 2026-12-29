@@ -269,9 +269,21 @@ static BOOL serviceStopped(NSError *error) {
         const SPFRCPairLevels pair = {spFRCLevels(a.buffer()), spFRCLevels(b.buffer())};
         const SPFRCPairLevels previous = lane.session == session ? lane.levels : SPFRCPairLevels{};
         lane.levels = pair;
-        for (size_t i = 0; i < outputs.size() && !*remade; ++i)
-            *remade = spFRCTookPrevious(spFRCLevels(outputs[i].buffer()), steps[i].phase, pair, previous);
-        if (*remade && !make(true)) return {};
+        auto check = [&] {
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                auto action = spFRCCheck(spFRCLevels(outputs[i].buffer()), steps[i].phase, pair, previous, *remade);
+                if (action != SPFRCAction::accept) return action;
+            }
+            return SPFRCAction::accept;
+        };
+        if (check() == SPFRCAction::retry) {
+            *remade = true;
+            if (!make(true)) return {};
+            if (check() != SPFRCAction::accept) {
+                *error = failure(SPOfflineErrorProcessing, @"Invalid FRC output after retry");
+                return {};
+            }
+        }
         for (Frame &output : outputs) {
             Frame sharp = _source.take(output.pts, _colors, 24);
             Frame encoded;

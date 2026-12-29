@@ -2,6 +2,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <simd/simd.h>
 #include <algorithm>
+#include <cmath>
 
 // VideoToolbox's frame rate conversion evens out the brightness of the two pictures of a pair before looking
 // for motion, and puts it back into the pictures it makes. While the GPU is busy, the first of those can get
@@ -9,6 +10,11 @@
 // pictures are handed over makes no difference. Asked again, the session knows this pair and gets it right.
 struct SPFRCLevels {
     simd_double3 mean = {}, spread = {}; // red, green and blue; spread is the standard deviation
+
+    bool valid() const {
+        // A NaN or infinity in any sampled half survives the per-channel sum.
+        return std::isfinite(mean.x) && std::isfinite(mean.y) && std::isfinite(mean.z);
+    }
 };
 
 struct SPFRCPairLevels {
@@ -25,7 +31,7 @@ inline SPFRCLevels spFRCLevels(CVPixelBufferRef picture) {
     const size_t step = std::max<size_t>(1, height / 270);
     simd_double3 mean = {}, power = {};
     size_t count = 0;
-    if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly)) return {};
+    if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly)) return {{NAN, NAN, NAN}, {}};
     for (size_t y = 0; y < height; y += step) {
         auto row = (const simd_half4 *)((const char *)CVPixelBufferGetBaseAddress(picture) +
                                         y * CVPixelBufferGetBytesPerRow(picture));
@@ -44,15 +50,22 @@ inline SPFRCLevels spFRCLevels(CVPixelBufferRef picture) {
     return {mean, simd::sqrt(simd_max(power - mean * mean, 0))};
 }
 
-// Whether a picture made at this phase looks as bright as the previous pair at the same phase, not as this one.
-inline bool spFRCTookPrevious(const SPFRCLevels &made, double phase, const SPFRCPairLevels &pair,
-                              const SPFRCPairLevels &previous) {
+enum class SPFRCAction { accept, retry, fail };
+
+// A successful callback can still carry non-finite RGB in the first destination.
+// Encoding it clamps both chroma channels to their minimum and flashes green.
+// Check all destinations again after the one random-access retry.
+inline SPFRCAction spFRCCheck(const SPFRCLevels &made, double phase, const SPFRCPairLevels &pair,
+                             const SPFRCPairLevels &previous, bool retried) {
+    if (!made.valid()) return retried ? SPFRCAction::fail : SPFRCAction::retry;
+    if (retried) return SPFRCAction::accept;
     const SPFRCLevels right = pair.at(phase), wrong = previous.at(phase);
+    if (!right.valid() || !wrong.valid()) return SPFRCAction::accept;
     // The brightness is exactly the other one. The contrast is somewhere between the two.
     const simd_double3 between = simd_clamp(made.spread, simd_min(right.spread, wrong.spread),
                                             simd_max(right.spread, wrong.spread));
     const double off = simd_reduce_add(simd_abs(made.mean - right.mean) + simd_abs(made.spread - right.spread));
     const double left = simd_reduce_add(simd_abs(made.mean - wrong.mean) + simd_abs(made.spread - between));
     // In all three colors together, half a step of an 8-bit picture. Less doesn't show.
-    return off - left > 0.002;
+    return off - left > 0.002 ? SPFRCAction::retry : SPFRCAction::accept;
 }

@@ -56,7 +56,7 @@ struct Middle {
     std::vector<Frame> frames;
     NSError *error = nil;
     double seconds = 0;
-    bool remade = false; // the first try had the brightness of other pictures
+    bool remade = false; // invalid RGB or brightness left over from the previous pair
 };
 NSError *failure(NSInteger code, NSString *detail, NSError *cause = nil);
 }

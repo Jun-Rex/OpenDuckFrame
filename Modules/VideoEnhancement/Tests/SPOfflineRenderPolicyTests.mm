@@ -9,6 +9,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <thread>
 
 using namespace sp::offline;
@@ -61,8 +62,21 @@ static void testGeneratedLevels() {
     const auto dark = striped(.2, .2, .2, .1), bright = striped(.6, .6, .6, .2), black = striped(0, 0, 0, 0);
     assert(simd_reduce_max(simd_abs(bright.mean - .6)) < .001 && simd_reduce_max(simd_abs(bright.spread - .2)) < .001);
     auto took = [](SPFRCLevels made, SPFRCPairLevels pair, SPFRCPairLevels previous, double phase = .5) {
-        return spFRCTookPrevious(made, phase, pair, previous);
+        return spFRCCheck(made, phase, pair, previous, false) == SPFRCAction::retry;
     };
+    // A successful VT callback can deliver a non-finite first destination.
+    const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const auto greenFlash = striped(nan, nan, nan, 0);
+    const auto badChannel = striped(.2, -inf, .2, .1);
+    assert(took(greenFlash, {dark, dark}, {}));
+    assert(took(badChannel, {dark, dark}, {dark, dark}));
+    assert(spFRCCheck(greenFlash, .2, {dark, dark}, {}, true) == SPFRCAction::fail);
+    assert(spFRCCheck(badChannel, .8, {dark, dark}, {}, true) == SPFRCAction::fail);
+    assert(spFRCCheck(dark, .8, {dark, dark}, {}, true) == SPFRCAction::accept);
+    // Finite out-of-gamut values and intentional solid colors are valid pictures.
+    const auto extended = striped(-.03, .55, 1.12, .05);
+    assert(!took(extended, {extended, extended}, {}));
+    assert(!took(black, {black, black}, {}));
     // The pair before was another scene. The contrast can stay as it should be.
     assert(!took(dark, {dark, dark}, {bright, bright}) && took(bright, {dark, dark}, {bright, bright}));
     assert(took(striped(.6, .6, .6, .1), {dark, dark}, {bright, bright}));
