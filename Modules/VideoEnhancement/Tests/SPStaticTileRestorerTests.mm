@@ -3,6 +3,8 @@
 #import <dlfcn.h>
 #import "SPStaticTileRestorer.h"
 #include <array>
+#include <cstring>
+#include <cstdlib>
 #include <cstdio>
 #include <functional>
 
@@ -128,8 +130,6 @@ static void testNV12(SPStaticTileRestorer *restorer, OSType format) {
     for (CVPixelBufferRef buffer : {a, b, g}) if (buffer) CVPixelBufferRelease(buffer);
 }
 
-// Repeat a thin white stroke with a black outline on two different
-// backgrounds. Every tile moves. No full-tile counter can keep the output alive.
 static void testVerifiedMask(SPStaticTileRestorer *restorer) {
     const OSType bgra = kCVPixelFormatType_32BGRA;
     // Last row of tiles is only three pixels tall. One changed byte, in
@@ -170,6 +170,80 @@ static void testVerifiedMask(SPStaticTileRestorer *restorer) {
     CVPixelBufferRelease(b);
 }
 
+// A slow GPU can leave the small BGRA detail pass to the CPU.
+// Integer luma and Metal UNorm may round opposite ways at a half-code.
+// Static pixels, including alpha, must always come from the source.
+static void testGameDetail(SPStaticTileRestorer *restorer, int w, int h) {
+    const auto bgra=kCVPixelFormatType_32BGRA;
+    auto first=[](int x,int y) { return uint8_t(56 + (x*31+y*7)%64); };
+    auto a=makeBuffer(w,h,bgra,first);
+    auto b=makeBuffer(w,h,bgra,[&](int x,int y) { return x<16 ? first(x,y) : uint8_t(128+first(x,y)); });
+    auto g=makeBuffer(w,h,bgra,[](int x,int y) { return uint8_t((x*101+y*57)^(x+y*91)); });
+    CVBufferSetAttachment(g,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
+    auto mask=[restorer staticMaskForPrevious:a current:b];
+    expect(mask && mask.count==size_t((h+15)/16),"isolated HUD uses whole original tiles");
+    for (float strength:{.4f,.9f,1.f}) {
+        restorer.detail=strength;
+        uint32_t fixed=0, tiles=0, measured=0;
+        auto gpu=[restorer copyRestoringGenerated:g previous:a current:b staticTiles:&fixed totalTiles:&tiles];
+        auto cpu=mask ? [restorer copyGameDetail:g current:b mask:mask totalTiles:&measured] : nullptr;
+        bool matches=gpu && cpu && cpu!=g && fixed==mask.count && tiles==measured &&
+            CVBufferHasAttachment(cpu,kCVImageBufferTransferFunctionKey);
+        if (matches) {
+            for (auto p:{cpu,gpu,b}) CVPixelBufferLockBaseAddress(p,kCVPixelBufferLock_ReadOnly);
+            for (int y=0;y<h && matches;++y) {
+                auto line=[&](CVPixelBufferRef p) {
+                    return (const uint8_t *)CVPixelBufferGetBaseAddress(p)+y*CVPixelBufferGetBytesPerRow(p);
+                };
+                auto left=line(cpu), right=line(gpu);
+                matches = !std::memcmp(left,line(b),16*4);
+                for (int x=16*4;x<w*4;++x)
+                    matches &= std::abs(int(left[x])-right[x]) <= (x%4==3 ? 0 : 1);
+            }
+            for (auto p:{cpu,gpu,b}) CVPixelBufferUnlockBaseAddress(p,kCVPixelBufferLock_ReadOnly);
+        }
+        expect(matches,"game detail retains HUD, metadata and alpha with at most one RGB code of rounding");
+        if (gpu) CVPixelBufferRelease(gpu);
+        if (cpu) CVPixelBufferRelease(cpu);
+    }
+    uint32_t tiles=0;
+    auto tooSmall=makeBuffer(w-1,h,bgra,first);
+    expect(![restorer copyGameDetail:g current:tooSmall mask:mask totalTiles:&tiles], "mismatched game surfaces fall back");
+    auto wrong=[NSIndexSet indexSetWithIndex:((h+15)/16)*(w/16)];
+    expect(![restorer copyGameDetail:g current:b mask:wrong totalTiles:&tiles], "invalid tile list falls back");
+    restorer.detail=0;
+    for (auto p:{a,b,g,tooSmall}) CVPixelBufferRelease(p);
+}
+
+static void testLargeMask(SPStaticTileRestorer *restorer) {
+    constexpr int w=1280, h=851, columns=w/16, rows=(h+15)/16;
+    auto plain=[](int,int){return uint8_t(110);};
+    auto a=makeBuffer(w,h,kCVPixelFormatType_32BGRA,plain);
+    auto b=makeBuffer(w,h,kCVPixelFormatType_32BGRA,plain);
+    CVPixelBufferLockBaseAddress(b,0);
+    auto bytes=(uint8_t *)CVPixelBufferGetBaseAddress(b);
+    const auto pitch=CVPixelBufferGetBytesPerRow(b);
+    for (int y=0;y<rows;++y)
+        bytes[(y*16)*pitch+4*16*y+(y%4)]^=1;
+    CVPixelBufferUnlockBaseAddress(b,0);
+    auto mask=[restorer staticMaskForPrevious:a current:b];
+    bool matches=mask && mask.count==rows*(columns-1);
+    for (int y=0;y<rows;++y) matches &= ![mask containsIndex:y*columns+y];
+    expect(matches,"concurrent tile runs retain every changed channel and partial row");
+    // Only the last tile row has a potential outlined stroke.
+    for (auto image : {a,b}) {
+        CVPixelBufferLockBaseAddress(image,0);
+        auto row=(uint8_t *)CVPixelBufferGetBaseAddress(image)+(h-1)*CVPixelBufferGetBytesPerRow(image);
+        row[(rows-1)*64+1]=8;row[(rows-1)*64+5]=240;
+        CVPixelBufferUnlockBaseAddress(image,0);
+    }
+    expect(![restorer staticMaskForPrevious:a current:b],"a stroke in any run requires the full Metal pass");
+    CVPixelBufferRelease(a); CVPixelBufferRelease(b);
+}
+
+// Repeat a thin white stroke with a black outline on two different
+// backgrounds. Every tile moves. No full-tile counter can keep the output alive.
 static void testOutlinedStroke(SPStaticTileRestorer *restorer, OSType format) {
     const bool planar = format != kCVPixelFormatType_32BGRA;
     constexpr int W = 32, H = 16;
@@ -302,6 +376,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     expect(restorer != nil, "restorer loads its kernel from the app library");
     if (!restorer) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
     testVerifiedMask(restorer);
+    testLargeMask(restorer);
+    testGameDetail(restorer,96,35);
+    testGameDetail(restorer,1280,721);
     const int tile = [restorerClass tileSize];
 
     // Width/height are not tile multiples, so edge tiles are partial.

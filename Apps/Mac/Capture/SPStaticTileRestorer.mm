@@ -2,8 +2,38 @@
 #include <initializer_list>
 #include <arm_neon.h>
 #include <algorithm>
+#include <vector>
 
 static const int SPStaticTile = 16;
+
+namespace {
+// BT.709 luma in 1/5000 of an 8-bit code. The 1-2-1 blur uses the
+// unrounded values, including the samples on the other side of a tile.
+uint32x4_t gameLuma(uint16x4_t blue, uint16x4_t green, uint16x4_t red) {
+    return vmlal_n_u16(vmlal_n_u16(vmull_n_u16(blue, 361), green, 3576), red, 1063);
+}
+
+void loadGameRow(const uint8_t *bgra, uint32_t *row, size_t width) {
+    for (size_t x = 0; x < width; x += 8) {
+        auto p = vld4_u8(bgra + x*4);
+        auto b = vmovl_u8(p.val[0]), g = vmovl_u8(p.val[1]), r = vmovl_u8(p.val[2]);
+        vst1q_u32(row+x, gameLuma(vget_low_u16(b), vget_low_u16(g), vget_low_u16(r)));
+        vst1q_u32(row+x+4, gameLuma(vget_high_u16(b), vget_high_u16(g), vget_high_u16(r)));
+    }
+    row[-1] = row[0];
+    row[width] = row[width-1];
+}
+
+uint32x4_t horizontalLuma(const uint32_t *p) {
+    return vaddq_u32(vaddq_u32(vld1q_u32(p-1), vld1q_u32(p+1)), vshlq_n_u32(vld1q_u32(p), 1));
+}
+
+int16x4_t gameDetail(const uint32_t *a, const uint32_t *b, const uint32_t *c, float scale) {
+    auto sum = vaddq_u32(vaddq_u32(horizontalLuma(a), horizontalLuma(c)), vshlq_n_u32(horizontalLuma(b), 1));
+    auto delta = vreinterpretq_s32_u32(vsubq_u32(vshlq_n_u32(vld1q_u32(b), 4), sum));
+    return vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vcvtq_f32_s32(delta), scale)));
+}
+}
 
 @implementation SPStaticTileRestorer {
     id<MTLDevice> _device;
@@ -14,6 +44,7 @@ static const int SPStaticTile = 16;
     CVPixelBufferPoolRef _pool;
     size_t _poolWidth, _poolHeight;
     OSType _poolFormat;
+    std::vector<uint32_t> _lumaRows;
 }
 
 + (int)tileSize { return SPStaticTile; }
@@ -93,25 +124,42 @@ static const int SPStaticTile = 16;
         CVPixelBufferUnlockBaseAddress(a,kCVPixelBufferLock_ReadOnly);
         return nil;
     }
-    NSMutableIndexSet *mask = [NSMutableIndexSet indexSet];
     const auto p=(const uint8_t *)CVPixelBufferGetBaseAddress(a);
     const auto q=(const uint8_t *)CVPixelBufferGetBaseAddress(b);
     const size_t sa=CVPixelBufferGetBytesPerRow(a), sb=CVPixelBufferGetBytesPerRow(b);
-    NSUInteger tile=0;
-    for (size_t y=0; mask && y<h; y+=SPStaticTile) for (size_t x=0; x<w; x+=SPStaticTile,++tile) {
-        auto changed=vdupq_n_u8(0), low=vdupq_n_u8(255), high=vdupq_n_u8(0);
-        for (size_t r=y; r<std::min(y+SPStaticTile,h); ++r) {
-            auto u=vld4q_u8(p+r*sa+x*4), v=vld4q_u8(q+r*sb+x*4);
-            for (int c=0; c<4; ++c) changed=vorrq_u8(changed,veorq_u8(u.val[c],v.val[c]));
-            low=vminq_u8(low,vmaxq_u8(u.val[1],v.val[1]));
-            high=vmaxq_u8(high,vminq_u8(u.val[1],v.val[1]));
+    // The two locked inputs are immutable. Inspect independent runs
+    // of whole tile rows and combine them in raster order. Any possible
+    // stroke in a changing tile requires the normal GPU pass.
+    const size_t rows=(h+SPStaticTile-1)/SPStaticTile;
+    const size_t chunks=w*h>=(1u<<20) ? 4 : 1;
+    NSMutableIndexSet *parts[4]={};
+    auto slices=parts;
+    auto inspect=^(size_t i) {
+        auto keep=[NSMutableIndexSet indexSet];
+        const size_t first=i*rows/chunks, end=(i+1)*rows/chunks;
+        NSUInteger tile=first*(w/SPStaticTile);
+        for (size_t y=first*SPStaticTile; y<end*SPStaticTile; y+=SPStaticTile) for (size_t x=0; x<w; x+=SPStaticTile,++tile) {
+            auto changed=vdupq_n_u8(0), low=vdupq_n_u8(255), high=vdupq_n_u8(0);
+            for (size_t r=y; r<std::min(y+SPStaticTile,h); ++r) {
+                auto u=vld4q_u8(p+r*sa+x*4), v=vld4q_u8(q+r*sb+x*4);
+                for (int c=0; c<4; ++c) changed=vorrq_u8(changed,veorq_u8(u.val[c],v.val[c]));
+                low=vminq_u8(low,vmaxq_u8(u.val[1],v.val[1]));
+                high=vmaxq_u8(high,vminq_u8(u.val[1],v.val[1]));
+            }
+            if (!vmaxvq_u8(changed)) [keep addIndex:tile];
+            else if (vminvq_u8(low)<=25 && vmaxvq_u8(high)>=230) return;
         }
-        if (!vmaxvq_u8(changed)) [mask addIndex:tile];
-        else if (vminvq_u8(low)<=25 && vmaxvq_u8(high)>=230) { mask=nil; break; }
-    }
+        slices[i]=keep;
+    };
+    if (chunks==1) inspect(0);
+    else dispatch_apply(chunks,DISPATCH_APPLY_AUTO,inspect);
     CVPixelBufferUnlockBaseAddress(b,kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(a,kCVPixelBufferLock_ReadOnly);
-    return mask;
+    for (size_t i=1; i<chunks; ++i) {
+        if (!parts[i]) return nil;
+        [parts[0] addIndexes:parts[i]];
+    }
+    return parts[0];
 }
 
 - (BOOL)restoreMask:(NSIndexSet *)mask current:(CVPixelBufferRef)current
@@ -140,6 +188,65 @@ static const int SPStaticTile = 16;
     CVPixelBufferUnlockBaseAddress(generated,0);
     CVPixelBufferUnlockBaseAddress(current,kCVPixelBufferLock_ReadOnly);
     return YES;
+}
+
+- (CVPixelBufferRef)copyGameDetail:(CVPixelBufferRef)generated current:(CVPixelBufferRef)current
+                             mask:(NSIndexSet *)mask totalTiles:(uint32_t *)total {
+    const OSType format = kCVPixelFormatType_32BGRA;
+    if (!mask || !generated || !current || !(_detail > 0 && _detail <= 1) ||
+        CVPixelBufferGetPixelFormatType(generated) != format || CVPixelBufferGetPixelFormatType(current) != format)
+        return nullptr;
+    const size_t w = CVPixelBufferGetWidth(generated), h = CVPixelBufferGetHeight(generated);
+    if (!w || !h || w % SPStaticTile || CVPixelBufferGetWidth(current) != w || CVPixelBufferGetHeight(current) != h)
+        return nullptr;
+    auto output = [self createOutputWidth:w height:h format:format];
+    if (!output) return nullptr;
+    if (CVPixelBufferLockBaseAddress(generated, kCVPixelBufferLock_ReadOnly)) {
+        CVPixelBufferRelease(output);
+        return nullptr;
+    }
+    if (CVPixelBufferLockBaseAddress(output, 0)) {
+        CVPixelBufferUnlockBaseAddress(generated, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(output);
+        return nullptr;
+    }
+    const auto src = (const uint8_t *)CVPixelBufferGetBaseAddress(generated);
+    const auto dst = (uint8_t *)CVPixelBufferGetBaseAddress(output);
+    const auto read = CVPixelBufferGetBytesPerRow(generated), write = CVPixelBufferGetBytesPerRow(output);
+    // Each worker needs just three rows with room for the two edge taps.
+    const size_t chunks = w*h >= (1u<<19) ? 4 : 1;
+    const size_t pitch = w+16;
+    _lumaRows.resize(3*pitch*chunks);
+    auto rows = _lumaRows.data();
+    const float scale = _detail / (5000.f*16);
+    auto paint = ^(size_t part) {
+        const size_t first = part*h/chunks, end = (part+1)*h/chunks;
+        if (first == end) return;
+        auto a = rows+4+part*3*pitch, b = a+pitch, c = b+pitch;
+        loadGameRow(src+(first ? first-1 : 0)*read, a, w);
+        loadGameRow(src+first*read, b, w);
+        for (size_t y = first; y < end; ++y) {
+            loadGameRow(src+std::min(h-1,y+1)*read, c, w);
+            for (size_t x = 0; x < w; x += 8) {
+                auto offset = vcombine_s16(gameDetail(a+x,b+x,c+x,scale), gameDetail(a+x+4,b+x+4,c+x+4,scale));
+                auto p = vld4_u8(src+y*read+x*4);
+                for (int i = 0; i < 3; ++i)
+                    p.val[i] = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(p.val[i])), offset));
+                vst4_u8(dst+y*write+x*4, p);
+            }
+            auto tmp = a; a = b; b = c; c = tmp;
+        }
+    };
+    if (chunks == 1) paint(0);
+    else dispatch_apply(chunks, DISPATCH_APPLY_AUTO, paint);
+    CVPixelBufferUnlockBaseAddress(output, 0);
+    CVPixelBufferUnlockBaseAddress(generated, kCVPixelBufferLock_ReadOnly);
+    if (![self restoreMask:mask current:current toPrivate:output totalTiles:total]) {
+        CVPixelBufferRelease(output);
+        return nullptr;
+    }
+    CVBufferPropagateAttachments(generated, output);
+    return output;
 }
 
 - (CVPixelBufferRef)copyRestoringGenerated:(CVPixelBufferRef)generated
