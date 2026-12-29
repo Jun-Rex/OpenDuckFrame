@@ -3,6 +3,9 @@
 #import <Metal/Metal.h>
 #import "SPMetalRenderer.h"
 #import "SPFileLanczosScaler.h"
+#if SP_TEST_METALFX
+#import "SPFileMetalFXScaler.h"
+#endif
 #if SP_TEST_APPLE_SR
 #import "SPFRCEngine.h"
 #import "SPFileAppleSRScaler.h"
@@ -106,6 +109,98 @@ static id<MTLTexture> render(SPMetalRenderer *renderer, SPTestLayer *layer, CVPi
     return layer.observed;
 }
 
+#if SP_TEST_METALFX
+@interface SPDisplayScaleProbe : SPFileMetalFXScaler
+@property (atomic, strong) id<MTLTexture> rgb;
+@property (atomic) BOOL refuse;
+@property (atomic) NSUInteger buffered;
+@end
+@implementation SPDisplayScaleProbe
+- (id<MTLTexture>)encodeForPresentation:(CVPixelBufferRef)b ptsUs:(int64_t)pts command:(id<MTLCommandBuffer>)cmd {
+    self.rgb = self.refuse ? nil : [super encodeForPresentation:b ptsUs:pts command:cmd];
+    return self.rgb;
+}
+- (BOOL)submit:(CVPixelBufferRef)b ptsUs:(int64_t)pts completion:(void (^)(CVPixelBufferRef,NSError *))done {
+    self.buffered++;
+    return [super submit:b ptsUs:pts completion:done];
+}
+@end
+
+// The result of the scale pass and the actual SDR drawable must agree
+// even across saturated color boundaries with the same brightness.
+static void checkSpatialDraw(OSType format) {
+    const bool ten=format!=video8;
+    const int w=width*2,h=height*2;
+    auto layer=[SPTestLayer layer];
+    layer.drawableSize=CGSizeMake(w,h);
+    auto renderer=[[SPMetalRenderer alloc] initWithLayer:layer logId:742];
+    layer.framebufferOnly=NO;
+    [renderer setViewportPixelSize:CGSizeMake(w,h)];
+    configure(renderer);
+    auto b=fixture(format);
+    check(!CVPixelBufferLockBaseAddress(b,0),"color band lock");
+    for (int y=0;y<height/2;++y) {
+        auto *row=static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(b,1))+
+            y*CVPixelBufferGetBytesPerRowOfPlane(b,1);
+        for (int x=0;x<width;++x) {
+            int v=512+((x&1) ? ((x/8)%2 ? 157 : -157) : ((x/4+y/4)%2 ? 122 : -122));
+            if (ten) reinterpret_cast<uint16_t *>(row)[x]=v<<6;
+            else row[x]=v>>2;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(b,0);
+    auto scale=[[SPDisplayScaleProbe alloc] initWithDevice:renderer.device sourceWidth:width sourceHeight:height
+        outputWidth:w outputHeight:h sourceFormat:format error:nullptr];
+    check(scale && [scale prepareDenoising:@"medium" error:nullptr],"file MetalFX");
+    [renderer setFileLanczosScaler:scale];
+    auto shown=render(renderer,layer,b);
+    auto ref=scale.rgb;
+    check(!renderer.fileScaleStatus.length && ref && !scale.buffered && ref.pixelFormat==MTLPixelFormatRGBA16Float &&
+          ref.width==w && ref.height==h && shown.width==w && shown.height==h &&
+          shown.pixelFormat==(ten ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm),"RGB draw");
+    auto data=[renderer.device newBufferWithLength:w*12 options:MTLResourceStorageModeShared];
+    auto queue=[renderer.device newCommandQueue];
+    auto command=[queue commandBuffer];
+    auto blit=[command blitCommandEncoder];
+    auto read=[&](id<MTLTexture> texture,int offset,int bytes) {
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,h/2,0)
+            sourceSize:MTLSizeMake(w,1,1) toBuffer:data destinationOffset:offset
+            destinationBytesPerRow:w*bytes destinationBytesPerImage:w*bytes];
+    };
+    read(ref,0,8); read(shown,w*8,4);
+    [blit endEncoding]; [command commit]; [command waitUntilCompleted];
+    check(command.status==MTLCommandBufferStatusCompleted,"color band readback");
+    const auto *colors=static_cast<const __fp16 *>(data.contents);
+    const auto *pixels=static_cast<const uint32_t *>(data.contents)+2*w;
+    const int bits=ten ? 10 : 8, mask=(1<<bits)-1;
+    int worst=0, chroma=0;
+    for (int x=0;x<w;++x) {
+        chroma=std::max(chroma,int(255*std::abs(float(colors[4*x])-float(colors[4*x+2]))));
+        for (int k=0;k<3;++k) {
+            int expected=int(std::lround(std::clamp(float(colors[4*x+2-k]),0.f,1.f)*mask));
+            int actual=(pixels[x]>>(bits*k))&mask;
+            worst=std::max(worst,std::abs(expected-actual));
+        }
+    }
+    check(chroma>32 && worst<=1,"additional chroma subsampling in display");
+    check(![scale encodeForPresentation:b ptsUs:42 command:[queue commandBuffer]],
+          "second GPU queue accessed the renderer's working textures");
+    scale.refuse=YES;
+    render(renderer,layer,b);
+    check(!scale.rgb && scale.buffered==1 && !renderer.fileScaleStatus.length,"same-picture buffer fallback");
+    scale.refuse=NO;
+    [renderer setFileViewMode:2]; render(renderer,layer,b,b);
+    check(!scale.rgb && scale.buffered==2,"comparison uses the paired buffers");
+    [renderer setFileViewMode:1]; render(renderer,layer,b,b);
+    check(!scale.rgb && scale.buffered==2,"original bypasses the scaler");
+    [renderer setFileViewMode:0]; render(renderer,layer,b);
+    check(scale.rgb && scale.buffered==2,"display scaling resumes");
+    printf("MetalFX %u scale and display max error %d, fallback and view switching passed\n",format,worst);
+    [renderer setFileLanczosScaler:nil];
+    CVPixelBufferRelease(b);
+}
+#endif
+
 static void ramp(id<MTLTexture> texture, OSType fmt, const char *name) {
     const bool ten = texture.pixelFormat == MTLPixelFormatBGR10A2Unorm;
     check(ten || texture.pixelFormat == MTLPixelFormatBGRA8Unorm, "non-SDR format");
@@ -199,6 +294,9 @@ static void checkCombined(SPMetalRenderer *r, SPTestLayer *layer) {
 
 int main() { @autoreleasepool {
     setbuf(stdout, nullptr);
+#if SP_TEST_METALFX
+    for (auto format : {video8,video10,full10}) @autoreleasepool { checkSpatialDraw(format); }
+#endif
     auto *layer = [SPTestLayer layer];
     layer.drawableSize = CGSizeMake(width,height);
     auto *r = [[SPMetalRenderer alloc] initWithLayer:layer logId:719];

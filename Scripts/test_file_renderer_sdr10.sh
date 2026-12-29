@@ -2,6 +2,7 @@
 # Run the real renderer on generated color bars without a window, audio or media files.
 # Provide ODF_TEST_FRAMEWORKS_DIR to exercise a built framework instead of current sources.
 # ODF_TEST_APPLE_SR=1 adds Apple FRC + SR using the framework and system models.
+# ODF_TEST_FILE_METALFX=1 checks direct RGB presentation and fallback with the built framework.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
@@ -14,6 +15,10 @@ common=(-std=c++20 -fobjc-arc -Wno-deprecated-declarations -Wno-nullability-comp
         -framework AppKit -framework QuartzCore -framework Metal -framework CoreVideo -o "$tmp/test")
 if [[ "${ODF_TEST_APPLE_SR:-0}" == 1 ]]; then
     common+=(-DSP_TEST_APPLE_SR=1)
+    ODF_TEST_FRAMEWORKS_DIR="${ODF_TEST_FRAMEWORKS_DIR:-$PWD/.build/Build/Products/Debug}"
+fi
+if [[ "${ODF_TEST_FILE_METALFX:-0}" == 1 ]]; then
+    common+=(-DSP_TEST_METALFX=1)
     ODF_TEST_FRAMEWORKS_DIR="${ODF_TEST_FRAMEWORKS_DIR:-$PWD/.build/Build/Products/Debug}"
 fi
 if [[ -n "${ODF_TEST_FRAMEWORKS_DIR:-}" ]]; then

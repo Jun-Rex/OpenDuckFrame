@@ -47,7 +47,8 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
     BOOL _uses601;
     SPFileOutputPool _fileOutputPool;
     dispatch_queue_t _queue;
-    std::atomic<bool> _busy;
+    std::atomic<bool> _busy, _displayFailed;
+    id<MTLCommandQueue> _drawQueue;
     int _inputWidth, _inputHeight, _outputWidth, _outputHeight;
 }
 
@@ -71,6 +72,7 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
                   sourceFormat:(OSType)format error:(NSError **)error {
     if (!(self = [super init])) return nil;
     _busy.store(false);
+    _displayFailed.store(false);
     if (outputWidth == 0 && outputHeight == 0) {
         const NSSize size = [self.class automaticOutputForWidth:sourceWidth height:sourceHeight];
         outputWidth = (int)size.width;
@@ -101,7 +103,7 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
         return nil;
     }
     // Conversion, scaling and quantization share one command buffer. The
-    // single-in-flight contract lets both half-float surfaces stay private.
+    // same private half-float surfaces also serve direct presentation.
     auto texture = [&](int w, int h, MTLTextureUsage usage) {
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                                    width:w height:h mipmapped:NO];
@@ -187,10 +189,8 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
     return YES;
 }
 
-- (NSError *)scale:(CVPixelBufferRef)source to:(CVPixelBufferRef)result converter:(SPFrameBudgetMetal *)converter {
-    id<MTLCommandBuffer> command = [converter.commandQueue commandBuffer];
-    if (!command) return SPFileMetalFXError(9, @"MetalFX 指令创建失败。");
-    __attribute__((objc_precise_lifetime)) NSMutableArray *owners = [NSMutableArray array];
+- (NSError *)encodeInput:(CVPixelBufferRef)source converter:(SPFrameBudgetMetal *)converter
+                   command:(id<MTLCommandBuffer>)command owners:(NSMutableArray *)owners {
     if (![converter encodeConvertFrame:source toRGBATexture:_input commandBuffer:command owners:owners])
         return SPFileMetalFXError(7, @"MetalFX 输入转换失败。");
     if (_denoiser) {
@@ -199,6 +199,42 @@ static bool SPFileMetalFXInput(CVPixelBufferRef source, int width, int height, b
         _scaler.colorTexture = filtered;
     }
     [_scaler encodeToCommandBuffer:command];
+    return nil;
+}
+
+- (id<MTLTexture>)encodeForPresentation:(CVPixelBufferRef)source ptsUs:(int64_t)ptsUs
+                                command:(id<MTLCommandBuffer>)command {
+    bool is601 = false;
+    if (!source || ptsUs == INT64_MIN || !command || command.commandQueue.device != _device ||
+        _displayFailed.load() || !SPFileMetalFXInput(source, _inputWidth, _inputHeight, is601) ||
+        _busy.exchange(true)) return nil;
+
+    id<MTLTexture> output = nil;
+    // All encodes that use this pair of textures must be ordered on
+    // the same GPU queue, including ordinary comparison frames after
+    // a view change. The CPU lock protects the encoder configuration.
+    if (!_drawQueue || _drawQueue == command.commandQueue) {
+        SPFrameBudgetMetal *converter = [self conversionFor:source uses601:is601 error:nullptr];
+        NSMutableArray *owners = [NSMutableArray arrayWithObject:(__bridge id)source];
+        if (converter && ![self encodeInput:source converter:converter command:command owners:owners]) {
+            _drawQueue = command.commandQueue;
+            output = _scaler.outputTexture;
+            [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)owners;
+                if (done.status == MTLCommandBufferStatusError) self->_displayFailed.store(true);
+            }];
+        }
+    }
+    _busy.store(false);
+    return output;
+}
+
+- (NSError *)scale:(CVPixelBufferRef)source to:(CVPixelBufferRef)result converter:(SPFrameBudgetMetal *)converter {
+    id<MTLCommandBuffer> command = [(_drawQueue ?: converter.commandQueue) commandBuffer];
+    if (!command) return SPFileMetalFXError(9, @"MetalFX 指令创建失败。");
+    __attribute__((objc_precise_lifetime)) NSMutableArray *owners = [NSMutableArray array];
+    NSError *error = [self encodeInput:source converter:converter command:command owners:owners];
+    if (error) return error;
     if (![converter encodeConvertRGBATexture:_scaler.outputTexture toFrame:result commandBuffer:command owners:owners])
         return SPFileMetalFXError(11, @"MetalFX 输出转换失败。");
     [command commit];

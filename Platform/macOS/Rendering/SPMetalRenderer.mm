@@ -1,5 +1,6 @@
 #include "SPMetalRenderer.h"
 #include "SPFileLanczosScaler.h"
+#include "SPFileMetalFXScaler.h"
 #include "SPFileSDRInput.hpp"
 #include "SPFileAppleVideoSRScaler.h"
 #include "ShaderSource.h"
@@ -224,6 +225,7 @@ enum class SPDoviFrameMode : uint8_t {
     sp::DoviDisplaySelection _doviSelection;
     bool _doviHasLevel1;
     id<MTLLibrary> _shaderLib;
+    BOOL _hasSpatialFragment;
 
     id<MTLRenderPipelineState> _specPipeline;
     uint32_t _specPipelineKey;
@@ -1169,14 +1171,22 @@ static bool spRenderInlineMode(void) {
 }
 
 - (id<MTLRenderPipelineState>)buildGenericPipelineDovi:(BOOL)dovi format:(MTLPixelFormat)fmt {
+    return [self buildGenericPipelineDovi:dovi format:fmt spatialRGB:NO];
+}
+
+- (id<MTLRenderPipelineState>)buildGenericPipelineDovi:(BOOL)dovi format:(MTLPixelFormat)fmt spatialRGB:(BOOL)rgb {
+    const uint64_t key = rgb ? (0x5000000000ULL | (uint64_t)fmt) : spGenericPipeKey(fmt, dovi);
     const int64_t started = spDebug() ? spNowUs() : 0;
     NSError *error = nil;
 
     id<MTLLibrary> lib = spSharedShaderLibrary(_spLogId);
     if (!lib) return nil;
-    _shaderLib = lib;
+    if (!rgb && _shaderLib != lib) {
+        _shaderLib = lib;
+        _hasSpatialFragment = [lib.functionNames containsObject:@"videoSpatialFragment"];
+    }
 
-    if (id<MTLRenderPipelineState> cached = spCachedPipeline(spGenericPipeKey(fmt, dovi))) {
+    if (id<MTLRenderPipelineState> cached = spCachedPipeline(key)) {
         if (started) SPLOG(@"[RendererTiming] generic dovi=%d format=%lu cached=1 total_ms=%.3f main=%d",
                           (int)dovi, (unsigned long)fmt, (spNowUs() - started) / 1000.0, (int)NSThread.isMainThread);
         return cached;
@@ -1191,7 +1201,8 @@ static bool spRenderInlineMode(void) {
     [generic setConstantValues:values type:MTLDataTypeInt withRange:NSMakeRange(1,9)];
     const int64_t functionStarted = started ? spNowUs() : 0;
     id<MTLFunction> vs = [lib newFunctionWithName:@"videoVertex"];
-    id<MTLFunction> fs = [lib newFunctionWithName:@"videoFragment" constantValues:generic error:&error];
+    NSString *name = rgb ? @"videoSpatialFragment" : @"videoFragment";
+    id<MTLFunction> fs = [lib newFunctionWithName:name constantValues:generic error:&error];
     // Do not call newArgumentEncoderWithBufferIndex here: buffer(0) is not an
     // argument buffer, and the invalid query aborts through a Metal assertion.
     if (!vs || !fs) {
@@ -1211,7 +1222,7 @@ static bool spRenderInlineMode(void) {
     if (!pipeline) {
         SPLOG(@"[Renderer] 管线创建失败: %@", error);
     } else {
-        spStorePipeline(spGenericPipeKey(fmt, dovi), pipeline);
+        spStorePipeline(key, pipeline);
     }
     return pipeline;
 }
@@ -1990,12 +2001,37 @@ static bool spRenderInlineMode(void) {
     if (scaleEpoch != fileEpoch) return SPSubmitOutcome::StaleEpoch;
     // A picture that can't be upscaled is shown at its own size, so playback and frame generation go on.
     BOOL scales = fileScaler && fileView != 1;
+    MTLPixelFormat spatialFormat = MTLPixelFormatInvalid;
     if (scales) {
         std::lock_guard<std::mutex> lock(_cfgMtx);
         if (_hasHdr || _doviMappingEnabled || _doviIPT) {
             std::lock_guard<std::mutex> statusLock(_fileScaleMtx);
             if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 视频。";
             scales = NO;
+        } else if (!scaled->buffer && !speculative && fileView<=0 && !_compareSplitEnabled &&
+                   ptsUs!=INT64_MIN && !_fileScaleGlobalBusy.load() &&
+                   _hasSpatialFragment &&
+                   [fileScaler respondsToSelector:@selector(encodeForPresentation:ptsUs:command:)]) {
+            spatialFormat = _layer.pixelFormat;
+        }
+    }
+    // Keep the MetalFX result in RGB until the final draw. When the
+    // dedicated shader or a compatible input is unavailable, process
+    // the same picture through the normal pixel-buffer path.
+    id<MTLRenderPipelineState> spatialPipeline = nil;
+    id<MTLTexture> spatialImage = nil;
+    id<MTLCommandBuffer> spatialCommand = nil;
+    if (spatialFormat != MTLPixelFormatInvalid) {
+        spatialPipeline = [self buildGenericPipelineDovi:NO format:spatialFormat spatialRGB:YES];
+        if (spatialPipeline) {
+            spatialCommand = [_queue commandBuffer];
+            spatialImage = [(SPFileMetalFXScaler *)fileScaler encodeForPresentation:buffer
+                ptsUs:ptsUs command:spatialCommand];
+            if (!spatialImage) spatialCommand = nil;
+        }
+        if (spatialImage) {
+            std::lock_guard<std::mutex> lock(_fileScaleMtx);
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"";
         }
     }
     const bool scalesOriginal = buffer == rawOriginal;
@@ -2009,7 +2045,7 @@ static bool spRenderInlineMode(void) {
             scales = NO;
         }
     }
-    if (scales && !scaled->buffer) {
+    if (scales && !spatialImage && !scaled->buffer) {
         auto ticket = std::make_shared<SPFileScaleTicket>();
         {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
@@ -2048,7 +2084,10 @@ static bool spRenderInlineMode(void) {
     if (scaled->buffer) buffer = scaled->buffer;
     std::unique_lock<std::mutex> cfgLock(_cfgMtx);
     if (fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
-    if (scaled->buffer && (_hasHdr || _doviMappingEnabled || _doviIPT)) return SPSubmitOutcome::Transient;
+    if ((scaled->buffer || spatialImage) && (_hasHdr || _doviMappingEnabled || _doviIPT))
+        return SPSubmitOutcome::Transient;
+    if (spatialImage && (spatialFormat != _layer.pixelFormat || _compareSplitEnabled))
+        return SPSubmitOutcome::ConfigGenRace;
     if (!_pipeline || !_textureCache) {
 
         if (!_pipeline && _textureCache) {
@@ -2132,28 +2171,32 @@ static bool spRenderInlineMode(void) {
                                   : (is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
 
     auto texGuard = std::make_shared<SPCVTexGuard>();
-    CVMetalTextureRef yRef = NULL, uvRef = NULL, vRef = NULL;
-    CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
-                                              buffer, NULL, yFmt, w0, h0, 0, &yRef);
-    CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
-                                              buffer, NULL, uvFmt, w1, h1, 1, &uvRef);
-    if (planar) {
+    id<MTLTexture> yTex = nil, uvTex = nil, vTex = nil;
+    // The scaler already mapped and retained both planes in this command.
+    if (!spatialImage) {
+        CVMetalTextureRef yRef = NULL, uvRef = NULL, vRef = NULL;
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
-                                                  buffer, NULL, uvFmt, w1, h1, 2, &vRef);
-    }
-    texGuard->refs[0] = yRef;
-    texGuard->refs[1] = uvRef;
-    texGuard->refs[4] = vRef;
-    if (!yRef || !uvRef || (planar && !vRef)) {
-        _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
-        return SPSubmitOutcome::Transient;
-    }
-    id<MTLTexture> yTex = CVMetalTextureGetTexture(yRef);
-    id<MTLTexture> uvTex = CVMetalTextureGetTexture(uvRef);
-    id<MTLTexture> vTex = vRef ? CVMetalTextureGetTexture(vRef) : nil;
-    if (!yTex || !uvTex || (planar && !vTex)) {
-        _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
-        return SPSubmitOutcome::Transient;
+                                                  buffer, NULL, yFmt, w0, h0, 0, &yRef);
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
+                                                  buffer, NULL, uvFmt, w1, h1, 1, &uvRef);
+        if (planar) {
+            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
+                                                      buffer, NULL, uvFmt, w1, h1, 2, &vRef);
+        }
+        texGuard->refs[0] = yRef;
+        texGuard->refs[1] = uvRef;
+        texGuard->refs[4] = vRef;
+        if (!yRef || !uvRef || (planar && !vRef)) {
+            _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
+            return SPSubmitOutcome::Transient;
+        }
+        yTex = CVMetalTextureGetTexture(yRef);
+        uvTex = CVMetalTextureGetTexture(uvRef);
+        vTex = vRef ? CVMetalTextureGetTexture(vRef) : nil;
+        if (!yTex || !uvTex || (planar && !vTex)) {
+            _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
+            return SPSubmitOutcome::Transient;
+        }
     }
 
     id<MTLTexture> elYTex = nil, elUVTex = nil;
@@ -2349,7 +2392,7 @@ static bool spRenderInlineMode(void) {
         _xdrHeadroomAtUs = 0;
     }
 
-    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+    id<MTLCommandBuffer> cmd = spatialCommand ?: [_queue commandBuffer];
     if (!cmd) {
 
         return SPSubmitOutcome::Transient;
@@ -2394,13 +2437,13 @@ static bool spRenderInlineMode(void) {
     }
 
     id<MTLRenderPipelineState> fallbackPipeline = uniforms.uvals[11] ? _doviPipeline : _pipeline;
-    id<MTLRenderPipelineState> activePipeline = fallbackPipeline;
+    id<MTLRenderPipelineState> activePipeline = spatialImage ? spatialPipeline : fallbackPipeline;
 #if SP_APP_STORE
     static const bool noSpec = false;
 #else
     static const bool noSpec = getenv("SP_NO_SPEC") != nullptr;
 #endif
-    if (!noSpec) {
+    if (!spatialImage && !noSpec) {
         // Specialize the effective frame path, including a P8.2 SDR fallback
         // while the session's layer remains EDR. Curves stay dynamic uniforms.
         const bool frameHdr = uniforms.uvals[8] != 0;
@@ -2429,10 +2472,15 @@ static bool spRenderInlineMode(void) {
     spBindDovi(enc, doviData, _doviZeroBuf);
     [enc setFragmentTexture:subTex atIndex:2];
 
-    [enc setFragmentTexture:(vTex ?: uvTex) atIndex:3];
-    [enc setFragmentTexture:(elYTex ?: yTex) atIndex:4];
-    [enc setFragmentTexture:(elUVTex ?: uvTex) atIndex:5];
-    if (cmpYTex && splitEnabled) {
+    if (!spatialImage) {
+        [enc setFragmentTexture:(vTex ?: uvTex) atIndex:3];
+        [enc setFragmentTexture:(elYTex ?: yTex) atIndex:4];
+        [enc setFragmentTexture:(elUVTex ?: uvTex) atIndex:5];
+    }
+    if (spatialImage) {
+        [enc setFragmentTexture:spatialImage atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    } else if (cmpYTex && splitEnabled) {
 
         NSUInteger dw = drawable.texture.width, dh = drawable.texture.height;
         // Neither side may be empty: a zero-width scissor is invalid.

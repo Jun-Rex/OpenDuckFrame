@@ -445,15 +445,12 @@ static float3 doviReconstruct(float3 sig, float2 uv,
     return max(lin, 0.0); // 1.0 = 10000 nits
 }
 
-fragment float4 videoFragment(VertexOut in [[stage_in]],
-                              texture2d<float> yTex [[texture(0)]],
-                              texture2d<float> uvTex [[texture(1)]],
-                              texture2d<float> subTex [[texture(2)]],
-                              texture2d<float> vTex [[texture(3)]],
-                              texture2d<float> elYTex [[texture(4)]],
-                              texture2d<float> elUVTex [[texture(5)]],
-                              constant Uniforms &u [[buffer(0)]],
-                              constant DoviUniforms &dv [[buffer(1)]]) {
+// A MetalFX result is already in perceptual RGB. Keep source gamut,
+// color controls and subtitles common to both presentation paths.
+template <bool spatialRGB>
+static inline float4 shadeVideo(VertexOut in, texture2d<float> yTex, texture2d<float> uvTex,
+                               texture2d<float> subTex, texture2d<float> vTex, texture2d<float> elYTex,
+                               texture2d<float> elUVTex, constant Uniforms &u, constant DoviUniforms &dv) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
     const int  primaries = kSpec ? fcPrimaries : int(u.uvals[4]);
@@ -484,7 +481,10 @@ fragment float4 videoFragment(VertexOut in [[stage_in]],
     }
 
     float Y, Cb, Cr;
-    if (planar && is10bit) {
+    if (spatialRGB) {
+        // YUV conversion has already happened before scaling.
+        Y = Cb = Cr = 0;
+    } else if (planar && is10bit) {
 
         Y  = float(uint(yTex.sample(s, suv).r * 65535.0 + 0.0078125)) / 1023.0;
         Cb = float(uint(uvTex.sample(s, suv).r * 65535.0 + 0.0078125)) / 1023.0;
@@ -545,7 +545,8 @@ fragment float4 videoFragment(VertexOut in [[stage_in]],
         }
     } else {
 
-        rgbEnc = clamp(yuvToRgb(primaries, Y, Cb - chromaCenter, Cr - chromaCenter), 0.0, 1.0);
+        rgbEnc = spatialRGB ? clamp(yTex.sample(s, suv).rgb, 0.0, 1.0)
+                            : clamp(yuvToRgb(primaries, Y, Cb - chromaCenter, Cr - chromaCenter), 0.0, 1.0);
         if (sdrPassthrough) {
 
         } else if (transfer == 1) {           // PQ
@@ -657,6 +658,26 @@ fragment float4 videoFragment(VertexOut in [[stage_in]],
         }
     }
     return float4(out, 1.0);
+}
+
+fragment float4 videoFragment(VertexOut in [[stage_in]],
+                              texture2d<float> yTex [[texture(0)]],
+                              texture2d<float> uvTex [[texture(1)]],
+                              texture2d<float> subTex [[texture(2)]],
+                              texture2d<float> vTex [[texture(3)]],
+                              texture2d<float> elYTex [[texture(4)]],
+                              texture2d<float> elUVTex [[texture(5)]],
+                              constant Uniforms &u [[buffer(0)]],
+                              constant DoviUniforms &dv [[buffer(1)]]) {
+    return shadeVideo<false>(in, yTex, uvTex, subTex, vTex, elYTex, elUVTex, u, dv);
+}
+
+fragment float4 videoSpatialFragment(VertexOut in [[stage_in]],
+                                     texture2d<float> rgb [[texture(0)]],
+                                     texture2d<float> subTex [[texture(2)]],
+                                     constant Uniforms &u [[buffer(0)]],
+                                     constant DoviUniforms &dv [[buffer(1)]]) {
+    return shadeVideo<true>(in, rgb, rgb, subTex, rgb, rgb, rgb, u, dv);
 }
 
 #pragma mark - Window depth effect
