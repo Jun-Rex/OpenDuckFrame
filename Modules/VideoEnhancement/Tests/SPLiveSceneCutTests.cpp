@@ -37,7 +37,11 @@ static SPLiveVideoScene sample(OSType format, int bars, Pattern pixel) {
     }
     const auto scene = spLiveVideoSceneLocked(frame);
     CVPixelBufferUnlockBaseAddress(frame, 0);
+    const auto file = spFileSceneSignature(frame);
     CVPixelBufferRelease(frame);
+    check(file.valid, "file scene sample");
+    for (int i=0;i<file.count;++i)
+        check(!file.cells[i].distance(scene.signature.cells[i]), "match file and live active picture");
     check(scene.signature.valid && scene.inset == size_t(bars), "detect active rows");
     return scene;
 }
@@ -99,6 +103,13 @@ static void testMotion() {
     const auto close = sample(format, 0, [=](int x, int) { return x < width/2 ? middle : edge; });
     continuous(wide, close);
 
+    // A centre crop can hide the background of a new shot. Reducing
+    // the total error alone is not evidence that its subject matches.
+    const auto changedSubject = sample(format, 0, [=](int x, int) {
+        return x < width/2 ? Cell{145, 145, 190} : Cell{115, 135, 80};
+    });
+    check(changedSubject.cutFrom(wide) && wide.cutFrom(changedSubject), "different subject inside a similar zoom");
+
     // A similar change in mean brightness can still be a genuine cut.
     const auto side = sample(format, 24, [](int x, int) {
         return Cell{uint8_t(x < width/2 ? 134 : 80), 144, 128};
@@ -150,6 +161,36 @@ static void testShotsWithinScene() {
     check(!tracker.push({}) && !tracker.push(wide.signature), "no history after an unreadable frame");
 }
 
+// A cut to a new bright background can keep much of a dark subject.
+// Compare the other midtones too: a local panel over an unchanged scene
+// must not produce the same decision.
+static void testPartialCut() {
+    constexpr int n=SPFileSceneSignature::count;
+    for (bool inverted:{false,true}) {
+        SPLiveVideoScene before,after,overlay;
+        before.signature.valid=after.signature.valid=overlay.signature.valid=true;
+        before.change=after.change=30*n;
+        auto color=[&](int code,int u=128,int v=128) {
+            return Cell{uint8_t(inverted ? 252-code : code),uint8_t(u),uint8_t(v)};
+        };
+        uint32_t seed=41;
+        auto shade=[&]() { seed=1664525*seed+1013904223; return 42+int(seed>>27); };
+        for (int i=0;i<n;++i) {
+            const int row=i/SPFileSceneSignature::columns;
+            before.signature.cells[i]=color(shade());
+            after.signature.cells[i]=row<3 ? color(214) : row<6 ? color(shade(),180,76) : color(shade());
+            overlay.signature.cells[i]=row<6 ? color(211) : before.signature.cells[i];
+        }
+        check(!spFileSceneCut(before.signature,after.signature), "retained palette challenges the broad cut test");
+        check(after.cutFrom(before) && before.cutFrom(after), "abrupt change of background in both directions");
+        check(!overlay.cutFrom(before), "large panel over the same scene");
+        before.change=spSceneDistance(before.signature,after.signature);
+        check(!after.cutFrom(before), "no extra cut on continuing high motion");
+        before.change=-1;
+        check(!after.cutFrom(before), "no contrast jump without history");
+    }
+}
+
 static void testFallback() {
     CVPixelBufferRef bgra = nullptr;
     check(CVPixelBufferCreate(nullptr, width, height, kCVPixelFormatType_32BGRA, nullptr, &bgra) ==
@@ -165,6 +206,7 @@ static void testFallback() {
 
 int main() {
     testFallback();
+    testPartialCut();
     testLetterbox(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     testLetterbox(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
     testMotion();

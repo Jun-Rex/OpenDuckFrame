@@ -1,20 +1,20 @@
-#include "SPAVCScanHistory.hpp"
+#include "SPScanHistory.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
-using sp::AVCScanHistory;
+using sp::ScanHistory;
 static constexpr uint64_t config = 42;
 
 static void check(bool ok, const char *message) {
     if (!ok) {
-        std::fprintf(stderr, "FAIL AVC scan history: %s\n", message);
+        std::fprintf(stderr, "FAIL scan history: %s\n", message);
         std::exit(1);
     }
 }
 
-// AVCC sample framing only. No parser, decoder or media file is involved.
+// Length-prefixed sample framing only. No parser, decoder or media file is involved.
 struct Sample {
     AVPacket p{};
     explicit Sample(int64_t dts, bool key = false, int size = 6) {
@@ -45,7 +45,7 @@ static void lifecycle() {
     next.p.pts = 2;
     auto refs = [&] { return av_buffer_get_ref_count(idr.p.buf); };
     {
-        AVCScanHistory h;
+        ScanHistory h;
         h.retain(idr.p);
         check(!h.size() && refs() == 1, "disabled by default");
         h.configure(config);
@@ -70,7 +70,7 @@ static void lifecycle() {
 }
 
 static void discontinuities() {
-    AVCScanHistory h;
+    ScanHistory h;
     h.configure(config);
     Sample idr(0, true), later(10, true), next(11);
     auto reject = [&](auto change, const char *reason) {
@@ -107,7 +107,7 @@ static void discontinuities() {
 }
 
 static void sampleFraming() {
-    AVCScanHistory h;
+    ScanHistory h;
     h.configure(config);
     Sample idr(0, true), next(1), tail(2), key(1, true);
     h.retain(idr.p);
@@ -149,8 +149,84 @@ static void sampleFraming() {
     invalid({0,0,0,2,0x41,0x80,0,0,0,2,0x41,0x80}, "multiple slices");
 }
 
+static void hevcFraming() {
+    using Format = ScanHistory::Format;
+    // Each fake NAL is a two-byte HEVC header and one payload byte.
+    const uint8_t sets[] = {64,1,1, 66,1,2, 68,1,3, 68,1,4};
+    ScanHistory::HEVCSetup setup;
+    ScanHistory h;
+    Sample idr(0, true, 7), next(1, false, 7), tail(2, false, 7);
+    idr.p.data[4] = 40;
+    next.p.data[4] = 2;
+    tail.p.data[4] = 0;
+    for (auto *p : {&idr.p, &next.p, &tail.p}) {
+        p->data[5] = 1;
+        p->data[6] = 0x80;
+    }
+    for (size_t pos = 0; pos < sizeof(sets); pos += 3) {
+        setup.append(sets[pos] >> 1, sets + pos, 3);
+        if (pos < 6) check(!setup.complete(), "incomplete hvcC");
+    }
+    check(setup.complete(), "VPS, SPS and two PPS");
+    auto malformed = setup;
+    malformed.append(33, sets, 3);
+    h.configureHEVC(config, Format::HVC1, malformed);
+    h.retain(idr.p);
+    check(!h.size(), "bad hvcC array type alongside valid sets");
+    h.configureHEVC(config, Format::HVC1, setup);
+    h.retain(idr.p);
+    next.p.pts = 2;
+    tail.p.pts = 1;
+    check(h.canPrime(next.p, config), "hvc1 IDR_N_LP");
+    h.retain(next.p);
+    check(h.canPrime(tail.p, config), "hvc1 reordered PTS");
+    tail.p.pts = -1;
+    check(!h.canPrime(tail.p, config), "leading picture");
+    tail.p.pts = 1;
+    auto reject = [&](std::initializer_list<uint8_t> bytes, const char *why) {
+        Sample bad(1, false, int(bytes.size()));
+        std::memcpy(bad.p.data, bytes.begin(), bytes.size());
+        h.retain(idr.p);
+        check(!h.canPrime(bad.p, config), why);
+        h.retain(bad.p);
+        check(!h.canPrime(tail.p, config), why);
+    };
+    reject({0,0,0,3,2,0,128}, "zero temporal_id_plus1");
+    reject({0,0,0,3,2,9,128}, "nonzero layer");
+    reject({0,0,0,3,2,1,0}, "not first slice");
+    reject({0,0,0,2,2,1}, "truncated slice");
+    reject({0,0,0,3,2,1,128,0,0,0,3,0,1,128}, "two pictures");
+    reject({0,0,0,3,2,1,128,0,0,0,3,68,1,3}, "PPS after picture");
+    idr.p.data[4] = 42;
+    h.retain(idr.p);
+    check(!h.canPrime(next.p, config), "CRA cannot stand in for IDR");
+    idr.p.data[4] = 38;
+    h.configureHEVC(config, Format::HEV1, setup);
+    h.retain(idr.p);
+    check(!h.canPrime(next.p, config), "hev1 without in-band setup");
+    Sample key(0, true, 35);
+    const uint8_t bytes[] = {0,0,0,3,64,1,1, 0,0,0,3,66,1,2,
+                             0,0,0,3,68,1,3, 0,0,0,3,68,1,4, 0,0,0,3,38,1,128};
+    std::memcpy(key.p.data, bytes, sizeof(bytes));
+    h.retain(key.p);
+    check(h.canPrime(next.p, config), "hev1 matched setup and IDR_W_RADL");
+    for (int i : {6,13,20,27}) {
+        Sample changed(0, true, 35);
+        std::memcpy(changed.p.data, bytes, sizeof(bytes));
+        changed.p.data[i] ^= 1;
+        h.retain(changed.p);
+        check(!h.canPrime(next.p, config), "changed parameter set");
+    }
+    Sample merged(0, true, 35);
+    std::memcpy(merged.p.data, bytes, sizeof(bytes));
+    merged.p.data[3] = 24;
+    for (int i : {10,17,24}) merged.p.data[i] = 1;
+    h.retain(merged.p);
+    check(!h.canPrime(next.p, config), "flattened parameter sets in one NAL");
+}
+
 static void bounds() {
-    AVCScanHistory h;
+    ScanHistory h;
     h.configure(config);
     Sample idr(0, true), next(1);
     h.retain(idr.p);
@@ -173,6 +249,7 @@ int main() {
     lifecycle();
     discontinuities();
     sampleFraming();
+    hevcFraming();
     bounds();
-    std::puts("PASS AVC scan history: packet ownership, continuity, AVCC framing and bounds");
+    std::puts("PASS scan history: packet ownership, continuity, AVC/HEVC framing and bounds");
 }

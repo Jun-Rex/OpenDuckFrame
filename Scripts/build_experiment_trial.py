@@ -38,7 +38,8 @@ DEPENDENCIES = (
     "Scripts/build_sparkle.sh",
 )
 UPDATER_KEYS = (
-    "SUFeedURL", "SUPublicEDKey", "SUEnableAutomaticChecks", "SPUpdateUsageEnabled",
+    "SUFeedURL", "SUPublicEDKey", "SUEnableAutomaticChecks",
+    "SUScheduledCheckInterval", "SUAutomaticallyUpdate",
     "SUEnableSystemProfiling", "SUVerifyUpdateBeforeExtraction", "SURequireSignedFeed",
 )
 

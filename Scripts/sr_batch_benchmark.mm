@@ -78,7 +78,7 @@ static bool writeNV12(FILE *file,CVPixelBufferRef buffer,uint64_t &written,NSStr
 }
 static int run(int argc,const char **argv) {
     if(argc!=10) {
-        fprintf(stderr,"Usage: %s engine variant resource_app input output_raw result_json maxframes targetwidth targetheight\nEngines: lanczos, metalfx, apple-low, apple-video, anime4k, realcugan\n",argv[0]);return 2;
+        fprintf(stderr,"Usage: %s engine variant resource_app input output_raw result_json maxframes targetwidth targetheight\nEngines: lanczos, metalfx, apple-low, apple-video, anime4k, realcugan, artcnn.c4f16, artcnn.c4f32\n",argv[0]);return 2;
     }
     int limit=0,targetWidth=0,targetHeight=0;
     if(!positiveInteger(argv[7],limit)||!positiveInteger(argv[8],targetWidth)||!positiveInteger(argv[9],targetHeight)) {fprintf(stderr,"maxframes and target dimensions must be positive integers\n");return 2;}
@@ -127,8 +127,8 @@ static int run(int argc,const char **argv) {
                 else if([engine isEqualToString:@"metalfx"]||[engine isEqualToString:@"metalfx.spatial"])scaler=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:w sourceHeight:h outputWidth:targetWidth outputHeight:targetHeight error:&error];
                 else if([engine isEqualToString:@"apple-low"]||[engine isEqualToString:@"apple.low-sr"])scaler=[[SPFileAppleSRScaler alloc] initWithSourceWidth:w sourceHeight:h outputWidth:targetWidth outputHeight:targetHeight error:&error];
                 else if([engine isEqualToString:@"apple-video"]||[engine isEqualToString:@"apple.video-sr"])scaler=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:w sourceHeight:h outputWidth:targetWidth outputHeight:targetHeight error:&error];
-                else if([engine isEqualToString:@"anime4k"]||[engine isEqualToString:@"realcugan"]||[engine isEqualToString:@"cugan"]) {
-                    if(targetWidth!=w*2||targetHeight!=h*2){fail(@"prepare-scaler",@"Anime4K and Real-CUGAN require their native 2x output.",index);CFRelease(sample);break;}
+                else if([engine isEqualToString:@"anime4k"]||[engine isEqualToString:@"realcugan"]||[engine isEqualToString:@"cugan"]||[engine hasPrefix:@"artcnn."]) {
+                    if(targetWidth!=w*2||targetHeight!=h*2){fail(@"prepare-scaler",@"Anime4K, Real-CUGAN and ArtCNN require their native 2x output.",index);CFRelease(sample);break;}
                     NSBundle *bundle=[NSBundle bundleWithPath:resourcePath];
                     if(!bundle){fail(@"resource-bundle",@"Cannot load resource app bundle.",index);CFRelease(sample);break;}
                     scaler=[[SPFileAnimationScaler alloc] initWithSourceWidth:w sourceHeight:h engine:[engine isEqualToString:@"cugan"]?@"realcugan":engine variant:variant resourceBundle:bundle error:&error];

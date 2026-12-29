@@ -52,6 +52,11 @@ typedef NS_ERROR_ENUM(SPOfflineErrorDomain, SPOfflineError) {
     SPOfflineErrorCancelled = 12,
     SPOfflineErrorSourceChanged = 13,
     SPOfflineErrorIncompleteSource = 14,
+    SPOfflineErrorDolbyVision = 15,
+    SPOfflineErrorLinearHDR = 16,
+    SPOfflineErrorHDRBitDepth = 17,
+    SPOfflineErrorHDRCleanup = 18,
+    SPOfflineErrorHDRMetadata = 19,
 };
 
 typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
@@ -82,6 +87,12 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 @property (nonatomic, readonly) double nominalFrameRate;
 @property (nonatomic, readonly) double duration;
 @property (nonatomic, readonly) BOOL hasAudio;
+/// The selected HEVC track uses the hev1 sample entry, which a system
+/// reader or comparison player can recognize but fail to decode.
+@property (nonatomic, readonly) BOOL hasHEV1Video;
+/// The exported base layer: "sdr", "hdr10" or "hlg".
+@property (nonatomic, copy, readonly) NSString *dynamicRange;
+@property (nonatomic, readonly) BOOL dropsDynamicMetadata;
 - (BOOL)supportsRate:(SPOfflineRate)rate slowdown:(NSInteger)slowdown NS_SWIFT_NAME(supportsRate(_:slowdown:));
 - (double)outputFrameRateForRate:(SPOfflineRate)rate slowdown:(NSInteger)slowdown NS_SWIFT_NAME(outputFrameRate(for:slowdown:));
 /// Upright output dimensions for a choice; CGSizeZero when that choice does not apply.
@@ -105,13 +116,20 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 @property (nonatomic) double startTime;
 @property (nonatomic) double duration; // Source seconds. Zero runs to the end.
 @property (nonatomic) BOOL keepsProgress;
+/// The exporter's content fingerprint, shared with saved-result and transfer checks.
+@property (nonatomic, copy, nullable) NSString *sourceFingerprint;
 /// Space for a downloaded original being saved on the same volume.
 @property (nonatomic) int64_t additionalBytes;
 @property (nonatomic) SPOfflineCleanup cleanup; // Before anything else, at the source size.
+/// Hand-drawn animation: new pictures go between drawings, also when each is held for a few pictures.
+@property (nonatomic) BOOL animation;
 @property (nonatomic) SPOfflineCodec codec;
 /// Nil by default. When set, only the file with this file number may be replaced at the destination.
 /// Any other file there stays and the result gets a numbered sibling name. Zero replaces nothing.
 @property (nonatomic, copy, nullable) NSNumber *replaceableFile;
+/// A late collision can redirect publication to a numbered path held by
+/// another job. Called off the main thread. Nil result means lookup failed.
+@property (nonatomic, copy, nullable) NSNumber * _Nullable (^reservedSibling)(NSURL *candidate);
 /// Zero selects the default (full speed and unrestricted frame concurrency).
 @property (nonatomic) NSUInteger loadPercent;
 @property (nonatomic) NSUInteger threads;
@@ -123,6 +141,7 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 
 /// The same admission estimate and collision policy for copies staged on another volume.
 @interface SPOfflineMediaInfo (Space)
+- (BOOL)supportsCleanup:(SPOfflineCleanup)cleanup NS_SWIFT_NAME(supportsCleanup(_:));
 - (int64_t)estimatedBytesForRequest:(SPOfflineRequest *)request NS_SWIFT_NAME(estimatedBytes(for:));
 @end
 
@@ -130,6 +149,7 @@ NS_SWIFT_SENDABLE
 @interface SPOfflinePlacement : NSObject
 - (nullable instancetype)initWithRequest:(SPOfflineRequest *)request error:(NSError **)error;
 - (nullable NSURL *)publishTemporaryFile:(NSURL *)file;
+- (nullable NSURL *)publishTemporaryFile:(NSURL *)file subtitleSuffixes:(NSArray<NSString *> *)suffixes;
 @end
 
 @interface SPOfflineProgress : NSObject
@@ -147,6 +167,8 @@ NS_SWIFT_SENDABLE
 /// Actual destination, including any collision suffix. Nil until successful publication.
 @property (atomic, copy, readonly, nullable) NSURL *outputURL;
 @property (atomic, copy, readonly) NSArray<NSURL *> *sidecarURLs;
+/// Also set when dynamic metadata first appears after the start. Complete with outputURL.
+@property (atomic, readonly) BOOL droppedDynamicMetadata;
 - (instancetype)initWithRequest:(SPOfflineRequest *)request NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 /// One use per object. Both blocks run on the main queue; completion runs exactly once.

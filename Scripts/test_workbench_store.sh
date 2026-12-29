@@ -11,7 +11,7 @@ source=(root/'Apps/Mac/UI/Enhancement/EnhancementWorkbench.swift').read_text()
 prefix=source[:source.index('final class EnhancementWorkbenchController:')]
 test=(root/'Modules/VideoEnhancement/Tests/SPWorkbenchStoreTests.swift').read_text()
 handler=source.split('@objc private func controlChanged()',1)[1]
-size_controls='let selectedEngine ='+handler.split('let selectedEngine =',1)[1].split('let wasLanczos',1)[0]
+size_controls='let selectedEngine ='+handler.split('let selectedEngine =',1)[1].split('let engineID =',1)[0]
 test=test.replace('// ACTUAL_SOURCE_WINDOW_CONTROL_CHANGE',size_controls)
 selected_source=source.split('private var hasSelectedSource: Bool {',1)[1].split('    private func updateSourceChrome',1)[0].rsplit('}',1)[0]
 enhancing=source.split('private var isEnhancing: Bool {',1)[1].split('    private func refreshActions()',1)[0].rsplit('}',1)[0]
@@ -33,6 +33,8 @@ test=test.replace('// ACTUAL_FORM_DIFFERENCE',form_difference)
 test=test.replace('// ACTUAL_REFRESH_PLAN_LABEL',refresh_plan)
 rate_summary=source.split('private func updateRateSummary() {',1)[1].split('    private func reloadQualityItems()',1)[0].rsplit('}',1)[0]
 test=test.replace('// ACTUAL_RATE_SUMMARY',rate_summary)
+file_scale_note=source.split('private var fileScaleNote: String {',1)[1].split('    private var fileRateNote:',1)[0].rsplit('}',1)[0]
+test=test.replace('// ACTUAL_FILE_SCALE_NOTE',file_scale_note)
 test=test.replace('// ACTUAL_ENGINE_DISPLAY_NAME',engine_name)
 pathlib.Path(sys.argv[2]).write_text(prefix+'\n'+test)
 PY

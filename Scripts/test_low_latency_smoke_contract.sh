@@ -37,7 +37,7 @@ int main() {
     assert(!ready(1280, 720, false));
     assert(!ready(1280, 720, true, false));
     assert(useBufferFloor(true, false, SPLiveViewEnhanced));
-    assert(!useBufferFloor(true, false, SPLiveViewCompare));
+    assert(useBufferFloor(true, false, SPLiveViewCompare)); // the enhanced half is paced alike
     assert(!useBufferFloor(true, false, SPLiveViewOriginal));
     assert(!useBufferFloor(true, true, SPLiveViewEnhanced));
     assert(!useBufferFloor(false, false, SPLiveViewEnhanced));

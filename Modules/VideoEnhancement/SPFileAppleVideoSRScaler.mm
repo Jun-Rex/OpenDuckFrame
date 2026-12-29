@@ -47,6 +47,7 @@ static NSError *SPFileVideoSRError(NSInteger code, NSString *message) {
 - (void)dealloc { [_engine invalidate]; if (_outputTransfer) CFRelease(_outputTransfer); if (_videoRangePool) CFRelease(_videoRangePool); if (_fullRangePool) CFRelease(_fullRangePool); }
 - (int)outputWidth { return _outputWidth; }
 - (int)outputHeight { return _outputHeight; }
+- (double)secondsPerFrame { return _engine.secondsPerFrame; }
 - (NSDictionary<NSString *,id> *)submissionDiagnostics { NSMutableDictionary *d=[_engine.submissionDiagnostics mutableCopy];d[@"temporal"]=@NO;d[@"mode"]=@"Random";return d; }
 - (BOOL)submit:(CVPixelBufferRef)source completion:(void (^)(CVPixelBufferRef, NSError *))completion {
     return [self submit:source ptsUs:INT64_MIN completion:completion];

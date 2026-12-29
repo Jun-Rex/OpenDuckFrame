@@ -32,9 +32,9 @@ import AppKit
         ignoresMouseEvents = false
         contentView = view
         view.minimum = { [weak self] in
-            // The smallest picture the enhancer takes, in points on this display.
+            // The smallest picture the enhancer takes, in points on this display, and one for snapping to whole points.
             let scale = self?.backingScaleFactor ?? 2
-            return NSSize(width: 160 / scale, height: 90 / scale)
+            return NSSize(width: 160 / scale + 1, height: 90 / scale + 1)
         }
         view.done = { [weak self] in self?.finish($0) }
     }

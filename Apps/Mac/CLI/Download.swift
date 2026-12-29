@@ -33,7 +33,7 @@ final class MovieDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private var received: Int64 = 0, expected: Int64 = -1
     private var validator: String?, filename: String?
     private var retries = 0
-    private var resumedAt: Int64 = 0
+    private var furthest: Int64 = 0, responseLimit: Int64 = -1
     private var busy = false, pausing = false, stopped = false
     private let pause: Double
     private var last = Date.distantPast
@@ -60,9 +60,13 @@ final class MovieDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
         progress(nil)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            try await withCheckedThrowingContinuation { continuation in
-                result = continuation
-                start(session)
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                // Serialize the first request with cancellation, just like retries.
+                session.delegateQueue.addOperation { [self] in
+                    guard !stopped else { continuation.resume(throwing: CancellationError()); return }
+                    result = continuation
+                    start(session)
+                }
             }
             try Task.checkCancellation()
             try file?.close()
@@ -81,7 +85,26 @@ final class MovieDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     private static func validator(_ http: HTTPURLResponse) -> String? {
-        http.value(forHTTPHeaderField: "ETag") ?? http.value(forHTTPHeaderField: "Last-Modified")
+        if let tag = http.value(forHTTPHeaderField: "ETag") {
+            // A weak ETag can stay the same across byte-different encodings.
+            guard tag.first == "\"", tag.last == "\"", tag.count >= 2,
+                  !tag.dropFirst().dropLast().contains("\"") else { return nil }
+            return tag
+        }
+        return http.value(forHTTPHeaderField: "Last-Modified")
+    }
+
+    private static func part(_ http: HTTPURLResponse, from offset: Int64) throws -> (limit: Int64, total: Int64) {
+        let prefix = "bytes \(offset)-"
+        guard let range = http.value(forHTTPHeaderField: "Content-Range"),
+              range.lowercased().hasPrefix(prefix) else { throw TransferError.download }
+        let parts = range.dropFirst(prefix.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let end = Int64(parts[0]), let total = Int64(parts[1]), offset <= end, end < total,
+              http.expectedContentLength < 0 || http.expectedContentLength == end + 1 - offset else {
+            throw TransferError.download
+        }
+        return (end + 1, total)
     }
 
     private func start(_ session: URLSession) {
@@ -113,22 +136,25 @@ final class MovieDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
             guard let http = response as? HTTPURLResponse, let url = http.url, isMovieURL(url) else { throw TransferError.download }
             if http.mimeType?.lowercased() == "text/html" { throw TransferError.html }
             if http.statusCode == 206 {
-                guard received > 0, let range = http.value(forHTTPHeaderField: "Content-Range"), range.hasPrefix("bytes \(received)-"),
-                      let total = Int64(range.split(separator: "/").last ?? "") else { throw TransferError.download }
+                guard received > 0, let validator else { throw TransferError.download }
+                let (limit, total) = try Self.part(http, from: received)
                 // Some servers ignore If-Range and continue a different file. Unless this is surely the same one, begin again.
                 if (expected > 0 && total != expected) || Self.validator(http) != validator {
-                    validator = nil
+                    self.validator = nil
                     busy = true
                     completionHandler(.cancel)
                     return
                 }
                 expected = total
+                responseLimit = limit
             } else {
                 if http.statusCode >= 500 || http.statusCode == 429 { busy = true; completionHandler(.cancel); return }
                 guard http.statusCode == 200 else { throw TransferError.download }
                 try file?.truncate(atOffset: 0)
                 received = 0
+                filename = nil
                 expected = http.expectedContentLength
+                responseLimit = expected
                 validator = Self.validator(http)
             }
             if http.value(forHTTPHeaderField: "Content-Disposition") != nil { filename = http.suggestedFilename }
@@ -141,6 +167,12 @@ final class MovieDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        // A chunked 206 may have no Content-Length. Never write bytes past its declared range.
+        if responseLimit >= 0 && Int64(data.count) > responseLimit - received {
+            failure = TransferError.download
+            dataTask.cancel()
+            return
+        }
         do {
             try file?.write(contentsOf: data)
             received += Int64(data.count)
@@ -160,10 +192,9 @@ final class MovieDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable
         else if error != nil || (expected >= 0 && received != expected) {
             busy = false
             // Three tries in a row without any new data. A long movie may drop more often than that.
-            if received > resumedAt { retries = 0 }
+            if received > furthest { furthest = received; retries = 0 }
             guard retries < 3 else { result?.resume(throwing: TransferError.download); return }
             retries += 1
-            resumedAt = received
             pausing = true
             DispatchQueue.global().asyncAfter(deadline: .now() + pause * Double(retries)) {
                 session.delegateQueue.addOperation { [self] in

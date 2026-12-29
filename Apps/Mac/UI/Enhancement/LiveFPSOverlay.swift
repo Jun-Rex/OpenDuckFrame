@@ -16,12 +16,20 @@ enum LiveFPSOverlay {
     static func input(_ stats: [String: Any], automatic: Bool) -> Double? {
         guard stats["snapshotStale"] as? Bool != true, stats["pumpedInputSequence"] as? UInt64 != 0 else { return nil }
         if automatic {
-            guard stats["automaticVideoCadence"] as? Bool == true,
-                  let fps = stats["detectedVideoFPS"] as? Int, fps == 24 || fps == 25 || fps == 30 else { return nil }
-            return Double(fps)
+            guard stats["automaticVideoCadence"] as? Bool == true else { return nil }
+            if let fps = stats["detectedVideoFPS"] as? Int, fps == 24 || fps == 25 || fps == 30 {
+                return Double(fps)
+            }
+            return fastRate(stats)?.input
         }
         guard let fps = stats["overlayInputEstimateFPS"] as? Double, fps.isFinite, fps > 0 else { return nil }
         return fps
+    }
+
+    // A display-matched session can run on capture timestamps even without a movie lock.
+    // Keep the source rate unknown: capture callbacks can include unrelated desktop updates.
+    static func usingCaptureTiming(_ stats: [String: Any]) -> Bool {
+        stats["videoUsingCaptureTiming"] as? Bool == true
     }
 
     static func multiplierLabel(_ multiplier: Int, detecting: Bool, chinese: Bool) -> String {
@@ -35,10 +43,17 @@ enum LiveFPSOverlay {
                        chinese: Bool, compact: Bool) -> String {
         guard active, stats["snapshotStale"] as? Bool != true,
               stats["pumpedInputSequence"] as? UInt64 != 0 else { return "" }
+        if stats["gameAdaptiveRate"] as? Bool == true,
+           let fps = stats["gameAdaptiveFPS"] as? Double, fps.isFinite, fps > 0 {
+            return (chinese ? "目标 " : "Target ") + String(format: "%.0f", fps) + (compact ? "" : " FPS")
+        }
         let fixed = stats["rateKind"] as? String == "fixedFPS"
         let multiplier = requestedMultiplier(stats)
         let auto = !fixed && (automatic || stats["automaticVideoCadence"] as? Bool == true)
         var requested = stats["estimatedRequestedFPS"] as? Double ?? -1
+        if let fast = fastRate(stats) {
+            return (chinese ? "目标 ≈" : "Target ≈") + String(Int(fast.target)) + (compact ? "" : " FPS")
+        }
         if let matched = matchedTarget(stats) {
             return (chinese ? "目标" : "Target") + String(format: matched.rounded() == matched ? " %.0f" : " %.2f", matched) + (compact ? "" : " FPS")
         }
@@ -48,7 +63,7 @@ enum LiveFPSOverlay {
         } else if auto || (multiplier > 1 && (!requested.isFinite || requested <= 0)) {
             guard multiplier > 1 else { return "" }
             guard let source = input(stats, automatic: auto) else {
-                return multiplierLabel(multiplier, detecting: auto, chinese: chinese)
+                return multiplierLabel(multiplier, detecting: auto && !usingCaptureTiming(stats), chinese: chinese)
             }
             requested = source * Double(multiplier)
         }
@@ -66,8 +81,18 @@ enum LiveFPSOverlay {
         return label + (approximate ? " ≈" : " ") + String(format: format, requested) + suffix + " FPS"
     }
 
-    /// Set while pictures are made for the display's own rhythm, such as 60 FPS from a 24 FPS movie.
+    // A fast source stays on the capture clock. Show its actual multiplier cap,
+    // never infer an extra movie rate from the window's callback frequency.
+    static func fastRate(_ stats: [String: Any]) -> (input: Double, target: Double)? {
+        guard stats["automaticVideoCadence"] as? Bool == true,
+              let fps = stats["fastVideoFPS"] as? Int, [48, 50, 60].contains(fps),
+              let multiplier = stats["fastVideoMultiplier"] as? Int, [1, 2, 4].contains(multiplier)
+        else { return nil }
+        return (Double(fps), Double(fps * multiplier))
+    }
+
     static func matchedTarget(_ stats: [String: Any]) -> Double? {
+        if let fast = fastRate(stats) { return fast.target }
         guard let fps = stats["matchedTargetFPS"] as? Double, fps.isFinite, fps > 0 else { return nil }
         return fps
     }
@@ -80,6 +105,20 @@ enum LiveFPSOverlay {
     private static func native(_ stats: [String: Any]) -> Bool {
         stats["nativeBudgetActive"] as? Bool == true ||
             (stats["rateBudgetLimit"] as? String == "display" && stats["rateEffectiveMultiplier"] as? Int == 1)
+    }
+
+    static func clickChange(_ stats: [String: Any], chinese: Bool) -> String? {
+        guard stats["mouseMonitorActive"] as? Bool == true,
+              stats["outputPresentationUntimed"] as? Bool != true,
+              let count = stats["gameChangeSamples"] as? Int, count > 0,
+              let ms = stats["gameClickToChangeMs"] as? Double, ms.isFinite, ms > 0, ms <= 500 else { return nil }
+        var line = (chinese ? "点击→画面变化 " : "Click → visual change ") + String(format: "≈%.1f\u{00a0}ms", ms)
+        line += chinese ? " · \(count) 次" : " · n=\(count)"
+        if count >= 20, let p95 = stats["gameClickToChangeP95Ms"] as? Double,
+           p95.isFinite, p95 >= ms, p95 <= 500 {
+            line += String(format: " · P95\u{00a0}%.1f\u{00a0}ms", p95)
+        }
+        return line
     }
 
     static func text(stats: [String: Any], now: TimeInterval, receipt: TimeInterval,
@@ -107,21 +146,34 @@ enum LiveFPSOverlay {
         let screen = display.isFinite && display > 0 ? String(format: "%.0f", display) : "—"
         let multiplier = requestedMultiplier(stats)
         let effective = stats["rateEffectiveMultiplier"] as? Int ?? multiplier
-        let showBudget = active && (!auto || source != nil)
+        let showBudget = active && (!auto || source != nil || usingCaptureTiming(stats))
         let limited = showBudget && matchedTarget(stats) == nil && effective >= 1 && effective < multiplier
         let displayLimited = stats["rateBudgetLimit"] as? String == "display"
         let passthrough = showBudget && native(stats) ? (chinese ? " · 原生直通" : " · Native passthrough")
             : (limited ? (displayLimited ? (chinese ? " · 屏幕上限" : " · Limited by display")
                                         : (chinese ? " · 算力受限" : " · Limited by compute")) : "")
-        return first + "\n" + (chinese ? "呈现" : "Presented") + " \(value(output)) FPS · " +
+        let lines = first + "\n" + (chinese ? "呈现" : "Presented") + " \(value(output)) FPS · " +
             (chinese ? "屏幕" : "Display") + " \(screen) Hz" + passthrough
+        guard active, timed, stats["favorsLatency"] as? Bool == true,
+              stats["measureMouseLatency"] as? Bool == true else { return lines }
+
+        // Both timers use original presentations. An observed change can
+        // arrive later than the next original, and need not be a response.
+        func time(_ key: String, approximate: Bool = false) -> String {
+            guard let ms = stats[key] as? Double, ms.isFinite, ms >= 0 else { return "—" }
+            return (approximate ? "≈" : "") + String(format: "%.1f\u{00a0}ms", ms)
+        }
+        let click = stats["mouseMonitorActive"] as? Bool == true ? time("mouseToPresentMs", approximate: true) : "—"
+        let timing = lines + "\n" + (chinese ? "点击→下一原帧 " : "Click → next original ") + click +
+            (chinese ? " · 处理 " : " · Processing\u{00a0}") + time("gameProcessingMs")
+        return timing + (clickChange(stats, chinese: chinese).map { "\n" + $0 } ?? "")
     }
 }
 
 /// How long the picture takes to reach the screen, and why pictures go missing.
 /// Reads counters the processor already keeps; a cause is named only when they show it.
 struct LiveHealth {
-    enum Cause { case smooth, compute, heat, lowPower }
+    enum Cause { case smooth, compute, heat, lowPower, missingOriginals }
     private struct Sample { let time: TimeInterval, key: String, scheduled: Int, late: Int }
     private var samples: [Sample] = []
 
@@ -129,6 +181,8 @@ struct LiveHealth {
     private(set) var missed = 0.0
     private(set) var cause: Cause?
     private(set) var latencyMs: Double?
+    private var usesOriginals = false
+    private var longGapMs: Double?
 
     init() {}
 
@@ -156,23 +210,54 @@ struct LiveHealth {
                              late: count("epochDeadline") + count("epochTurnedAway")))
         // Keep one sample older than the window so it always spans four seconds.
         while samples.count > 2, now - samples[1].time >= 4 { samples.removeFirst() }
-        let median = stats["captureToDisplayMedianMs"] as? Double ?? -1
-        latencyMs = median.isFinite && median > 0 && stats["outputPresentationUntimed"] as? Bool != true ? median : nil
-        guard let first = samples.first, let last = samples.last, last.time - first.time >= 2,
-              last.scheduled - first.scheduled >= 24 else { missed = 0; cause = nil; return }
-        judge(Double(last.late - first.late) / Double(last.scheduled - first.scheduled),
-              hot: count("processThermalState") >= 2, saving: stats["processLowPowerMode"] as? Bool == true)
+        // Only original frames share the same clock across prediction
+        // settings. Never substitute the old mixed reading while waiting.
+        usesOriginals = stats["favorsLatency"] as? Bool == true
+        let median = stats[usesOriginals ? "gameSourceToDisplayMs" : "captureToDisplayMedianMs"] as? Double ?? -1
+        latencyMs = median.isFinite && median > 0 && stats["outputPresentationUntimed"] as? Bool != true &&
+            stats["snapshotStale"] as? Bool != true ? median : nil
+        // A single long display gap barely moves a four-second loss
+        // percentage. Report the measured interval without attributing
+        // a stall to the GPU, capture source or another application.
+        longGapMs = nil
+        if stats["outputPresentationUntimed"] as? Bool != true, stats["snapshotStale"] as? Bool != true,
+           let p95 = stats["intervalP95Ms"] as? Double, p95 > 0,
+           let longest = stats["intervalMaxMs"] as? Double, longest.isFinite, longest >= max(100, 3*p95) {
+            longGapMs = longest
+        }
+        guard stats["outputPresentationUntimed"] as? Bool != true, stats["snapshotStale"] as? Bool != true else {
+            missed = 0; cause = nil; return
+        }
+        if let first = samples.first, let last = samples.last, last.time - first.time >= 2,
+           last.scheduled - first.scheduled >= 24 {
+            judge(Double(last.late - first.late) / Double(last.scheduled - first.scheduled),
+                  hot: count("processThermalState") >= 2, saving: stats["processLowPowerMode"] as? Bool == true)
+        } else {
+            missed = 0; cause = nil
+        }
+        if usesOriginals, stats["nativeBudgetActive"] as? Bool != true, stats["gameOriginalShortfall"] as? Bool == true {
+            cause = .missingOriginals
+        }
     }
 
     func text(chinese: Bool) -> String {
         var parts: [String] = []
-        if let latencyMs { parts.append((chinese ? "延迟" : "Latency") + String(format: chinese ? " %.0f 毫秒" : " %.0f ms", latencyMs)) }
+        if let latencyMs {
+            let name = usesOriginals ? (chinese ? "原画上屏" : "Original to screen") : (chinese ? "延迟" : "Latency")
+            parts.append(name + String(format: chinese ? " %.0f 毫秒" : " %.0f ms", latencyMs))
+        }
         let share = max(1, Int((missed * 100).rounded()))
         switch cause {
-        case .smooth: parts.append(chinese ? "流畅" : "Smooth")
-        case .compute: parts.append(chinese ? "漏帧 \(share)%，这台 Mac 算不过来" : "\(share)% of frames missed, more than this Mac can compute")
-        case .heat: parts.append(chinese ? "漏帧 \(share)%，机身过热降速" : "\(share)% of frames missed, this Mac is too hot")
-        case .lowPower: parts.append(chinese ? "漏帧 \(share)%，低电量模式限速" : "\(share)% of frames missed in Low Power Mode")
+        case .smooth:
+            if let longGapMs {
+                parts.append(String(format: chinese ? "最长间隔 %.0f 毫秒" : "Longest gap %.0f ms", longGapMs))
+            } else {
+                parts.append(chinese ? "流畅" : "Smooth")
+            }
+        case .missingOriginals: parts.append(chinese ? "部分原帧未上屏" : "Missed originals")
+        case .compute: parts.append(chinese ? "漏帧 \(share)%" : "\(share)% missed")
+        case .heat: parts.append(chinese ? "漏帧 \(share)% · 温度偏高" : "\(share)% missed · High temperature")
+        case .lowPower: parts.append(chinese ? "漏帧 \(share)% · 低电量模式" : "\(share)% missed · Low Power Mode")
         case nil: break
         }
         return parts.joined(separator: " · ")
@@ -181,6 +266,9 @@ struct LiveHealth {
 
 enum LiveRuntimeStatus {
     static let interactiveBudgetWarning = "互动预算已用尽，赶不上的帧会计入覆盖率"
+    /// A game that is too much for this Mac. Until the next attempt it plays without added pictures.
+    static let gameRestWarning = "游戏暂时只放原画面"
+    static let budgetWarnings = [interactiveBudgetWarning, gameRestWarning]
     static func nativePassthroughIsCurrent(stats: [String: Any], now: TimeInterval, receipt: TimeInterval,
                                            generation: UInt64, config: UInt64, running: Bool, paused: Bool,
                                            committed: Bool, interpolation: Bool, pending: Bool) -> Bool {

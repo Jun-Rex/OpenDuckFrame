@@ -30,8 +30,8 @@ settings:
     SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SP_ENHANCE"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     ARCHS: arm64
-    MARKETING_VERSION: "0.21.0"
-    CURRENT_PROJECT_VERSION: "86"
+    MARKETING_VERSION: "0.28.0"
+    CURRENT_PROJECT_VERSION: "100"
     ODF_BUNDLE_ID: app.openduckframe.OpenDuckFrame
     ODF_DISPLAY_NAME: OpenDuckFrame
     ODF_CANDIDATE_LABEL: "r6"
@@ -106,6 +106,7 @@ targets:
         excludes:
           - AGENTS.md
       - path: CLI/JobStore.swift
+      - path: LibraryAutomation/LibraryService.swift
       - path: Capture
         excludes:
           - AGENTS.md
@@ -173,17 +174,18 @@ targets:
         link: false
       - sdk: AVFoundation.framework
     postBuildScripts:
+      # Leave local shell variables unbraced so XcodeGen cannot expand them from the caller.
       - name: Compile Air Resident Library
         script: |
           set -euo pipefail
           AIR="${DERIVED_FILE_DIR}/AirResident.air"
           OUT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/gap-fill.metallib"
           HASH="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/gap-fill.sha256"
-          mkdir -p "$(dirname "${OUT}")"
+          mkdir -p "$(dirname "$OUT")"
           xcrun -sdk macosx metal -c -target "air64-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
-            "${ODF_REPO_ROOT}/Experiments/AirSustainedCost/native/GapFill.metal" -o "${AIR}"
-          xcrun -sdk macosx metallib "${AIR}" -o "${OUT}"
-          /usr/bin/shasum -a 256 < "${OUT}" | /usr/bin/awk '{print $1}' > "${HASH}"
+            "${ODF_REPO_ROOT}/Experiments/AirSustainedCost/native/GapFill.metal" -o "$AIR"
+          xcrun -sdk macosx metallib "$AIR" -o "$OUT"
+          /usr/bin/shasum -a 256 < "$OUT" | /usr/bin/awk '{print $1}' > "$HASH"
         inputFiles:
           - $(ODF_REPO_ROOT)/Experiments/AirSustainedCost/native/GapFill.metal
         outputFiles:
@@ -418,10 +420,10 @@ targets:
           set -euo pipefail
           AIR="${DERIVED_FILE_DIR}/FrameBudget.air"
           OUT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/FrameBudget.metallib"
-          mkdir -p "$(dirname "${OUT}")"
+          mkdir -p "$(dirname "$OUT")"
           xcrun -sdk macosx metal -c -target "air64-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
-            "${ODF_REPO_ROOT}/Modules/VideoEnhancement/Shaders/FrameBudget.metal" -o "${AIR}"
-          xcrun -sdk macosx metallib "${AIR}" -o "${OUT}"
+            "${ODF_REPO_ROOT}/Modules/VideoEnhancement/Shaders/FrameBudget.metal" -o "$AIR"
+          xcrun -sdk macosx metallib "$AIR" -o "$OUT"
         inputFiles:
           - $(ODF_REPO_ROOT)/Modules/VideoEnhancement/Shaders/FrameBudget.metal
         outputFiles:
@@ -500,6 +502,7 @@ targets:
     platform: macOS
     sources:
       - path: CLI
+      - path: LibraryAutomation
       - path: UI/Enhancement/OfflineExportName.swift
     dependencies:
       - target: OpenDuckFrameMediaCore

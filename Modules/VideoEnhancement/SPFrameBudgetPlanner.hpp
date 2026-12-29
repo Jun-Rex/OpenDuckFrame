@@ -245,6 +245,9 @@ struct SPBudgetMemoryPlan {
     double seconds = 1.0;
     bool fits = true;
     double requiredGB = 0.0;
+    bool fileDoubleLimit = false;
+    bool fileRegionFits = false;
+    bool fileMidpointFits = false;
 };
 
 inline SPBudgetMemoryPlan spBudgetAllocate(uint64_t physicalBytes, uint64_t bytesPerFrame, uint64_t pixels, double fps,
@@ -281,21 +284,66 @@ inline SPBudgetMemoryPlan spBudgetAllocate(uint64_t physicalBytes, uint64_t byte
 }
 
 // The fitted file provider has one inference session and owns full-resolution
-// NV12 originals plus midpoints. Charge each at its actual geometry rather
+// originals plus generated pictures. Charge each at its actual geometry rather
 // than pricing several full-size model sessions. Bound speculative lookahead
-// to 1/16 of memory or 768 MiB, subject to the existing one-second floor.
+// to 1/16 of memory or 768 MiB, subject to the minimum queue depth.
 inline SPBudgetMemoryPlan spFileNV12Plan(uint64_t physicalBytes, uint32_t width, uint32_t height,
                                          uint64_t inferencePixels, double fps,
-                                         SPBudgetMemoryPressure pressure, SPBudgetMemoryPolicy policy) {
+                                         SPBudgetMemoryPressure pressure, SPBudgetMemoryPolicy policy,
+                                         bool tenBitSource = false, unsigned pictures = 2, bool fixedFPS = false,
+                                         bool pipelinesMidpoints = false) {
     const uint64_t pitch = (uint64_t(width) + 255) & ~uint64_t(255);
     const uint64_t rows = (uint64_t(height) + 31) & ~uint64_t(31);
     const uint64_t frameBytes = pitch * rows * 3 / 2;
     const uint64_t targetBytes = std::min<uint64_t>(physicalBytes / 16, 768ULL << 20);
     const double rate = fps > 1 ? fps : 24;
-    const uint64_t pairs = targetBytes / (2 * std::max<uint64_t>(1, frameBytes));
-    policy.requestedSeconds = std::min(policy.requestedSeconds, std::max(policy.minSeconds, pairs / rate));
-    policy.baseBytes += 16ULL << 20; // upper bound for the retained adjacent-frame input
-    return spBudgetAllocate(physicalBytes, frameBytes, inferencePixels, rate, 1, pressure, policy);
+    // A pipelined, fitted session on the display grid needs just A, B
+    // and the following original for its next job. Keep a third of a
+    // second (at least eight groups) available for jitter without
+    // retaining a second of full-size results. Charge those same slots
+    // when deciding if the group fits, including on a slow source.
+    if (pipelinesMidpoints && fixedFPS && inferencePixels && inferencePixels<uint64_t(width)*height) {
+        const double horizon = std::max(8.,std::ceil(rate/3)) / rate;
+        policy.requestedSeconds = std::min(policy.requestedSeconds,horizon);
+        policy.minSeconds = std::min(policy.minSeconds,horizon);
+    }
+    // A P010 group keeps both originals and restored results in 10 bits.
+    // Only the single running job also needs two converted inputs and
+    // one temporary NV12 model output per interior phase.
+    auto allocate = [&](uint64_t group) {
+        const uint64_t working = tenBitSource ? (group + 1) * frameBytes : 0;
+        const uint64_t pairBytes = group * (tenBitSource ? 2 : 1) * frameBytes;
+        const uint64_t pairs = (targetBytes - std::min(targetBytes, working)) / std::max<uint64_t>(1, pairBytes);
+        SPBudgetMemoryPolicy sized = policy;
+        sized.baseBytes += working + (16ULL << 20); // plus one retained adjacent-frame input
+        sized.requestedSeconds = std::min(policy.requestedSeconds, std::max(policy.minSeconds, pairs / rate));
+        auto plan = spBudgetAllocate(physicalBytes, pairBytes / 2, inferencePixels, rate, 1, pressure, sized);
+        // Optional work must not take a slot from the full-picture queue.
+        // A fitted midpoint can overlap restoration with the next VT call
+        // when the conversion and both temporary surfaces also fit.
+        if (plan.fits && pressure==SPBudgetMemoryPressure::Normal) {
+            const double limit = std::min(physicalBytes * policy.budgetFraction, double(policy.budgetCapBytes));
+            const double frames = std::max(8., std::ceil(plan.seconds * rate)) * pairBytes;
+            const double session = inferencePixels * policy.perSessionBytesPerPixel;
+            const double remaining = limit - sized.baseBytes - frames;
+            if (inferencePixels<uint64_t(width)*height)
+                plan.fileMidpointFits = session + 3*frameBytes <= remaining;
+            else if (fixedFPS && group>2 && inferencePixels==uint64_t(width)*height)
+                plan.fileRegionFits = 1.5*session + (group+2)*frameBytes <= remaining;
+        }
+        return plan;
+    };
+    auto requested = allocate(std::max(2u, pictures));
+    // Only adaptive fixed-rate playback may fall back to one midpoint.
+    // Use the same bit depth, inference size, budget and lookahead floor.
+    if (!requested.fits && fixedFPS && pictures > 2) {
+        auto doubled = allocate(2);
+        if (doubled.fits) {
+            doubled.fileDoubleLimit = true;
+            return doubled;
+        }
+    }
+    return requested;
 }
 
 struct SPBudgetCalibSample { unsigned sessions = 0; double pairsPerSec = 0.0; };

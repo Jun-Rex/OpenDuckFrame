@@ -63,6 +63,9 @@
 // Monotonic actual frame-commit count. Acceptance alone does not prove a
 // commit; compare with the session's initial snapshot for no-frame failure handling.
 @property (atomic, readonly) uint64_t committedFrameCount;
+/// Latest non-speculative picture committed in this submission session.
+/// INT64_MIN before the first commit. A commit is not a presentation.
+@property (atomic, readonly) int64_t lastCommittedPTSUs;
 // Monotonic encoding failures excluding unavailable drawables. Combine with
 // commit count to distinguish occlusion from unsupported or unrenderable frames.
 @property (atomic, readonly) uint64_t hardRenderFailureCount;

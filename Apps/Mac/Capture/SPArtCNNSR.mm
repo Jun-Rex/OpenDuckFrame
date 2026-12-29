@@ -2,13 +2,33 @@
 #import "SPFileLanczosScaler.h"
 #import <CoreML/CoreML.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <algorithm>
-#include <cmath>
+#include <array>
+#include <atomic>
 
 static NSError *SPArtError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"app.openduckframe.artcnn" code:code
                           userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+
+// Rows run in parallel, and each inner loop stays free of calls so that it vectorizes.
+template<class Row> static void SPArtRows(int height, Row row) {
+    constexpr int band=64;
+    dispatch_apply((height+band-1)/band,DISPATCH_APPLY_AUTO,^(size_t i) {
+        for (int y=(int)i*band;y<std::min(height,((int)i+1)*band);++y) row(y);
+    });
+}
+
+template<class Value> static bool SPArtWriteLuma(const Value *in, uint8_t *out, int width, float scale, float offset) {
+    int bad=0;
+    for (int x=0;x<width;++x) {
+        const float v=(float)in[x];
+        bad|=!(v-v==0);
+        out[x]=(uint8_t)((v>0 ? (v<1 ? v : 1) : 0)*scale+offset+.5f);
+    }
+    return !bad;
 }
 
 static NSURL *SPArtModelURL(NSBundle *bundle, int features) {
@@ -94,11 +114,33 @@ static NSURL *SPArtModelURL(NSBundle *bundle, int features) {
             (void)size; volatile uint8_t value=((const uint8_t *)bytes)[0]; (void)value;
         }];
         self->_width=width; self->_height=height; self->_features=features;
+        if (![self measure:&failure]) { [self closeOnQueue]; return; }
         @synchronized(self) { self->_running=YES; ++self->_epoch; }
         NSLog(@"ArtCNN C4F%d ready: %dx%d -> %dx%d, original weights, CoreML all permitted devices",features,width,height,width*2,height*2);
         ok=YES;
     });
     if (!ok && error) *error=failure;
+    return ok;
+}
+
+// The luma path on a flat picture, the way a running session uses it. The first pass only warms up.
+- (BOOL)measure:(NSError **)error {
+    CVPixelBufferRef source=NULL, output=NULL;
+    const OSType format=kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+    CVPixelBufferCreate(NULL,_width,_height,format,(__bridge CFDictionaryRef)attrs,&source);
+    CVPixelBufferCreate(NULL,_width*2,_height*2,format,(__bridge CFDictionaryRef)attrs,&output);
+    BOOL ok=source && output;
+    std::array<double,4> seconds{};
+    for (auto &value:seconds) {
+        const CFTimeInterval start=CACurrentMediaTime();
+        ok=ok && [self processLuma:source output:output error:error];
+        value=CACurrentMediaTime()-start;
+    }
+    if (source) CVPixelBufferRelease(source);
+    if (output) CVPixelBufferRelease(output);
+    std::sort(seconds.begin()+1,seconds.end());
+    _secondsPerFrame=seconds[2];
     return ok;
 }
 
@@ -138,14 +180,23 @@ static NSURL *SPArtModelURL(NSBundle *bundle, int features) {
     size_t pitch=CVPixelBufferGetBytesPerRowOfPlane(source,0);
     [_input getMutableBytesWithHandler:^(void *bytes, NSInteger size, NSArray<NSNumber *> *strides) {
         (void)size; __fp16 *tensor=(__fp16 *)bytes;
-        size_t row=strides[2].unsignedLongLongValue, col=strides[3].unsignedLongLongValue;
-        for (int y=0;y<self->_height;y++) for (int x=0;x<self->_width;x++)
-            tensor[y*row+x*col]=(__fp16)std::clamp((luma[y*pitch+x]-offset)/scale,0.f,1.f);
+        const size_t row=strides[2].unsignedLongLongValue;
+        const int width=self->_width;
+        const float unit=1/scale;
+        SPArtRows(self->_height,[=](int y) {
+            const uint8_t *in=luma+y*pitch;
+            __fp16 *out=tensor+y*row;
+            for (int x=0;x<width;++x) {
+                const float v=(in[x]-offset)*unit;
+                out[x]=(__fp16)(v>0 ? (v<1 ? v : 1) : 0);
+            }
+        });
     }];
     CVPixelBufferUnlockBaseAddress(source,kCVPixelBufferLock_ReadOnly);
     id<MLFeatureProvider> prediction=[_model predictionFromFeatures:_provider error:error];
     MLMultiArray *result=[prediction featureValueForName:@"output"].multiArrayValue;
     if (!result || ![result.shape isEqual:@[@1,@1,@(_height*2),@(_width*2)]] ||
+        result.strides[3].intValue!=1 ||
         (result.dataType!=MLMultiArrayDataTypeFloat16 && result.dataType!=MLMultiArrayDataTypeFloat32)) {
         if (!*error) *error=SPArtError(10,@"ArtCNN returned an invalid output tensor."); return NO;
     }
@@ -154,17 +205,18 @@ static NSURL *SPArtModelURL(NSBundle *bundle, int features) {
     }
     uint8_t *dest=(uint8_t *)CVPixelBufferGetBaseAddressOfPlane(output,0);
     size_t outPitch=CVPixelBufferGetBytesPerRowOfPlane(output,0);
-    __block BOOL finite=YES;
+    std::atomic_bool finite{true};
+    std::atomic_bool *valid=&finite;
+    const size_t row=result.strides[2].unsignedLongLongValue;
+    const bool half=result.dataType==MLMultiArrayDataTypeFloat16;
     [result getBytesWithHandler:^(const void *bytes, NSInteger size) {
-        (void)size; NSArray<NSNumber *> *strides=result.strides;
-        size_t row=strides[2].unsignedLongLongValue, col=strides[3].unsignedLongLongValue;
-        BOOL half=result.dataType==MLMultiArrayDataTypeFloat16;
-        for (int y=0;y<self->_height*2;y++) for (int x=0;x<self->_width*2;x++) {
-            size_t i=y*row+x*col;
-            float v=half?(float)((const __fp16 *)bytes)[i]:((const float *)bytes)[i];
-            if (!std::isfinite(v)) { finite=NO; v=0; }
-            dest[y*outPitch+x]=(uint8_t)std::lround(std::clamp(v,0.f,1.f)*scale+offset);
-        }
+        (void)size; const int width=self->_width*2;
+        SPArtRows(self->_height*2,[=](int y) {
+            uint8_t *out=dest+y*outPitch;
+            const bool ok=half ? SPArtWriteLuma((const __fp16 *)bytes+y*row,out,width,scale,offset)
+                               : SPArtWriteLuma((const float *)bytes+y*row,out,width,scale,offset);
+            if (!ok) valid->store(false);
+        });
     }];
     CVPixelBufferUnlockBaseAddress(output,0);
     if (!finite) *error=SPArtError(12,@"ArtCNN produced non-finite pixels.");

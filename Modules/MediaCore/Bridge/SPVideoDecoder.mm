@@ -1,6 +1,6 @@
 #include "SPVideoDecoder.h"
 #include "SPVideoColorMetadata.hpp"
-#include "SPAVCScanHistory.hpp"
+#include "SPScanHistory.hpp"
 #include "SPAnnexBStartCode.hpp"
 #include <VideoToolbox/VideoToolbox.h>
 #include <CoreMedia/CMFormatDescription.h>
@@ -228,7 +228,7 @@ struct SPNormalizedScanParameterSets {
 // NAL can itself contain 00 00 01 and must never be mistaken for Annex-B.
 static SPNormalizedScanParameterSets spNormalizedScanParameterSets(
     const uint8_t *data, size_t size, bool hevc, SPScanDataKind kind,
-    int nalLengthSize) {
+    int nalLengthSize, sp::ScanHistory::HEVCSetup *replaySetup = nullptr) {
     SPNormalizedScanParameterSets result;
     std::vector<uint8_t> &out = result.bytes;
     auto invalid = [&]() -> SPNormalizedScanParameterSets {
@@ -311,6 +311,7 @@ static SPNormalizedScanParameterSets spNormalizedScanParameterSets(
                 pos += 2;
                 if (len == 0 || pos + len > size) return invalid();
                 if (spIsScanParameterSet(type, true)) {
+                    if (replaySetup) replaySetup->append(type, data + pos, len);
                     spAppendScanParameterSet(out, data + pos, len);
                 }
                 pos += len;
@@ -695,7 +696,7 @@ private:
     int hevcTidPackets_;
     int64_t nrDropped_;
 
-    sp::AVCScanHistory scanHistory_;
+    sp::ScanHistory scanHistory_;
     AVCodecParserContext *interpolationScanParser_;
     AVCodecContext *interpolationScanContext_;
     AVCodecParameters *interpolationScanParameters_;
@@ -1762,16 +1763,27 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
         // avc1/hvc1 carry their active parameter sets in the sample description.
         // Annex-B, avc3/hev1, Matroska and unknown tags may update them in-band.
         codedConfigCanChangeInBand_ = annexBBitstream_ || par->codec_tag != stableTag;
+        sp::ScanHistory::HEVCSetup replaySetup;
         SPNormalizedScanParameterSets initialSets = spNormalizedScanParameterSets(
             par->extradata, (size_t)MAX(par->extradata_size, 0),
             codecType == kCMVideoCodecType_HEVC, SPScanDataKind::Extradata,
-            bitstreamNALLengthSize_);
+            bitstreamNALLengthSize_, &replaySetup);
         if (initialSets.valid && !initialSets.bytes.empty()) {
             [self observeCodedParameterSets:initialSets.bytes baseline:YES];
-            if (codecType == kCMVideoCodecType_H264 && !codedConfigCanChangeInBand_ &&
-                !codedInterlacedSeen_ && codedBaselineHadSets_ && bitstreamNALLengthSize_ == 4 &&
+            if (!annexBBitstream_ && !codedInterlacedSeen_ && !codedConfigTainted_ &&
+                codedBaselineHadSets_ && bitstreamNALLengthSize_ == 4 &&
                 par->extradata_size >= 7 && par->extradata[0] == 1) {
-                scanHistory_.configure(spBytesFp(par->extradata, size_t(par->extradata_size)));
+                using Format = sp::ScanHistory::Format;
+                const auto fp = spBytesFp(par->extradata, size_t(par->extradata_size));
+                if (codecType == kCMVideoCodecType_H264 && !codedConfigCanChangeInBand_) {
+                    scanHistory_.configure(fp);
+                } else if (codecType == kCMVideoCodecType_HEVC &&
+                           codedBaselineHEVCConfig_ == SPHEVCScanConfig::Progressive &&
+                           (!codedConfigCanChangeInBand_ ||
+                            par->codec_tag == spFFmpegCodecTag('h', 'e', 'v', '1'))) {
+                    scanHistory_.configureHEVC(fp, codedConfigCanChangeInBand_ ? Format::HEV1 : Format::HVC1,
+                                               std::move(replaySetup));
+                }
             }
         } else if (codecType == kCMVideoCodecType_HEVC &&
                    !codedConfigCanChangeInBand_) {
@@ -2138,7 +2150,9 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
 - (void)primeInterpolationScanBefore:(const AVPacket *)pkt {
     if (interpolationScanAwaitingRandomAccess_ && interpolationScanParser_ &&
         !interpolationScanInterlaced_ && interpolationScanParameterSetFp_ &&
-        interpolationScanParameters_->codec_id == AV_CODEC_ID_H264 &&
+        (interpolationScanParameters_->codec_id == AV_CODEC_ID_H264 ||
+         (interpolationScanParameters_->codec_id == AV_CODEC_ID_HEVC &&
+          interpolationScanHEVCConfig_ == SPHEVCScanConfig::Progressive)) &&
         scanHistory_.canPrime(*pkt, interpolationScanExtradataFp_)) {
         for (size_t i = 0; i < scanHistory_.size(); ++i) {
             [self inspectPacketForInterpolation:scanHistory_[i]];
@@ -2240,7 +2254,7 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
             }
     }
 
-    // Only a stable avc1 sample description can use the retained history.
+    // Replay only feeds the scan parser. Previously decoded pictures stay uncovered.
     if (codedConfigTainted_ || codedInterlacedSeen_) {
         scanHistory_.configure(0);
     } else if (!interpolationScanEnabled_) {

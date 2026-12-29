@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// `odf` exports enhanced copies of movies without opening the app.
@@ -8,9 +7,12 @@ Usage:
   odf export MOVIE|URL... [options]  Export MP4, MOV, M4V, MKV or WebM files or direct HTTP(S) links
   odf add MOVIE|URL... [options]     Queue exports and print their IDs
   odf jobs [ID [--wait]] [--json]    List jobs or wait for one to finish
+  odf pause ID... [--json]           Pause queued or rendering local files, keeping saved segments
+  odf resume ID... [--json]          Return manually paused jobs to the queue
   odf cancel ID... [--json]          Stop queued or running jobs
   odf retry ID... [--json]           Queue failed jobs again
   odf clear [--json]                 Remove finished records only
+  odf library status                 Show the NAS library queue as JSON
   odf info MOVIE [--json]         Show size, frame rate, duration and the available outputs
   odf --version
 
@@ -20,6 +22,8 @@ Export options:
   --slow 2|4                      Stretch video without audio or subtitles
   --clean noise|compression       First remove noise and film grain (needs macOS 26), or the blocks
                                   and smears of strong compression
+  --content video|animation       With animation, new frames go between drawings even when each one
+                                  is held for a few frames. Default: video
   --start SECONDS                 First source time, default 0
   --duration SECONDS              Source length, default 0 (to the end)
   --format hevc|prores            hevc saves an MP4, prores a MOV. Default: hevc
@@ -58,6 +62,7 @@ struct Options {
     var rate: SPOfflineRate?
     var slowdown = 1
     var cleanup = SPOfflineCleanup.none
+    var animation = false
     /// The only file `overwrite` may replace, when the app asked about that one.
     var replacing: String?
     var start = 0.0
@@ -76,6 +81,8 @@ struct Options {
     var work = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/OpenDuckFrame/Exports", isDirectory: true)
     var originals: [URL] = []
     var reserved: Set<String> = []
+    var jobID: String?
+    var checkpointFingerprint: String?
     var fileExtension: String { codec == .proRes422HQ ? "mov" : "mp4" }
 }
 
@@ -124,6 +131,12 @@ func parse(_ command: String, _ arguments: [String]) -> Options {
             let name = value(argument).lowercased()
             guard let cleanup = cleanups.first(where: { $0.0 == name }) else { wrongUsage("--clean takes noise or compression") }
             options.cleanup = cleanup.1
+        case "--content":
+            switch value(argument).lowercased() {
+            case "video": options.animation = false
+            case "animation": options.animation = true
+            default: wrongUsage("--content takes video or animation")
+            }
         case "--start", "--duration":
             guard let seconds = Double(value(argument)), seconds.isFinite, seconds >= 0 else {
                 wrongUsage("\(argument) needs nonnegative seconds")
@@ -173,6 +186,7 @@ func parse(_ command: String, _ arguments: [String]) -> Options {
 
 /// Not an export error: the command never got as far as exporting.
 let nameTaken = 100
+let pausedTarget = 101
 
 /// Stable names for scripts, with a sentence for people.
 func describe(_ error: Error) -> (code: String, message: String) {
@@ -184,6 +198,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         case .unavailable: return ("destination_unavailable", "The destination is unavailable.")
         case .writing: return ("writing", "The movie can't be saved there.")
         case .space: return ("disk_space", "Not enough disk space.")
+        case .resultChanged: return ("result_changed", "The saved video or its subtitles have changed or are missing. Use another output name to export again.")
         }
     }
     if let error = error as? CocoaError, error.code == .fileNoSuchFile { return ("not_found", "There is no file at this path.") }
@@ -192,17 +207,23 @@ func describe(_ error: Error) -> (code: String, message: String) {
     case 1: return ("unsupported_system", "This Mac can't do that. New frames need macOS 15.4 and noise removal macOS 26, on a real Mac.")
     case 2: return ("unreadable", "The file can't be read. Use MP4, MOV, M4V, MKV or WebM.")
     case 3: return ("protected", "Protected movies can't be exported.")
-    case 4: return ("hdr", "HDR movies can't be exported yet.")
+    case 4: return ("hdr", "This HDR codec is unsupported.")
     case 5: return ("interlaced", "Interlaced movies can't be exported yet.")
     case 6: return ("unsupported_size", "Upscaling takes movies up to 1920×1080."
                     + (SPOfflineRender.supportsFrameDoubling ? " Use --size original to double the frame rate only." : ""))
     case 8: return ("unsupported_rate", "This frame rate and slowdown do not fit the source frame rate.")
-    case 9: return ("disk_space", "Not enough disk space.")
+    case 9: return ("disk_space", "Not enough disk space. An export needs over twice the new file's size, plus 4 GB on the startup disk.")
     case 11: return ("writing", "The movie can't be saved there.")
     case 12: return ("stopped", "Stopped.")
     case 13: return ("source_changed", "The source movie has changed.")
     case 14: return ("incomplete_source", "The source movie is incomplete.")
+    case 15: return ("dolby_vision", "Dolby Vision needs an HDR10 (8.1) or HLG (8.4) base layer.")
+    case 16: return ("linear_hdr", "Linear HDR cannot be exported. Use PQ or HLG.")
+    case 17: return ("hdr_bit_depth", "The HDR source must decode to at least 10 bits per component.")
+    case 18: return ("hdr_cleanup", "Noise and compression cleanup are unavailable for HDR.")
+    case 19: return ("hdr_metadata", "The HDR color description or static metadata could not be preserved.")
     case nameTaken: return ("name_taken", "Another movie has this file name, so nothing was saved. Use --out or a different --out-dir.")
+    case pausedTarget: return ("name_taken", "A paused job is using this output. Resume or cancel that job first, or choose a different output.")
     default: return ("processing", "The export did not finish. Try again.")
     }
 }
@@ -224,11 +245,25 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private var kept: URL?
     private var downloaded: URL?
     private var saved: URL?
-    private var fingerprint: String?
+    private var droppedDynamicMetadata: Bool?
+    /// A picture finished just before a pause must not hide it.
+    private var paused = false
+    private(set) var fingerprint: String?
+    private var preparingTransfer = false
     /// Every path this run has used, so no movie takes or replaces the result of another.
     private var used: Set<String> = []
 
     init(_ options: Options) { self.options = options; used = options.reserved }
+
+    /// A render that has already committed to publication ignores suspend.
+    /// Let that task finish writing its receipt, even if a pause just came in.
+    func stopQueuedJob(pause: Bool) {
+        guard !stopping, status == nil else { return }
+        guard pause else { stop(); return }
+        guard saved == nil, !preparingTransfer else { return }
+        if let job { job.suspend() }
+        else { stop(suspend: true) }
+    }
 
     func stop(suspend: Bool = false) {
         if let status { DispatchQueue.main.asyncAfter(deadline: .now() + 5) { exit(status) } }
@@ -247,6 +282,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
             kept = nil
             downloaded = nil
             saved = nil
+            droppedDynamicMetadata = nil
             fingerprint = nil
             do {
                 if movie.isFileURL {
@@ -323,11 +359,28 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let available = frameRates.filter { _, choice in
             choice == .rateOriginal || (SPOfflineRender.supportsFrameDoubling && info.supportsRate(choice, slowdown: 1))
         }.map(\.0)
+        // One finished HEVC movie, before any extra room for checkpoints or swap.
+        var estimates: [String: Int64] = [:]
+        if options.json {
+            for (name, upscale) in [("4k", SPOfflineUpscale.upscale2160), ("original", .upscaleNone)] {
+                guard name == "original" || sizes[name] != nil else { continue }
+                for (rate, choice) in frameRates where available.contains(rate) && (rate == "2x" || (rate == "original" && name == "4k")) {
+                    let request = SPOfflineRequest()
+                    request.upscale = upscale
+                    request.rate = choice
+                    estimates[name + "/" + rate] = info.estimatedBytes(for: request)
+                }
+            }
+        }
         let tracks = info.tracks.filter { $0.type != "video" }.map(trackFields)
         report("info", movie, ["tracks": tracks, "size": [width, height], "fps": decimal(rate, places: 3), "duration": decimal(info.duration, places: 3),
+                               "estimated_output_bytes": estimates,
+                               "dynamic_range": info.dynamicRange, "drops_dynamic_metadata": info.dropsDynamicMetadata,
+                               "supports_denoise": info.supportsCleanup(.noise), "supports_decompress": info.supportsCleanup(.compression),
                                "has_audio": info.hasAudio, "available_fps": available, "upscaled_sizes": sizes, "can_double_fps": SPOfflineRender.supportsFrameDoubling],
                text: """
                \(movie.lastPathComponent): \(width)×\(height), \(OfflineExportName.rate(rate)) fps, \(Int(info.duration.rounded())) seconds
+               Dynamic range: \(info.dynamicRange)\(info.dropsDynamicMetadata ? " (dynamic metadata will be lost)" : "")
                Upscales to: \(sizes.isEmpty ? "not available" : sizes.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value[0])×\($0.value[1])" }.joined(separator: ", "))
                """)
     }
@@ -335,6 +388,9 @@ func describe(_ error: Error) -> (code: String, message: String) {
     private func export(_ info: SPOfflineMediaInfo, _ movie: URL) async throws {
         let identity = try StagedMovie.identity(movie)
         func refuse(_ code: Int) -> NSError { NSError(domain: SPOfflineErrorDomain, code: code) }
+        if let expected = options.checkpointFingerprint, try await sourceFingerprint(movie) != expected {
+            throw refuse(13)
+        }
         let request = SPOfflineRequest()
         request.sourceURL = movie
         request.codec = options.codec
@@ -343,12 +399,14 @@ func describe(_ error: Error) -> (code: String, message: String) {
         request.pauseOnBattery = options.battery
         request.pauseWhenHot = options.hot
         request.pauseChanged = { [weak self] reason in
+            self?.paused = reason != nil
             if let reason { self?.report("paused", movie, ["reason": reason], text: "Paused: \(reason)") }
             else { self?.report("resumed", movie, text: "Resumed") }
         }
         request.rate = options.rate ?? (info.nominalFrameRate <= 30.5 ? .rateTwice : .rateOriginal)
         request.slowdown = options.slowdown
         request.cleanup = options.cleanup
+        request.animation = options.animation && (request.rate != .rateOriginal || request.slowdown > 1)
         request.startTime = options.start
         request.duration = options.duration
         request.keepsProgress = true
@@ -365,37 +423,46 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let size = info.outputSize(for: request.upscale)
         guard size.width > 0 else { throw refuse(6) }
-        if (interpolate && !SPOfflineRender.supportsFrameDoubling) || !SPOfflineRender.supportsCleanup(request.cleanup) { throw refuse(1) }
+        guard info.supportsCleanup(request.cleanup) else { throw refuse(info.dynamicRange == "sdr" ? 1 : 18) }
+        if interpolate && !SPOfflineRender.supportsFrameDoubling { throw refuse(1) }
 
         let rate = info.outputFrameRate(for: request.rate, slowdown: request.slowdown)
         var name = OfflineExportName.copy(of: movie, upscale: request.upscale, rate: interpolate ? rate : nil,
-                                          slowdown: request.slowdown, cleanup: request.cleanup)
+                                          slowdown: request.slowdown, cleanup: request.cleanup, animation: request.animation)
         if clip { name += " clip" }
         let target = options.out ?? (options.folder ?? defaultFolder(movie))
             .appendingPathComponent(name)
             .appendingPathExtension(options.fileExtension)
+        guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         // Two movies of one command must not end up in one file.
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
         let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)"
-        let origin = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
-                                  duration: request.duration, cleanup: request.cleanup.rawValue)
+        let recipe = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
+                                  duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation)
         let folder = target.deletingLastPathComponent()
         let destination = try await atDestination(folder, movie) { $0 }
-        // Waiting for the destination can take hours.
+        let digest = try await sourceFingerprint(movie)
+        request.sourceFingerprint = digest
+        let origin = Origin.result(recipe, source: digest)
+        // Waiting for the destination and reading the whole source can both take a while.
         guard try StagedMovie.identity(movie) == identity else { throw refuse(13) }
         var stage: StagedMovie?
         var path: URL?
         if destination.network {
             _ = try Destination(options.work, localOnly: true)
-            let source: String
-            if input?.isFileURL == false {
-                guard let fingerprint = try await downloadOrigin(movie) else { throw TransferError.download }
-                source = fingerprint
-            } else { source = identity }
-            let settings = "\(origin) \(request.rate.rawValue) \(request.upscale.rawValue)"
+            // A synced file can retain its path, size, inode and modification time after an edit.
+            let source = input?.isFileURL == false ? "download \(digest)" : "\(identity) \(digest)"
+            let settings = "\(recipe) \(request.rate.rawValue) \(request.upscale.rawValue)"
             let local = StagedMovie.path(in: options.work, source: source, settings: settings, target: target)
             path = local
-            stage = StagedMovie.load(local)
+            stage = try await atDestination(folder, movie) { _ in StagedMovie.load(local) }
+            if let staged = stage {
+                kept = staged.movie
+                self.saved = staged.delivered[staged.movie]
+                try await atDestination(folder, movie) { _ in
+                    try await staged.verify()
+                }
+            }
         }
         defer {
             if let path, stopping && !suspended {
@@ -404,26 +471,42 @@ func describe(_ error: Error) -> (code: String, message: String) {
             }
         }
         request.replaceableFile = 0
-        var isFolder: ObjCBool = false
         let published = stage.flatMap { $0.delivered[$0.movie] }
-        self.saved = published
-        kept = stage?.movie
-        if published == nil && FileManager.default.fileExists(atPath: target.path, isDirectory: &isFolder) {
-            if isFolder.boolValue { throw refuse(11) }
+        if published == nil, let existing = try await atDestination(folder, movie, { _ in try Origin.existing(target) }) {
+            if existing.st_mode & S_IFMT == S_IFDIR { throw refuse(11) }
             if options.overwrite, options.replacing == nil || options.replacing == OfflineExportName.mark(target) {
                 // This is for earlier results, never for a movie named in this command,
                 // and only for the file seen here. One that appears later is kept.
                 if options.originals.contains(where: { Self.same($0, target) }) { throw refuse(nameTaken) }
-                request.replaceableFile = Self.attributes(target)[.systemFileNumber] as? NSNumber ?? 0
+                request.replaceableFile = NSNumber(value: existing.st_ino)
             } else {
                 // The name alone can't tell whose result this is, and a wrong "exists" could cost someone the original.
-                guard Origin.read(target) == origin else { throw refuse(nameTaken) }
+                let match = try await atDestination(folder, movie) { _ in try await Origin.check(target, recipe: origin) }
+                switch match {
+                case .other: throw refuse(nameTaken)
+                case .changed: throw TransferError.resultChanged
+                case .intact: break
+                }
                 try await keepDownload(movie, in: folder)
                 report("skipped", movie, ["reason": "exists", "output": target.path], text: "Skipped: \(target.path) already exists.")
                 return
             }
         }
+        if published == nil, let alternate = try await atDestination(folder, movie, { _ in
+            try await Origin.numberedTarget(for: target, recipe: stage == nil && !options.overwrite ? origin : nil)
+        }) {
+            let file = alternate.file
+            guard try !JobStore.standard.reservesCheckpoint(at: file, except: options.jobID) else { throw refuse(pausedTarget) }
+            guard !used.contains(file.path.lowercased()) else { throw refuse(nameTaken) }
+            if alternate.verified {
+                used.insert(file.path.lowercased())
+                try await keepDownload(movie, in: folder)
+                report("skipped", movie, ["reason": "exists", "output": file.path], text: "Skipped: \(file.path) already exists.")
+                return
+            }
+        }
         request.destinationURL = target
+        request.reservedSibling = Self.reservationCheck(except: options.jobID)
         let placement: SPOfflinePlacement?
         let required = info.estimatedBytes(for: request)
         var originalSize: Int64 = 0
@@ -439,22 +522,33 @@ func describe(_ error: Error) -> (code: String, message: String) {
             placement = nil
             request.additionalBytes = originalSize
         }
-        let shape: [String: Any] = ["output": target.path, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
-        report("started", movie, shape, text: "Exporting \(movie.lastPathComponent) at \(Int(size.width))×\(Int(size.height)), \(OfflineExportName.rate(rate)) fps")
+        // Another job may have paused while we waited for the drive or read the source.
+        guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
+        let shape: [String: Any] = ["output": target.path, "dynamic_range": info.dynamicRange,
+                                    "drops_dynamic_metadata": info.dropsDynamicMetadata, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
+        let warning = info.dropsDynamicMetadata ? " (\(info.dynamicRange), dynamic metadata will be lost)" : ""
+        report("started", movie, shape, text: "Exporting \(movie.lastPathComponent) at \(Int(size.width))×\(Int(size.height)), \(OfflineExportName.rate(rate)) fps\(warning)")
         let started = Date.now
         let saved: URL, companions: [URL]
         if let path, let placement {
             var transfer: StagedMovie
-            if let stage { transfer = stage }
-            else {
+            if let stage {
+                transfer = stage
+                droppedDynamicMetadata = stage.droppedDynamicMetadata
+            } else {
                 let (local, subtitles) = try await render(request, movie)
-                transfer = StagedMovie(movie: local, subtitles: subtitles)
+                // Preserve the handoff between local publication and the transfer receipt.
+                preparingTransfer = true
+                defer { preparingTransfer = false }
+                transfer = try await StagedMovie(movie: local, subtitles: subtitles, droppedDynamicMetadata: droppedDynamicMetadata)
                 stage = transfer
                 kept = local
                 try transfer.save(path)
             }
             let local = transfer.movie
             kept = local
+            let prefixLength = local.deletingPathExtension().lastPathComponent.count + 1
+            let suffixes = transfer.subtitles.map { String($0.lastPathComponent.dropFirst(prefixLength)) }
             (saved, companions) = try await deliverMovie(local, subtitles: transfer.subtitles, target: target) { source, proposed in
                 if let previous = transfer.delivered[source] { return previous }
                 guard transfer.fits(source) else { throw refuse(11) }
@@ -467,7 +561,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
                     copy.replaceableFile = 0
                     publication = try SPOfflinePlacement(request: copy)
                 }
-                let result = try await deliver(source, to: folder, placement: publication, network: true)
+                let result = try await deliver(source, to: folder, placement: publication, network: true,
+                                               fingerprint: transfer.hashes[source], subtitleSuffixes: source == local ? suffixes : [])
                 transfer.deliver(source, as: result)
                 if source == local {
                     self.saved = result
@@ -476,13 +571,20 @@ func describe(_ error: Error) -> (code: String, message: String) {
                 try transfer.save(path)
                 return result
             }
+            stage = transfer
         } else {
             (saved, companions) = try await render(request, movie)
             onEvent?("saved", ["output": saved.path])
         }
         self.saved = saved
         used.insert(saved.path.lowercased())
-        Origin.write(origin, to: saved)
+        try await atDestination(folder, movie, afterWait: {
+            // A remote file may have been replaced while the receipt was waiting.
+            try await stage?.verify()
+        }) { volume in
+            guard volume.network == destination.network else { throw TransferError.unavailable }
+            try await Origin.finish(saved, subtitles: companions, recipe: origin, staged: stage, requested: target)
+        }
         try await keepDownload(movie, in: folder)
         if let path {
             stage?.remove(path)
@@ -490,12 +592,23 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let dropped = info.tracks.filter { $0.type != "video" && (!$0.isKept(in: options.codec) || request.slowdown > 1) }
             .map { trackFields($0).merging(["export": "drop"]) { $1 } }
-        report("done", movie, shape.merging(["output": saved.path, "subtitles": companions.map(\.path), "dropped_tracks": dropped, "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
-               text: (["Saved \(saved.path)"] + companions.map { "Saved \($0.path)" }).joined(separator: "\n"))
+        let lost = droppedDynamicMetadata ?? info.dropsDynamicMetadata
+        report("done", movie, shape.merging(["output": saved.path, "source_sha256": digest, "drops_dynamic_metadata": lost,
+                                              "subtitles": companions.map(\.path), "dropped_tracks": dropped,
+                                              "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },
+               text: (["Saved \(saved.path)" + (lost && warning.isEmpty ? " (dynamic metadata was lost)" : "")]
+                      + companions.map { "Saved \($0.path)" }).joined(separator: "\n"))
     }
 
     private static func attributes(_ url: URL) -> [FileAttributeKey: Any] {
         (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)) ?? [:]
+    }
+
+    private nonisolated static func reservationCheck(except jobID: String?) -> @Sendable (URL) -> NSNumber? {
+        { candidate in
+            guard let held = try? JobStore.standard.reservesCheckpoint(at: candidate, except: jobID) else { return nil }
+            return NSNumber(value: held)
+        }
     }
 
     private static func same(_ a: URL, _ b: URL) -> Bool {
@@ -508,12 +621,22 @@ func describe(_ error: Error) -> (code: String, message: String) {
     }
 
     private func atDestination<T>(_ folder: URL, _ movie: URL,
+                                  afterWait: () async throws -> Void = {},
                                   _ operation: (Destination) async throws -> T) async throws -> T {
         var retry = DestinationRetry(minutes: options.wait)
         while true {
             try Task.checkCancellation()
-            do { return try await operation(Destination(folder)) }
-            catch TransferError.unavailable {
+            // What an earlier copy left behind would take the room for this one.
+            PartialCopy.sweep(options.work)
+            do {
+                let destination = try Destination(folder)
+                if retry.waited { try await afterWait() }
+                return try await operation(destination)
+            }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                let failure = TransferError.receipt(error)
+                guard failure == .unavailable else { throw failure }
                 guard let delay = retry.delay(now: ProcessInfo.processInfo.systemUptime) else { throw TransferError.unavailable }
                 report("waiting", movie, ["output": folder.path], text: "Waiting for \(folder.path)")
                 try await Task.sleep(for: .seconds(delay))
@@ -521,40 +644,45 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
     }
 
-    private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool) async throws -> URL {
-        try await atDestination(folder, source) { volume in
+    private func deliver(_ source: URL, to folder: URL, placement: SPOfflinePlacement, network: Bool,
+                         fingerprint: String? = nil, subtitleSuffixes: [String] = []) async throws -> URL {
+        defer { PartialCopy.sweep(options.work) }
+        return try await atDestination(folder, source) { volume in
             guard volume.network == network else { throw TransferError.unavailable }
-            do { return try await volume.copy(source) { placement.publishTemporaryFile($0) } }
+            let partial = try PartialCopy(in: folder, work: options.work)
+            defer { partial.close() }
+            do {
+                return try await volume.copy(source, through: partial.url, fingerprint: fingerprint) {
+                    placement.publishTemporaryFile($0, subtitleSuffixes: subtitleSuffixes)
+                }
+            }
             catch is CancellationError { throw CancellationError() }
-            catch let error as TransferError where [.space, .writing].contains(error) { throw error }
+            catch let error as TransferError where [.space, .writing, .resultChanged].contains(error) { throw error }
             catch CocoaError.fileWriteOutOfSpace { throw TransferError.space }
             catch { throw network ? TransferError.unavailable : TransferError.writing }
         }
     }
 
-    /// Marks a saved original with its content, so running the command again does not copy the same file twice.
-    private func downloadOrigin(_ movie: URL) async throws -> String? {
-        if fingerprint == nil {
-            // Off the main actor, so a stop is heard while a large movie is read.
-            let reading = Task.detached { () -> String? in
-                guard let file = try? FileHandle(forReadingFrom: movie) else { return nil }
-                var hash = SHA256()
-                while let data = try? file.read(upToCount: 1 << 20), !data.isEmpty {
-                    try Task.checkCancellation()
-                    hash.update(data: data)
-                }
-                return "download " + hash.finalize().map { String(format: "%02x", $0) }.joined()
-            }
-            fingerprint = try await withTaskCancellationHandler { try await reading.value } onCancel: { reading.cancel() }
-        }
-        return fingerprint
+    /// Reuse one pass for the export, a staged transfer and an optional copy of the download.
+    private func sourceFingerprint(_ movie: URL) async throws -> String {
+        if let fingerprint { return fingerprint }
+        let value: String
+        do { value = try await Origin.fingerprint(movie) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw NSError(domain: SPOfflineErrorDomain, code: 2) }
+        fingerprint = value
+        return value
     }
 
     private func savedDownload(_ movie: URL, in folder: URL) async throws -> URL? {
         let target = folder.appendingPathComponent(movie.lastPathComponent)
-        let size = Self.attributes(movie)[.size] as? Int64
-        guard size != nil, size == Self.attributes(target)[.size] as? Int64, let origin = Origin.read(target) else { return nil }
-        return origin == (try await downloadOrigin(movie)) ? target : nil
+        guard let size = Self.attributes(movie)[.size] as? Int64 else { return nil }
+        let hash = try await sourceFingerprint(movie)
+        return try await atDestination(folder, movie) { _ in
+            guard try Origin.existing(target)?.st_size == size, try Origin.read(target) == "download \(hash)",
+                  try await Origin.fingerprint(target) == hash else { return nil }
+            return target
+        }
     }
 
     private func keepDownload(_ movie: URL, in folder: URL) async throws {
@@ -568,31 +696,45 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let request = SPOfflineRequest()
         request.sourceURL = movie
         request.destinationURL = folder.appendingPathComponent(movie.lastPathComponent)
+        request.reservedSibling = Self.reservationCheck(except: options.jobID)
+        guard try !JobStore.standard.reservesCheckpoint(at: request.destinationURL, except: options.jobID) else {
+            throw NSError(domain: SPOfflineErrorDomain, code: pausedTarget)
+        }
         request.replaceableFile = 0
         let placement = try SPOfflinePlacement(request: request)
         downloaded = try await deliver(movie, to: folder, placement: placement, network: volume.network)
         if let downloaded {
             used.insert(downloaded.path.lowercased())
-            if let origin = try await downloadOrigin(movie) { Origin.write(origin, to: downloaded) }
+            let hash = try await sourceFingerprint(movie)
+            try await atDestination(folder, movie, afterWait: {
+                guard try await Origin.fingerprint(downloaded) == hash else { throw TransferError.resultChanged }
+            }) { current in
+                guard current.network == volume.network else { throw TransferError.unavailable }
+                try Origin.write("download \(hash)", to: downloaded)
+            }
         }
     }
 
     private func render(_ request: SPOfflineRequest, _ movie: URL) async throws -> (URL, [URL]) {
         let job = SPOfflineRender(request: request)
         self.job = job
+        paused = false
         defer { self.job = nil }
-        if stopping { job.cancel() }  // the request came between reading and starting
+        if stopping { // The request came between reading and starting.
+            if suspended { job.suspend() } else { job.cancel() }
+        }
         var last = Date.now
         return try await withCheckedThrowingContinuation { done in
             job.start(progress: { progress in
                 // Often enough to follow, rarely enough to keep an assistant's log short.
-                guard Date.now.timeIntervalSince(last) >= (self.onEvent == nil ? 10 : 1) else { return }
+                guard !self.paused, Date.now.timeIntervalSince(last) >= (self.onEvent == nil ? 10 : 1) else { return }
                 last = .now
                 let percent = Int(progress.fraction * 100), left = progress.secondsRemaining
                 self.report("progress", movie, ["fraction": decimal(progress.fraction, places: 3),
                                                 "seconds_remaining": left >= 0 ? Int(left) : NSNull()],
                             text: "\(percent)%" + (left >= 0 ? ", about \(max(1, Int((left / 60).rounded()))) min left" : ""))
             }, completion: { error in
+                self.droppedDynamicMetadata = job.droppedDynamicMetadata
                 if let url = job.outputURL { done.resume(returning: (url, job.sidecarURLs)) }
                 else { done.resume(throwing: error ?? CocoaError(.fileWriteUnknown)) }
             })
@@ -603,6 +745,18 @@ func describe(_ error: Error) -> (code: String, message: String) {
 var arguments = Array(CommandLine.arguments.dropFirst())
 let store = JobStore.standard
 signal(SIGPIPE, SIG_IGN)
+if arguments == ["--library-tick"] || arguments == ["library", "status"] {
+    do {
+        if arguments.first == "--library-tick" {
+            try LibraryWorker.run()
+        } else {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            print(String(decoding: try encoder.encode(LibraryService.rows()), as: UTF8.self))
+        }
+        exit(0)
+    } catch { note("odf: \(error.localizedDescription)"); exit(1) }
+}
 if arguments == ["--worker"] {
     Task { @MainActor in
         let activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "Exporting queued videos")
@@ -613,7 +767,7 @@ if arguments == ["--worker"] {
     dispatchMain()
 }
 do {
-    if let name = arguments.first, ["add", "jobs", "cancel", "retry", "clear"].contains(name) {
+    if let name = arguments.first, ["add", "jobs", "pause", "resume", "cancel", "retry", "clear"].contains(name) {
         exit(try manage(name, Array(arguments.dropFirst()), store: store))
     }
     if FileManager.default.fileExists(atPath: store.root.path) {

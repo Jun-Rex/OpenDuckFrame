@@ -2,9 +2,16 @@ OpenDuckFrame third-party notices
 ===============================
 
 OpenDuckFrame builds the third-party software below from the source archives,
-versions, and SHA-256 values recorded in ThirdParty/deps.lock.json. Every other
-file in this directory is an unmodified copy of the named file from that locked
-upstream archive (path relative to the archive's top-level directory).
+versions, and SHA-256 values recorded in ThirdParty/deps.lock.json. The
+component directories preserve the license files from those archives.
+The following standalone notices accompany the models and shaders:
+
+ArtCNN -- MIT, converted weights from Artoriuz/ArtCNN
+    ArtCNN-MIT.txt
+
+AMD FidelityFX Super Resolution 1 -- MIT, Metal adaptation of EASU and RCAS
+    GPUOpen-Effects/FidelityFX-FSR at a21ffb8f6c13233ba336352bdff293894c706575
+    FidelityFX-FSR-MIT.txt    license.txt
 
 FFmpeg 8.1.2 -- LGPL-2.1-or-later (configured without GPL, version3, or
 nonfree components); statically linked into OpenDuckFrameMediaCore

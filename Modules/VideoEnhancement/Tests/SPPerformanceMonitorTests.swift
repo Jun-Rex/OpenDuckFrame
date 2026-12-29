@@ -106,6 +106,64 @@ import Foundation
               noLock.latest?.sourceFPS == -1 && noLock.latest?.targetFPS == -1, "unlocked content")
         check(run(8) { _, s in s["detectedVideoFPS"] = 0 }.candidate == nil, "short unlock")
         check(run(originals: 120) { _, s in s["detectedVideoFPS"] = 0 }.candidate == nil, "full refresh while searching")
+        // A fast video stays on capture timestamps. The matching tier may cap
+        // a 4x request at 2x, or pass through the original pictures.
+        func fast(_ fps: Int, _ factor: Int, synthetic: Int, hz: Int = 120) -> SPPerformanceMonitor {
+            run(originals: fps * 2, synthetic: synthetic * 2) { i,s in
+                s["detectedVideoFPS"] = 0
+                s["videoUsingCaptureTiming"] = true
+                s["fastVideoFPS"] = fps
+                s["fastVideoMultiplier"] = factor
+                s["estimatedRequestedFPS"] = Double(fps * factor)
+                s["rateRequestedMultiplier"] = 4
+                s["rateEffectiveMultiplier"] = factor
+                s["nativeBudgetActive"] = factor == 1
+                s["displayRefreshHz"] = Double(hz)
+                s["epochScheduled"] = i * fps * 2 * (factor - 1)
+                s["syntheticOK"] = s["epochScheduled"]
+                s["intervalP95Ms"] = 1000.0 / Double(fps * factor)
+            }
+        }
+        for fps in [48, 50, 60] {
+            let good = fast(fps, 2, synthetic: fps)
+            check(good.candidate == nil && good.latest?.cadence == "locked" && good.latest?.sourceFPS == fps &&
+                  good.latest?.targetFPS == fps * 2 && good.latest?.presentedFPS == fps * 2, "matched fast video")
+            let native = fast(fps, 1, synthetic: 0, hz: 60)
+            check(native.candidate == nil && native.latest?.sourceFPS == fps && native.latest?.targetFPS == fps &&
+                  native.latest?.reason == "display_limit", "matched fast native video")
+        }
+        check(fast(50, 2, synthetic: 0).candidate?.reason == "no_gain", "fast video lost every midpoint")
+        check(fast(48, 2, synthetic: 20).candidate?.reason == "partial_gain", "fast video low rate")
+
+        // The old capture-clock fallback has no movie estimate. A normal
+        // 18 -> 36 conversion must not be compared to the refresh rate.
+        func capture(_ synthetic: Int, planned: Int = 36) -> SPPerformanceMonitor {
+            run(originals: 36, synthetic: synthetic) { i,s in
+                s["detectedVideoFPS"] = 0
+                s["videoUsingCaptureTiming"] = true
+                s["estimatedRequestedFPS"] = -1.0
+                s["epochScheduled"] = i * planned
+                s["syntheticOK"] = i * planned
+            }
+        }
+        let healthy = capture(36)
+        check(healthy.candidate == nil && healthy.latest?.cadence == "unknown" && healthy.latest?.sourceFPS == -1 &&
+              healthy.latest?.targetFPS == -1 && healthy.latest?.presentedFPS == 36, "unknown capture rate")
+        check(capture(0).candidate?.reason == "no_gain", "none of the scheduled capture midpoints reached the screen")
+        check(capture(0, planned: 0).candidate == nil, "no capture interpolation opportunity")
+        let game = run(originals: 72, synthetic: 72) { _,s in
+            s["automaticVideoCadence"] = false
+            s["overlayInputEstimateFPS"] = 36.0
+            s["displayRefreshHz"] = 120.0
+            s["rateRequestedMultiplier"] = 4
+            s["rateEffectiveMultiplier"] = 2
+            s["rateBudgetLimit"] = "compute"
+            s["estimatedRequestedFPS"] = 144.0
+            s["favorsLatency"] = true
+        }
+        check(game.candidate?.reason == "partial_gain" && game.latest?.sourceFPS == 36 &&
+              game.latest?.targetFPS == 144 && game.latest?.presentedFPS == 72 &&
+              game.latest?.limit == "compute", "game relief preserves original request")
         check(run(synthetic: 60) { _, s in s["intervalP95Ms"] = 55.0 }.candidate?.reason == "uneven", "jitter")
         check(run(synthetic: 25).candidate?.reason == "partial_gain", "partial")
         let late = run(synthetic: 35) { i,s in

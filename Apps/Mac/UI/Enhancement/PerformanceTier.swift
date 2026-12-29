@@ -67,10 +67,10 @@ enum PerformanceTier: String, CaseIterable {
     /// Names typical members and what the tier does. The tier itself comes from the hardware.
     @MainActor var summary: String {
         switch self {
-        case .low: EnhancementText.t("MacBook Air and other Macs with a base M1 to M4. Starts smooth, then adds detail if this Mac keeps up.",
-                                     "MacBook Air 等 M1 至 M4 基础款。先保证流畅，跑得动再提高清晰度。")
-        case .medium: EnhancementText.t("Base M5 and M6, most Pro chips and M1 Max. Up to 60 FPS at full detail.",
-                                        "M5、M6 基础款、多数 Pro 芯片和 M1 Max。补到 60 帧，用最高清晰度。")
+        case .low: EnhancementText.t("MacBook Air and other Macs with a base M1 to M4. Automatic video settings favor detail and may add fewer frames under load.",
+                                     "MacBook Air 等 M1 至 M4 基础款。视频自动档优先保留细节，负载高时可减少补帧。")
+        case .medium: EnhancementText.t("Base M5 and M6, most Pro chips and M1 Max. On a 60 Hz display, a 24 FPS video can target 60 FPS.",
+                                        "M5、M6 基础款、多数 Pro 芯片和 M1 Max。在 60 赫兹屏幕上，24 帧视频可匹配到 60 帧。")
         case .high: EnhancementText.t("M2 Max and later Max chips, and every Ultra. Up to 120 FPS on a 120 Hz display, without upscaling.",
                                       "M2 Max 及之后的 Max 芯片、各代 Ultra。不开超分时，在 120 赫兹屏幕上补到 120 帧。")
         }

@@ -48,6 +48,7 @@ private final class SourceSizeControls {
   var interpolationActive = false
   var scaleActive = false
   var sourceDetailPreserved = false
+  var scaleNote = ""
   var committed = false
   var unavailableReason: String? = ""
   var engineID: String? = "rife.metal", modelID: String? = "rife-v4.25", scaleEngineID: String? = "apple.low-sr"
@@ -60,12 +61,24 @@ private final class SourceSizeControls {
  final class Player {
   var workbenchMotionPlusActive = false
   var workbenchSourceFPS: Double = 24
+  var workbenchReducedFPS = 0.0
   var workbenchIsPlaying = true
   var workbenchPlaybackEnded = false
   var workbenchMotionPlusRequested = false
   var workbenchFileLanczosActive = false
+  var workbenchFileScalerID = ""
+  var workbenchSourceSize = (1920, 1080)
+  var workbenchFileLanczosSize = (0, 0)
   var workbenchSourceDetailPreserved = false
+  var workbenchScaleTooSlow = false
+  var workbenchScalerRetrying = false
  }
+ var fileScaleFailure = ""
+ var fileScaleNote: String {
+  // ACTUAL_FILE_SCALE_NOTE
+ }
+ var fileRateNote = ""
+ var fileRate: RateRequest?
  final class Label {
   var stringValue = ""
   var textColor: NSColor?
@@ -110,6 +123,8 @@ private final class SourceSizeControls {
  var sourceChoices = 0
 
  func selectedFilePlayer() -> Player? { filePlayer }
+ var matchingGameSource = true
+ func mouseSettingsMatch(_ profile: EnhancementProfile) -> Bool { matchingGameSource }
  var outputHz = 60
  func updateRateSummary() {
   // ACTUAL_RATE_SUMMARY
@@ -154,6 +169,43 @@ private final class SourceSizeControls {
 
 
 @main struct TestRunner {
+ @MainActor static func liveLooks() throws {
+  let ui = WorkbenchActionControls()
+  ui.profile.interpolationEnabled = false
+  ui.profile.scaleEnabled = false
+  precondition(ui.profile.liveLook == nil && !ui.profile.hasEnhancement)
+  let look = LiveLook(enabled: true, crt: true, scanlines: true, grid: true, sharpness: 37, hdr: true)
+  ui.profile.liveLook = look
+  let encoded = try JSONEncoder().encode(ui.profile)
+  var restored = EnhancementProfileStore.decode(encoded, fallbackName: "Effects")!
+  precondition(restored.hasLiveLook && restored.hasEnhancement && restored.liveLook == look)
+  restored.sourceKind = "file"
+  precondition(!restored.hasLiveLook && !restored.hasEnhancement)
+  restored.sourceKind = "display"
+  precondition(restored.hasLiveLook && restored.liveLook == look)
+  restored.liveLook?.enabled = false
+  precondition(!restored.hasEnhancement && restored.liveLook?.sharpness == 37)
+  precondition(!LiveLook(enabled: true, sharpness: -1).active && LiveLook(sharpness: 120).strength == 100)
+  applyDefaultPreset(&restored)
+  precondition(restored.liveLook == nil)
+
+  ui.capture.running = true
+  ui.refreshPlanLabel()
+  precondition(!ui.isEnhancing && ui.planLabel.stringValue.contains("Pending Picture effects"))
+  ui.applied = ui.profile
+  ui.processor.resolvedPlan.committed = true
+  ui.refreshPlanLabel()
+  precondition(ui.isEnhancing && !ui.hasPendingFormChanges && ui.planLabel.stringValue.contains("Active Picture effects"))
+  ui.profile.liveLook?.sharpness = 10
+  ui.refreshPlanLabel()
+  precondition(ui.hasPendingFormChanges)
+  ui.statusLabel.stringValue = "Picture effects on"
+  ui.profile.liveLook?.enabled = false
+  ui.applied = ui.profile
+  ui.refreshPlanLabel()
+  precondition(!ui.isEnhancing && ui.statusLabel.stringValue == "Previewing the original")
+ }
+
  /// The frame rate follows the tier until it is chosen by hand, and both survive saving.
  @MainActor static func tiers() throws {
   func saved(_ profile: EnhancementProfile, without key: String? = nil) throws -> EnhancementProfile {
@@ -194,16 +246,135 @@ private final class SourceSizeControls {
   old.rate = .multiplier(4)
   let kept = try saved(old, without: "tierID")
   precondition(kept.tierID == "custom" && kept.rate(onDisplayHz: 60) == .multiplier(4), "An older 4× choice stays")
+  for kind in ["window", "display", "file"] {
+   var preset = EnhancementProfile()
+   preset.sourceKind = kind
+   for light in [false, true] {
+    precondition(ScalerSelection.supportsDuo(efficient: light, realtime: true, metalFX: false))
+    precondition(!ScalerSelection.supportsDuo(efficient: light, realtime: false, metalFX: false))
+    precondition(ScalerSelection.supportsDuo(efficient: light, realtime: false, metalFX: true)
+        == !light)
+   }
+   preset.applyDualPreset(efficient: false, metalFX: true)
+   precondition(preset.matchesDisplay && !preset.canUseSpatialFallback)
+   precondition(preset.selectedScaler == ScalerSelection.metalFX)
+   precondition(preset.effectiveSRInput == 0)
+   var spatialPreset = try saved(preset)
+   precondition(spatialPreset == preset)
+   spatialPreset.sourceKind = "file"
+   precondition(spatialPreset.selectedScaler == ScalerSelection.metalFX)
+   spatialPreset.selectedScaler = "apple.low-sr"
+   let explicitFile = try saved(spatialPreset)
+   precondition(explicitFile.selectedScaler == "apple.low-sr" && explicitFile.liveSpatialScaler == ScalerSelection.metalFX)
+   precondition(!EnhancementProfileStore.isReplacedPreset(explicitFile,"preset:dual"))
+   spatialPreset.sourceKind = "display"
+   precondition(spatialPreset.selectedScaler == ScalerSelection.metalFX)
+   spatialPreset.selectedScaler = "apple.low-sr"
+   let manualApple = try saved(spatialPreset)
+   precondition(manualApple.selectedScaler == "apple.low-sr")
+   preset.applyDualPreset(efficient: false, metalFX: false)
+   precondition(preset.matchesDisplay == (kind == "file"))
+   precondition(preset.canUseSpatialFallback == (kind != "file"))
+   precondition(preset.tierID == (kind == "file" ? "auto" : "custom") && preset.rate == .multiplier(2))
+   let reopened = try saved(preset)
+   precondition(reopened == preset)
+   guard kind != "file" else { continue }
+   for change: (inout EnhancementProfile) -> Void in [
+    { $0.interpolationEnabled = false }, { $0.scaleEnabled = false }, { $0.tierID = "auto" },
+    { $0.rate = .multiplier(4) }, { $0.interpolationEngineID = "rife.metal" }, { $0.interpolationEngineID = "apple.frc" },
+    { $0.liveContent = .game }, { $0.liveContent = .other }, { $0.srInputPreset = 720 }, { $0.srInputPreset = 1080 },
+    { $0.selectedScaler = "apple.video-sr" }, { $0.selectedScaler = ScalerSelection.metalFX },
+    { $0.outputWidth = 2880; $0.outputHeight = 1620 }, { $0.efficientScaling = true }
+   ] {
+    var other = preset
+    change(&other)
+    precondition(!other.canUseSpatialFallback)
+   }
+   preset.tierID = "auto"
+   let match = try saved(preset)
+   precondition(match.matchesDisplay && !match.canUseSpatialFallback && match.effectiveSRInput == -1)
+  }
   var light = EnhancementProfile(); light.applyDualPreset(efficient: true)
   precondition(light.lowLatencyProcessingPreset == 720 && light.effectiveSRInput == 480 && light.tierID == "auto")
  }
 
  @MainActor static func main() throws {
+  var warm = EnhancementProfile()
+  warm.sourceKind = "file"; warm.scaleEnabled = true
+  warm.scaleEngineID = "apple.low-sr"; warm.interpolationEngineID = "apple.lowlatency"
+  precondition(warm.canPrewarmFileAppleSR)
+  warm.interpolationEnabled = false
+  precondition(warm.canPrewarmFileAppleSR && !warm.canPrewarmFileInterpolation)
+  warm.interpolationEnabled = true
+  for kind in ["display", "window"] {
+   var other = warm; other.sourceKind = kind
+   precondition(!other.canPrewarmFileAppleSR && !other.canPrewarmFileInterpolation)
+  }
+  var manual = warm; manual.outputWidth = 1920; manual.outputHeight = 1080
+  precondition(!manual.canPrewarmFileAppleSR)
+  var efficient = warm; efficient.efficientScaling = true
+  precondition(!efficient.canPrewarmFileAppleSR)
+  var otherEngine = warm; otherEngine.interpolationEngineID = "rife.metal"
+  precondition(!otherEngine.canPrewarmFileAppleSR && !otherEngine.canPrewarmFileInterpolation)
+  var metalWarm = warm
+  metalWarm.scaleEngineID = "metalfx.spatial"
+  precondition(metalWarm.canPrewarmFileInterpolation && !metalWarm.canPrewarmFileAppleSR)
+  metalWarm.scaleEnabled = false
+  precondition(metalWarm.canPrewarmFileInterpolation && !metalWarm.canPrewarmFileAppleSR)
+  metalWarm.interpolationEnabled = false
+  precondition(!metalWarm.canPrewarmFileInterpolation && !metalWarm.canPrewarmFileAppleSR)
+  warm.scaleEnabled = false; precondition(!warm.canPrewarmFileAppleSR)
+  warm.scaleEnabled = true; warm.scaleEngineID = "apple.video-sr"
+  precondition(!warm.canPrewarmFileAppleSR)
+
   PerformanceTier.testTier = .medium
   if #available(macOS 26.0, *) {
    VTLowLatencyFrameInterpolationConfiguration.isSupported = true
    try tiers()
    let appleDefault = EnhancementProfile()
+   for kind in ["window", "display"] {
+    for content in [LiveContent.video, .other] {
+     var automatic = appleDefault
+     automatic.sourceKind = kind; automatic.liveContent = content; automatic.scaleEnabled = true
+     precondition(automatic.preservesLiveVideoDetail && automatic.preservesAppleSRInput)
+     precondition(automatic.effectiveSRInput == -1 && automatic.manualSRInput == 0)
+     var sized = automatic
+     sized.outputWidth = 2560; sized.outputHeight = 1440
+     precondition(sized.effectiveSRInput == 0 && sized.preservesAppleSRInput)
+     let visibleInput = sized.effectiveSRInput
+     sized.liveContent = .game
+     sized.readScaler(engineIndex: 0, inputIndex: 0, displayedFor: kind, previousInput: visibleInput)
+     precondition(sized.srInputPreset == -1 && sized.effectiveSRInput == 720)
+     sized.liveContent = content
+     sized.outputWidth = 0; sized.outputHeight = 0
+     precondition(sized == automatic && sized.effectiveSRInput == -1)
+     for cap in [0, 480, 720, 1080] {
+      var manual = automatic; manual.srInputPreset = cap
+      let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(manual), fallbackName: "manual")!
+      precondition(restored.srInputPreset == cap && restored.effectiveSRInput == cap && restored.manualSRInput == cap)
+      precondition(restored.preservesAppleSRInput == (cap == 0))
+     }
+     for change: (inout EnhancementProfile) -> Void in [
+      { $0.liveContent = .game }, { $0.liveContent = .predictiveGame }, { $0.interpolationEnabled = false },
+      { $0.interpolationEngineID = "apple.frc" }, { $0.lowLatencyProcessingPreset = 720 }
+     ] {
+      var adaptive = automatic; change(&adaptive)
+      precondition(!adaptive.preservesLiveVideoDetail && !adaptive.preservesAppleSRInput)
+      precondition(adaptive.effectiveSRInput == -1 && adaptive.manualSRInput == 720)
+     }
+     var light = automatic; light.efficientScaling = true
+     precondition(light.effectiveSRInput == 480 && !light.preservesAppleSRInput)
+    }
+   }
+   var fileSR = appleDefault
+   fileSR.sourceKind = "file"; fileSR.scaleEnabled = true; fileSR.srInputPreset = 720
+   for enabled in [true, false] {
+    fileSR.interpolationEnabled = enabled
+    precondition(!fileSR.preservesLiveVideoDetail && fileSR.preservesAppleSRInput && fileSR.effectiveSRInput == 0)
+    fileSR.efficientScaling = true
+    precondition(!fileSR.preservesAppleSRInput && fileSR.effectiveSRInput == 480)
+    fileSR.efficientScaling = nil
+   }
    precondition(appleDefault.interpolationEngineID == "apple.lowlatency" && appleDefault.modelID == "vt.llfi.temporal.1"
      && appleDefault.interpolationQuality == "normal" && appleDefault.rate == .multiplier(2)
      && !appleDefault.scaleEnabled && appleDefault.usesAutomaticVideoCadence
@@ -226,9 +397,11 @@ private final class SourceSizeControls {
    precondition(restoredODF.interpolationEngineID == "rife.metal" && restoredODF.modelID == "rife-v4.25",
      "Changing factory defaults must preserve an explicit saved ODF engine")
   }
+  precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: false, game: true) == [2])
   precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: false) == [2] &&
                WorkbenchRate.segments(engine: "apple.lowlatency", source: "file", matching: true) == [WorkbenchRate.displayTag, 2])
   for source in ["display", "window"] {
+   precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: false, game: true) == [2,3,4])
    precondition(WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: false) == [2,4] &&
                 WorkbenchRate.segments(engine: "apple.lowlatency", source: source, matching: true) == [WorkbenchRate.displayTag, 2, 4])
   }
@@ -261,6 +434,46 @@ private final class SourceSizeControls {
   picture.observe(["epochScheduled": 100, "nativeBudgetSkippedPhases": 50], now: 4)
   precondition(picture.cause == .smooth && LiveHealth(missed: 0.1, latencyMs: 80).cause != .smooth)
   precondition(LiveHealth(missed: -1, latencyMs: 80).text(chinese: false) == "Latency 80 ms")
+  var gameHealth = LiveHealth()
+  var gameTimes: [String: Any] = ["captureToDisplayMedianMs": 55.0, "favorsLatency": true]
+  gameHealth.observe(gameTimes, now: 1)
+  precondition(gameHealth.latencyMs == nil)
+  gameTimes["gameSourceToDisplayMs"] = 91.0
+  gameHealth.observe(gameTimes, now: 2)
+  precondition(gameHealth.text(chinese: true) == "原画上屏 91 毫秒")
+  precondition(gameHealth.text(chinese: false) == "Original to screen 91 ms")
+  for key in ["snapshotStale", "outputPresentationUntimed"] {
+   gameTimes[key] = true
+   gameHealth.observe(gameTimes, now: 3)
+   precondition(gameHealth.latencyMs == nil)
+   gameTimes[key] = nil
+  }
+  var missingOriginal = LiveHealth()
+  gameTimes["epochScheduled"] = 20
+  missingOriginal.observe(gameTimes, now: 0)
+  gameTimes["epochScheduled"] = 100
+  gameTimes["gameOriginalShortfall"] = true
+  missingOriginal.observe(gameTimes, now: 3)
+  precondition(missingOriginal.text(chinese: true) == "原画上屏 91 毫秒 · 部分原帧未上屏")
+  precondition(missingOriginal.text(chinese: false) == "Original to screen 91 ms · Missed originals")
+  for key in ["snapshotStale", "outputPresentationUntimed", "nativeBudgetActive"] {
+   gameTimes[key] = true
+   missingOriginal.observe(gameTimes, now: 3.1)
+   precondition(!missingOriginal.text(chinese: false).contains("Missed originals"))
+   gameTimes[key] = nil
+  }
+  gameTimes["epochScheduled"] = nil
+  gameTimes["favorsLatency"] = false
+  gameHealth.observe(gameTimes, now: 4)
+  precondition(gameHealth.text(chinese: false) == "Latency 55 ms")
+  picture.observe(["epochScheduled": 140, "intervalP95Ms": 16.7, "intervalMaxMs": 300.0], now: 4.5)
+  precondition(picture.text(chinese: false) == "Longest gap 300 ms")
+  picture.observe(["epochScheduled": 160, "intervalP95Ms": 66.7, "intervalMaxMs": 100.0], now: 5)
+  precondition(picture.text(chinese: false) == "Smooth")
+  picture.observe(["epochScheduled": 180, "intervalP95Ms": 16.7, "intervalMaxMs": 300.0, "outputPresentationUntimed": true], now: 5.1)
+  precondition(!picture.text(chinese: false).contains("300"))
+  picture.observe(["epochScheduled": 200, "epochDeadline": 20], now: 5.2)
+  precondition(picture.cause == .compute && !picture.text(chinese: true).contains("算不过来"))
   precondition(WorkbenchRate.fileAllows(.multiplier(4), input: 24))
   VTLowLatencyFrameInterpolationConfiguration.isSupported = false
   let unsupported = EnhancementProfile()
@@ -285,21 +498,31 @@ private final class SourceSizeControls {
    precondition(failedPreview.statusLabel.stringValue == "Previewing the original · Pending ODF-VFI X2",
      "A recovered raw preview must show enabled settings even when the form matches the baseline")
   }
+  try liveLooks()
   let scalePreview = WorkbenchActionControls()
   scalePreview.capture.running = true
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = true
-  for scaler in AppleSRSelection.ids {
+  for scaler in ScalerSelection.ids {
    scalePreview.profile.scaleEngineID = scaler
    scalePreview.applied = scalePreview.profile
    scalePreview.refreshPlanLabel()
-   let expected = "Previewing the original · Pending " + AppleSRSelection.title(scaler)
+   let expected = "Previewing the original · Pending " + ScalerSelection.title(scaler)
    precondition(scalePreview.statusLabel.stringValue == expected && !scalePreview.hasPendingFormChanges,
      "Scale-only preview must name the enabled scaler and omit the disabled interpolation engine and rate")
   }
   scalePreview.profile.interpolationEnabled = true
   scalePreview.refreshPlanLabel()
-  precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + AppleSRSelection.title(scalePreview.profile.scaleEngineID)))
+  precondition(scalePreview.statusLabel.stringValue.contains("ODF-VFI X2 + " + ScalerSelection.title(scalePreview.profile.scaleEngineID)))
+  scalePreview.profile.outputWidth = 3842
+  scalePreview.profile.outputHeight = 2160
+  scalePreview.refreshPlanLabel()
+  precondition(scalePreview.statusLabel.stringValue == WorkbenchDimensionPolicy.advice,
+               "A pending plan must not hide the reason its Apply button is disabled")
+  scalePreview.profile.outputWidth = 0
+  scalePreview.profile.outputHeight = 0
+  scalePreview.refreshPlanLabel()
+  precondition(scalePreview.statusLabel.stringValue.contains("Pending"))
   scalePreview.profile.interpolationEnabled = false
   scalePreview.profile.scaleEnabled = false
   scalePreview.applied = scalePreview.profile
@@ -473,9 +696,21 @@ private final class SourceSizeControls {
   summary.lastStatsReceipt = ProcessInfo.processInfo.systemUptime
   summary.updateRateSummary()
   precondition(summary.rateSummary.stringValue == "Target Match display · Detecting…")
+  summary.lastStats["videoUsingCaptureTiming"] = true
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue == "Target Match display")
+  summary.lastStats["videoUsingCaptureTiming"] = false
   summary.lastStats["detectedVideoFPS"] = 24
   summary.updateRateSummary()
   precondition(summary.rateSummary.stringValue.contains("≈24 → 60 FPS"), "A movie follows the display's own rhythm")
+  summary.lastStats["matchedTargetFPS"] = 48.0
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("≈24 → 48 FPS"), "Live fallback matches the overlay")
+  summary.hasPendingFormChanges = true
+  summary.updateRateSummary()
+  precondition(summary.rateSummary.stringValue.contains("≈24 → 60 FPS"), "Unapplied changes show the requested rate")
+  summary.hasPendingFormChanges = false
+  summary.lastStats.removeValue(forKey: "matchedTargetFPS")
   summary.profile.tierID = "custom"
   summary.profile.rate = .multiplier(4)
   summary.updateRateSummary()
@@ -512,11 +747,123 @@ private final class SourceSizeControls {
   live.refreshPlanLabel()
   precondition(live.statusLabel.stringValue == "Generating frames and upscaling",
                "A late capture callback must not describe an active plan as preview")
+  let ordinary = live.applied
+  live.applied.liveContent = .predictiveGame
+  live.applied.selectedScaler = ScalerSelection.metalFX
+  live.lastStats["predictionEnabled"] = true
+  live.lastStats["predictedFrames"] = 999
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Waiting for predictable motion", "Lifetime generation is not current presentation")
+  live.lastStats["recentPredictedPresented"] = 8
+  live.lastStats["recentInterpolatedPresented"] = 4
+  live.refreshActions()
+  let recentGameFrames = "Last 2s · 8 predicted · 4 interpolated"
+  precondition(live.statusLabel.stringValue == recentGameFrames)
+  // A mixed 4× timeline stays at 4× while shedding interpolation work.
+  // Cumulative skipped phases must not leave the warning on after recovery.
+  let normalStats = live.lastStats
+  live.applied.tierID = "custom"
+  live.applied.rate = .multiplier(4)
+  live.applied.predictionPercent = 50
+  live.lastStats["favorsLatency"] = true
+  live.lastStats["rateRequestedMultiplier"] = 4
+  live.lastStats["rateEffectiveMultiplier"] = 4
+  live.lastStats["gameMixedSkippedPhases"] = 30
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == recentGameFrames)
+  live.lastStats["gameMixedRelief"] = true
+  live.refreshActions()
+  let relief = live.statusLabel.stringValue
+  precondition(relief == "High load · Adding fewer frames")
+  precondition(EnhancementText.translated(relief, chinese: true) == "负载较高，暂时减少插帧")
+  live.lastStats["predictionEnabled"] = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Prediction stopped. Standard game interpolation resumed.")
+  live.lastStats["predictionEnabled"] = true
+  live.lastStats["rateEffectiveMultiplier"] = 2
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.contains("retry 4×"))
+  live.lastStats["rateEffectiveMultiplier"] = 4
+  live.lastStats["nativeBudgetActive"] = true
+  live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Native frame rate")
+  live.lastStats["nativeBudgetActive"] = false
+  live.processor.resolvedPlan.scaleActive = true
+  live.statusLabel.stringValue = "Preparation failed"
+  live.statusLabel.textColor = .systemRed
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Preparation failed")
+  live.statusLabel.textColor = .labelColor
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == relief)
+  live.lastStats["gameMixedRelief"] = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == recentGameFrames)
+  live.lastStats = normalStats
+  live.applied = ordinary
+  let timingSample: [String: Any] = ["gameProcessingMs": 3.2, "mouseToPresentMs": 18.5, "mouseMonitorActive": true]
+  var recent = timingSample
+  recent["gameSourceToDisplayMs"] = 87.1
+  recent["gameSourceToDisplayP95Ms"] = 105.3
+  recent["gameSourceSamples"] = 19
+  precondition(GameFrameMetrics.text(recent, measure: false).contains("87.1 ms"))
+  precondition(!GameFrameMetrics.text(recent, measure: false).contains("P95"))
+  recent["gameSourceSamples"] = 20
+  let timed = GameFrameMetrics.text(recent, measure: false)
+  precondition(timed.contains("P95 105.3 ms") && timed.contains("3.2 ms") && !timed.contains("18.5 ms"))
+  recent["snapshotStale"] = true
+  precondition(GameFrameMetrics.text(recent, measure: true).isEmpty)
+  recent["snapshotStale"] = false
+  recent["outputPresentationUntimed"] = true
+  precondition(GameFrameMetrics.text(recent, measure: true).isEmpty)
+  precondition(GameFrameMetrics.text(timingSample, measure: true).contains("18.5 ms"))
+  precondition(!GameFrameMetrics.text(timingSample, measure: false).contains("18.5 ms"))
+  precondition(GameFrameMetrics.text(["mouseToPresentMs": -1.0, "mouseMonitorActive": true], measure: true).contains("No recent click"))
+  precondition(GameFrameMetrics.text(["mouseToPresentMs": 18.5], measure: true).contains("Inactive"))
+  let gameTranslationCount = EnhancementText.pairs.count
+  for i in 0..<120 {
+   _ = GameFrameMetrics.text(["gameProcessingMs": Double(i), "mouseToPresentMs": Double(i + 20), "mouseMonitorActive": true], measure: true)
+  }
+  precondition(EnhancementText.pairs.count == gameTranslationCount, "Live timing must not retain per-sample translations")
+  live.applied.tierID = "custom"
+  live.applied.srInputPreset = -1
+  live.processor.resolvedPlan.scaleEngineID = ScalerSelection.metalFX
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation · MetalFX spatial upscaling")
+  live.lastStats["nativeBudgetActive"] = true
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "MetalFX spatial upscaling")
+  live.lastStats.removeValue(forKey: "nativeBudgetActive")
+  live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.processor.resolvedPlan.scaleActive = true
+  live.applied.srInputPreset = 1080
+  live.refreshActions()
+  precondition(!live.statusLabel.stringValue.contains("MetalFX"))
+  live.applied.srInputPreset = -1
+  live.processor.resolvedPlan.scaleEngineID = "apple.low-sr"
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Generating frames and upscaling")
+  live.applied = ordinary
   live.lastStats["detectedVideoFPS"] = 0
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Detecting frame rate…")
   live.lastStats["detectedVideoFPS"] = 24
   live.processor.resolvedPlan.scaleActive = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.lastStats["favorsLatency"] = true
+  live.lastStats["rateRequestedMultiplier"] = 4
+  live.lastStats["rateEffectiveMultiplier"] = 2
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.contains("retry 4×"))
+  live.lastStats["rateRequestedMultiplier"] = 3
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.contains("retry 3×"))
+  live.lastStats["rateRequestedMultiplier"] = 4
+  live.lastStats["rateEffectiveMultiplier"] = 4
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Frame generation on")
   live.lastStats["nativeBudgetActive"] = true
@@ -587,6 +934,93 @@ private final class SourceSizeControls {
   protectedDisplay.refreshPlanLabel()
   precondition(protectedDisplay.statusLabel.stringValue == "Frame generation · Original size")
   precondition(protectedDisplay.stopButton?.title == "Stop Enhancement")
+  // Frame generation goes on when upscaling can't, and the status says why in either language.
+  protectedDisplay.processor.resolvedPlan.scaleNote = "这台 Mac 跟不上这个尺寸的超分"
+  protectedDisplay.refreshPlanLabel()
+  precondition(protectedDisplay.statusLabel.stringValue == "Frame generation · This Mac can't upscale this size fast enough")
+  precondition(protectedDisplay.planLabel.stringValue.contains("fast enough") && protectedDisplay.statusLabel.textColor != .systemRed)
+  for note in ["这台 Mac 跟不上这个尺寸的超分", "这个画面尺寸不能超分", "超分做不出所选的输出尺寸，可改成自动",
+               "这台 Mac 用不了所选的超分", "这种画面格式不能超分", "超分没能启动，可再试一次", "超分中途停了，可再试一次"] {
+   precondition(EnhancementText.english(note) != note, "Missing English for \(note)")
+   // A movie refreshes its status every second. The reason must stay.
+   for original in [false, true] {
+    precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: original, note: note).hasSuffix(EnhancementText.runtime(note)))
+   }
+  }
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: "") == "Frame generation on")
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: true, note: "") == "Original size · Upscaling skipped")
+  precondition(EnhancementText.movieStatus(scaling: "Upscaling", interpolating: false, originalSize: false, note: "") == "Upscaling")
+
+  // A near-24 FPS file may fit the display matcher's tolerance but exceed the player's 5× limit.
+  let matchedMovie = WorkbenchActionControls()
+  matchedMovie.profile.sourceKind = "file"
+  matchedMovie.profile.interpolationEngineID = "apple.lowlatency"
+  matchedMovie.profile.tierID = "high"
+  matchedMovie.filePlayer = WorkbenchActionControls.Player()
+  for (source, hz, expected) in [(23.9, 120, 60), (23.9, 240, 80), (24000.0 / 1001, 120, 120), (24.0, 120, 120),
+                                 (60.0, 240, 240), (60.0, 300, 150)] {
+   matchedMovie.outputHz = hz
+   matchedMovie.filePlayer?.workbenchSourceFPS = source
+   matchedMovie.updateRateSummary()
+   precondition(matchedMovie.rateSummary.stringValue.hasSuffix("→ \(expected) FPS"), matchedMovie.rateSummary.stringValue)
+  }
+  matchedMovie.outputHz = 60
+  matchedMovie.filePlayer?.workbenchSourceFPS = 25
+  matchedMovie.profile.interpolationEnabled = true
+  matchedMovie.profile.scaleEnabled = true
+  matchedMovie.fileRate = .fixedFPS(numerator: 60, denominator: 1)
+  matchedMovie.fileApplied = matchedMovie.profile
+  matchedMovie.updateRateSummary()
+  precondition(matchedMovie.rateSummary.stringValue.hasSuffix("25 → 60 FPS"))
+  precondition(matchedMovie.fileScaleNote.isEmpty)
+  matchedMovie.fileScaleFailure = "这个画面尺寸不能超分"
+  precondition(matchedMovie.fileScaleNote == matchedMovie.fileScaleFailure)
+  matchedMovie.fileScaleFailure = ""
+  matchedMovie.filePlayer?.workbenchScaleTooSlow = true
+  precondition(matchedMovie.fileScaleNote.contains("High load") && matchedMovie.fileScaleNote.contains("Favor detail"))
+  matchedMovie.fileApplied?.tierID = "custom"
+  precondition(!matchedMovie.fileScaleNote.contains("Favor detail") && matchedMovie.fileScaleNote.contains("Will retry"))
+  matchedMovie.fileApplied = matchedMovie.profile
+  matchedMovie.profile.filePriorityID = "quality"
+  matchedMovie.updateRateSummary()
+  precondition(matchedMovie.rateSummary.stringValue.hasSuffix("25 → 50 FPS"))
+  precondition(matchedMovie.fileScaleNote.contains("Favor detail"), "A pending preference must not change the active status")
+  matchedMovie.fileApplied = matchedMovie.profile
+  matchedMovie.fileRate = .multiplier(2)
+  precondition(!matchedMovie.fileScaleNote.contains("Favor detail") && matchedMovie.fileScaleNote.contains("Will retry"))
+  matchedMovie.filePlayer?.workbenchScalerRetrying = true
+  precondition(matchedMovie.fileScaleNote == "Retrying upscaling")
+  matchedMovie.filePlayer?.workbenchScaleTooSlow = false
+  matchedMovie.filePlayer?.workbenchScalerRetrying = false
+  precondition(matchedMovie.fileScaleNote.isEmpty)
+  matchedMovie.profile.tierID = "custom"
+  matchedMovie.filePlayer?.workbenchSourceFPS = 23.9
+  matchedMovie.updateRateSummary()
+  precondition(matchedMovie.rateSummary.stringValue.hasSuffix("→ 47.8 FPS"))
+
+  // A Mac that can't carry 24 to 60 says what it does instead, in the target and in the status.
+  let slowMovie = WorkbenchActionControls()
+  slowMovie.profile.sourceKind = "file"
+  slowMovie.profile.interpolationEnabled = true
+  slowMovie.profile.interpolationEngineID = "apple.lowlatency"
+  slowMovie.profile.rate = .fixedFPS(numerator: 60, denominator: 1)
+  slowMovie.filePlayer = WorkbenchActionControls.Player()
+  slowMovie.fileRate = slowMovie.profile.rate
+  slowMovie.updateRateSummary()
+  precondition(slowMovie.rateSummary.stringValue.contains("24 → 60 FPS"))
+  slowMovie.filePlayer?.workbenchReducedFPS = 48
+  slowMovie.fileRateNote = "why"
+  slowMovie.updateRateSummary()
+  precondition(slowMovie.rateSummary.stringValue.contains("24 → 48 FPS") && slowMovie.rateSummary.toolTip == "why")
+  slowMovie.fileRate = .multiplier(2)
+  slowMovie.updateRateSummary()
+  precondition(slowMovie.rateSummary.stringValue.contains("24 → 60 FPS"), "A plan not applied yet keeps its own target")
+  let doubled = EnhancementText.reducedRate(from: 60, to: 47.952, source: 23.976)
+  let originals = EnhancementText.reducedRate(from: 60, to: 24, source: 24)
+  precondition(doubled.contains("60 FPS") && doubled.contains("47.95") && originals.contains("original rate"))
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: "", rate: doubled) == "Frame generation on · " + doubled)
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: false, note: "", rate: originals) == originals)
+  precondition(EnhancementText.movieStatus(scaling: "Upscaling", interpolating: false, originalSize: false, note: "", rate: originals) == "Upscaling · " + originals)
 
   let activeFile = WorkbenchActionControls()
   activeFile.profile.sourceKind = "file"
@@ -619,7 +1053,8 @@ private final class SourceSizeControls {
    baseline.sourceKind = sourceKind
    outputChanges.profile = baseline
    outputChanges.profile.outputDisplayID = 9
-   precondition(outputChanges.hasChanges(relativeTo: baseline), "Output display changes must expose Apply")
+   precondition(outputChanges.hasChanges(relativeTo: baseline) == (sourceKind == "file"),
+     "A whole display is enhanced in place, so only video files have an output display")
    outputChanges.profile = baseline
    outputChanges.profile.outputFullscreen = true
    precondition(outputChanges.hasChanges(relativeTo: baseline) == (sourceKind == "file"),
@@ -637,6 +1072,27 @@ private final class SourceSizeControls {
   followingWindow.profile.outputFullscreen = true
   precondition(!followingWindow.hasChanges(relativeTo: EnhancementProfile()),
     "Follow-window mode does not apply separate output-screen or fullscreen settings")
+  // A screen selected for the live viewer cannot move the file player or
+  // silently enable input mapping on the next launch.
+  followingWindow.profile.windowDisplayID = 41
+  precondition(!followingWindow.hasChanges(relativeTo: EnhancementProfile()))
+  let followed = followingWindow.profile
+  followingWindow.profile.windowOutputMode = "viewer"
+  precondition(followingWindow.hasChanges(relativeTo: followed) &&
+    followingWindow.profile.windowFullscreen && followingWindow.profile.presentationDisplayID == 41)
+  let fullscreenWindow = followingWindow.profile
+  followingWindow.profile.windowDisplayID = 42
+  precondition(followingWindow.hasChanges(relativeTo: fullscreenWindow))
+  followingWindow.profile.windowOutputMode = "absolute"
+  let mappedWindow = followingWindow.profile
+  let savedWindow = try! JSONEncoder().encode(mappedWindow)
+  let restoredWindow = EnhancementProfileStore.decode(savedWindow, fallbackName: "mapped")!
+  precondition(restoredWindow.windowOutputMode == "follow" && !restoredWindow.windowFullscreen &&
+    restoredWindow.windowDisplayID == 42)
+  followingWindow.profile.sourceKind = "file"
+  precondition(!followingWindow.profile.windowFullscreen && followingWindow.profile.presentationDisplayID == 9 &&
+    followingWindow.profile.outputFullscreen)
+
 
   for modelIndex in 0...1 {
    for index in [1, 2, 3] {
@@ -693,6 +1149,150 @@ private final class SourceSizeControls {
     let changes=WorkbenchActionControls(); changes.profile=timing
     var baseline=timing; baseline.automaticVideoCadence=false
     precondition(changes.hasChanges(relativeTo:baseline) == active)
+    var game=timing; game.liveContent = .game
+    let savedGame=EnhancementProfileStore.decode(try JSONEncoder().encode(game),fallbackName:"game")!
+    precondition(savedGame.liveContent == .game && savedGame.usesLowestLatency == active)
+    precondition(!savedGame.usesGamePrediction && !legacyTiming.usesGamePrediction)
+    var prediction = savedGame
+    prediction.liveContent = .predictiveGame
+    let predictive = EnhancementProfileStore.decode(try JSONEncoder().encode(prediction), fallbackName: "predict")!
+    precondition(predictive.liveContent == .predictiveGame && predictive.usesLowestLatency == active)
+    precondition(predictive.usesGamePrediction == active && !predictive.usesAutomaticVideoCadence)
+    precondition(!active || predictive.rate(onDisplayHz: 120) == .multiplier(2) && !predictive.followsDisplayRate)
+    precondition(predictive.predictionTarget == 100 && !predictive.usesMouseWarp && !predictive.measuresMouseLatency)
+    let window = active && source == "window"
+    for level in [-1, 0, 30, 100, 101] {
+     var tune = predictive
+     tune.predictionPercent = level
+     tune.mouseWarpEnabled = true
+     tune.measureMouseLatency = true
+     let roundTrip = EnhancementProfileStore.decode(try JSONEncoder().encode(tune), fallbackName:"mix")!
+     precondition(roundTrip.predictionTarget == min(max(level, 0), 100))
+     precondition(roundTrip.effectivePredictionPercent == (active ? roundTrip.predictionTarget : 0))
+     let valid = roundTrip.mouseOptions(owner: 170)
+     precondition(valid.pid == (window ? 170 : 0) && valid.warp == (window && level > 0) && valid.measure == window)
+     let none = roundTrip.mouseOptions(owner: 0)
+     precondition(none.pid == 0 && !none.warp && !none.measure)
+     var off = roundTrip
+     off.mouseSettingsBundle = "test.game"
+     off.clearMouseOptions()
+     precondition(off.mouseOptions(owner: 170).pid == 0 && off.mouseSettingsBundle == nil)
+     precondition(off.mouseWarpEnabled == nil && off.measureMouseLatency == nil)
+     precondition(off.predictionPercent == roundTrip.predictionPercent && off.liveContent == roundTrip.liveContent)
+     var zero = roundTrip
+     zero.liveContent = .game
+     precondition(!zero.usesGamePrediction && !zero.usesMouseWarp && zero.measuresMouseLatency == window)
+     zero.liveContent = .video
+     precondition(!zero.usesGamePrediction && !zero.usesMouseWarp && !zero.measuresMouseLatency)
+     applyDefaultPreset(&tune)
+     precondition(tune.predictionPercent == nil && tune.mouseWarpEnabled == nil && tune.measureMouseLatency == nil)
+    }
+    var flexible = predictive
+    precondition(flexible.adaptiveGameTarget == nil && !flexible.adaptPrediction && !flexible.useNeuralMotion)
+    flexible.gameAdaptiveRate = true
+    flexible.gameTargetFPS = 120
+    flexible.automaticPrediction = true
+    flexible.neuralMotion = true
+    if active {
+     precondition(flexible.adaptiveGameTarget == 120 && flexible.adaptPrediction && flexible.useNeuralMotion)
+     precondition(flexible.gameGoalLabel(displayHz: 60)?.contains("60 FPS") == true)
+     precondition(flexible.gameGoalLabel(displayHz: 144)?.contains("120 FPS") == true)
+     precondition(EnhancementProfile.gameLimitValue("　４８ ") == 48)
+     precondition(EnhancementProfile.gameLimitValue(" 72\n") == 72)
+     for text in ["", "29", "241", "1e2", "+45", "45.5", "48 FPS", "4 5", "99999999999999999999999"] {
+      precondition(EnhancementProfile.gameLimitValue(text) == nil)
+     }
+     for cap in [30, 45, 48, 72, 119, 239, 240] {
+      flexible.chooseGameOutput(cap)
+      precondition(flexible.adaptiveGameTarget == cap)
+      precondition(flexible.gameGoalLabel(displayHz: 144)?.contains("\(min(144, cap)) FPS") == true)
+      let saved = try JSONEncoder().encode(flexible)
+      let reopened = try JSONDecoder().decode(EnhancementProfile.self, from: saved)
+      precondition(reopened.adaptiveGameTarget == cap && reopened.automaticPrediction == true)
+     }
+     for invalid in [1, 29, 241, Int.max] {
+      flexible.gameTargetFPS = invalid
+      precondition(flexible.adaptiveGameTarget == 0)
+     }
+     flexible.gameTargetFPS = -1
+     precondition(flexible.adaptiveGameTarget == 0)
+     flexible.tierID = "custom"
+     flexible.rate = .multiplier(4)
+     precondition(flexible.adaptiveGameTarget == nil && flexible.adaptPrediction && flexible.useNeuralMotion)
+     var manual = flexible
+     manual.pickRate(.multiplier(2), shown: .multiplier(4))
+     precondition(manual.adaptiveGameTarget == nil && manual.gameAdaptiveRate == nil && manual.gameTargetFPS == nil)
+     flexible.chooseGameOutput(120)
+     precondition(flexible.adaptiveGameTarget == 120 && flexible.rate(onDisplayHz: 120) == .multiplier(2))
+     flexible.chooseGameOutput(nil)
+     precondition(flexible.adaptiveGameTarget == nil && flexible.gameTargetFPS == nil && flexible.gameAdaptiveRate == nil)
+    }
+    applyDefaultPreset(&flexible)
+    precondition(flexible.automaticPrediction == nil && flexible.neuralMotion == nil &&
+       flexible.gameAdaptiveRate == nil && flexible.gameTargetFPS == nil)
+    var joint = predictive
+    joint.scaleEnabled = true
+    for id in ScalerSelection.ids {
+     joint.selectedScaler = id
+     precondition(joint.usesGamePrediction == (active && ScalerSelection.spatial.contains(id)))
+    }
+    let options = WorkbenchActionControls()
+    options.capture.captureCapFPS = predictive.effectiveCaptureLimit
+    options.profile = predictive
+    options.profile.predictionPercent = 50
+    precondition(options.hasChanges(relativeTo: predictive) == active)
+    options.profile = predictive
+    options.profile.measureMouseLatency = true
+    precondition(options.hasChanges(relativeTo: predictive) == window)
+    options.profile = predictive
+    options.profile.mouseWarpEnabled = true
+    precondition(options.hasChanges(relativeTo: predictive) == window)
+    options.matchingGameSource = false
+    precondition(!options.hasChanges(relativeTo: predictive), "A different game does not inherit mouse authorization")
+    prediction.scaleEnabled = true
+    precondition(!prediction.usesGamePrediction && prediction.usesLowestLatency == active)
+    prediction.scaleEnabled = false
+    prediction.tierID = "custom"
+    for factor in [3, 4] {
+     prediction.rate = .multiplier(factor)
+     precondition(prediction.usesGamePrediction == active)
+     if active {
+      var fixed = prediction
+      fixed.predictionPercent = 80
+      let reopened = EnhancementProfileStore.decode(try JSONEncoder().encode(fixed), fallbackName: "fixed")!
+      precondition(reopened.effectivePredictionPercent == 80 && reopened.adaptiveGameTarget == nil)
+      precondition(reopened.rate(onDisplayHz: 60) == .multiplier(factor) && !reopened.followsDisplayRate)
+      precondition(reopened.modelID == "vt.llfi.temporal.2")
+      fixed.scaleEnabled = true
+      fixed.selectedScaler = ScalerSelection.metalFX
+      precondition(fixed.usesGamePrediction)
+      fixed.selectedScaler = "apple.low-sr"
+      precondition(!fixed.usesGamePrediction)
+      fixed = reopened
+      fixed.liveContent = .game
+      LiveEngineSelection.normalize(&fixed)
+      precondition(!fixed.usesGamePrediction && fixed.rate == .multiplier(factor))
+      fixed.liveContent = .video
+      LiveEngineSelection.normalize(&fixed)
+      precondition(fixed.rate == .multiplier(factor == 3 ? 2 : 4))
+      fixed = reopened
+      fixed.sourceKind = "file"
+      LiveEngineSelection.normalize(&fixed)
+      precondition(!fixed.usesGamePrediction && fixed.rate == .multiplier(2))
+      fixed = reopened
+      fixed.predictionPercent = 0
+      precondition(!fixed.usesGamePrediction && !fixed.usesMouseWarp && !fixed.adaptPrediction)
+     }
+    }
+    prediction.rate = .multiplier(2)
+    precondition(prediction.usesGamePrediction == active)
+    prediction.interpolationEnabled = false
+    precondition(!prediction.usesGamePrediction)
+    prediction.liveContent = .game
+    precondition(prediction.predictsGameFrames == nil)
+    precondition(!savedGame.usesAutomaticVideoCadence && !savedGame.matchesDisplay || source == "file")
+    precondition(savedGame.effectiveCaptureLimit == 30 && changes.hasChanges(relativeTo:game) == active)
+    precondition(baseline.liveContent == .other && !baseline.usesLowestLatency)
     var smaller=timing; smaller.lowLatencyProcessingPreset=720
     let detail=EnhancementProfileStore.decode(try JSONEncoder().encode(smaller),fallbackName:"detail")!
     precondition(detail.lowLatencyProcessingPreset == 720, "Processing budget must survive saving")
@@ -776,6 +1376,47 @@ private final class SourceSizeControls {
   precondition(WorkbenchDimensionPolicy.value("1920") == 1920 && WorkbenchDimensionPolicy.value(" 1081 ") == 1080)
   for invalid in ["", "—", "abc", "-2", "1", "99999999999999999999999999", "3.5"] { precondition(WorkbenchDimensionPolicy.value(invalid) == nil) }
   precondition(WorkbenchDimensionPolicy.text(0) == "—" && WorkbenchDimensionPolicy.text(1920) == "1920")
+  precondition(WorkbenchDimensionPolicy.value("3841") == 3841)
+  precondition(WorkbenchDimensionPolicy.value("2161", maximum: WorkbenchDimensionPolicy.maxHeight) == 2161)
+  for source in ["window", "display", "file"] {
+   let controls = WorkbenchActionControls()
+   controls.activeSourceKind = source
+   controls.capture.target = 1
+   if source == "file" { controls.filePlayer = WorkbenchActionControls.Player() }
+   controls.profile.sourceKind = source
+   controls.profile.scaleEnabled = true
+   controls.profile.interpolationEnabled = false
+   for (width,height) in [(3842,2160), (3840,2162), (0,1080), (1920,0), (1920,1079), (2147483648,1080), (1920, Int.max)] {
+    controls.profile.outputWidth = width
+    controls.profile.outputHeight = height
+    let data = try JSONEncoder().encode(controls.profile)
+    controls.profile = EnhancementProfileStore.decode(data, fallbackName: "size")!
+    precondition(controls.profile.outputWidth == width && controls.profile.outputHeight == height)
+    controls.refreshActions()
+    precondition(controls.startButton?.isEnabled == false && controls.startButton?.keyEquivalent == "",
+                 "Invalid saved sizes must not reach the scaler")
+    precondition(controls.startButton?.toolTip?.contains("3840") == true)
+    controls.triggerStart()
+    controls.triggerDelayedStart()
+    precondition(controls.selectedStarts == 0 && controls.delayedStarts == 0)
+    precondition(WorkbenchDimensionPolicy.output(controls.profile) == nil)
+    if source == "window" { precondition(controls.delayedStartButton?.isEnabled == false) }
+   }
+   controls.profile.scaleEnabled = false
+   controls.profile.interpolationEnabled = true
+   controls.refreshActions()
+   precondition(WorkbenchDimensionPolicy.output(controls.profile)?.width == 0)
+   precondition(controls.startButton?.isEnabled == true, "A disabled scaler must ignore its old dimensions")
+   controls.profile.scaleEnabled = true
+   for (width,height) in [(3840,2160), (0,0)] {
+    controls.profile.outputWidth = width
+    controls.profile.outputHeight = height
+    controls.refreshActions()
+    let output = WorkbenchDimensionPolicy.output(controls.profile)!
+    precondition(output.width == width && output.height == height)
+    precondition(controls.startButton?.isEnabled == true && !controls.statusLabel.stringValue.contains("3840"))
+   }
+  }
   let temp=FileManager.default.temporaryDirectory.appendingPathComponent("odf-config-contract-"+UUID().uuidString)
   try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true)
   defer { try? FileManager.default.removeItem(at:temp) }
@@ -785,6 +1426,7 @@ private final class SourceSizeControls {
    let factory = EnhancementProfileStore.load()
    precondition(factory.sourceKind == "window" && factory.usesAutomaticVideoCadence
      && factory.rate == .multiplier(2) && factory.lowLatencyProcessingPreset == 0 && !factory.scaleEnabled)
+   precondition(factory.selectedScaler == (ScalerSelection.supportsMetalFX ? ScalerSelection.metalFX : "apple.low-sr"))
    var manual = factory
    manual.automaticVideoCadence = false; manual.captureLimit = "30"; manual.lowLatencyProcessingPreset = 720
    manual.configID = "preset:default"
@@ -813,7 +1455,81 @@ private final class SourceSizeControls {
    dual.applyDualPreset(efficient: false)
    precondition(dual.scaleEnabled && dual.interpolationEnabled && dual.rate == .multiplier(2))
    precondition(dual.scaleEngineID == "apple.low-sr" && dual.sourceWindowPreset == 0)
-   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == 720)
+   let liveFX = ScalerSelection.supportsMetalFX
+   precondition(dual.fileScaleVariant == "none" && dual.effectiveSRInput == (source == "file" || liveFX ? 0 : -1))
+   precondition(dual.selectedScaler == (liveFX ? ScalerSelection.metalFX : "apple.low-sr"))
+   let automatic = EnhancementProfileStore.decode(try JSONEncoder().encode(dual), fallbackName: "dual")
+   precondition(automatic == dual)
+   var cleanup = dual
+   cleanup.applyDualPreset(efficient: false, metalFX: true)
+   let index = ScalerSelection.popupIndex(ScalerSelection.metalFX)
+   let other = source == "file" ? "window" : "file"
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: other, denoisingIndex: 3)
+   precondition(cleanup.metalFXDenoising == "none")
+   let baseline = cleanup
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: source, denoisingIndex: 1)
+   precondition(cleanup.metalFXDenoising == "light" && cleanup.fileScaleVariant == "light")
+   let edited = WorkbenchActionControls()
+   edited.profile = cleanup
+   precondition(edited.hasChanges(relativeTo: baseline))
+   let decodedNoise = EnhancementProfileStore.decode(try JSONEncoder().encode(cleanup), fallbackName: "dual")
+   precondition(decodedNoise == cleanup)
+   cleanup.sourceKind = other
+   precondition(cleanup.metalFXDenoising == "none")
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: other, denoisingIndex: 2)
+   cleanup.sourceKind = source
+   precondition(cleanup.metalFXDenoising == "light")
+   cleanup.readScaler(engineIndex: ScalerSelection.popupIndex(ScalerSelection.lanczos),
+                      inputIndex: 0, displayedFor: source, denoisingIndex: 3)
+   precondition(cleanup.fileScaleVariant == "none")
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: source, denoisingIndex: 0)
+   precondition(cleanup.metalFXDenoising == "light")
+   cleanup.readScaler(engineIndex: index, inputIndex: 0, displayedFor: source, denoisingIndex: 0)
+   precondition(cleanup.metalFXDenoising == "none")
+   cleanup.sourceKind = other
+   precondition(cleanup.metalFXDenoising == "medium")
+   cleanup.applyDualPreset(efficient: false, metalFX: true)
+   precondition(cleanup.fileMetalFXDenoising == nil && cleanup.liveMetalFXDenoising == nil)
+   cleanup.scaleQualityID = "strong"
+   cleanup.liveMetalFXDenoising = "bad"
+   cleanup.fileMetalFXDenoising = "bad"
+   ScalerSelection.normalize(&cleanup)
+   precondition(cleanup.metalFXDenoising == "none" && cleanup.fileScaleVariant == "none")
+   var oldDual = dual
+   oldDual.fileSpatialScaler = nil
+   oldDual.presetRevision = 2
+   if ScalerSelection.supportsMetalFX {
+    precondition(EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"))
+    precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "custom:dual"))
+    var manual = oldDual
+    manual.fileSpatialScaler = ScalerSelection.lanczos
+    precondition(!EnhancementProfileStore.isReplacedPreset(manual, "preset:dual"))
+    manual = oldDual
+    manual.filePriorityID = "quality"
+    precondition(!EnhancementProfileStore.isReplacedPreset(manual, "preset:dual"))
+   }
+   oldDual.presetRevision = 1
+   oldDual.liveSpatialScaler = nil
+   oldDual.srInputPreset = 720
+   oldDual.tierID = "custom"
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"), "Keep a previously chosen fixed multiplier")
+   oldDual.tierID = "auto"
+   precondition(EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"))
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "custom:dual"))
+   oldDual.presetRevision = EnhancementProfile.currentPresetRevision
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"), "Preserve a deliberate 720p selection")
+   oldDual.presetRevision = 1
+   oldDual.srInputPreset = 1080
+   precondition(!EnhancementProfileStore.isReplacedPreset(oldDual, "preset:dual"))
+   var withSize = dual
+   withSize.selectedScaler = "apple.low-sr"
+   withSize.outputWidth = 1920
+   withSize.outputHeight = 1080
+   precondition(withSize.effectiveSRInput == (source == "file" || dual.interpolationEngineID == "apple.lowlatency" ? 0 : 720))
+   withSize.outputWidth = 0
+   withSize.outputHeight = 0
+   withSize.selectedScaler = "apple.video-sr"
+   precondition(withSize.effectiveSRInput == 720)
    let normal = dual
    dual.applyDualPreset(efficient: true)
    precondition(dual.sourceKind == source && dual.usesEfficientScaling && dual.effectiveSRInput == 480)
@@ -855,9 +1571,16 @@ private final class SourceSizeControls {
   noViewMode.removeValue(forKey: "viewMode")
   let noViewModeData = try JSONSerialization.data(withJSONObject:noViewMode)
   precondition(EnhancementProfileStore.decode(noViewModeData, fallbackName:"legacy")?.viewMode == "enhanced")
-  precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == 720 && !EnhancementProfile().scaleEnabled)
-  precondition(AppleSRSelection.ids == ["apple.low-sr", "apple.video-sr"] && AppleSRSelection.fromPopup(0) == "apple.low-sr" && AppleSRSelection.fromPopup(1) == "apple.video-sr")
-  for legacy in ["lanczos", "metalfx.spatial", "artcnn.c4f32", "artcnn.c4f16", "anime4k", "realcugan", "unknown"] {
+  precondition(EnhancementProfile().scaleEngineID == "apple.low-sr" && EnhancementProfile().srInputPreset == -1 && !EnhancementProfile().scaleEnabled)
+  precondition(ScalerSelection.ids == ["apple.low-sr", "apple.video-sr", "artcnn.c4f16", "metalfx.spatial", "lanczos", "integer", "bilinear", "edge-adaptive", "catmull-rom", "fsr1"] && ScalerSelection.fromPopup(0) == "apple.low-sr" && ScalerSelection.fromPopup(1) == "apple.video-sr")
+  let takenOver = ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.video-sr")
+  precondition(takenOver != "Upscaling" && takenOver.hasPrefix("Upscaling")
+      && ScalerSelection.status("Upscaling", running: "apple.low-sr", chosen: "apple.low-sr") == "Upscaling"
+      && ScalerSelection.status("Upscaling", running: "", chosen: "apple.video-sr") == "Upscaling")
+  for (index, id) in ScalerSelection.ids.enumerated() {
+   precondition(ScalerSelection.popupIndex(id) == index && ScalerSelection.fromPopup(index) == id)
+  }
+  for legacy in ["lanczos", "metalfx.spatial", "integer", "bilinear", "edge-adaptive", "catmull-rom", "fsr1", "artcnn.c4f32", "anime4k", "realcugan", "unknown"] {
    var profile = EnhancementProfile()
    profile.scaleEngineID = legacy; profile.scaleEnabled = true
    profile.srInputPreset = 0; profile.sourceWindowPreset = 1080
@@ -882,13 +1605,164 @@ private final class SourceSizeControls {
   }
   for source in ["window", "file"] {
    for engine in ["rife.metal", "apple.lowlatency", "apple.frc"] {
-    for scaler in AppleSRSelection.ids {
+    for scaler in ScalerSelection.ids {
      var combined = EnhancementProfile()
      combined.sourceKind = source; combined.interpolationEngineID = engine
-     combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.scaleEngineID = scaler
+     combined.tierID = "custom"; combined.rate = .multiplier(4); combined.scaleEnabled = true; combined.selectedScaler = scaler
      LiveEngineSelection.normalize(&combined)
      let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(combined), fallbackName:"combined")
-     precondition(restored == combined, "Interpolation and Apple SR choices must survive together")
+     precondition(restored == combined, "Interpolation and scaling choices must survive together")
+     if ScalerSelection.spatial.contains(scaler) {
+      if source == "file" {
+       let compatible = ScalerSelection.fileSpatial.contains(scaler)
+       precondition(combined.selectedScaler == (compatible ? scaler : "apple.low-sr") && combined.liveSpatialScaler == nil)
+       precondition(combined.hasFileSpatialScaler == compatible && !combined.usesSpatialScaler)
+      } else {
+       precondition(combined.selectedScaler == scaler && combined.effectiveSRInput == 0)
+       combined.sourceKind = "file"
+       precondition(combined.selectedScaler == "apple.low-sr" && !combined.usesSpatialScaler)
+       combined.sourceKind = "display"
+       precondition(combined.selectedScaler == scaler && combined.usesSpatialScaler)
+       combined.selectedScaler = "apple.low-sr"
+       precondition(combined.liveSpatialScaler == nil && combined.effectiveSRInput == -1)
+      }
+     }
+    }
+   }
+  }
+  // Do not describe unsupported chroma siting as a playback error or a machine load issue.
+  for (reason, detail) in [
+   ("文件 Apple 超分需要完整的 8 位 SDR 或 10 位 BT.709 SDR 视频帧及有效时间戳。", "8-bit SDR or 10-bit BT.709 SDR frame with a valid timestamp"),
+   ("文件 Apple 超分暂不支持这种色度采样位置，请保留原始画面格式。", "chroma layout. Keep the original picture format"),
+   ("文件 Apple 视频超分（逐帧实验）需要完整的 SDR 8 位 NV12、支持的 601/709 色彩和有效时间戳。", "8-bit NV12 SDR frames, BT.601 or BT.709"),
+   ("文件低延迟插帧当前需要完整的 SDR 8 位 NV12 和 BT.709 色彩。", "8-bit NV12 SDR frames with BT.709"),
+   ("文件 Lanczos 需要 SDR 的 8 位 NV12 或 10 位 BT.709 视频。", "10-bit BT.709"),
+   ("文件 Lanczos 暂不支持这种色度采样位置，请保留原始画面格式。", "chroma layout. Keep the original picture format"),
+   ("MetalFX 需要完整的 SDR 视频帧、有效时间戳和受支持的色彩标记。", "color metadata"),
+   ("10 位文件插帧需要色彩信息完整的 BT.709 SDR 视频。", "BT.709 SDR"),
+   ("文件缩放需要已呈现的 8 位 SDR 或 10 位 BT.709 SDR 视频帧。", "10-bit BT.709 SDR")
+  ] {
+   let message = EnhancementText.english(reason)
+   precondition(message.contains(detail) && !message.contains("load"))
+   precondition(EnhancementText.movieStatus(scaling: "", interpolating: true, originalSize: false, note: reason).hasSuffix(message))
+  }
+  // Manual MetalFX accepts same-size, 1–2× proportional outputs with even dimensions.
+  let hdFile = (1920, 1080)
+  for output in [(1920, 1080), (2560, 1440), (3840, 2160), (2562, 1442)] {
+   precondition(ScalerSelection.allowsFileMetalFX(source: hdFile, width: output.0, height: output.1))
+  }
+  for output in [(1280, 720), (3840, 2162), (2561, 1440), (2560, 1442), (1920, 1440)] {
+   precondition(!ScalerSelection.allowsFileMetalFX(source: hdFile, width: output.0, height: output.1))
+  }
+  precondition(!ScalerSelection.allowsFileMetalFX(source: (640, 360), width: 1920, height: 1080))
+  precondition(!ScalerSelection.allowsFileMetalFX(source: (1921, 1080), width: 2560, height: 1440))
+  precondition(!ScalerSelection.allowsFileMetalFX(source: (14, 14), width: 28, height: 28))
+  for id in ScalerSelection.fileSpatial {
+   let sameSize = ScalerSelection.fileScaleStatus(interpolating: true, running: id, chosen: id, source: hdFile, output: hdFile)
+   precondition(sameSize == EnhancementText.t("Frame generation", "正在补帧") + " · " + EnhancementText.t("Original size", "保留原尺寸"))
+   let larger = ScalerSelection.fileScaleStatus(interpolating: false, running: id, chosen: id, source: hdFile, output: (2560, 1440))
+   precondition(larger == EnhancementText.t("Upscaling", "正在超分"))
+  }
+  let retryNote = EnhancementText.t("Original size · Will retry when load drops", "保留原尺寸 · 负载降低后自动重试")
+  precondition(EnhancementText.movieStatus(scaling: "", interpolating: false, originalSize: true, note: retryNote) == retryNote)
+  // New file scaler choices never activate old experimental spatial IDs.
+  for id in ["apple.low-sr", "metalfx.spatial", "lanczos"] {
+   var movie = EnhancementProfile()
+   movie.sourceKind = "file"
+   movie.liveSpatialScaler = ScalerSelection.integer
+   movie.interpolationEngineID = "apple.lowlatency"
+   movie.interpolationEnabled = true
+   movie.scaleEnabled = true
+   movie.selectedScaler = id
+   LiveEngineSelection.normalize(&movie)
+   let match = RateRequest.fixedFPS(numerator: 60, denominator: 1)
+   precondition(movie.canChooseFilePriority && movie.filePriority == "balanced")
+   precondition(movie.fileRate(matching: match, input: 25) == match)
+   for priority in ["quality", "smooth"] {
+    movie.filePriorityID = priority
+    let restored = EnhancementProfileStore.decode(try JSONEncoder().encode(movie), fallbackName: "movie")!
+    precondition(restored == movie && restored.selectedScaler == id)
+    precondition(restored.canPrewarmFileAppleSR == (id == "apple.low-sr"))
+    precondition(restored.filePriority == priority)
+    precondition(restored.fileRate(matching: match, input: 25) == (priority == "quality" ? .multiplier(2) : match))
+    precondition(restored.fileRate(matching: match, input: 40) == match)
+    var other = restored
+    other.sourceKind = "display"
+    precondition(other.selectedScaler == ScalerSelection.integer && !other.canChooseFilePriority)
+    other.sourceKind = "file"
+    precondition(other.selectedScaler == id && other.canChooseFilePriority)
+    other.outputWidth = 2560; other.outputHeight = 1440
+    precondition(other.canChooseFilePriority && other.fileRate(matching: match, input: 25) == (priority == "quality" ? .multiplier(2) : match))
+    precondition(WorkbenchDimensionPolicy.output(other)?.width == 2560)
+    other = restored; other.tierID = "custom"; other.rate = .multiplier(2)
+    precondition(other.canChooseFilePriority && other.fileRate(matching: match, input: 25) == other.rate)
+    other = restored; other.interpolationEnabled = false
+    precondition(!other.canChooseFilePriority)
+    other = restored; other.scaleEnabled = false
+    precondition(other.canChooseFilePriority && other.fileRate(matching: match, input: 25) == (priority == "quality" ? .multiplier(2) : match))
+    other = restored; other.interpolationEngineID = "apple.frc"
+    precondition(!other.canChooseFilePriority)
+    other = restored; other.selectedScaler = "apple.video-sr"
+    precondition(other.canChooseFilePriority && !other.hasFileSpatialScaler)
+   }
+   movie.fileSpatialScaler = "unsupported"
+   movie.filePriorityID = "bad"
+   let legacy = EnhancementProfileStore.decode(try JSONEncoder().encode(movie), fallbackName: "old")!
+   precondition(legacy.fileSpatialScaler == nil && legacy.filePriority == "balanced")
+  }
+  // A reloaded spatial profile shows an inactive source-size popup. Switching
+  // back to Apple must not copy that value over an earlier input limit.
+  for source in ["window", "display"] {
+   for scaler in ScalerSelection.spatial {
+    for input in ScalerSelection.inputSizes {
+     var live = EnhancementProfile()
+     live.sourceKind = source
+     live.srInputPreset = input
+     live.scaleEnabled = true
+     live.selectedScaler = scaler
+     var restored = EnhancementProfileStore.decode(try JSONEncoder().encode(live), fallbackName: "Spatial")!
+     let hidden = ScalerSelection.inputSizes.firstIndex(of: restored.effectiveSRInput)!
+     precondition(hidden == 0 && restored.selectedScaler == scaler)
+     restored.sourceKind = "file"
+     restored.readScaler(engineIndex: ScalerSelection.popupIndex(scaler), inputIndex: hidden, displayedFor: source)
+     precondition(restored.selectedScaler == "apple.low-sr" && restored.srInputPreset == input)
+     restored.sourceKind = source
+     precondition(restored.selectedScaler == scaler)
+     let apple = ScalerSelection.popupIndex("apple.low-sr")
+     restored.readScaler(engineIndex: apple, inputIndex: hidden, displayedFor: source)
+     precondition(restored.selectedScaler == "apple.low-sr" && restored.effectiveSRInput == input)
+     restored.outputWidth = 1920
+     restored.outputHeight = 1080
+     let shown = ScalerSelection.inputSizes.firstIndex(of: restored.effectiveSRInput)!
+     restored.readScaler(engineIndex: apple, inputIndex: shown, displayedFor: source)
+     restored.outputWidth = 0
+     restored.outputHeight = 0
+     precondition(restored.effectiveSRInput == input)
+     restored.readScaler(engineIndex: apple, inputIndex: ScalerSelection.inputSizes.firstIndex(of: 480)!, displayedFor: source)
+     precondition(restored.effectiveSRInput == 480)
+    }
+   }
+  }
+  for scaler in ScalerSelection.spatial {
+   for efficient in [true, false] {
+    var toggle = EnhancementProfile()
+    toggle.applyDualPreset(efficient: false, metalFX: true)
+    toggle.selectedScaler = scaler
+    toggle.sourceKind = "file"
+    toggle.selectedScaler = "apple.low-sr"
+    toggle.outputWidth = efficient ? 0 : 1920
+    toggle.outputHeight = efficient ? 0 : 1080
+    toggle.efficientScaling = efficient ? true : nil
+    let movie = toggle
+    for source in ["window", "display"] {
+     toggle.sourceKind = source
+     try EnhancementProfileStore.save(toggle)
+     toggle = EnhancementProfileStore.load()
+     let output = WorkbenchDimensionPolicy.output(toggle)
+     precondition(toggle.selectedScaler == scaler && !toggle.usesEfficientScaling)
+     precondition(output?.width == 0 && output?.height == 0, "A file size must never constrain spatial output")
+     toggle.sourceKind = "file"
+     precondition(toggle == movie, "Switching live sources must preserve file output size and Efficient")
     }
    }
   }
@@ -991,6 +1865,42 @@ private final class SourceSizeControls {
   next.outputHeight=900;try EnhancementProfileStore.saveCurrent(next)
   precondition(EnhancementProfileStore.load().configID=="preset:film" && EnhancementProfileStore.load().outputHeight==900)
   precondition(EnhancementProfileStore.loadNamed("自定义新名")==nil && EnhancementProfileStore.loadPreset("preset:game")?.outputWidth==1600)
+  // Choosing a preset once saved it. An untouched copy from before 0.22.0 must not hide the new one, a changed one stays.
+  func reload(_ id: String, old: Bool, _ change: (inout EnhancementProfile) -> Void) throws -> EnhancementProfile? {
+   var saved = EnhancementProfile(); saved.configID = id
+   saved.interpolationEngineID = "rife.metal"; saved.modelID = "rife-v4.25"; saved.interpolationQuality = "fast"
+   saved.rate = .multiplier(2); saved.scaleEnabled = true
+   saved.srInputPreset = 720 // Factory input before 0.22.0.
+   change(&saved)
+   try EnhancementProfileStore.savePreset(saved, id: id)
+   if old {
+    let url = EnhancementProfileStore.presetDirectory().appendingPathComponent(String(id.dropFirst(7)) + ".json")
+    var object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+    object.removeValue(forKey: "presetRevision")
+    try JSONSerialization.data(withJSONObject: object).write(to: url)
+   }
+   return EnhancementProfileStore.loadPreset(id)
+  }
+  for id in ["preset:game", "preset:anime"] {
+   let untouched = try reload(id, old: true) { _ in }, chosenNow = try reload(id, old: false) { _ in }
+   precondition(untouched == nil && chosenNow != nil)
+   for change: (inout EnhancementProfile) -> Void in [{ $0.scaleEnabled = false }, { $0.outputWidth = 1920; $0.outputHeight = 1080 },
+                                                     { $0.interpolationEngineID = "apple.frc" }, { $0.srInputPreset = 1080 },
+                                                     { $0.interpolationQuality = "hq" }, { $0.sourceWindowPreset = 720 }, { $0.captureLimit = "60" },
+                                                     { $0.efficientScaling = true }] {
+    let changed = try reload(id, old: true, change)
+    precondition(changed != nil, "A preset someone changed must survive the update")
+   }
+  }
+  let other = try reload("preset:film", old: true) { _ in }
+  precondition(other != nil)
+  var animated = EnhancementProfile(); animated.scaleEngineID = ScalerSelection.animation; animated.srInputPreset = 1080
+  let animation = animated
+  applyDefaultPreset(&animated)
+  precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == -1)
+  animated = animation
+  applyNativeQualityPreset(&animated)
+  precondition(animated.scaleEngineID == "apple.low-sr" && animated.srInputPreset == 720)
   var gate=EnhancementCountdown();let first=gate.begin()!;precondition(gate.remaining==3 && gate.begin()==nil)
   precondition(gate.tick(first)==2);gate.cancel();precondition(gate.tick(first)==nil && !gate.active)
   let second=gate.begin()!;precondition(second != first && gate.tick(second)==2 && gate.tick(second)==1 && gate.tick(second)==0 && !gate.active)
@@ -1289,6 +2199,18 @@ private final class SourceSizeControls {
   precondition(FooterMetrics.processing(hd, source: (3840,2160)) == "Interpolation 1920×1080")
   precondition(FooterMetrics.processing(hd, source: (1920,1080)).isEmpty)
   precondition(FooterMetrics.processing(.zero, source: (3840,2160)).isEmpty)
+  precondition(FooterMetrics.fileCoverage(1, guided: true, reduced: 0, source: 24) == "GPU-assisted · 100% coverage")
+  precondition(FooterMetrics.fileCoverage(0.8, guided: false, reduced: 0, source: 24) == "Frame generation coverage 80%")
+  precondition(FooterMetrics.fileCoverage(1, guided: false, reduced: 48, source: 24) == "Current rate · 100% coverage")
+  precondition(FooterMetrics.fileCoverage(1, guided: true, reduced: 24, source: 24).isEmpty)
+  precondition(FooterMetrics.fileCoverage(.nan, guided: false, reduced: 0, source: 24).isEmpty)
+  let compact = FooterMetrics.fileLines(output: "Output 3840×2160", processing: "", rate: "60 FPS",
+      coverage: "GPU-assisted · 100% coverage", lag: "Video delay ≈ 45 ms", fits: { $0.count < 44 })
+  precondition(compact.text == "Output 3840×2160 · Video delay ≈ 45 ms\n60 FPS · GPU-assisted · 100% coverage")
+  precondition(!compact.detail.contains("\n") && compact.detail.contains("Video delay"))
+  let fitted = FooterMetrics.fileLines(output: "Output 3840×2160", processing: "Interpolation 1920×1080", rate: "60 FPS",
+      coverage: "90% coverage", lag: "Video delay ≈ 45 ms", fits: { $0.count < 41 })
+  precondition(fitted.text.contains("Interpolation 1920×1080") && fitted.detail.contains("Video delay"))
   let untimedOutput = FooterMetrics.output(59.5, untimed: true)
   precondition(untimedOutput.contains("—") && !untimedOutput.contains("59.5") && untimedOutput.contains("no frame timing"))
   let untimedPrimary = FooterMetrics.lines(target:"Target ≈120",output:untimedOutput,generation:"",budget:"",stalled:"",overdue:"",supplemental:[]).primary

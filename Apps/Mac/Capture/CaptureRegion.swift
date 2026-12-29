@@ -25,11 +25,12 @@ struct CaptureRegion: Equatable, Sendable {
         else { throw Failure.invalid }
         self.contentSize = contentSize
         self.scale = scale
-        // Snap inward, ignoring floating-point noise at integral pixel boundaries.
+        // Snap inward to whole points, ignoring floating-point noise. AppKit moves a window off a half
+        // point, and the picture is only shown where window and area match exactly.
         func span(_ start: CGFloat, _ end: CGFloat, _ length: CGFloat) -> (CGFloat, Int) {
-            let first = (start * length * scale).nextDown.nextDown.rounded(.up)
-            let last = (end * length * scale).nextUp.nextUp.rounded(.down)
-            return (first / scale, Int(last - first) & ~1)
+            let first = (start * length).nextDown.nextDown.rounded(.up)
+            let last = (end * length).nextUp.nextUp.rounded(.down)
+            return (first, Int((last - first) * scale) & ~1)
         }
         let (x, w) = span(region.minX, region.maxX, contentSize.width)
         let (y, h) = span(region.minY, region.maxY, contentSize.height)

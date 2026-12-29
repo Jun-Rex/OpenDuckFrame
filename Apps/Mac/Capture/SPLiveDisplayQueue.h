@@ -41,6 +41,7 @@ struct DisplayQueueFrame {
     uint64_t frameID = 0;
     bool counts = true;
     bool redraw = false;
+    bool synthetic = false;
 };
 
 constexpr std::size_t displayQueueCapacity = 4;
@@ -105,7 +106,8 @@ inline bool canReplaceDisplaySlot(DisplaySlotWindow slot, DisplaySlotContext cur
 inline int64_t displayPreparationLeadNs(DisplaySlotWindow slot) {
     // Preparation only: preserve the old floor and add handoff room to the
     // observed display-minus-submission-deadline interval, never to callback time.
-    const int64_t observed = slot.displayNs > slot.deadlineNs ? slot.displayNs - slot.deadlineNs + 2000000 : 0;
+    const int64_t handoff = displaySlotSelectionGuardNs(slot) + 1000000;
+    const int64_t observed = slot.displayNs > slot.deadlineNs ? slot.displayNs - slot.deadlineNs + handoff : 0;
     return observed > 16000000 ? observed : 16000000;
 }
 

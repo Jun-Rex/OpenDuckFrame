@@ -1,5 +1,7 @@
 #include "SPMetalRenderer.h"
 #include "SPFileLanczosScaler.h"
+#include "SPFileMetalFXScaler.h"
+#include "SPFileSDRInput.hpp"
 #include "SPFileAppleVideoSRScaler.h"
 #include "ShaderSource.h"
 #include "SPDoviRPU.hpp"
@@ -77,6 +79,8 @@ static constexpr bool spOutputConfigNeedsTransition(bool displayEdrCapable, bool
     return desired == 0 && sp::spSDRLayerTagKey(sourceGamut, transfer, hasHdr) != appliedTagKey;
 }
 static constexpr int kSPTag709 = sp::spSDRLayerTagKey(sp::kSPGamutBT709, sp::kSPTransferBT709, false);
+// The shader's SDR transfer and gamut are independent of drawable precision.
+static constexpr uint32_t kSPSpecSDR10 = 1u << 19;
 static_assert(spOutputConfigNeedsTransition(false, false, 0, false, sp::kSPGamutP3, sp::kSPTransferBT709, kSPTag709)); // tag 709→P3 pending
 static_assert(!spOutputConfigNeedsTransition(false, false, 0, false, sp::kSPGamutP3, sp::kSPTransferBT709,
                                              sp::spSDRLayerTagKey(sp::kSPGamutP3, sp::kSPTransferBT709, false))); // tag applied
@@ -221,6 +225,7 @@ enum class SPDoviFrameMode : uint8_t {
     sp::DoviDisplaySelection _doviSelection;
     bool _doviHasLevel1;
     id<MTLLibrary> _shaderLib;
+    BOOL _hasSpatialFragment;
 
     id<MTLRenderPipelineState> _specPipeline;
     uint32_t _specPipelineKey;
@@ -252,6 +257,8 @@ enum class SPDoviFrameMode : uint8_t {
     int _planar;
     int _sourceGamut;
     int _layerTagKey;
+    BOOL _supportsSDR10, _sourceSDR10, _layerSDR10;
+    unsigned _sdr10Misses;
 
     BOOL _streamDeclaredMatrix;
     BOOL _streamDeclaredPrimaries;
@@ -276,6 +283,7 @@ enum class SPDoviFrameMode : uint8_t {
     // here. Never acquire other locks, register handlers or wait on GPU inside.
     std::mutex _commitMtx;
     std::mutex _fileScaleMtx;
+    sp::FileSDRInput _fileScaleInput;
     SPFileLanczosScaler *_fileLanczosScaler;
     NSString *_fileScaleStatus;
     std::atomic<uint64_t> _fileScaleEpoch;
@@ -315,6 +323,7 @@ enum class SPDoviFrameMode : uint8_t {
 
     std::atomic<bool> _outputModeSwitchPending;
     std::atomic<uint64_t> _committedFrames;
+    std::atomic<int64_t> _lastCommittedPTSUs;
     std::atomic<uint64_t> _hardRenderFailures;
     float _peakNits;
     int _outputMode;
@@ -379,9 +388,7 @@ enum class SPSubmitOutcome {
 
 struct SPCVTexGuard {
     CVMetalTextureRef refs[10] = {};
-    bool armed = false;
     ~SPCVTexGuard() {
-        if (!armed) return;
         for (CVMetalTextureRef r : refs) {
             if (r) CFRelease(r);
         }
@@ -522,6 +529,7 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
     self = [super init];
     if (self) {
         _fileScaleEpoch.store(1);
+        _lastCommittedPTSUs.store(INT64_MIN);
         _fileScaleGlobalBusy.store(false);
         _fileViewMode.store(-1);
         _compareSplit.store(0.5);
@@ -537,6 +545,7 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
                   (spNowUs() - tDev0) / 1000.0);
         }
         if (!_device) return nil;
+        _supportsSDR10 = [_device supportsFamily:MTLGPUFamilyApple7];
 
         _doviZeroBuf = [_device newBufferWithLength:sizeof(SPDoviUniforms)
                                             options:MTLResourceStorageModeShared];
@@ -677,6 +686,23 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
     });
 }
 
+// Allow the normal short drawable retries first. A layer that never vends
+// this format must still be able to play the current stream in 8-bit SDR.
+static constexpr unsigned kSPSDR10MissLimit = 4;
+
+- (BOOL)wantsSDR10Locked {
+    return _sourceSDR10 && _supportsSDR10 && _sdr10Misses < kSPSDR10MissLimit &&
+           !_hasHdr && !_doviMappingEnabled && !_doviIPT &&
+           _primaries == 0 && _sourceGamut == sp::kSPGamutBT709 && _transfer == sp::kSPTransferBT709 &&
+           !spDesiredRendererOutputMode(_displayEdrCapable, _hasHdr, _sdrBoostRequested);
+}
+
+- (BOOL)needsOutputTransitionLocked {
+    return spOutputConfigNeedsTransition(_displayEdrCapable, _hasHdr, _outputMode,
+                                         _sdrBoostRequested, _sourceGamut, _transfer, _layerTagKey) ||
+           _layerSDR10 != [self wantsSDR10Locked];
+}
+
 // Opening-session publication barrier.  Stream color/SAR/DoVi setters publish
 // their render fields synchronously under _cfgMtx; only CAMetalLayer mode
 // changes must run on main.  When the output mode and generic PSO already
@@ -696,9 +722,7 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
         const int desiredMode =
             spDesiredRendererOutputMode(_displayEdrCapable, _hasHdr, _sdrBoostRequested);
 
-        readyInline = !spOutputConfigNeedsTransition(_displayEdrCapable, _hasHdr, _outputMode,
-                                                     _sdrBoostRequested, _sourceGamut, _transfer,
-                                                     _layerTagKey) &&
+        readyInline = ![self needsOutputTransitionLocked] &&
                       _pipeline != nil && (!_doviMappingEnabled || _doviPipeline != nil) &&
                       _textureCache != NULL;
         if (readyInline && desiredMode == 1) {
@@ -770,7 +794,15 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
 - (void)applyOutputModeLocked {
     int mode = spDesiredRendererOutputMode(_displayEdrCapable, _hasHdr, _sdrBoostRequested);
     CGFloat currentEDR = _displayCurrentEDR;
-    if (mode == _outputMode) {
+    BOOL sdr10 = [self wantsSDR10Locked];
+    id<MTLRenderPipelineState> prepared = nil;
+    if (sdr10 && !_layerSDR10) {
+        // Validate the device/format pair before replacing the working SDR
+        // layer. A failed pipeline must not cause a retry on every frame.
+        prepared = [self buildGenericPipelineDovi:NO format:MTLPixelFormatBGR10A2Unorm];
+        if (!prepared) _supportsSDR10 = sdr10 = NO;
+    }
+    if (mode == _outputMode && sdr10 == _layerSDR10) {
         if (mode == 1) [self spSetDisplayEDRHeadroomLocked:currentEDR];
         if (mode == 0) {
 
@@ -801,14 +833,20 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
         CGColorSpaceRelease(p3);
     } else {
         _displayPeakNits = 1000.0f;
-        _layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        _layer.pixelFormat = sdr10 ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm;
+        if (sdr10 && _layer.pixelFormat != MTLPixelFormatBGR10A2Unorm) {
+            _supportsSDR10 = sdr10 = NO;
+            prepared = nil;
+            _layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        }
         _layer.wantsExtendedDynamicRangeContent = NO;
         _layerTagKey = sp::spSDRLayerTagKey(_sourceGamut, _transfer, _hasHdr);
         _layer.colorspace = spSDRLayerColorSpace(_layerTagKey);
     }
+    _layerSDR10 = sdr10;
     if (spDebug()) {
         SPLOG(@"[Renderer] 输出路径 → %@ (内容HDR=%d EDR=%d 屏EDR能力=%d current=%.2f peak=%.0fnits)",
-              mode == 1 ? (_hasHdr ? @"EDR 直通" : @"EDR 提亮") : @"SDR tone map",
+              mode == 1 ? (_hasHdr ? @"EDR 直通" : @"EDR 提亮") : (sdr10 ? @"SDR 10-bit" : @"SDR tone map"),
               _hasHdr, (int)spEffectiveSdrBoost(_sdrBoostRequested, _hasHdr, _outputMode),
               (int)_displayEdrCapable, currentEDR, _displayPeakNits);
     }
@@ -823,7 +861,7 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
     // A failed rebuild must not leave the previous pixel-format PSO looking
     // "ready".  Reusing a BGRA8 PSO after the layer moved to RGBA16F (or the
     // reverse) is a format mismatch, not a usable fallback.
-    _pipeline = nil;
+    _pipeline = prepared;
     _doviPipeline = nil;
     [self buildPipeline];
 }
@@ -934,6 +972,7 @@ static bool spRenderInlineMode(void) {
         {
             std::lock_guard<std::mutex> fence(_commitMtx);
             _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+            _lastCommittedPTSUs.store(INT64_MIN);
         }
         [self spClearPendingSubmitsLocked];
     }
@@ -957,6 +996,10 @@ static bool spRenderInlineMode(void) {
 
 - (uint64_t)committedFrameCount {
     return _committedFrames.load(std::memory_order_relaxed);
+}
+
+- (int64_t)lastCommittedPTSUs {
+    return _lastCommittedPTSUs.load();
 }
 
 - (uint64_t)hardRenderFailureCount {
@@ -1127,32 +1170,43 @@ static bool spRenderInlineMode(void) {
     }
 }
 
-- (id<MTLRenderPipelineState>)buildGenericPipelineDovi:(BOOL)dovi {
+- (id<MTLRenderPipelineState>)buildGenericPipelineDovi:(BOOL)dovi format:(MTLPixelFormat)fmt {
+    return [self buildGenericPipelineDovi:dovi format:fmt spatialRGB:NO];
+}
+
+- (id<MTLRenderPipelineState>)buildGenericPipelineDovi:(BOOL)dovi format:(MTLPixelFormat)fmt spatialRGB:(BOOL)rgb {
+    const uint64_t key = rgb ? (0x5000000000ULL | (uint64_t)fmt) : spGenericPipeKey(fmt, dovi);
     const int64_t started = spDebug() ? spNowUs() : 0;
     NSError *error = nil;
 
     id<MTLLibrary> lib = spSharedShaderLibrary(_spLogId);
     if (!lib) return nil;
-    _shaderLib = lib;
+    if (!rgb && _shaderLib != lib) {
+        _shaderLib = lib;
+        _hasSpatialFragment = [lib.functionNames containsObject:@"videoSpatialFragment"];
+    }
 
-    const MTLPixelFormat fmt = _layer.pixelFormat;
-    if (id<MTLRenderPipelineState> cached = spCachedPipeline(spGenericPipeKey(fmt, dovi))) {
+    if (id<MTLRenderPipelineState> cached = spCachedPipeline(key)) {
         if (started) SPLOG(@"[RendererTiming] generic dovi=%d format=%lu cached=1 total_ms=%.3f main=%d",
                           (int)dovi, (unsigned long)fmt, (spNowUs() - started) / 1000.0, (int)NSThread.isMainThread);
         return cached;
     }
     // Keep color/range/layout dynamic but eliminate the opposite DV branch.
     // No DV PSO is compiled during ordinary-video Bootstrap or GPU prewarm.
-    MTLFunctionConstantValues *emptyCv = [[MTLFunctionConstantValues alloc] init];
-    int dv = dovi ? 1 : 0;
-    [emptyCv setConstantValue:&dv type:MTLDataTypeInt atIndex:5];
+    // Metal validates referenced constants even in the inactive specialized
+    // branch. Leave 0 and 10 undefined so videoFragment reads the dynamic
+    // uniforms. Of constants 1...9 only fcDovi (5) is used in this path.
+    MTLFunctionConstantValues *generic = [[MTLFunctionConstantValues alloc] init];
+    const int values[9] = {0, 0, 0, 0, dovi ? 1 : 0};
+    [generic setConstantValues:values type:MTLDataTypeInt withRange:NSMakeRange(1,9)];
     const int64_t functionStarted = started ? spNowUs() : 0;
-    id<MTLFunction> vs = [lib newFunctionWithName:@"videoVertex" constantValues:emptyCv error:&error];
-    id<MTLFunction> fs = [lib newFunctionWithName:@"videoFragment" constantValues:emptyCv error:&error];
+    id<MTLFunction> vs = [lib newFunctionWithName:@"videoVertex"];
+    NSString *name = rgb ? @"videoSpatialFragment" : @"videoFragment";
+    id<MTLFunction> fs = [lib newFunctionWithName:name constantValues:generic error:&error];
     // Do not call newArgumentEncoderWithBufferIndex here: buffer(0) is not an
     // argument buffer, and the invalid query aborts through a Metal assertion.
     if (!vs || !fs) {
-        SPLOG(@"[Renderer] 着色器入口缺失");
+        SPLOG(@"[Renderer] 着色器入口缺失: %@", error);
         return nil;
     }
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -1168,14 +1222,14 @@ static bool spRenderInlineMode(void) {
     if (!pipeline) {
         SPLOG(@"[Renderer] 管线创建失败: %@", error);
     } else {
-        spStorePipeline(spGenericPipeKey(fmt, dovi), pipeline);
+        spStorePipeline(key, pipeline);
     }
     return pipeline;
 }
 
 - (void)buildPipeline {
-    if (!_pipeline) _pipeline = [self buildGenericPipelineDovi:NO];
-    if (_doviMappingEnabled && !_doviPipeline) _doviPipeline = [self buildGenericPipelineDovi:YES];
+    if (!_pipeline) _pipeline = [self buildGenericPipelineDovi:NO format:_layer.pixelFormat];
+    if (_doviMappingEnabled && !_doviPipeline) _doviPipeline = [self buildGenericPipelineDovi:YES format:_layer.pixelFormat];
 }
 
 #pragma mark - Parameters
@@ -1219,6 +1273,8 @@ static bool spRenderInlineMode(void) {
 
     _range = (range == 2) ? 1 : 0;
     _bits = 8;
+    _sourceSDR10 = NO;
+    _sdr10Misses = 0;
     _peakNits = (peakNits > 0) ? peakNits : 1000.0f;
     [self applyOutputMode];
 }
@@ -1254,9 +1310,7 @@ static bool spRenderInlineMode(void) {
         }
     }
     if (!trc && !pri && !mat) {
-        BOOL needsModeRetry =
-            spOutputConfigNeedsTransition(_displayEdrCapable, _hasHdr, _outputMode,
-                                          _sdrBoostRequested, _sourceGamut, _transfer, _layerTagKey);
+        BOOL needsModeRetry = [self needsOutputTransitionLocked];
         if (needsModeRetry) [self scheduleFrameOutputModeTransitionLocked];
         return needsModeRetry;
     }
@@ -1296,9 +1350,7 @@ static bool spRenderInlineMode(void) {
         if (_sourceGamut != ng) { _sourceGamut = ng; changed = YES; }
     }
 
-    BOOL needsModeRetry =
-        spOutputConfigNeedsTransition(_displayEdrCapable, _hasHdr, _outputMode,
-                                      _sdrBoostRequested, _sourceGamut, _transfer, _layerTagKey);
+    BOOL needsModeRetry = [self needsOutputTransitionLocked];
     if (needsModeRetry) {
         [self scheduleFrameOutputModeTransitionLocked];
     } else if (changed) {
@@ -1590,7 +1642,7 @@ static bool spRenderInlineMode(void) {
                       ((_outputMode & 1) << 12) | ((sdrInHdrLayer ? 1 : 0) << 13) |
                       ((_planar & 1) << 14) |
                       ((spEffectiveSdrBoost(_sdrBoostRequested, _hasHdr, _outputMode) ? 1u : 0u) << 15) |
-                      ((gamut & 7) << 16));
+                      ((gamut & 7) << 16) | (_layerSDR10 ? kSPSpecSDR10 : 0));
 }
 
 - (uint32_t)currentSpecKey {
@@ -1641,8 +1693,8 @@ static bool spRenderInlineMode(void) {
             desc.vertexFunction = vs;
             desc.fragmentFunction = fs;
 
-            desc.colorAttachments[0].pixelFormat =
-                outMode ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+            desc.colorAttachments[0].pixelFormat = outMode ? MTLPixelFormatRGBA16Float :
+                ((key & kSPSpecSDR10) ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatBGRA8Unorm);
             pipe = [self->_device newRenderPipelineStateWithDescriptor:desc error:&err];
         }
         if (pipe) {
@@ -1675,6 +1727,7 @@ static bool spRenderInlineMode(void) {
             _fileViewMode.store(mode);
             _fileScaleEpoch.fetch_add(1);
             _submitSessionEpoch.fetch_add(1, std::memory_order_relaxed);
+            _lastCommittedPTSUs.store(INT64_MIN);
         }
         [self spClearPendingSubmitsLocked];
     }
@@ -1946,15 +1999,53 @@ static bool spRenderInlineMode(void) {
         fileEpoch = _fileScaleEpoch.load();
     }
     if (scaleEpoch != fileEpoch) return SPSubmitOutcome::StaleEpoch;
-    if (fileScaler && fileView != 1) {
+    // A picture that can't be upscaled is shown at its own size, so playback and frame generation go on.
+    BOOL scales = fileScaler && fileView != 1;
+    MTLPixelFormat spatialFormat = MTLPixelFormatInvalid;
+    if (scales) {
         std::lock_guard<std::mutex> lock(_cfgMtx);
         if (_hasHdr || _doviMappingEnabled || _doviIPT) {
             std::lock_guard<std::mutex> statusLock(_fileScaleMtx);
-            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 的 8 位 NV12 视频。";
-            return SPSubmitOutcome::Transient;
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"文件缩放当前仅支持 SDR 视频。";
+            scales = NO;
+        } else if (!scaled->buffer && !speculative && fileView<=0 && !_compareSplitEnabled &&
+                   ptsUs!=INT64_MIN && !_fileScaleGlobalBusy.load() &&
+                   _hasSpatialFragment &&
+                   [fileScaler respondsToSelector:@selector(encodeForPresentation:ptsUs:command:)]) {
+            spatialFormat = _layer.pixelFormat;
         }
     }
-    if (fileScaler && fileView != 1 && !scaled->buffer) {
+    // Keep the MetalFX result in RGB until the final draw. When the
+    // dedicated shader or a compatible input is unavailable, process
+    // the same picture through the normal pixel-buffer path.
+    id<MTLRenderPipelineState> spatialPipeline = nil;
+    id<MTLTexture> spatialImage = nil;
+    id<MTLCommandBuffer> spatialCommand = nil;
+    if (spatialFormat != MTLPixelFormatInvalid) {
+        spatialPipeline = [self buildGenericPipelineDovi:NO format:spatialFormat spatialRGB:YES];
+        if (spatialPipeline) {
+            spatialCommand = [_queue commandBuffer];
+            spatialImage = [(SPFileMetalFXScaler *)fileScaler encodeForPresentation:buffer
+                ptsUs:ptsUs command:spatialCommand];
+            if (!spatialImage) spatialCommand = nil;
+        }
+        if (spatialImage) {
+            std::lock_guard<std::mutex> lock(_fileScaleMtx);
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"";
+        }
+    }
+    const bool scalesOriginal = buffer == rawOriginal;
+    SPFileBufferGuard working;
+    if (scales && !scaled->buffer && sp::FileSDRInput::is10Bit(buffer) &&
+        ![fileScaler acceptsNativeFile10Bit]) {
+        working.buffer = _fileScaleInput.copy(buffer);
+        if (!working.buffer) {
+            std::lock_guard<std::mutex> lock(_fileScaleMtx);
+            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"无法将当前帧转换为缩放所需的 SDR 格式，已显示原画。";
+            scales = NO;
+        }
+    }
+    if (scales && !spatialImage && !scaled->buffer) {
         auto ticket = std::make_shared<SPFileScaleTicket>();
         {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
@@ -1963,7 +2054,7 @@ static bool spRenderInlineMode(void) {
             _fileScaleWaiter = ticket->done;
         }
         __weak SPMetalRenderer *weakRenderer = self;
-        BOOL accepted = [fileScaler submit:buffer ptsUs:ptsUs completion:^(CVPixelBufferRef output, NSError *error) {
+        BOOL accepted = [fileScaler submit:(working.buffer ?: buffer) ptsUs:ptsUs completion:^(CVPixelBufferRef output, NSError *error) {
             ticket->output = output;
             ticket->error = error.localizedDescription;
             SPMetalRenderer *renderer = weakRenderer;
@@ -1980,16 +2071,12 @@ static bool spRenderInlineMode(void) {
         }
         if (!accepted) { _fileScaleGlobalBusy.store(false); return SPSubmitOutcome::Transient; }
         if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
-        if (!ticket->output) {
-            std::lock_guard<std::mutex> lock(_fileScaleMtx);
-            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = ticket->error ?: @"文件缩放处理失败。";
-            return SPSubmitOutcome::Transient;
-        }
         scaled->buffer = ticket->output;
         ticket->output = NULL;
         {
             std::lock_guard<std::mutex> lock(_fileScaleMtx);
-            if (fileEpoch == _fileScaleEpoch.load()) _fileScaleStatus = @"";
+            if (fileEpoch == _fileScaleEpoch.load())
+                _fileScaleStatus = scaled->buffer ? @"" : ticket->error ?: @"文件缩放处理失败。";
         }
     }
 
@@ -1997,7 +2084,10 @@ static bool spRenderInlineMode(void) {
     if (scaled->buffer) buffer = scaled->buffer;
     std::unique_lock<std::mutex> cfgLock(_cfgMtx);
     if (fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
-    if (scaled->buffer && (_hasHdr || _doviMappingEnabled || _doviIPT)) return SPSubmitOutcome::Transient;
+    if ((scaled->buffer || spatialImage) && (_hasHdr || _doviMappingEnabled || _doviIPT))
+        return SPSubmitOutcome::Transient;
+    if (spatialImage && (spatialFormat != _layer.pixelFormat || _compareSplitEnabled))
+        return SPSubmitOutcome::ConfigGenRace;
     if (!_pipeline || !_textureCache) {
 
         if (!_pipeline && _textureCache) {
@@ -2029,14 +2119,17 @@ static bool spRenderInlineMode(void) {
     // need those original tags for their compatible fallback.
     if (frameDovi) {
         _hasHdr = 1;
-        if (spOutputConfigNeedsTransition(_displayEdrCapable, _hasHdr, _outputMode,
-                _sdrBoostRequested, _sourceGamut, _transfer, _layerTagKey)) {
+        if ([self needsOutputTransitionLocked]) {
             [self scheduleFrameOutputModeTransitionLocked];
             return SPSubmitOutcome::OutputModeSwitch;
         }
     }
 
     if (!_doviIPT && !frameDovi) {
+        // Use the decoded source even for an 8-bit synthetic result. Otherwise
+        // mixed model outputs would rebuild the layer between every two frames.
+        _sourceSDR10 = _supportsSDR10 && !_hasHdr && !_doviMappingEnabled &&
+                       sp::FileSDRInput::accepts10Bit(rawOriginal);
         if ([self updateColorimetryFromFrame:buffer]) {
 
             return SPSubmitOutcome::OutputModeSwitch;
@@ -2077,38 +2170,41 @@ static bool spRenderInlineMode(void) {
     MTLPixelFormat uvFmt = planar ? yFmt
                                   : (is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm);
 
-    SPCVTexGuard texGuard;
-    CVMetalTextureRef yRef = NULL, uvRef = NULL, vRef = NULL;
-    CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
-                                              buffer, NULL, yFmt, w0, h0, 0, &yRef);
-    CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
-                                              buffer, NULL, uvFmt, w1, h1, 1, &uvRef);
-    if (planar) {
+    auto texGuard = std::make_shared<SPCVTexGuard>();
+    id<MTLTexture> yTex = nil, uvTex = nil, vTex = nil;
+    // The scaler already mapped and retained both planes in this command.
+    if (!spatialImage) {
+        CVMetalTextureRef yRef = NULL, uvRef = NULL, vRef = NULL;
         CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
-                                                  buffer, NULL, uvFmt, w1, h1, 2, &vRef);
-    }
-    texGuard.refs[0] = yRef;
-    texGuard.refs[1] = uvRef;
-    texGuard.refs[4] = vRef;
-    texGuard.armed = true;
-    if (!yRef || !uvRef || (planar && !vRef)) {
-        _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
-        return SPSubmitOutcome::Transient;
-    }
-    id<MTLTexture> yTex = CVMetalTextureGetTexture(yRef);
-    id<MTLTexture> uvTex = CVMetalTextureGetTexture(uvRef);
-    id<MTLTexture> vTex = vRef ? CVMetalTextureGetTexture(vRef) : nil;
-    if (!yTex || !uvTex || (planar && !vTex)) {
-        _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
-        return SPSubmitOutcome::Transient;
+                                                  buffer, NULL, yFmt, w0, h0, 0, &yRef);
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
+                                                  buffer, NULL, uvFmt, w1, h1, 1, &uvRef);
+        if (planar) {
+            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _textureCache,
+                                                      buffer, NULL, uvFmt, w1, h1, 2, &vRef);
+        }
+        texGuard->refs[0] = yRef;
+        texGuard->refs[1] = uvRef;
+        texGuard->refs[4] = vRef;
+        if (!yRef || !uvRef || (planar && !vRef)) {
+            _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
+            return SPSubmitOutcome::Transient;
+        }
+        yTex = CVMetalTextureGetTexture(yRef);
+        uvTex = CVMetalTextureGetTexture(uvRef);
+        vTex = vRef ? CVMetalTextureGetTexture(vRef) : nil;
+        if (!yTex || !uvTex || (planar && !vTex)) {
+            _hardRenderFailures.fetch_add(1, std::memory_order_relaxed);
+            return SPSubmitOutcome::Transient;
+        }
     }
 
     id<MTLTexture> elYTex = nil, elUVTex = nil;
     if (frameDovi && needsEnhancement) {
         // A resource failure must not turn full FEL metadata into BL-only DV.
-        if (spDoviCreateEnhancementTextures(_textureCache, enhancement, &texGuard.refs[6])) {
-            elYTex = CVMetalTextureGetTexture(texGuard.refs[6]);
-            elUVTex = CVMetalTextureGetTexture(texGuard.refs[7]);
+        if (spDoviCreateEnhancementTextures(_textureCache, enhancement, &texGuard->refs[6])) {
+            elYTex = CVMetalTextureGetTexture(texGuard->refs[6]);
+            elUVTex = CVMetalTextureGetTexture(texGuard->refs[7]);
         }
         if (!elYTex || !elUVTex) { frameDovi = nullptr; missingEnhancement = true; }
     }
@@ -2120,6 +2216,16 @@ static bool spRenderInlineMode(void) {
     SPDoviUniforms compareDoviSnapshot;
     const bool splitEnabled = fileView < 0 ? _compareSplitEnabled : fileView == 2;
     CVPixelBufferRef cmpSrc = fileView == 2 ? rawOriginal : _compareBuffer;
+    // Comparison textures share the working format. The original-only
+    // view, including on a seek or after disabling the plan, stays P010.
+    SPFileBufferGuard compareSDR;
+    if (splitEnabled && !_hasHdr && !_doviMappingEnabled && !_doviIPT &&
+        (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
+        sp::FileSDRInput::is10Bit(cmpSrc)) {
+        compareSDR.buffer = working.buffer && scalesOriginal && cmpSrc == rawOriginal
+            ? CVPixelBufferRetain(working.buffer) : _fileScaleInput.copy(cmpSrc);
+        cmpSrc = compareSDR.buffer;
+    }
     if (cmpSrc && splitEnabled && !frameDovi) {
         const OSType cmpFmt = CVPixelBufferGetPixelFormatType(cmpSrc);
         if (cmpFmt != fmt && spPixelFormatIsPlanar3(cmpFmt) &&
@@ -2162,9 +2268,9 @@ static bool spRenderInlineMode(void) {
             cmpVTex = nil;
         }
     }
-    texGuard.refs[2] = cmpYRef;
-    texGuard.refs[3] = cmpUVRef;
-    texGuard.refs[5] = cmpVRef;
+    texGuard->refs[2] = cmpYRef;
+    texGuard->refs[3] = cmpUVRef;
+    texGuard->refs[5] = cmpVRef;
     if (cmpYTex && frameDovi) {
         const auto *cmpDovi = spDoviFrameUniforms(cmpSrc);
         // FRC pairs require identical descriptions. Reject stale comparison
@@ -2173,9 +2279,9 @@ static bool spRenderInlineMode(void) {
         if (!cmpDovi || memcmp(cmpDovi,frameDovi,sizeof(*frameDovi))) cmpYTex = nil;
         else if (cmpDovi->values[sp::dovi_gpu::NeedsEnhancement] > .5f && !cmpReconstructed) {
             cmpEnhancement = spDoviEnhancementFrame(_compareBuffer);
-            if (spDoviCreateEnhancementTextures(_textureCache, cmpEnhancement, &texGuard.refs[8])) {
-                cmpElYTex = CVMetalTextureGetTexture(texGuard.refs[8]);
-                cmpElUVTex = CVMetalTextureGetTexture(texGuard.refs[9]);
+            if (spDoviCreateEnhancementTextures(_textureCache, cmpEnhancement, &texGuard->refs[8])) {
+                cmpElYTex = CVMetalTextureGetTexture(texGuard->refs[8]);
+                cmpElUVTex = CVMetalTextureGetTexture(texGuard->refs[9]);
             }
             if (!cmpElYTex || !cmpElUVTex) cmpYTex = nil;
         }
@@ -2186,9 +2292,6 @@ static bool spRenderInlineMode(void) {
     const uint64_t cfgGenAtDrawable = _cfgGeneration.load(std::memory_order_relaxed);
     cfgLock.unlock();
     id<CAMetalDrawable> drawable = [_layer nextDrawable];
-    if (!drawable) {
-        return SPSubmitOutcome::DrawableUnavailable;
-    }
     cfgLock.lock();
     if (taskEpoch != _submitSessionEpoch.load(std::memory_order_relaxed) || fileEpoch != _fileScaleEpoch.load()) {
 
@@ -2198,6 +2301,17 @@ static bool spRenderInlineMode(void) {
 
         return SPSubmitOutcome::ConfigGenRace;
     }
+    if (_layerSDR10 && !_submitsSuspended.load()) {
+        if (drawable && drawable.texture.pixelFormat == MTLPixelFormatBGR10A2Unorm) {
+            _sdr10Misses = 0;
+        } else if (drawable || ++_sdr10Misses >= kSPSDR10MissLimit) {
+            _sdr10Misses = kSPSDR10MissLimit;
+            [self scheduleFrameOutputModeTransitionLocked];
+            return SPSubmitOutcome::OutputModeSwitch;
+        }
+    }
+    if (!drawable) return SPSubmitOutcome::DrawableUnavailable;
+    if (drawable.texture.pixelFormat != _layer.pixelFormat) return SPSubmitOutcome::Transient;
 
     const float fxStrength = _fxStrength;
     const float fxColorStrength = _fxColorStrength;
@@ -2278,7 +2392,7 @@ static bool spRenderInlineMode(void) {
         _xdrHeadroomAtUs = 0;
     }
 
-    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
+    id<MTLCommandBuffer> cmd = spatialCommand ?: [_queue commandBuffer];
     if (!cmd) {
 
         return SPSubmitOutcome::Transient;
@@ -2323,13 +2437,13 @@ static bool spRenderInlineMode(void) {
     }
 
     id<MTLRenderPipelineState> fallbackPipeline = uniforms.uvals[11] ? _doviPipeline : _pipeline;
-    id<MTLRenderPipelineState> activePipeline = fallbackPipeline;
+    id<MTLRenderPipelineState> activePipeline = spatialImage ? spatialPipeline : fallbackPipeline;
 #if SP_APP_STORE
     static const bool noSpec = false;
 #else
     static const bool noSpec = getenv("SP_NO_SPEC") != nullptr;
 #endif
-    if (!noSpec) {
+    if (!spatialImage && !noSpec) {
         // Specialize the effective frame path, including a P8.2 SDR fallback
         // while the session's layer remains EDR. Curves stay dynamic uniforms.
         const bool frameHdr = uniforms.uvals[8] != 0;
@@ -2358,10 +2472,15 @@ static bool spRenderInlineMode(void) {
     spBindDovi(enc, doviData, _doviZeroBuf);
     [enc setFragmentTexture:subTex atIndex:2];
 
-    [enc setFragmentTexture:(vTex ?: uvTex) atIndex:3];
-    [enc setFragmentTexture:(elYTex ?: yTex) atIndex:4];
-    [enc setFragmentTexture:(elUVTex ?: uvTex) atIndex:5];
-    if (cmpYTex && splitEnabled) {
+    if (!spatialImage) {
+        [enc setFragmentTexture:(vTex ?: uvTex) atIndex:3];
+        [enc setFragmentTexture:(elYTex ?: yTex) atIndex:4];
+        [enc setFragmentTexture:(elUVTex ?: uvTex) atIndex:5];
+    }
+    if (spatialImage) {
+        [enc setFragmentTexture:spatialImage atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    } else if (cmpYTex && splitEnabled) {
 
         NSUInteger dw = drawable.texture.width, dh = drawable.texture.height;
         // Neither side may be empty: a zero-width scissor is invalid.
@@ -2505,21 +2624,12 @@ static bool spRenderInlineMode(void) {
 #endif
     if (presented) [drawable addPresentedHandler:^(id<MTLDrawable> d) { presented(d.presentedTime); }];
 
-    CVMetalTextureRef elYRef = texGuard.refs[6], elUVRef = texGuard.refs[7];
-    CVMetalTextureRef cmpElYRef = texGuard.refs[8], cmpElUVRef = texGuard.refs[9];
     BOOL usedSpec = (activePipeline != fallbackPipeline);
     [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        CFRelease(yRef);
-        CFRelease(uvRef);
-        if (vRef) CFRelease(vRef);
-        if (cmpYRef) CFRelease(cmpYRef);
-        if (cmpUVRef) CFRelease(cmpUVRef);
-        if (cmpVRef) CFRelease(cmpVRef);
-        if (elYRef) CFRelease(elYRef);
-        if (elUVRef) CFRelease(elUVRef);
-        if (cmpElYRef) CFRelease(cmpElYRef);
-        if (cmpElUVRef) CFRelease(cmpElUVRef);
-        if (spDebug()) {
+        // Metal may invoke this handler when dropping an uncommitted buffer.
+        // Share one owner with the submitter so both paths release textures once.
+        (void)texGuard;
+        if (spDebug() && cb.status == MTLCommandBufferStatusCompleted) {
 
             int64_t ns = (int64_t)((cb.GPUEndTime - cb.GPUStartTime) * 1e9);
             if (ns > 0) {
@@ -2535,16 +2645,17 @@ static bool spRenderInlineMode(void) {
         }
     }];
     {
-        // Registration can re-enter the renderer. Validate only afterwards and
-        // keep the guard responsible for textures if this command is abandoned.
+        // Registration can re-enter the renderer. Validate only afterwards.
         std::unique_lock<std::mutex> fence(_commitMtx, std::try_to_lock);
         if (!fence.owns_lock()) return SPSubmitOutcome::ConfigGenRace;
         if (taskEpoch != _submitSessionEpoch.load() || fileEpoch != _fileScaleEpoch.load()) return SPSubmitOutcome::StaleEpoch;
         if (_submitsSuspended.load()) return SPSubmitOutcome::Transient;
-        texGuard.armed = false;
         [cmd presentDrawable:drawable];
         [cmd commit];
-        if (!speculative) _committedFrames.fetch_add(1, std::memory_order_relaxed);
+        if (!speculative) {
+            _lastCommittedPTSUs.store(ptsUs);
+            _committedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     if (!speculative && _doviMappingEnabled) {

@@ -62,9 +62,114 @@ import Carbon.HIToolbox
         shortcut.setActive(false)
     }
 
+    static func checkGamePanel() {
+        // No NSPanel is ever ordered onto the desktop.
+        for chinese in [true, false] {
+            EnhancementText.chinese = chinese
+            let hint = EnhancementText.t("Finish the changes in the workbench before adjusting prediction.",
+                                         "请先在工作台完成待应用的更改，再调整预测。")
+            for blocked in [nil, Optional(hint)] {
+                let panel = GameControlsPanel(percent: 45, automatic: true, blocked: blocked)
+                var current = true
+                panel.stillCurrent = { current }
+                let root = panel.contentView!
+                root.layoutSubtreeIfNeeded()
+                precondition(!panel.isVisible && !panel.canBecomeKey && !panel.canBecomeMain && !panel.ignoresMouseEvents)
+                precondition(panel.styleMask.contains(.nonactivatingPanel) && !panel.timedOut)
+                precondition(abs(root.bounds.width - 292) < 1 && root.bounds.height > 100 && root.bounds.height < 300)
+                let stack = root as! NSStackView
+                let rows = stack.arrangedSubviews
+                for row in rows {
+                    precondition(root.bounds.insetBy(dx: -1, dy: -1).contains(row.frame))
+                    guard let line = row as? NSStackView else { continue }
+                    for button in line.arrangedSubviews.compactMap({ $0 as? NSButton }) {
+                        precondition(button.bounds.width + 1 >= button.intrinsicContentSize.width)
+                    }
+                }
+                var toggles = 0
+                panel.onFPS = { toggles += 1 }
+                panel.onEffects = { toggles += 1 }
+                panel.fps.performClick(nil)
+                panel.effects.performClick(nil)
+                precondition(toggles == 2)
+                guard blocked == nil else {
+                    precondition(!rows.contains(where: { $0 is NSSlider }))
+                    continue
+                }
+                let slider = rows.compactMap { $0 as? NSSlider }.first!
+                let apply = (rows.last as! NSStackView).arrangedSubviews.last as! NSButton
+                precondition(slider.integerValue == 45 && !apply.isEnabled)
+                var applied: [Int] = []
+                panel.onApply = { percent, automatic in applied.append(automatic ? percent : -percent) }
+                slider.integerValue = 79
+                precondition(slider.sendAction(slider.action, to: slider.target))
+                precondition(apply.isEnabled && applied.isEmpty)
+                apply.performClick(nil)
+                precondition(applied == [79])
+                slider.integerValue = 0
+                precondition(slider.sendAction(slider.action, to: slider.target))
+                slider.integerValue = 21
+                precondition(slider.sendAction(slider.action, to: slider.target))
+                apply.performClick(nil)
+                precondition(applied == [79, -21])
+                current = false
+                apply.performClick(nil)
+                panel.effects.performClick(nil)
+                precondition(applied == [79, -21] && toggles == 2)
+            }
+        }
+    }
+
+    static func checkGameShortcut() {
+        let suite = "ODFGameShortcutTests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let registry = Registry()
+        let game = EnhancementExitShortcut(action: .game, defaults: defaults, register: registry.register)
+        let exit = EnhancementExitShortcut(defaults: defaults, register: registry.register)
+        let window = EnhancementExitShortcut(action: .window, defaults: defaults, register: registry.register)
+        precondition(Binding.game == Binding(code: UInt16(kVK_ANSI_G), modifiers: UInt32(controlKey | optionKey | cmdKey)))
+        precondition(game.enabled && !game.isRegistered && registry.callbacks.isEmpty)
+        precondition(!game.save(.standard) && !game.save(.window) && !exit.save(.game) && !window.save(.game))
+        var presses = 0
+        game.onExit = { presses += 1 }
+        game.setActive(true)
+        exit.setActive(true)
+        window.setActive(true)
+        registry.callbacks[Binding.game.code]?()
+        precondition(presses == 1 && registry.callbacks.count == 3)
+        let row = game.makeSettingsControl() as! NSStackView
+        let toggle = row.arrangedSubviews.first as! NSSwitch
+        toggle.state = .off
+        precondition(toggle.sendAction(toggle.action, to: toggle.target))
+        precondition(!game.enabled && !game.isRegistered && exit.isRegistered && window.isRegistered)
+        precondition(!EnhancementExitShortcut(action: .game, defaults: defaults, register: registry.register).enabled)
+        game.setActive(false)
+        toggle.state = .on
+        precondition(toggle.sendAction(toggle.action, to: toggle.target))
+        precondition(game.enabled && !game.isRegistered && registry.callbacks.count == 2)
+        game.setActive(true)
+        precondition(game.isRegistered)
+        game.setActive(false); exit.setActive(false); window.setActive(false)
+        precondition(registry.callbacks.isEmpty)
+        // Users who already assigned the game's default key must keep that action.
+        defaults.set(try! JSONEncoder().encode(Binding.game), forKey: "OpenDuckFrameExitShortcut")
+        let earlier = EnhancementExitShortcut(defaults: defaults, register: registry.register)
+        game.setActive(true)
+        earlier.setActive(true)
+        precondition(!game.isRegistered && earlier.isRegistered)
+        let custom = Binding(code: UInt16(kVK_ANSI_7), modifiers: UInt32(controlKey | optionKey))
+        precondition(game.save(custom) && game.isRegistered && earlier.isRegistered)
+        precondition(EnhancementExitShortcut(action: .game, defaults: defaults, register: registry.register).displayString == custom.title)
+        game.setActive(false); earlier.setActive(false)
+        precondition(registry.callbacks.isEmpty)
+    }
+
     static func main() {
         _ = NSApplication.shared
         checkKeyboardLayouts()
+        checkGameShortcut()
+        checkGamePanel()
         let suite = "ODFShortcutTests-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

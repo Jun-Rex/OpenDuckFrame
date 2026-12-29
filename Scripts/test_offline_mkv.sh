@@ -56,6 +56,9 @@ movie -i extended.mkv -i late.srt -c copy cut.mkv
 movie -f lavfi -i testsrc2=size=160x96:rate=24 -frames:v 308 -c:v libx264 -g 500 -bf 3 \
   -x264-params b-adapt=0:scenecut=0 long-gop.mkv
 movie -f lavfi -i testsrc2=size=160x96:rate=24 -frames:v 308 -c:v libx264 -g 96 -bf 0 change.mkv
+movie -f lavfi -i testsrc2=size=96x64:rate=24:d=16 -f lavfi -i anullsrc=r=48000:cl=stereo:d=16 \
+  -c:v libx264 -g 24 -bf 0 -c:a aac -shortest cadence.mp4
+movie -i cadence.mp4 -map 0 -c copy cadence.mkv
 printf '1\n00:00:00,100 --> 00:00:49,000\nOld\n\n2\n00:00:39,000 --> 00:00:42,000\nKeep\n\n3\n00:00:48,000 --> 00:00:49,000\nBeyond\n' > window.srt
 movie -f lavfi -i testsrc2=size=64x64:rate=1:d=50 -i window.srt -c:v libx264 -g 1 -c:s copy window.mkv
 python3 - <<'PYFIX'
@@ -90,6 +93,8 @@ def shift_blocks(name, selector, start, shifts):
     Path(name).write_bytes(data)
 
 shift_blocks("change.mkv", "v", 300, [1, 6, 10, 14, 18, 22, 26, 30])
+# One irregular timestamp before a regular tail and a later restart point.
+shift_blocks("cadence.mkv", "v", 300, [8] + [0] * 83)
 # A cue physically after the scan window but timestamped inside the clip.
 shift_blocks("window.mkv", "s", 2, [-8000])
 data = Path("copy.mkv").read_bytes()
@@ -108,10 +113,16 @@ xcrun clang++ -std=c++20 -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra \
 ./test "$@"
 if [[ "${1:-}" == --native ]]; then
   bash "$ROOT/Scripts/build_offline_probe.sh" "$WORK/probe"
+  # Remux an exact two-second picture track with AAC priming. The MKV's
+  # container duration exceeds the picture track by about 21 milliseconds.
+  movie -f lavfi -i testsrc2=size=320x192:rate=24:d=2 -f lavfi -i anullsrc=r=48000:cl=stereo:d=2 \
+    -c:v libx264 -c:a aac -shortest priming.mp4
+  movie -i priming.mp4 -map 0 -c copy priming.mkv
+  ./probe --in "$WORK/priming.mkv" --out "$WORK/grid.mp4" --fps2x
   ./probe --in "$WORK/tracks.mkv" --out "$WORK/export.mp4" --fps2x --start 0.5 --seconds 1
   ./probe --in "$WORK/tracks.mkv" --out "$WORK/export.mov" --fps2x --codec prores
   test -s export.zh.ass
-  test -s 'export.zh 2.ass'
+  test -s 'export 2.zh.ass'
 fi
 python3 - "$@" <<'PY'
 from pathlib import Path
@@ -145,8 +156,13 @@ for codec in ["ac3", "eac3", "alac", "opus", "flac", "mp3"]:
 
 files = ["native.mp4", "aac.mp4", "clip.mp4"]
 if "--native" in sys.argv:
-    files += ["aux.mp4", "export.mp4", "export.mov"]
+    files += ["aux.mp4", "export.mp4", "export 2.mov"]
     assert "Goodbye" in captions("web.mp4", 0)
+    assert float(probe("priming.mkv", "-show_format")["format"]["duration"]) > 2.01
+    frames = probe("grid.mp4", "-select_streams", "v", "-show_entries", "packet=pts_time,duration_time")["packets"]
+    ticks = sorted(float(p["pts_time"]) for p in frames)
+    assert len(ticks) == 96 and max(abs(t - i / 48) for i, t in enumerate(ticks)) < 0.00001, ticks[-3:]
+    assert [p["data_hash"] for p in packets("priming.mkv", "a")] == [p["data_hash"] for p in packets("grid.mp4", "a")] != []
 for path in files:
     streams = probe(path, "-show_streams")["streams"]
     audio = [s for s in streams if s["codec_type"] == "audio"]
@@ -163,7 +179,7 @@ for path in files:
 for i in range(2):
     hashes = lambda path: [p["data_hash"] for p in packets(path, f"a:{i}")]
     assert hashes("copy.mkv") == hashes("aac.mp4")
-assert "Style: Default" in Path("result.zh 2.ass").read_text()
+assert "Style: Default" in Path("result 2.zh.ass").read_text()
 assert "Dialogue: 0,0:00:00.00,0:00:00.30" in Path("4.ass").read_text()
 print("Offline MKV/WebM frame, timing, audio, subtitle and sidecar checks passed.")
 PY

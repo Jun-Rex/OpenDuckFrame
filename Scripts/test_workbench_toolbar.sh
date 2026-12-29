@@ -14,6 +14,12 @@ start='    private enum ToolbarID {'
 end='    @objc private func pageControlChanged(_ sender: NSSegmentedControl) {'
 assert source.count(start)==1 and source.count(end)==1
 toolbar=start+source.split(start,1)[1].split(end,1)[0]
+def between(first, last):
+    return first+source.split(first,1)[1].split(last,1)[0]
+toolbar+='\n'+between('    private let automaticUpdateControl =', '#endif')
+toolbar+='\n'+between('    private func column(_ views: [NSView]', '    private func divider()')
+toolbar+='\n'+between('    private func formGroup(', '    private func stageBand(')
+toolbar+='\n'+between('    private final class FormGroup:', '    private func fill(_ box:')
 assert '// ACTUAL_TOOLBAR' in test
 pathlib.Path(sys.argv[2]).write_text(prefix+'\n'+test.replace('// ACTUAL_TOOLBAR', toolbar.replace('private ', '')))
 PY

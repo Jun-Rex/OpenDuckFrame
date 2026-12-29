@@ -445,15 +445,12 @@ static float3 doviReconstruct(float3 sig, float2 uv,
     return max(lin, 0.0); // 1.0 = 10000 nits
 }
 
-fragment float4 videoFragment(VertexOut in [[stage_in]],
-                              texture2d<float> yTex [[texture(0)]],
-                              texture2d<float> uvTex [[texture(1)]],
-                              texture2d<float> subTex [[texture(2)]],
-                              texture2d<float> vTex [[texture(3)]],
-                              texture2d<float> elYTex [[texture(4)]],
-                              texture2d<float> elUVTex [[texture(5)]],
-                              constant Uniforms &u [[buffer(0)]],
-                              constant DoviUniforms &dv [[buffer(1)]]) {
+// A MetalFX result is already in perceptual RGB. Keep source gamut,
+// color controls and subtitles common to both presentation paths.
+template <bool spatialRGB>
+static inline float4 shadeVideo(VertexOut in, texture2d<float> yTex, texture2d<float> uvTex,
+                               texture2d<float> subTex, texture2d<float> vTex, texture2d<float> elYTex,
+                               texture2d<float> elUVTex, constant Uniforms &u, constant DoviUniforms &dv) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
 
     const int  primaries = kSpec ? fcPrimaries : int(u.uvals[4]);
@@ -484,7 +481,10 @@ fragment float4 videoFragment(VertexOut in [[stage_in]],
     }
 
     float Y, Cb, Cr;
-    if (planar && is10bit) {
+    if (spatialRGB) {
+        // YUV conversion has already happened before scaling.
+        Y = Cb = Cr = 0;
+    } else if (planar && is10bit) {
 
         Y  = float(uint(yTex.sample(s, suv).r * 65535.0 + 0.0078125)) / 1023.0;
         Cb = float(uint(uvTex.sample(s, suv).r * 65535.0 + 0.0078125)) / 1023.0;
@@ -545,7 +545,8 @@ fragment float4 videoFragment(VertexOut in [[stage_in]],
         }
     } else {
 
-        rgbEnc = clamp(yuvToRgb(primaries, Y, Cb - chromaCenter, Cr - chromaCenter), 0.0, 1.0);
+        rgbEnc = spatialRGB ? clamp(yTex.sample(s, suv).rgb, 0.0, 1.0)
+                            : clamp(yuvToRgb(primaries, Y, Cb - chromaCenter, Cr - chromaCenter), 0.0, 1.0);
         if (sdrPassthrough) {
 
         } else if (transfer == 1) {           // PQ
@@ -657,6 +658,26 @@ fragment float4 videoFragment(VertexOut in [[stage_in]],
         }
     }
     return float4(out, 1.0);
+}
+
+fragment float4 videoFragment(VertexOut in [[stage_in]],
+                              texture2d<float> yTex [[texture(0)]],
+                              texture2d<float> uvTex [[texture(1)]],
+                              texture2d<float> subTex [[texture(2)]],
+                              texture2d<float> vTex [[texture(3)]],
+                              texture2d<float> elYTex [[texture(4)]],
+                              texture2d<float> elUVTex [[texture(5)]],
+                              constant Uniforms &u [[buffer(0)]],
+                              constant DoviUniforms &dv [[buffer(1)]]) {
+    return shadeVideo<false>(in, yTex, uvTex, subTex, vTex, elYTex, elUVTex, u, dv);
+}
+
+fragment float4 videoSpatialFragment(VertexOut in [[stage_in]],
+                                     texture2d<float> rgb [[texture(0)]],
+                                     texture2d<float> subTex [[texture(2)]],
+                                     constant Uniforms &u [[buffer(0)]],
+                                     constant DoviUniforms &dv [[buffer(1)]]) {
+    return shadeVideo<true>(in, rgb, rgb, subTex, rgb, rgb, rgb, u, dv);
 }
 
 #pragma mark - Window depth effect
@@ -894,4 +915,118 @@ kernel void doviThumbConvert(texture2d<float> yTex [[texture(0)]],
     float3 lin=sum/max((hi.x-lo.x)*(hi.y-lo.y),1e-6);
     float3 pq=clamp(float3(oetfPQ(lin.r),oetfPQ(lin.g),oetfPQ(lin.b)),0.0,1.0);
     outPix[gid.y*W+gid.x]=ushort4(ushort3(pq*65535.0+.5),65535);
+}
+
+// P010 code values are left-aligned. Filter in floating point and quantize
+// once: a half-precision scale can otherwise merge adjacent flat 10-bit codes.
+static float4 spLanczos2Weights(float phase) {
+    const float4 x = (float4(-1.0f, 0.0f, 1.0f, 2.0f) - phase) * M_PI_F;
+    const float4 w = select(2.0f * sin(x) * sin(0.5f * x) / max(x * x, 1.0e-12f),
+                            float4(1.0f), abs(x) < 1.0e-5f);
+    return w / dot(w, float4(1.0f));
+}
+
+kernel void spFileLanczos10(texture2d<float, access::read> input [[texture(0)]],
+                            texture2d<float, access::write> output [[texture(1)]],
+                            constant float2 &firstCenter [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const uint2 size(output.get_width(), output.get_height());
+    if (any(gid >= size)) return;
+    const int2 src(input.get_width(), input.get_height());
+    // Output inherits the input siting, so both origins use the same
+    // centre in plane texels. Left-aligned CbCr starts at (0.25, 0.5).
+    const float2 position = (float2(gid) + firstCenter) * float2(src) / float2(size) - firstCenter;
+    const int2 first = int2(floor(position)) - 1;
+    const float4 wx = spLanczos2Weights(fract(position.x));
+    const float4 wy = spLanczos2Weights(fract(position.y));
+    float2 sum = 0;
+    for (int y = 0; y < 4; ++y) {
+        float2 row = 0;
+        for (int x = 0; x < 4; ++x) {
+            const uint2 pixel = uint2(clamp(first + int2(x,y), int2(0), src - 1));
+            row += input.read(pixel).rg * wx[x];
+        }
+        sum += row * wy[y];
+    }
+    const float2 code = clamp(round(sum * (65535.0f / 64.0f)), 0.0f, 1023.0f);
+    output.write(float4(code * (64.0f / 65535.0f), 0.0f, 1.0f), gid);
+}
+
+// Low-latency Apple SR works on the top eight bits. Recover the missing
+// precision from the actual P010 input, in its original Y / CbCr range.
+// On a smooth ramp the model can introduce 8-bit steps. Use the entire
+// 10-bit interpolation there. At edges retain the model's change relative
+// to the same bilinear filter applied to its 8-bit working image.
+static float spAppleCode(float4 v, float4 w, float model) {
+    v=round(v*(65535.0f/64.0f));
+    float2 high=max(v.xy,v.zw), low=min(v.xy,v.zw);
+    float gain=smoothstep(4.0f,16.0f,max(high.x,high.y)-min(low.x,low.y));
+    return dot(v,w)+gain*(model-dot(floor(v*0.25f),w))*4.0f;
+}
+
+kernel void spFileAppleSR10(texture2d<float> source [[texture(0)]],
+                            texture2d<float, access::read> scaled [[texture(1)]],
+                            texture2d<float, access::write> output [[texture(2)]],
+                            constant float4 &layout [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const uint2 size(output.get_width(), output.get_height());
+    if (any(gid >= size)) return;
+    const float2 src(source.get_width(), source.get_height());
+    const float2 center = layout.xy;
+    const float2 pos = (float2(gid) + center) * src / float2(size) - center;
+    const float2 uv = (floor(pos)+1)/src;
+    const float2 f = fract(pos);
+    // Metal gather returns bottom-left, bottom-right, top-right, top-left.
+    const float4 w = float4(1-f.x,f.x,f.x,1-f.x)*float4(f.y,f.y,1-f.y,1-f.y);
+    constexpr sampler taps(coord::normalized,address::clamp_to_edge,filter::nearest);
+    const float2 model = round(scaled.read(gid).rg * 255.0f);
+    float2 v;
+    v.x = spAppleCode(source.gather(taps,uv, int2(0), component::x),w,model.x);
+    v.y = layout.z > 0 ? spAppleCode(source.gather(taps,uv, int2(0), component::y),w,model.y) : 0;
+    const float2 code = clamp(round(v), 0.0f, 1023.0f);
+    output.write(float4(code * (64.0f / 65535.0f), 0.0f, 1.0f), gid);
+}
+
+// Optional SDR cleanup before MetalFX. Distances are in the input's
+// perceptual RGB space. Reject unrelated neighboring colors, including
+// thin text and line art, and preserve alpha and out-of-gamut headroom.
+kernel void spCleanBeforeScaling(texture2d<float, access::read> source [[texture(0)]],
+                                 texture2d<float, access::write> output [[texture(1)]],
+                                 constant float2 &settings [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    const float4 center = source.read(gid);
+    const int2 last = int2(source.get_width(),source.get_height()) - 1;
+    float3 change = 0;
+    float weight = 1;
+    float3 deltas[9];
+    for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+        if (!x && !y) continue;
+        const uint2 p = uint2(clamp(int2(gid)+int2(x,y),int2(0),last));
+        float3 d = source.read(p).rgb - center.rgb;
+        deltas[(y+1)*3+x+1] = d;
+        float near = saturate(1.0f - dot(d*d,float3(0.25f,0.5f,0.25f))*settings.x);
+        float w = near*near*(x && y ? 0.65f : 1.0f);
+        change += w*d;
+        weight += w;
+    }
+    // Mixed differences at two radii reject flat fields, linear ramps
+    // and repeating one-pixel patterns. Check chroma as well as luma.
+    float span = 0;
+    float local = 0, wide = 0;
+    for (int y=-1;y<=1;y+=2) for (int x=-1;x<=1;x+=2) {
+        float3 corner = deltas[4+3*y+x];
+        float3 side = deltas[4+x], top = deltas[4+3*y];
+        float3 largest = max(abs(corner),max(abs(side),abs(top)));
+        span = max(span,max(largest.r,max(largest.g,largest.b)));
+        float3 a = source.read(uint2(clamp(int2(gid)+int2(2*x,2*y),int2(0),last))).rgb;
+        float3 b = source.read(uint2(clamp(int2(gid)+int2(2*x,0),int2(0),last))).rgb;
+        float3 c = source.read(uint2(clamp(int2(gid)+int2(0,2*y),int2(0),last))).rgb;
+        const float3 weights = float3(0.0625f,0.125f,0.0625f);
+        local += dot(min(abs(corner-side-top),float3(16.0f/255.0f)),weights);
+        wide += dot(min(abs(a-b-c+center.rgb),float3(16.0f/255.0f)),weights);
+    }
+    float noise = min(local,wide);
+    float mixAmount = smoothstep(2.5f/255.0f,6.0f/255.0f,noise) *
+        (1.0f-smoothstep(20.0f/255.0f,31.0f/255.0f,span));
+    output.write(float4(center.rgb + change*(mixAmount*settings.y/weight),center.a),gid);
 }

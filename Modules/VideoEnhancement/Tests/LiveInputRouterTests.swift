@@ -32,6 +32,21 @@ import CoreGraphics
         precondition(!LiveInputRouter.sameRoutingIdentity(context(1,2,3,4),context(1,3,3,4)))
         precondition(!LiveInputRouter.sameRoutingIdentity(context(1,2,3,4),context(1,2,4,4)))
         precondition(!LiveInputRouter.sameRoutingIdentity(context(1,2,3,4),context(1,2,3,5)))
+        var routedDisplay = context(1,2,3,4)
+        precondition(!routedDisplay.hasOutputDisplay)
+        routedDisplay.outputQuartz = mappedDisplays[0].quartz
+        precondition(routedDisplay.hasOutputDisplay)
+        var moved = routedDisplay
+        moved.outputQuartz = mappedDisplays[1].quartz
+        precondition(moved.hasOutputDisplay && !LiveInputRouter.sameRoutingIdentity(routedDisplay,moved))
+        moved.outputQuartz.origin.x += 1
+        precondition(!moved.hasOutputDisplay)
+        for type in [CGEventType.keyDown, .keyUp, .flagsChanged] {
+            precondition((LiveInputRouter.pointerMask & (1 << type.rawValue)) == 0)
+        }
+        for type in [CGEventType.mouseMoved, .leftMouseDown, .rightMouseDragged, .otherMouseUp, .scrollWheel] {
+            precondition((LiveInputRouter.pointerMask & (1 << type.rawValue)) != 0)
+        }
         var p=P1InputRoutingPolicy()
         precondition(p.decide(.down,button:0,version:11,inside:true,relative:false) == .map(11,false))
         precondition(p.decide(.down,button:0,version:11,inside:true,relative:false) == .discard)
@@ -68,6 +83,6 @@ import CoreGraphics
         p1SetEventLocation(scroll,CGPoint(x:60,y:70))
         precondition(scroll.getIntegerValueField(.scrollWheelEventDeltaAxis1)==delta1 && scroll.getIntegerValueField(.scrollWheelEventDeltaAxis2)==delta2 &&
             scroll.getIntegerValueField(.scrollWheelEventScrollPhase)==2 && scroll.getIntegerValueField(.scrollWheelEventMomentumPhase)==1)
-        print("input policy: down/drag/up, black bars, relative bypass, cleanup and CGEvent metadata pass; no tap or event posting")
+        print("input policy: display ownership, black bars, pointer-only mask, relative bypass, cleanup and event metadata pass; no tap or event posting")
     }
 }

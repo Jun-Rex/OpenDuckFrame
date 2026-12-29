@@ -22,6 +22,7 @@ layout='\n'.join([
     between('    private func readableColumn(', '    private func inspectorColumn()'),
     between('    private final class TopDownDocument: NSView {', '    @objc private func showStage()'),
     between('    private func heading(_ text: String)', '    private func showSourceTitle('),
+    between('    private func revokeGameInput()', '    private func switchToLiveSource('),
     between('    private func rebuildShareList()', '    private func rememberRunningSource()'),
     between('    private func reloadRecents()', '    @objc private func start()'),
 ])
