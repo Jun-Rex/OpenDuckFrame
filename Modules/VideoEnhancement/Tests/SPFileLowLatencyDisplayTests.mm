@@ -22,12 +22,13 @@ using namespace sp;
 @implementation TimedLowLatency
 - (BOOL)submitPrevious:(CVPixelBufferRef)a current:(CVPixelBufferRef)b
          previousPTSUs:(int64_t)pa currentPTSUs:(int64_t)pb phases:(NSArray<NSNumber *> *)phases
-                 token:(uint64_t)token completion:(SPFRCPhasesCompletion)done {
+                 token:(uint64_t)token following:(SPFileFollowingFrame)lookup nextToken:(uint64_t)nextToken
+            completion:(SPFRCPhasesCompletion)done {
     if (phases.count > 1) ++self.multiPhaseJobs;
     dispatch_group_enter(self.jobs);
     const int64_t start = spNowUs();
     BOOL accepted = [super submitPrevious:a current:b previousPTSUs:pa currentPTSUs:pb phases:phases token:token
-        completion:^(uint64_t t, NSArray *outputs, double seconds, NSError *error) {
+        following:lookup nextToken:nextToken completion:^(uint64_t t, NSArray *outputs, double seconds, NSError *error) {
             const double ms = (spNowUs() - start) / 1000.;
             printf("hz=%d pair=%lld requested=%lu returned=%lu group_ms=%.3f vt_ms=%.3f over_period=%d\n",
                    self.hz, (pa*self.sourceFPS+500000)/1000000, phases.count, outputs.count, ms, seconds*1000, ms>1000./self.sourceFPS);
@@ -310,7 +311,7 @@ static bool probe(int requested, int hz) {
 int main() { @autoreleasepool {
     alarm(90);
     if (enabled("ODF_TEST_DETAIL_SCROLL") &&
-        (enabled("ODF_TEST_MAIN10_SDR") || enabled("ODF_TEST_SMOOTHNESS_FIRST") ||
+        (enabled("ODF_TEST_MAIN10_SDR") ||
          enabled("ODF_TEST_DETAIL_BUSY_RETRY") || enabled("ODF_TEST_DETAIL_BUSY_START"))) return 2;
     if (enabled("ODF_TEST_DETAIL_2X")) return probe(48,48) ? 0 : 1;
     if (enabled("ODF_TEST_DETAIL_BUSY_RETRY")) return probe<360>(120,48) ? 0 : 1;

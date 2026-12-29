@@ -45,7 +45,11 @@ static NSSize SPFullFileOutput(int width, int height, NSSize full, NSSize capped
 + (void)warmAutomaticWidth:(int)width height:(int)height picturesPerSecond:(double)rate
      besideFrameGeneration:(BOOL)generating current:(BOOL (^)(void))current {
     if (@available(macOS 26.0, *)) {
-        if (!current() || !SPAppleLowLatencySR.isSupported) return;
+        if (!current()) return;
+        if (!SPAppleLowLatencySR.isSupported) {
+            if (generating) [self warmInterpolationWidth:width height:height current:current];
+            return;
+        }
         NSSize input = [SPAppleLowLatencySR inputSizeForWidth:width height:height preset:720];
         const NSSize full = [SPAppleLowLatencySR inputSizeForWidth:width height:height preset:0];
         NSSize output = SPFullFileOutput(width, height, full, input);
@@ -61,7 +65,13 @@ static NSSize SPFullFileOutput(int width, int height, NSSize full, NSSize capped
                 if (sr && [scaler startSessionWithConfiguration:sr error:nil]) [scaler endSession];
             }
         }
-        if (!generating || !current() || !VTLowLatencyFrameInterpolationConfiguration.isSupported) return;
+        if (generating) [self warmInterpolationWidth:width height:height current:current];
+    }
+}
+
++ (void)warmInterpolationWidth:(int)width height:(int)height current:(BOOL (^)(void))current {
+    if (@available(macOS 26.0, *)) {
+        if (!current() || !VTLowLatencyFrameInterpolationConfiguration.isSupported) return;
         if (@available(macOS 27.0, *)) {
             const NSInteger side = [VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1];
             const NSInteger pixels = [VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];

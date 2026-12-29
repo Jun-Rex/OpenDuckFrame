@@ -135,12 +135,13 @@ int main(int argc,const char **argv) { @autoreleasepool {
         printf("automatic MetalFX and Lanczos at 4K, original size alone and with test interpolation: %s\n",ok?"PASS":"FAIL");
         return ok ? 0 : 11;
     }
-    if (apple) {
+    if (apple || metalfx) {
         // A hint is asynchronous and never installs an engine. Exercise the
         // display-match path as well as cancellation before the actual plan.
         const double start = CACurrentMediaTime();
-        [core prewarmFileAppleSRWithPictures:2.5];
-        [core prewarmFileAppleSRWithPictures:2];
+        [core prewarmFileWithPictures:2.5 appleSR:apple];
+        if (apple) [core prewarmFileAppleSRWithPictures:2];
+        else [core prewarmFileWithPictures:2 appleSR:NO];
         const double elapsed = CACurrentMediaTime() - start;
         if (elapsed > 0.1 || core.frameInterpolationMode != SPFrameInterpolationModeOff ||
             core.fileLanczosActive || [core activatePreparedFileLanczos]) {
@@ -298,7 +299,16 @@ int main(int argc,const char **argv) { @autoreleasepool {
         returnedFRC=compatTier ? (!fallback && core.frameInterpolationMode==SPFrameInterpolationModeDoubleRate && core.fileLanczosActive) : (fallback && core.frameInterpolationMode==SPFrameInterpolationModeDoubleRate && !core.fileLanczosActive);
     }
     [core disableFileLanczos];bool disabled=!core.fileLanczosActive;[core stop];
-    bool ok=videoRandomOK && committed && kept && cancelKept && restarted && providerPrepared && scalePrepared && transaction && rejectedAndKept && providerActive && sawScanWait && canceledProviderKept && failedKept && seekRetained && returnedFRC && disabled;
+    // A second open used to inherit the previous movie's ready flag. A
+    // client could then ask for enhancement before any new frame existed.
+    bool stoppedEmpty=!core.hasEverPresentedThisSession;
+    BOOL reopened=[core openFileAtPath:[NSString stringWithUTF8String:argv[1]] error:&error];
+    bool fresh=reopened && !core.hasEverPresentedThisSession &&
+        awaitCondition(^BOOL { return core.hasEverPresentedThisSession || core.state==SPPlayerStateFailed; },10) &&
+        core.hasEverPresentedThisSession && core.state!=SPPlayerStateFailed;
+    [core stop];
+    if (!stoppedEmpty || !fresh) fprintf(stderr,"Stale frame admission: stoppedEmpty=%d fresh=%d\n",stoppedEmpty,fresh);
+    bool ok=stoppedEmpty && fresh && videoRandomOK && committed && kept && cancelKept && restarted && providerPrepared && scalePrepared && transaction && rejectedAndKept && providerActive && sawScanWait && canceledProviderKept && failedKept && seekRetained && returnedFRC && disabled;
     printf("{\"ok\":%s,\"fileOpenedAndFrameAdmitted\":%s,\"preparedCurrentDecodedFrame\":%s,\"committedRequestedSize\":%s,\"invalidKeptOldPlan\":%s,\"cancelKeptOldPlan\":%s,\"newestRequestStartedAfterCancel\":%s,\"seekAndCadenceRetainedPlan\":%s,\"providerRequested\":%s,\"providerTransaction\":%s,\"providerBecameActive\":%s,\"scanWaitObserved\":%s,\"missingProviderKeptPlan\":%s,\"failedPrepareKeptPlan\":%s,\"canceledProviderKeptPlan\":%s,\"frcSelectionBehaviorCorrect\":%s,\"compatibilityTierSimulated\":%s,\"disabled\":%s,\"videoRandomNoHistory\":%s,\"scope\":\"headless real-file player core and GPU preflight; no window, actual drawable, UI or A/V sync\"}\n",ok?"true":"false",ready?"true":"false",prepared?"true":"false",committed?"true":"false",kept?"true":"false",cancelKept?"true":"false",restarted?"true":"false",seekRetained?"true":"false",providerRequested?"true":"false",transaction?"true":"false",providerActive?"true":"false",sawScanWait?"true":"false",rejectedAndKept?"true":"false",failedKept?"true":"false",canceledProviderKept?"true":"false",returnedFRC?"true":"false",compatTier?"true":"false",disabled?"true":"false",videoRandomOK?"true":"false");
     return ok?0:6;
 }}

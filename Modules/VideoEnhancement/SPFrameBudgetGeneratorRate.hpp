@@ -20,12 +20,14 @@ inline bool spFilePairAllowed(SPRational target, int64_t deltaUs) {
     return spFileRateAllowed(target, 1e6 / std::max<int64_t>(1, deltaUs - 1000));
 }
 
-inline void spFileEighthPhase(SPFileCadenceEvent &event) {
+inline void spFileEighthPhase(SPFileCadenceEvent &event, bool retainMotionPhase = false) {
     if (event.action != SPScheduleAction::Interpolate) return;
     const int eighth = spNearestEighth(event.phase);
     if (eighth == 0 || eighth == 8) {
         event.action = SPScheduleAction::PresentSource;
         event.sourceIdentity = eighth == 0 ? event.frameA : event.frameB;
+    } else if (retainMotionPhase) {
+        return; // Only direct VT inference needs an eighth. Keep the exact Metal time.
     }
     event.phase = spMake(eighth, 8);
 }
@@ -119,8 +121,18 @@ struct SPFileDisplayBudget {
         wait.reset();
     }
 
+    // A deliberately bypassed original ends the chain. Keep the actual
+    // rate and recovery timer, but a new sequence starts with no history
+    // of consecutive overruns or surplus from the interrupted one.
+    void endSequence(FileInferenceBudget &wait) {
+        wait.reset();
+        deficitUs = earnedUs = spikeUs = 0;
+        deferredReduction = false;
+    }
+
     void completed(FileInferenceBudget &wait, int64_t elapsedUs, double wallPeriodUs,
-                   const SPRateRequest &rate, double sourceFPS, int64_t availableUs = 0) {
+                   const SPRateRequest &rate, double sourceFPS, int64_t availableUs = 0,
+                   double readyUs = 0) {
         wait.completed(elapsedUs, wallPeriodUs);
         if (rate.kind != SPRateKind::FixedFPS || divisor == original || wallPeriodUs <= 0 || elapsedUs <= 0) return;
         // Alternating slow and fast groups may never trip the spike counter.
@@ -129,9 +141,9 @@ struct SPFileDisplayBudget {
         const double balance = deficitUs + elapsedUs - wallPeriodUs;
         deficitUs = std::max(0., balance);
         spikeUs = std::min(deficitUs, std::max(spikeUs, elapsedUs - 1.04 * wallPeriodUs));
-        // Two slightly late groups can still fit in the frames already queued.
-        // Count only lost time, retire it with faster groups, and never spend
-        // more than one source period or borrow from a future presentation.
+        // The bounded emitter wait covers the sink only. Independently,
+        // half of the generator's already completed output can absorb
+        // bursts. Retain the other half for delivery and falling throughput.
         if (divisor == 1 || divisor == doubled) {
             // At startup the queue can contain originals from the old
             // plan. Spend only time earned by this provider on the current
@@ -140,7 +152,8 @@ struct SPFileDisplayBudget {
             // Small overruns can clear the pressure counter without ever
             // making back the time borrowed from the queue.
             if (deficitUs == 0) deferredReduction = false;
-            if (availableUs > 0 && deficitUs < std::min<double>(availableUs, earnedUs)) {
+            const double margin=std::min<double>(availableUs,earnedUs) + readyUs*.5;
+            if (availableUs > 0 && deficitUs < margin) {
                 if (wait.pressured()) deferredReduction = true;
                 return;
             }
@@ -161,9 +174,7 @@ struct SPFileDisplayBudget {
             midpointUs = 0;
         }
         heldUs = 0;
-        deficitUs = earnedUs = spikeUs = 0;
-        deferredReduction = false;
-        wait.reset();
+        endSequence(wait);
     }
 
     // Another app may hold the engine up for only a few seconds. Go back to the whole grid
@@ -177,9 +188,7 @@ struct SPFileDisplayBudget {
         if ((memoryLimited && divisor == doubled) || heldUs < interval || needsProbe()) return false;
         divisor = resumeMidpoint ? doubled : 1;
         heldUs = 0;
-        deficitUs = earnedUs = spikeUs = 0;
-        deferredReduction = false;
-        wait.reset();
+        endSequence(wait);
         return true;
     }
 

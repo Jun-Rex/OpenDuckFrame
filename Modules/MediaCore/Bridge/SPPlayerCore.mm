@@ -4098,6 +4098,12 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
 }
 
 - (void)prewarmFileAppleSRWithPictures:(double)pictures {
+    [self prewarmFileWithPictures:pictures appleSR:YES];
+}
+
+- (void)prewarmFileWithPictures:(double)pictures appleSR:(BOOL)appleSR {
+    if ((!appleSR && pictures<=1) || NSProcessInfo.processInfo.isLowPowerModeEnabled ||
+        NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return;
     if (!_running.load() || !_lastFrameBuffer || _audioOnlySession.load() ||
         ![_hdrDescription isEqualToString:@"SDR"] || _fileScalePreparationBusy.load() ||
         _preparingFileProvider || _preparedFileProvider || _preparedFileLanczos ||
@@ -4109,7 +4115,8 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
         !sp::FileSDRInput::accepts10Bit(_lastFrameBuffer)) return;
     const int width = (int)CVPixelBufferGetWidth(_lastFrameBuffer);
     const int height = (int)CVPixelBufferGetHeight(_lastFrameBuffer);
-    if (width < 4 || height < 4 || width > 1920 || height > 1080 || (width & 3) || (height & 3)) return;
+    const int mask = appleSR ? 3 : 1;
+    if (width < 4 || height < 4 || width > 1920 || height > 1080 || ((width | height) & mask)) return;
 
     const double rate = SPFileScalerRate(_videoFps > 0 ? _videoFps : 30, pictures);
     // There is no queue of speculative work. Real preparation never waits on
@@ -4121,13 +4128,18 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
     const auto providerRevision = _fileProviderPrepareRevision.load();
     __weak SPPlayerCore *weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        [SPFileAppleSRScaler warmAutomaticWidth:width height:height picturesPerSecond:rate
-                       besideFrameGeneration:pictures > 1 current:^BOOL{
+        BOOL (^current)(void) = ^BOOL{
             SPPlayerCore *player = weakSelf;
             return player && player->_running.load() && player->_generation.load() == generation &&
                    player->_fileScalePrepareRevision.load() == revision &&
                    player->_fileProviderPrepareRevision.load() == providerRevision;
-        }];
+        };
+        if (appleSR) {
+            [SPFileAppleSRScaler warmAutomaticWidth:width height:height picturesPerSecond:rate
+                             besideFrameGeneration:pictures > 1 current:current];
+        } else {
+            [SPFileAppleSRScaler warmInterpolationWidth:width height:height current:current];
+        }
         busy.store(false);
     });
 }
@@ -4431,6 +4443,10 @@ static double SPFileScalerRate(double sourceFPS, double pictures) {
 - (CGSize)fileInferenceSize {
     id<SPFileFrameProvider> provider = _selectedFileProvider;
     return [provider respondsToSelector:@selector(fileInferenceSize)] ? [provider fileInferenceSize] : CGSizeZero;
+}
+- (BOOL)fileMotionGuideActive {
+    id<SPFileFrameProvider> provider = _selectedFileProvider;
+    return [provider respondsToSelector:@selector(fileMotionGuideActive)] && provider.fileMotionGuideActive;
 }
 - (int)fileLanczosWidth { return _fileLanczosWidth; }
 - (int)fileLanczosHeight { return _fileLanczosHeight; }
@@ -5329,6 +5345,10 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
     // cancelled frame can be submitted after stop returns/new open begins.
     {
         std::lock_guard<std::mutex> renderFence(_renderMtx);
+        // Invalidate readiness before publishing Idle or Opening. Waiting
+        // for the next decoder setup exposes the previous movie's flag.
+        _sessionEverPresented.store(false);
+        _lastSubmittedVideoGeneration.store(-1);
     }
     [_audioOnlyTimer invalidate];
     _audioOnlyTimer = nil;
@@ -7122,7 +7142,9 @@ static void spApplyDecodeQoS() {
             submit.generation = generation;
             submit.interlaced = interlaced;
             submit.scanUnknown = scanUnknown;
-            submit.catchUpActive = _catchUpTargetUs.valid();
+            const int64_t targetUs = _catchUpTargetUs.us();
+            submit.catchUpActive = targetUs >= 0;
+            submit.reachedSeekTarget = submit.catchUpActive && ptsUs >= targetUs;
             submit.interruptGeneration = interruptGeneration;
             result = [_generator submitSourceBuffer:buffer context:submit];
         }

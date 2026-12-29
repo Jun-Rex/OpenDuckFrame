@@ -2,6 +2,8 @@
 #import "SPLowLatencyEngine.h"
 #import "SPFileColorTransfer.h"
 #include "SPInterpolationDetail.hpp"
+#include "SPFileMotionGuide.hpp"
+#import <IOSurface/IOSurface.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <atomic>
 #include <cmath>
@@ -61,7 +63,54 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     return result;
 }
 
+// A timed VT submission. During playback we prepare at most one
+// midpoint ahead and validate both actual originals before consuming it.
+@interface SPFileVTGroup : NSObject {
+@public
+    uint64_t token;
+    int64_t startUs, endUs;
+    uint32_t seedA, seedB;
+    SPOwnedPixelBuffer *a, *b;
+    dispatch_group_t ready;
+    NSArray<SPOwnedPixelBuffer *> *images;
+}
+- (BOOL)matches:(CVPixelBufferRef)first second:(CVPixelBufferRef)second
+          start:(int64_t)start end:(int64_t)end request:(uint64_t)request;
+@end
+
+@implementation SPFileVTGroup
+- (BOOL)matches:(CVPixelBufferRef)first second:(CVPixelBufferRef)second
+          start:(int64_t)start end:(int64_t)end request:(uint64_t)request {
+    return images.count==1 && request==token && start==startUs && end==endUs &&
+        first==a.buffer && second==b.buffer &&
+        IOSurfaceGetSeed(CVPixelBufferGetIOSurface(first))==seedA &&
+        IOSurfaceGetSeed(CVPixelBufferGetIOSurface(second))==seedB;
+}
+@end
+
+static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRef a,
+                                     CVPixelBufferRef b, int64_t start, int64_t end,
+                                     NSArray<NSNumber *> *phases, uint64_t token) {
+    SPFileVTGroup *job=[SPFileVTGroup new];
+    job->a=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:a];
+    job->b=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:b];
+    if (auto surface=CVPixelBufferGetIOSurface(a)) job->seedA=IOSurfaceGetSeed(surface);
+    if (auto surface=CVPixelBufferGetIOSurface(b)) job->seedB=IOSurfaceGetSeed(surface);
+    job->token=token; job->startUs=start; job->endUs=end;
+    job->ready=dispatch_group_create();
+    dispatch_group_enter(job->ready);
+    BOOL accepted=[engine submitPrevious:a current:b
+        previousPTS:CMTimeMake(start,1000000) currentPTS:CMTimeMake(end,1000000) phases:phases token:token
+        completion:^(uint64_t returned, NSArray<SPOwnedPixelBuffer *> *frames, double, NSError *error) {
+            if (!error && returned==token) job->images=frames;
+            dispatch_group_leave(job->ready);
+        }];
+    if (!accepted) dispatch_group_leave(job->ready);
+    return accepted ? job : nil;
+}
+
 @implementation SPFileLowLatencyEngine {
+    SPFileVTGroup *_upcoming;
     dispatch_queue_t _queue, _details;
     SPLowLatencyEngine *_engine, *_regionEngine;
     SPFileOutputPool _regionInputs, _regionOutputs;
@@ -71,6 +120,10 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     bool _regionLoading, _regionUnavailable;
     VTPixelTransferSessionRef _toNV12;
     SPFileOutputPool _restored;
+    std::unique_ptr<SPFileMotionGuide> _motionGuide;
+    std::atomic<uint64_t> _guidedPairs, _guideBytes;
+    std::atomic<bool> _guideActive;
+    BOOL _motionPhases;
     std::vector<uint8_t> _scratch;
     std::atomic<bool> _busy;
     uint64_t _epoch;
@@ -105,7 +158,14 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     Lock dst(output,0);
     if (!dst.valid()) return;
     if (left<right && top<bottom) {
-        SPFileMotion::refine(a.frame(),b.frame(),dst.frame(),width,height,pair->box,eighth,*pair);
+        if (eighth) {
+            SPFileMotion::refine(a.frame(),b.frame(),dst.frame(),width,height,pair->box,eighth,*pair);
+        } else {
+            // A continuous Metal phase has no integer eighth for the
+            // translation repair. Preserve fixed strokes at their true
+            // positions, without snapping moving edges to another time.
+            SPFileMotion::refineBands(a.frame(),b.frame(),dst.frame(),width,height,pair->box,0,{});
+        }
         if (!left && !top && right==width && bottom==height) return;
     }
     for (int p=0;p<2;p++) {
@@ -129,6 +189,9 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     auto qos = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
     _queue = dispatch_queue_create("app.openduckframe.file-lowlatency", qos);
     _details = dispatch_queue_create("app.openduckframe.file-lowlatency.details", qos);
+    _guidedPairs.store(0);
+    _guideBytes.store(0);
+    _guideActive.store(false);
     _regionSize.store(0);
     _regionAllowed.store(false);
     _regionReady.store(false);
@@ -152,6 +215,16 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     return self;
 }
 - (BOOL)usesFileEighthPhases { return YES; }
+- (BOOL)retainsFileMotionPhases { @synchronized(self) { return _ready && _motionPhases; } }
+- (uint64_t)guidedPairs { return _guidedPairs.load(); }
+- (BOOL)fileMotionGuideActive { return _guideActive.load(); }
+- (uint64_t)fileMotionGuideBytes { return _guideBytes.load(); }
+- (void)discardMotionGuide {
+    _upcoming=nil;
+    _motionGuide.reset();
+    _guideActive.store(false);
+    _guideBytes.store(0);
+}
 - (double)fileGroupSeconds {
     @synchronized(self) { return _ready && _preserveDetail ? _groupSeconds : 0; }
 }
@@ -165,6 +238,7 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     @synchronized(self) { _epoch++; _ready=NO; }
     dispatch_async(_queue, ^{
         [self->_engine invalidate]; self->_engine=nil;
+        [self discardMotionGuide];
         [self discardRegion];
     });
 }
@@ -199,35 +273,78 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     return boxes;
 }
 
+// Use only a midpoint produced from this same pair. Restore fine texture
+// once on that midpoint, then protect static regions in each final picture.
+- (NSArray<SPOwnedPixelBuffer *> *)guidedFrames:(SPFileMotionGuide *)guide
+                                       midpoint:(NSArray<SPOwnedPixelBuffer *> *)outputs
+                                         phases:(NSArray<NSNumber *> *)phases
+                                       previous:(CVPixelBufferRef)a current:(CVPixelBufferRef)b
+                                         engine:(SPLowLatencyEngine *)engine bounds:(SPFileMotion::Rect)bounds {
+    if (!guide || outputs.count!=1) return nil;
+    // A half-size VT midpoint can supply the field directly. Keep
+    // both endpoints and every displayed picture at the original size.
+    auto raw=outputs.firstObject.buffer;
+    const bool fitted=2*engine.width==(int)CVPixelBufferGetWidth(a) &&
+        2*engine.height==(int)CVPixelBufferGetHeight(a) && ![phases containsObject:@0.5] &&
+        CVPixelBufferGetIOSurface(raw) && CVPixelBufferGetPixelFormatType(raw)==CVPixelBufferGetPixelFormatType(a);
+    auto middle=fitted ? outputs.firstObject :
+        [self restore:outputs phases:@[@0.5] previous:a current:b engine:engine bounds:bounds].firstObject;
+    if (!middle) return nil;
+    auto result=guide->render(a,middle,b,phases,_restored,
+        fitted ? SPFileMotionGuide::Midpoint::halfGuide : SPFileMotionGuide::Midpoint::native);
+    SPFileMotion::PairAnalysis pair;
+    if (bounds.width()!=0) { pair.box=bounds; pair.boundsReady=true; }
+    for (NSUInteger i=0; i<result.count; ++i) {
+        if (result[i]==middle) continue;
+        const double position=phases[i].doubleValue*8;
+        [SPFileLowLatencyEngine restoreStillFrom:a current:b output:result[i].buffer
+                                         eighth:(position==round(position) ? int(position) : 0) analysis:&pair];
+    }
+    return result;
+}
+
 // Time the requested phase group including adaptation, restoration and detail work.
 // A cold single midpoint is a compatibility check, not a throughput measurement.
 - (double)measure:(SPLowLatencyEngine *)engine sample:(CVPixelBufferRef)sample other:(CVPixelBufferRef)other
-            epoch:(uint64_t)epoch deadline:(dispatch_time_t)deadline {
+            epoch:(uint64_t)epoch deadline:(dispatch_time_t)deadline guide:(SPFileMotionGuide *)guide {
     double elapsed[3];
-    for (int i = 0; i < 4; ++i) @autoreleasepool {
-        @synchronized(self) { if (epoch != _epoch) return -1; }
-        dispatch_group_t done = dispatch_group_create();
-        dispatch_group_enter(done);
-        __block NSArray<SPOwnedPixelBuffer *> *result = nil;
-        // Use two distinct surfaces and the real sequence of adjacent movie pairs.
-        CVPixelBufferRef a = i % 2 ? other : sample, b = i % 2 ? sample : other;
-        const auto start = NSProcessInfo.processInfo.systemUptime;
-        BOOL accepted = [engine submitPrevious:a current:b previousPTS:CMTimeMakeWithSeconds(i / _sourceFPS, 1000000)
-            currentPTS:CMTimeMakeWithSeconds((i + 1) / _sourceFPS, 1000000)
-            phases:_plannedPhases token:0 completion:^(uint64_t, NSArray *outputs, double, NSError *error) {
-                if (!error) result = outputs;
-                dispatch_group_leave(done);
-            }];
-        if (!accepted) { dispatch_group_leave(done); return -1; }
-        if (dispatch_group_wait(done, deadline)) {
-            // Do not end a session while its outstanding frame is returning.
-            dispatch_group_notify(done, _queue, ^{ [engine invalidate]; });
-            return 0;
+    // Use two distinct surfaces and the same one-pair overlap as playback.
+    // Keep the initial latency out of the steady-state throughput estimate.
+    auto submit = ^(int i) {
+        return SPFileSubmitVT(engine,i%2 ? other : sample,i%2 ? sample : other,
+            llround(i * 1e6 / self->_sourceFPS),llround((i+1) * 1e6 / self->_sourceFPS),
+            guide ? @[@0.5] : self->_plannedPhases,0);
+    };
+    auto wait = ^bool(SPFileVTGroup *job) {
+        if (!dispatch_group_wait(job->ready,deadline)) return true;
+        // Never invalidate a processor while its last call is returning.
+        dispatch_group_notify(job->ready,self->_queue,^{ [engine invalidate]; });
+        return false;
+    };
+    SPFileVTGroup *job=nil;
+    for (int i=0; i<4; ++i) @autoreleasepool {
+        const auto start=NSProcessInfo.processInfo.systemUptime;
+        if (!job) job=submit(i);
+        if (!job) return -1;
+        if (!wait(job)) return 0;
+        @synchronized(self) { if (epoch!=_epoch) return -1; }
+        if (job->images.count!=(guide ? 1 : _plannedPhases.count)) return -1;
+        SPFileVTGroup *next=nil;
+        if (guide && i<3) {
+            next=submit(i+1);
+            if (!next) return -1;
         }
-        if (result.count != _plannedPhases.count ||
-            [self restore:result phases:_plannedPhases previous:a current:b engine:engine bounds:SPFileMotion::Rect{}].count != result.count)
+        auto result=guide
+            ? [self guidedFrames:guide midpoint:job->images phases:_plannedPhases
+                         previous:job->a.buffer current:job->b.buffer engine:engine bounds:SPFileMotion::Rect{}]
+            : [self restore:job->images phases:_plannedPhases previous:job->a.buffer
+                    current:job->b.buffer engine:engine bounds:SPFileMotion::Rect{}];
+        if (result.count!=_plannedPhases.count) {
+            if (next && !wait(next)) return 0;
             return -1;
-        if (i > 0) elapsed[i-1] = NSProcessInfo.processInfo.systemUptime - start;
+        }
+        if (i>0) elapsed[i-1]=NSProcessInfo.processInfo.systemUptime-start;
+        job=next;
     }
     std::sort(elapsed, elapsed + 3);
     return elapsed[1];
@@ -257,9 +374,32 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
         }
         const auto start = NSProcessInfo.processInfo.systemUptime;
         const auto deadline = dispatch_time(DISPATCH_TIME_NOW, int64_t(remaining * NSEC_PER_SEC));
-        const double elapsed = [self measure:candidate sample:sample other:other epoch:epoch deadline:deadline];
+        double elapsed = [self measure:candidate sample:sample other:other epoch:epoch deadline:deadline guide:nullptr];
         if (elapsed == 0) break; // Timed out. Invalidation is already queued.
         if (elapsed < 0) { [candidate invalidate]; break; }
+        // Preserve both decoded originals at full pitch. At up to 2x
+        // hardware fitting, only the VT midpoint needs restoration.
+        // Time the full alternative within the same preflight deadline.
+        const int sourceW=(int)CVPixelBufferGetWidth(sample), sourceH=(int)CVPixelBufferGetHeight(sample);
+        if (!pixels && _plannedPhases.count>=2 && elapsed > budget &&
+            sourceW<=2*w && sourceH<=2*h &&
+            CVPixelBufferGetIOSurface(sample) && NSProcessInfo.processInfo.systemUptime-start < remaining) {
+            auto device = MTLCreateSystemDefaultDevice();
+            auto library = [device newDefaultLibraryWithBundle:[NSBundle bundleForClass:SPFileLowLatencyEngine.class] error:nil];
+            auto guide = SPFileMotionGuide::make(device,library,sourceW,sourceH);
+            if (guide) {
+                const double guided = [self measure:candidate sample:sample other:other
+                                              epoch:epoch deadline:deadline guide:guide.get()];
+                if (guided==0) break; // Outstanding submission owns the session.
+                if (guided>0 && guided<=budget && guided<elapsed) {
+                    // Reserve the restored midpoint, next input and
+                    // in-flight result in addition to the field textures.
+                    _guideBytes.store(guide->allocatedBytes()+3*CVPixelBufferGetDataSize(sample));
+                    _motionGuide=std::move(guide);
+                    elapsed=guided;
+                }
+            }
+        }
         if (elapsed < fastest) {
             [best invalidate];
             best = candidate;
@@ -288,6 +428,8 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     }
     CVPixelBufferRetain(sample); uint64_t seen; @synchronized(self) { seen=_epoch; }
     dispatch_async(_queue, ^{
+        [self discardMotionGuide];
+        self->_guidedPairs.store(0);
         NSError *error=nil; SPLowLatencyEngine *probe=[SPLowLatencyEngine new];
         if (![probe prepareFileWidth:w height:h error:&error]) {
             CVPixelBufferRelease(sample); completion(NO,error.localizedDescription?:@"低延迟模型准备失败。"); return;
@@ -319,7 +461,13 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
                 }
                 @synchronized(self) {
                     stale=seen!=self->_epoch;
-                    if(valid && !stale) { self->_engine=next; self->_width=w; self->_height=h; self->_format=format; self->_ready=YES; }
+                    if(valid && !stale) {
+                        self->_engine=next; self->_width=w; self->_height=h; self->_format=format;
+                        // Retain the submission contract if memory pressure
+                        // releases the guide or a batch needs a VT retry.
+                        self->_motionPhases=bool(self->_motionGuide);
+                        self->_ready=YES;
+                    }
                 }
                 if (checked) CVPixelBufferRelease(checked);
                 if (stale || !valid) [next invalidate];
@@ -346,6 +494,10 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
     if (_regionAllowed.exchange(allowed) && !allowed) {
         dispatch_async(_queue, ^{ [self discardRegion]; });
     }
+}
+
+- (void)releaseFileMotionGuide {
+    dispatch_async(_queue, ^{ [self discardMotionGuide]; });
 }
 
 - (BOOL)fileRegionReady { return _regionReady.load(); }
@@ -400,25 +552,37 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
 }
 
 - (NSArray<SPOwnedPixelBuffer *> *)translate:(CVPixelBufferRef)a current:(CVPixelBufferRef)b
-                                   phases:(NSArray<NSNumber *> *)phases bounds:(SPFileMotion::Rect *)active {
+                                   phases:(NSArray<NSNumber *> *)phases spanUs:(int64_t)spanUs
+                                   bounds:(SPFileMotion::Rect *)active {
     using SPFileRegion::Lock;
-    if (!_regionAllowed.load() || !_preserveDetail || _engine.width!=_width ||
-        _engine.height!=_height || _engine.frames!=3 || !_plannedPhases.count) return nil;
+    if (_engine.frames!=3 || !_plannedPhases.count) return nil;
+    // Fitted sessions already budget full-size restoration surfaces. A
+    // verified shift can fill those from the originals without inference,
+    // resizing or opening a second session, even in smoothness mode.
+    const bool fitted = _engine.width!=_width || _engine.height!=_height;
+    if (!fitted && !_regionAllowed.load()) return nil;
+    auto &pool = fitted ? _restored : _regionOutputs;
     {
         sp::pan::Pair pair(a,b);
-        if (pair.inspect(phases)) return pair.render(_regionOutputs);
+        // A frame PTS in whole microseconds can be one microsecond
+        // either side of an exact display fraction, e.g. at 24 -> 60.
+        if (pair.inspect(phases,nullptr,1./std::max<int64_t>(spanUs,10000))) return pair.render(pool);
     }
     Lock x(a,kCVPixelBufferLock_ReadOnly), y(b,kCVPixelBufferLock_ReadOnly);
     if (!x.valid() || !y.valid()) return nil;
     *active=SPFileRegion::bounds(x,y,_width,_height);
     if (active->width()<=0 || active->height()<=0) return nil;
     unsigned mask = 0;
-    for (NSNumber *phase in phases) mask |= 1u << unsigned(phase.doubleValue*8);
+    for (NSNumber *phase in phases) {
+        double eighth=phase.doubleValue*8;
+        if (eighth!=int(eighth)) return nil;
+        mask |= 1u << unsigned(eighth);
+    }
     SPFileMotion::Translation plan{};
     if (!SPFileMotion::planTranslation(x.frame(),y.frame(),*active,mask,plan)) return nil;
     NSMutableArray *result=[NSMutableArray arrayWithCapacity:phases.count];
     for (NSNumber *phase in phases) {
-        auto out = _regionOutputs.create(b,_width,_height);
+        auto out = pool.create(b,_width,_height);
         if (!out) return nil;
         [result addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:out]];
         Lock dst(out,0);
@@ -446,19 +610,28 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
 
 - (BOOL)submitPrevious:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
         previousPTSUs:(int64_t)previousPTSUs currentPTSUs:(int64_t)currentPTSUs
-               phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)completion {
-    if (!previous || !current || !completion || currentPTSUs<=previousPTSUs || !phases.count || phases.count>4) return NO;
-    double last = 0;
-    for (NSNumber *phase in phases) {
-        const double p = phase.doubleValue;
-        if (!(p > last && p < 1 && p * 8 == round(p * 8))) return NO;
-        last = p;
+               phases:(NSArray<NSNumber *> *)positions token:(uint64_t)token completion:(SPFRCPhasesCompletion)completion {
+    return [self submitPrevious:previous current:current previousPTSUs:previousPTSUs currentPTSUs:currentPTSUs
+        phases:positions token:token following:nil nextToken:0 completion:completion];
+}
+
+- (BOOL)submitPrevious:(CVPixelBufferRef)previous current:(CVPixelBufferRef)current
+        previousPTSUs:(int64_t)previousPTSUs currentPTSUs:(int64_t)currentPTSUs
+               phases:(NSArray<NSNumber *> *)positions token:(uint64_t)token
+            following:(SPFileFollowingFrame)following
+            nextToken:(uint64_t)nextToken completion:(SPFRCPhasesCompletion)completion {
+    if (!previous || !current || !completion || currentPTSUs<=previousPTSUs) return NO;
+    uint64_t seen; int w,h; OSType format; BOOL motionPhases;
+    @synchronized(self) {
+        if(!_ready)return NO;
+        seen=_epoch; w=_width; h=_height; format=_format; motionPhases=_motionPhases;
     }
-    uint64_t seen; int w,h; OSType format;
-    @synchronized(self) { if(!_ready)return NO; seen=_epoch; w=_width;h=_height;format=_format; }
+    positions=[positions copy];
+    NSArray<NSNumber *> *phases=SPFileMotionGuide::nativePhases(positions,motionPhases);
+    if (!phases) return NO;
     if (!SPFileLLCompatible(previous,w,h,format) || !SPFileLLCompatible(current,w,h,format) || _busy.exchange(true)) return NO;
     CVPixelBufferRetain(previous); CVPixelBufferRetain(current);
-    dispatch_async(_queue, ^{
+    auto process = ^(SPFileVTGroup *prepared) {
         BOOL stale; @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
         if (stale || !self->_engine) {
             CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
@@ -474,7 +647,8 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
                 height = self->_engine.height;
             }
         }
-        const bool midpoint = phases.count == 1 && phases.firstObject.doubleValue == 0.5;
+        const bool midpoint = phases.count == 1 && phases.firstObject.doubleValue == 0.5 &&
+            (!self->_motionGuide || std::abs(positions.firstObject.doubleValue-.5)*(currentPTSUs-previousPTSUs)<=1.);
         // A slow native group starts on midpoints. Its existing session
         // accepts those too, avoiding a model reload on the first retry.
         const bool slowGroup = self->_preserveDetail && self->_groupSeconds * self->_sourceFPS > 1;
@@ -502,28 +676,35 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
             } else {
                 if (scaled) [next enableAdjacentFileInputReuse];
                 [self->_engine invalidate];
+                [self discardMotionGuide];
                 @synchronized(self) { self->_engine = next; }
             }
         }
         // Retry the original geometry after a short cooldown, not on every pair.
         if (!keepFitted) self->_initialWidth = self->_initialHeight = 0;
         const auto ta = CMTimeMake(previousPTSUs,1000000), tb = CMTimeMake(currentPTSUs,1000000);
+        __block BOOL guided=NO;
         void (^finish)(NSArray *, double, NSError *) = ^(NSArray *boxes, double seconds, NSError *failure) {
             BOOL stale;
             @synchronized(self) { stale=seen!=self->_epoch || !self->_ready; }
             if (stale) failure=SPFileLLError(1,@"低延迟结果属于旧会话。");
             else if (!failure && boxes.count != phases.count) failure=SPFileLLError(2,@"低延迟输出格式转换失败。");
+            if (!stale) {
+                self->_guideActive.store(!failure && guided);
+                if (!failure && guided) ++self->_guidedPairs;
+            }
             CVPixelBufferRelease(previous); CVPixelBufferRelease(current); self->_busy.store(false);
             completion(token,failure ? nil : boxes,seconds,failure);
         };
         SPFileMotion::Rect active{};
-        NSArray *translated = [self translate:previous current:current phases:phases bounds:&active];
+        NSArray *translated = [self translate:previous current:current phases:positions
+                                         spanUs:currentPTSUs-previousPTSUs bounds:&active];
         if (translated) {
-            if (++self->_regionHits >= 4) self->_regionReady.store(true);
+            if (self->_regionAllowed.load() && ++self->_regionHits >= 4) self->_regionReady.store(true);
             finish(translated,0,nil);
             return;
         }
-        void (^full)(void) = ^{
+        void (^native)(void) = ^{
             BOOL accepted=[self->_engine submitPrevious:previous current:current previousPTS:ta currentPTS:tb
                 phases:phases token:token completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *outputs, double seconds, NSError *error) {
                 dispatch_async(self->_queue, ^{
@@ -536,6 +717,61 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
                 });
             }];
             if (!accepted) finish(nil,0,SPFileLLError(3,@"低延迟引擎无法接收文件帧。"));
+        };
+        void (^full)(void) = ^{
+            if ((!self->_motionGuide && !midpoint) || (midpoint && !following && !prepared) ||
+                !CVPixelBufferGetIOSurface(previous) || !CVPixelBufferGetIOSurface(current)) {
+                native();
+                return;
+            }
+            const double started=NSProcessInfo.processInfo.systemUptime;
+            auto render = ^(NSArray<SPOwnedPixelBuffer *> *outputs, double seconds, NSError *error) {
+                BOOL valid;
+                @synchronized(self) { valid=seen==self->_epoch && self->_ready; }
+                if (!valid) { finish(nil,seconds,nil); return; }
+                // The previous VT call has finished. Prepare at most one
+                // successor on the idle details queue while Metal consumes
+                // this midpoint. Only the provider queue publishes the job.
+                const bool prepare=!error && outputs.count==1 && following &&
+                    (midpoint || self->_motionGuide) && !self->_regionEngine;
+                __block SPFileVTGroup *next=nil;
+                if (prepare) dispatch_async(self->_details,^{
+                    int64_t end=0;
+                    auto source=following(&end);
+                    if (source && end>currentPTSUs && CVPixelBufferGetIOSurface(source.buffer) &&
+                        SPFileLLCompatible(source.buffer,w,h,format))
+                        next=SPFileSubmitVT(self->_engine,current,source.buffer,currentPTSUs,end,@[@0.5],nextToken);
+                });
+                // On a reduced grid keep the same overlap but return the
+                // native midpoint itself, with no phase reconstruction.
+                auto frames=error ? nil : midpoint
+                    ? [self restore:outputs phases:phases previous:previous current:current engine:self->_engine bounds:active]
+                    : [self guidedFrames:self->_motionGuide.get() midpoint:outputs
+                                  phases:positions previous:previous current:current engine:self->_engine bounds:active];
+                if (prepare) {
+                    // Join input conversion only. VT can still run while
+                    // these pictures go to the generator and renderer.
+                    dispatch_sync(self->_details, ^{});
+                    self->_upcoming=next;
+                }
+                if (frames.count!=phases.count) {
+                    // A failed group cannot seed a retry or a later request.
+                    [self discardMotionGuide];
+                    native();
+                    return;
+                }
+                guided=!midpoint;
+                finish(frames,NSProcessInfo.processInfo.systemUptime-started,nil);
+            };
+            if ([prepared matches:previous second:current start:previousPTSUs end:currentPTSUs request:token]) {
+                render(prepared->images,0,nil);
+                return;
+            }
+            BOOL accepted=[self->_engine submitPrevious:previous current:current previousPTS:ta currentPTS:tb
+                phases:@[@0.5] token:token completion:^(uint64_t, NSArray<SPOwnedPixelBuffer *> *outputs, double seconds, NSError *error) {
+                    dispatch_async(self->_queue, ^{ render(outputs,seconds,error); });
+                }];
+            if (!accepted) native();
         };
         const auto box = [self regionFor:active epoch:seen];
         if (!box.width()) { full(); return; }
@@ -579,6 +815,13 @@ static CVPixelBufferRef SPFileLLConvert(VTPixelTransferSessionRef transfer, SPFi
             });
         }];
         if (!accepted) retryFull();
-    }); return YES;
+    };
+    dispatch_async(_queue, ^{
+        auto prepared=self->_upcoming;
+        self->_upcoming=nil;
+        if (prepared) dispatch_group_notify(prepared->ready,self->_queue, ^{ process(prepared); });
+        else process(nil);
+    });
+    return YES;
 }
 @end

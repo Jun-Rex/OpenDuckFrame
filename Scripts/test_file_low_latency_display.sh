@@ -8,7 +8,8 @@
 # ODF_TEST_DETAIL_BUSY_RETRY=1 extends that overloaded 120 Hz case past
 # the first retry. Require all 361 originals and 360 midpoints on time.
 # ODF_TEST_MAIN10_SDR=1 checks the static 10-bit ramp on every emitted picture.
-# ODF_TEST_SMOOTHNESS_FIRST=1 allows fitted inference. All fixed-rate tests
+# ODF_TEST_SMOOTHNESS_FIRST=1 allows fitted inference. Combine with ODF_TEST_DETAIL_SCROLL
+# to require pixel-exact full-size scrolls in that mode. All fixed-rate tests
 # still require zero missing, repeated, off-grid or late slots.
 set -euo pipefail
 cd "$(dirname "$0")/.."

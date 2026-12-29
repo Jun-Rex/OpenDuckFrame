@@ -357,6 +357,17 @@ inline bool canSplitRows(Plane a, Plane b, Rect box, int at) {
     return true;
 }
 
+// Title-only repair requires both dark and light ink in the very
+// same 2x2 cell of A. Rule out two 8x4 blocks in one pass, before
+// touching the other source or reading the GPU's output.
+inline bool hasInk(Plane y, int x, int row) {
+    auto a=vld1q_u8(y(x,row)), b=vld1q_u8(y(x,row+1));
+    auto c=vld1q_u8(y(x,row+2)), d=vld1q_u8(y(x,row+3));
+    auto low=vpminq_u8(vminq_u8(a,b),vminq_u8(c,d));
+    auto high=vpmaxq_u8(vmaxq_u8(a,b),vmaxq_u8(c,d));
+    return vmaxvq_u8(vandq_u8(vcltq_u8(low,vdupq_n_u8(56)),vcgtq_u8(high,vdupq_n_u8(202))))!=0;
+}
+
 inline void refineRows(Frame a, Frame b, Frame dst, int width, int height, Rect box,
                        int eighth, const PairAnalysis &pair) {
     const auto move = pair.move;
@@ -378,6 +389,10 @@ inline void refineRows(Frame a, Frame b, Frame dst, int width, int height, Rect 
     for (int y = box.top; y + 4 <= box.bottom; y += 4) {
         int nextWide = (!titlesOnly && !delta && !move.moved()) ? box.left : box.right;
         for (int x = box.left; x + 8 <= box.right; x += 8) {
+            if (titlesOnly && x+16<=box.right && !hasInk(a.y,x,y)) {
+                x+=8;
+                continue;
+            }
             if (x >= nextWide && x + 16 <= box.right) {
                 if (tryStillPair(a, b, dst, x, y)) {
                     x += 8;
@@ -571,6 +586,33 @@ inline void refineRows(Frame a, Frame b, Frame dst, int width, int height, Rect 
     }
 }
 
+inline void refineBands(Frame a, Frame b, Frame dst, int width, int height, Rect box,
+                        int eighth, const PairAnalysis &pair) {
+    if (int64_t(box.width())*box.height() < 1920*1080) {
+        refineRows(a,b,dst,width,height,box,eighth,pair);
+        return;
+    }
+    // One analysis for the original pair. Each worker owns complete
+    // groups of luma rows and their corresponding chroma rows.
+    std::array<Rect,4> ranges{};
+    size_t count=0;
+    int first=box.top;
+    for (int i=1;i<4;++i) {
+        const int target=box.top+(box.height()*i/16)*4;
+        for (int y=target;y<target+32 && y+4<=box.bottom;y+=4) {
+            if (y<first+4 || (eighth && !canSplitRows(a.y,b.y,box,y))) continue;
+            ranges[count++]={box.left,first,box.right,y};
+            first=y;
+            break;
+        }
+    }
+    ranges[count++]={box.left,first,box.right,box.bottom};
+    const PairAnalysis *analysis=&pair;
+    dispatch_apply(count,DISPATCH_APPLY_AUTO,^(size_t i) {
+        refineRows(a,b,dst,width,height,ranges[i],eighth,*analysis);
+    });
+}
+
 inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box,
                    int eighth, PairAnalysis &pair) {
     if (eighth < 1 || eighth > 7) return;
@@ -585,28 +627,6 @@ inline void refine(Frame a, Frame b, Frame dst, int width, int height, Rect box,
         if (!pair.delta) pair.move = camera(a.y, b.y, width, height);
         pair.analyzed = true;
     }
-    if (int64_t(box.width())*box.height() < 1920*1080) {
-        refineRows(a,b,dst,width,height,box,eighth,pair);
-        return;
-    }
-    // One analysis for the original pair. Each worker owns complete
-    // groups of luma rows and their corresponding chroma rows.
-    std::array<Rect,4> ranges{};
-    size_t count=0;
-    int first=box.top;
-    for (int i=1;i<4;++i) {
-        const int target=box.top+(box.height()*i/16)*4;
-        for (int y=target;y<target+32 && y+4<=box.bottom;y+=4) {
-            if (y<first+4 || !canSplitRows(a.y,b.y,box,y)) continue;
-            ranges[count++]={box.left,first,box.right,y};
-            first=y;
-            break;
-        }
-    }
-    ranges[count++]={box.left,first,box.right,box.bottom};
-    const PairAnalysis *analysis=&pair;
-    dispatch_apply(count,DISPATCH_APPLY_AUTO,^(size_t i) {
-        refineRows(a,b,dst,width,height,ranges[i],eighth,*analysis);
-    });
+    refineBands(a,b,dst,width,height,box,eighth,pair);
 }
 } // namespace SPFileMotion

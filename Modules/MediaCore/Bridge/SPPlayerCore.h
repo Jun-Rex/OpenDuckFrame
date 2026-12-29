@@ -144,6 +144,7 @@ NS_SWIFT_UI_ACTOR
 - (BOOL)commitFilePlanWithInterpolation:(BOOL)interpolation usePreparedProvider:(BOOL)useProvider cadence:(NSInteger)mode numerator:(int64_t)numerator denominator:(int64_t)denominator usePreparedScaler:(BOOL)useScaler;
 /// Optional file-profile hint after first presentation. Does not apply a plan.
 - (void)prewarmFileAppleSRWithPictures:(double)pictures NS_SWIFT_NAME(prewarmFileAppleSR(pictures:));
+- (void)prewarmFileWithPictures:(double)pictures appleSR:(BOOL)appleSR NS_SWIFT_NAME(prewarmFile(pictures:appleSR:));
 - (void)prepareFileLanczosWidth:(int)width height:(int)height completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant completion:(void (^)(BOOL ready, NSString *message))completion;
@@ -166,6 +167,8 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly, copy) NSString *fileScalerID;
 /// Actual provider geometry, or zero when the selected engine does not report it.
 @property (nonatomic, readonly) CGSize fileInferenceSize;
+/// The last completed group used the Apple midpoint and a Metal motion field.
+@property (nonatomic, readonly) BOOL fileMotionGuideActive;
 @property (nonatomic, readonly) int fileLanczosWidth;
 @property (nonatomic, readonly) int fileLanczosHeight;
 @property (nonatomic, readonly, copy) NSString *fileLanczosStatus;

@@ -13,7 +13,7 @@ namespace sp {
 class FileInferenceBudget {
     double tailUs_ = 0;
     unsigned overload_ = 0;
-    uint64_t lastDeferred_ = 0;
+    uint64_t lastDeferred_ = 0, lastGroup_ = 0;
 public:
     void reset() { *this = {}; }
 
@@ -22,6 +22,14 @@ public:
     static double sourcePeriod(int64_t nominalUs, int64_t pairUs) {
         const auto nominal = nominalUs > 0 ? nominalUs : 41667;
         return pairUs > 0 ? std::min(nominal, pairUs) : nominal;
+    }
+
+    // A stalled job can outlive several source pairs in the emitter.
+    // A later job across that gap is not a consecutive overrun. Keep
+    // the tail estimate and the display budget's entire unpaid cost.
+    void beginGroup(uint64_t seq) {
+        if (lastGroup_ && seq!=lastGroup_+1) overload_=0;
+        lastGroup_=seq;
     }
 
     void completed(int64_t elapsedUs, double sourceUs) {

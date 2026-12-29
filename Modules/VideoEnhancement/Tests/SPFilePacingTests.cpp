@@ -233,6 +233,26 @@ int main() {
            requested.requiredGB, adaptive.requiredGB);
     auto fitted = spFileNV12Plan(8*gib, 3840, 2160, hd, 24, Pressure::Normal, {});
     assert(!old.fits && fitted.fits && fitted.sessions == 1 && fitted.seconds == 1);
+    assert(fitted.fileMidpointFits && !fitted.fileRegionFits);
+    assert(!nv12.fileMidpointFits && !p010.fileMidpointFits);
+    assert(spFileNV12Plan(16*gib,3840,2160,hd,30,Pressure::Normal,{},true,2,true).fileMidpointFits);
+    assert(!spFileNV12Plan(16*gib,3840,2160,hd,30,Pressure::Warn,{},true,2,true).fileMidpointFits);
+    assert(!spFileNV12Plan(16*gib,3840,2160,hd,30,Pressure::Critical,{},true,2,true).fileMidpointFits);
+    // Fitted VT midpoint pipelining bounds the actual number of
+    // full-size frames. The provider still owns its full-size textures.
+    SPBudgetMemoryPolicy guided;
+    guided.baseBytes += 128ULL<<20;
+    for (double fps : {24000./1001,24.,25.,30.}) {
+        const auto plan = spFileNV12Plan(8*gib,3840,2160,hd,fps,Pressure::Normal,guided,true,3,true,true);
+        assert(plan.fits && !plan.fileDoubleLimit && plan.requiredGB<=2);
+        assert(std::ceil(plan.seconds*fps)==std::max(8.,std::ceil(fps/3)));
+        auto limited = spFileNV12Plan(8*gib,3840,2160,hd,fps,Pressure::Warn,guided,true,3,true,true);
+        assert(limited.seconds<=plan.seconds && !limited.fileMidpointFits);
+    }
+    assert(!spFileNV12Plan(8*gib,3840,2160,hd,24,Pressure::Normal,guided,true,3,false,true).fits);
+    assert(!spFileNV12Plan(4*gib,3840,2160,hd,24,Pressure::Normal,guided,true,3,true,true).fits);
+    assert(spFileNV12Plan(16*gib,1920,1080,hd,24,Pressure::Normal,{},false,3,true,true).seconds>=1);
+    assert(spFileNV12Plan(8*gib,3840,2160,hd,30,Pressure::Normal,{},true,2,true,true).fileMidpointFits);
     auto normal = spFileNV12Plan(32*gib, 3840, 2160, hd, 24, Pressure::Normal, {});
     auto warn = spFileNV12Plan(32*gib, 3840, 2160, hd, 24, Pressure::Warn, {});
     auto critical = spFileNV12Plan(32*gib, 3840, 2160, hd, 24, Pressure::Critical, {});

@@ -5,6 +5,8 @@
 /// Background only. Load the system models without supplying or retaining video.
 + (void)warmAutomaticWidth:(int)width height:(int)height picturesPerSecond:(double)rate
      besideFrameGeneration:(BOOL)generating current:(BOOL (^ _Nonnull)(void))current;
+/// Prepare interpolation without creating an Apple super-resolution session.
++ (void)warmInterpolationWidth:(int)width height:(int)height current:(BOOL (^ _Nonnull)(void))current;
 /// Automatic SR cannot enlarge this source. The output is the original
 /// retained frame, with its native dimensions and attachments. No SR runs.
 @property (nonatomic, readonly) BOOL usesNativePassthrough;

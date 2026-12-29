@@ -321,6 +321,18 @@ void object() {
 }
 } // namespace
 
+static void verifyInkCells() {
+    uint8_t block[4][16];
+    Plane luma{&block[0][0],16};
+    for (int dark=0; dark<64; ++dark) for (int light=0; light<64; ++light) {
+        std::memset(block,128,sizeof(block));
+        block[dark/16][dark%16]=55;
+        block[light/16][light%16]=203;
+        const bool same=dark!=light && dark/32==light/32 && dark%16/2==light%16/2;
+        assert(hasInk(luma,0,0)==same);
+    }
+}
+
 static void compareRowGroups() {
     constexpr int width=2050,height=1086,pitch=width+19;
     constexpr Rect box{0,0,width,height};
@@ -347,16 +359,18 @@ static void compareRowGroups() {
     assert(!canSplitRows(a.y,b.y,box,seam));
     assert(!canSplitRows(a.y,b.y,box,seam+8));
     assert(canSplitRows(a.y,b.y,box,seam+12));
-    for (int eighth=1;eighth<=7;++eighth) {
+    for (int eighth=0;eighth<=7;++eighth) {
         auto serial=generated,parallel=generated;
         PairAnalysis pair;
-        refine(a,b,frame(parallel),width,height,box,eighth,pair);
+        if (eighth) refine(a,b,frame(parallel),width,height,box,eighth,pair);
+        else refineBands(a,b,frame(parallel),width,height,box,0,pair);
         refineRows(a,b,frame(serial),width,height,box,eighth,pair);
         assert(serial==parallel);
     }
 }
 
 int main() {
+    verifyInkCells();
     compareRowGroups();
     pan(192, 48);
     pan(-136, -40);

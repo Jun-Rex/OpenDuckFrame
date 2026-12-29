@@ -57,6 +57,9 @@ struct SPFrameGeneratorSubmitContext {
     bool interlaced = false;
     bool scanUnknown = false;
     bool catchUpActive = false;
+    // The decoder can already have reached a precise target while the
+    // presentation thread is still waiting to accept its first frame.
+    bool reachedSeekTarget = false;
     uint64_t interruptGeneration = 0;
 };
 

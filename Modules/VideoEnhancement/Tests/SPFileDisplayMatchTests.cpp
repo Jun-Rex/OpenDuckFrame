@@ -25,7 +25,14 @@ static void grid(int n, int d, int hz) {
             auto result = cadence.push(anchor + sourceUs(i), i+1, generation, cut);
             assert(result.reject == SPScheduleReject::None);
             for (auto event : result.events) {
+                const auto requested = event.phase;
+                auto continuous = event;
+                spFileEighthPhase(continuous,true);
                 spFileEighthPhase(event);
+                assert(continuous.ptsUs==event.ptsUs && continuous.action==event.action &&
+                       continuous.sourceIdentity==event.sourceIdentity && continuous.skipReason==event.skipReason);
+                if (continuous.action==SPScheduleAction::Interpolate)
+                    assert(spCmp(continuous.phase,requested)==0);
                 const int64_t pts = (1000000LL*k + hz/2)/hz;
                 assert(event.ptsUs == anchor + pts);
                 if (pts == sourceUs(i)) {
@@ -206,6 +213,43 @@ static void checkBudget() {
         assert(playback.divisor == 1);
         for (int i = 0; i < 4; ++i) finish(31000);
         assert(!available.pressured() && playback.deficitUs == 0);
+        // Two pipeline starts separated by an intentionally uncovered
+        // original are not back-to-back slow groups.
+        playback={}; available.reset();
+        finish(94000);
+        finish(37000);
+        playback.endSequence(available);
+        finish(84000);
+        assert(playback.divisor==1);
+        for (int i=0; i<5; ++i) finish(30000);
+        assert(playback.deficitUs==0 && !available.pressured());
+
+        // Actual completed outputs still in the generator cover a brief
+        // stall. Once spent, neither stale work nor depth alone can help.
+        warm();
+        auto withReady=[&](int elapsed, size_t depth=8) {
+            playback.completed(available,elapsed,film,rate,24,
+                               available.waitUs(depth,film,1e6/hz,false),film);
+        };
+        withReady(61000); withReady(57000); withReady(52000);
+        assert(playback.divisor==1 && playback.deficitUs>film);
+        for (int i=0; i<5; ++i) withReady(30000);
+        assert(playback.deficitUs==0 && !available.pressured());
+        for (int i=0; i<8; ++i) withReady(55000);
+        assert(playback.divisor!=1);
+        warm();
+        withReady(61000); withReady(57000,1);
+        assert(playback.divisor!=1);
+        warm();
+        // A deep queue of real results can absorb a longer burst. The
+        // reduction must still happen as it drains, with sink depth intact.
+        for (int i=0; i<12; ++i) {
+            playback.completed(available,52000,film,rate,24,60000,(18-i)*film);
+            assert(playback.divisor==1);
+        }
+        playback.completed(available,52000,film,rate,24,60000,4*film);
+        assert(playback.divisor!=1);
+        warm();
         // A genuinely slow provider must still drop even with a full queue.
         for (int i = 0; i < 5; ++i) finish(55000);
         assert(playback.divisor != 1);
@@ -366,12 +410,50 @@ static void checkSlowPlayback() {
     }
 }
 
+static void checkInterruptedGroups() {
+    SPRateRequest rate;
+    rate.kind=SPRateKind::FixedFPS;
+    rate.fps={60,1};
+    // Replay a 30 FPS source. The second completion came from a new
+    // group after the emitter had already retired five intervening pairs.
+    for (bool adjacent : {true,false}) {
+        FileInferenceBudget wait;
+        SPFileDisplayBudget budget;
+        auto complete=[&](uint64_t seq, int cost, int available) {
+            wait.beginGroup(seq);
+            budget.completed(wait,cost,33333.,rate,30,available);
+        };
+        complete(1739,10882,53333);
+        complete(1740,507766,6666);
+        assert(budget.divisor==1);
+        complete(adjacent?1741:1746,55725,23333);
+        if (adjacent) {
+            assert(budget.divisor==SPFileDisplayBudget::original);
+        } else {
+            assert(budget.divisor==1 && budget.deficitUs>490000 && !wait.pressured());
+            auto recovery=budget;
+            auto after=wait;
+            for (uint64_t i=1747;i<1774;++i) {
+                after.beginGroup(i);
+                recovery.completed(after,12400,33333.,rate,30,53333);
+                assert(recovery.divisor==1);
+            }
+            assert(recovery.deficitUs==0);
+            // Repeated stalls must still trip cumulative overload even
+            // if none of the jobs are adjacent.
+            complete(1752,507766,6666);
+            assert(budget.divisor==SPFileDisplayBudget::original);
+        }
+    }
+}
+
 int main() {
     assert(spFileRateAllowed({120, 1}, 24000./1001));
     assert(!spFileRateAllowed({121, 1}, 24));
     assert(!spFilePairAllowed({120, 1}, 50000));
     checkBudget();
     checkSlowPlayback();
+    checkInterruptedGroups();
     for (int hz : {60, 120}) for (int n : {24, 25, 30, 24000, 30000})
         grid(n, n > 1000 ? 1001 : 1, hz);
     puts("File display grids, eighths, seek and cuts passed");
