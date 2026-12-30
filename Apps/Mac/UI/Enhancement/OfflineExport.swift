@@ -150,9 +150,7 @@ import UniformTypeIdentifiers
     private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, contentPopup, cleanPopup, codecPopup, loadPopup] }
     private let options = NSGridView()
     private let trialButton = NSButton(title: "", target: nil, action: nil)
-    private let trialStart = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
-    private let trialTime = NSTextField(labelWithString: "")
-    private let trialRow = NSStackView()
+    private lazy var trialRange = ExportTrialRange(button: trialButton)
     private let bar = NSProgressIndicator()
     private let preview = ExportPreview()
     private let message = NSTextField(wrappingLabelWithString: "")
@@ -168,7 +166,6 @@ import UniformTypeIdentifiers
 
     private static let width: CGFloat = 520
     private static let inset: CGFloat = 24
-    private static let trialSeconds = 10.0
 
     /// Shown in the status menu while the window may be closed.
     var statusTitle: String? {
@@ -259,6 +256,7 @@ import UniformTypeIdentifiers
         installMenuCommand()
         guard let existing else { return }
         existing.preview.localize()
+        existing.trialRange.localize()
         existing.fillChoices(keeping: true)
         existing.refresh()
         existing.refreshQueue()
@@ -304,14 +302,21 @@ import UniformTypeIdentifiers
 
         trialButton.target = self
         trialButton.action = #selector(tryClip)
-        trialStart.target = self
-        trialStart.action = #selector(trialStartChanged)
-        trialStart.isContinuous = true
-        trialTime.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        trialTime.textColor = .secondaryLabelColor
-        trialTime.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for view in [trialButton, trialStart, trialTime] as [NSView] { trialRow.addArrangedSubview(view) }
-        trialRow.spacing = 10
+        trialRange.changed = { [weak self] in
+            guard let self else { return }
+            if trial != nil { endTrial() }
+            refresh()
+        }
+        preview.onFailure = { [weak self] in
+            guard let self, trial?.comparable == true else { return }
+            trial?.comparable = false
+            let estimate = verdict
+            verdict = {
+                (estimate?() ?? "") + "\n" + EnhancementText.t("Can't play the comparison. Choose another clip and try again.",
+                                                            "对比画面无法播放，请换个片段重试。")
+            }
+            refresh()
+        }
         choose.target = self
         choose.action = #selector(choosePressed)
         primary.target = self
@@ -347,7 +352,7 @@ import UniformTypeIdentifiers
         let previewHeight = preview.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 9 / 16)
         previewHeight.priority = .init(490)
 
-        for view in [nameLabel, detailLabel, options, trialRow, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
+        for view in [nameLabel, detailLabel, options, trialRange, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
             stack.addArrangedSubview(view)
         }
         stack.orientation = .vertical
@@ -376,7 +381,7 @@ import UniformTypeIdentifiers
             list.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
             listHeight!,
         ])
-        for view in [nameLabel, detailLabel, trialRow, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
+        for view in [nameLabel, detailLabel, trialRange, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
     }
@@ -531,13 +536,12 @@ import UniformTypeIdentifiers
         options.row(at: 3).isHidden = !SPOfflineRender.supportsFrameDoubling
         contentPopup.isEnabled = interpolates
         options.row(at: 4).isHidden = cleanPopup.numberOfItems < 2
-        trialRow.isHidden = movies.isEmpty
-        trialStart.maxValue = max(0, (info?.duration ?? 0) - Self.trialSeconds)
-        trialStart.isEnabled = candidate != nil && trialStart.maxValue > 0
-        trialStart.setAccessibilityLabel(EnhancementText.t("Start of the trial", "试导出的起点"))
-        trialTime.stringValue = EnhancementText.t("from \(OfflineExportText.clock(trialStart.doubleValue))", "从 \(OfflineExportText.clock(trialStart.doubleValue)) 开始")
+        trialRange.isHidden = movies.isEmpty
+        trialRange.configure(source: (candidate ?? movies.first)?.url, duration: info?.duration ?? 0, enabled: candidate != nil)
         let trying = trial?.job != nil || trial?.original != nil
-        trialButton.title = trying ? EnhancementText.t("Stop", "停止") : EnhancementText.t("Try 10 Seconds", "先试 10 秒")
+        trialButton.title = if trying { EnhancementText.t("Stop", "停止") }
+            else if trialRange.duration < ExportTrialRange.length { EnhancementText.t("Try Clip", "试看片段") }
+            else { EnhancementText.t("Try 10 Seconds", "先试 10 秒") }
         trialButton.toolTip = movies.count > 1 ? candidate?.url.lastPathComponent : nil
         trialButton.isEnabled = trying || candidate != nil
         bar.isHidden = !trying
@@ -545,11 +549,12 @@ import UniformTypeIdentifiers
         let status = if let problem { problem() }
             else if !movies.isEmpty, candidate == nil { EnhancementText.t("Choose something to change.", "请至少选一项要改的。") }
             else if let reason = trial?.paused, trying { OfflineExportText.paused(reason) }
-            else if trying { bar.doubleValue > 0.1 ? EnhancementText.t("Trying 10 seconds…", "正在试导出…") : EnhancementText.t("Preparing…", "正在准备…") }
+            else if trying { bar.doubleValue > 0.1 ? EnhancementText.t("Preparing the clip…", "正在试导出…") : EnhancementText.t("Preparing…", "正在准备…") }
             else if let verdict { verdict() }
             else { "" }
         // Progress and the time estimate must leave warnings about lost tracks and HDR visible.
-        message.stringValue = ([status] + (candidate == nil ? [] : notes)).filter { !$0.isEmpty }.joined(separator: "\n")
+        let validation = candidate == nil ? "" : trialRange.validationMessage ?? ""
+        message.stringValue = ([status, validation] + (candidate == nil ? [] : notes)).filter { !$0.isEmpty }.joined(separator: "\n")
         message.isHidden = message.stringValue.isEmpty
         choose.title = movies.isEmpty ? EnhancementText.t("Choose Videos…", "选择视频…") : EnhancementText.t("Change Videos…", "更换视频…")
         primary.title = EnhancementText.t("Export…", "导出…")
@@ -686,11 +691,6 @@ import UniformTypeIdentifiers
 
     // MARK: Trial
 
-    @objc private func trialStartChanged() {
-        if trial != nil { endTrial() }
-        refresh()
-    }
-
     /// Stops a running trial and removes its files.
     private func endTrial(quitting: Bool = false) {
         preview.stop()
@@ -706,11 +706,11 @@ import UniformTypeIdentifiers
 
     @objc private func tryClip() {
         if trial?.job != nil || trial?.original != nil { endTrial(); refresh(); return }
-        guard let movie = trialMovie else { return }
+        guard trialRange.commit(), let movie = trialMovie else { return }
         endTrial()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("OpenDuckFrame-Trial-\(UUID().uuidString)", isDirectory: true)
         guard (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil else { return }
-        let begin = trialStart.doubleValue, slowdown = slowdown
+        let begin = trialRange.start, slowdown = slowdown
         let request = SPOfflineRequest()
         request.sourceURL = movie.url
         // Players accept either codec, so a trial never needs ProRes on disk.
@@ -721,7 +721,7 @@ import UniformTypeIdentifiers
         request.cleanup = cleanup
         request.animation = animation
         request.startTime = begin
-        request.duration = Self.trialSeconds
+        request.duration = ExportTrialRange.length
         request.codec = codec
         request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
@@ -769,7 +769,7 @@ import UniformTypeIdentifiers
         request.sourceURL = movie.url
         request.destinationURL = folder.appendingPathComponent("original.mp4")
         request.startTime = begin
-        request.duration = Self.trialSeconds
+        request.duration = ExportTrialRange.length
         request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial?.original = job
@@ -790,7 +790,7 @@ import UniformTypeIdentifiers
     /// What the trial says about exporting the whole movie.
     private func describeWhole(_ info: SPOfflineMediaInfo, _ job: SPOfflineRender) -> () -> String {
         let elapsed = ProcessInfo.processInfo.systemUptime - (trial?.began ?? 0)
-        let speed = job.processingRate > 0 ? job.processingRate : min(Self.trialSeconds, info.duration) / max(elapsed, 0.1)
+        let speed = job.processingRate > 0 ? job.processingRate : min(ExportTrialRange.length, info.duration) / max(elapsed, 0.1)
         let size = ByteCountFormatter.string(fromByteCount: job.estimatedBytesForWholeMovie(), countStyle: .file), seconds = info.duration / speed
         return {
             let time = OfflineExportText.time(seconds)

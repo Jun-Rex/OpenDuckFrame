@@ -470,9 +470,16 @@ the app adds frames at the source size, then enlarges the pictures.
 
 In builds with **Export load**, the default is **High · 100%**. Choose **Medium · 60%**
 or **Low · 30%** to leave more time for other apps. The setting carries over when
-you choose another video in the same window. **Try 10 Seconds** always runs at full
-load. Drag the divider to compare the sample with the original. The estimate shows
-the whole video's size and time at full load. For a batch, the estimate applies to
+you choose another video in the same window.
+
+**Try 10 Seconds** starts with a sample from the middle of the video. Use **Choose Clip**
+to jump to the beginning, middle or end. Drag the slider, type a start time such as
+`1:23` or `1:02:03`, or use the arrows to adjust by one second. The end time updates
+with the start. For a video shorter than ten seconds, **Try Clip** uses the whole video.
+The selection applies only to the preview. **Export** still processes the entire video.
+
+The trial runs at full load. Drag the divider to compare the looping sample with
+the original. The estimate shows the whole video's size and time at full load. For a batch, the estimate applies to
 the video named in the trial. For example, when resizing a 4K and a 720p video
 to 4K with no other changes, the app previews the 720p video.
 

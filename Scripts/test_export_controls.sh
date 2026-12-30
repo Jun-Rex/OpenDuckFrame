@@ -90,6 +90,7 @@ enum EnhancementText {
         slowdown = 2
         let candidate = trialMovie
         precondition(candidate?.info.height == 2160)
+        let trialRange = ExportTrialRange(button: NSButton())
         let problem: (() -> String)? = nil
         let trial: (paused: String?, comparable: Bool)? = (nil, true)
         let verdict: (() -> String)? = { "Estimate" }
@@ -106,7 +107,46 @@ enum EnhancementText {
       part("        fill(loadPopup,", "        fillRates(chosen:") + r"""
     }
 
+    private func checkRange() {
+        let range = ExportTrialRange(button: NSButton())
+        let source = URL(fileURLWithPath: "/fixture/movie.mp4")
+        range.configure(source: source, duration: 6771.24, enabled: true)
+        let controls = range.arrangedSubviews.compactMap { $0 as? NSStackView }.flatMap(\.arrangedSubviews)
+        let field = controls.compactMap { $0 as? NSTextField }.first { $0.isEditable }!
+        let slider = controls.compactMap { $0 as? NSSlider }.first!
+        let stepper = controls.compactMap { $0 as? NSStepper }.first!
+        let preset = controls.compactMap { $0 as? NSPopUpButton }.first!
+        precondition(field.stringValue == "56:20" && range.start == 3380)
+        for (index, expected) in [(1, 0.0), (3, 6761.0), (2, 3380.0)] {
+            preset.menu!.performActionForItem(at: index)
+            precondition(range.start == expected && stepper.doubleValue == expected)
+        }
+        func enter(_ text: String) {
+            field.stringValue = text
+            range.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+        }
+        for wrong in ["", "-2", "0::02", "1:60", "1:52:42", "0:02.0", "x"] {
+            enter(wrong)
+            precondition(!range.commit() && range.validationMessage != nil && range.start == 3380)
+        }
+        enter("1：02：03")
+        precondition(range.commit() && range.start == 3723 && slider.doubleValue == 3723)
+        stepper.doubleValue += 1
+        stepper.sendAction(stepper.action, to: stepper.target)
+        precondition(field.stringValue == "1:02:04" && range.start == 3724)
+        slider.doubleValue = 100.7
+        slider.sendAction(slider.action, to: slider.target)
+        precondition(field.stringValue == "1:41" && range.start == 101)
+        range.configure(source: source, duration: 6771.24, enabled: true)
+        precondition(range.start == 101)
+        range.configure(source: URL(fileURLWithPath: "/fixture/another.mp4"), duration: 6771.24, enabled: true)
+        precondition(range.start == 3380)
+        range.configure(source: source, duration: 6.5, enabled: true)
+        precondition(range.start == 0 && !field.isEnabled && !slider.isEnabled && !preset.isEnabled)
+    }
+
     func run() {
+        checkRange()
         checkTrial()
         let path = URL(fileURLWithPath: "/fixture/" + String(repeating: "Film-", count: 20) + ".mov")
         choices(keeping: false)
@@ -227,7 +267,7 @@ NSApplication.shared.setActivationPolicy(.prohibited)
 Controls().run()
 """)
 PY
-xcrun swiftc -swift-version 6 -target arm64-apple-macosx14.0 Apps/Mac/CLI/JobStore.swift "$work/main.swift" -o "$work/controls"
+xcrun swiftc -swift-version 6 -target arm64-apple-macosx14.0 Apps/Mac/CLI/JobStore.swift Apps/Mac/UI/Enhancement/ExportTrialRange.swift "$work/main.swift" -o "$work/controls"
 for language in en zh; do
     mkdir "$work/home/$language"
     HOME="$work/home/$language" CFFIXED_USER_HOME="$work/home/$language" "$work/controls" "$language" "$work/home/$language"
