@@ -18,12 +18,13 @@ enum OfflineExportName {
     }
 
     /// The file name without its extension, such as "Trip 4K 48fps".
-    static func copy(of source: URL, upscale: SPOfflineUpscale, rate: Double?, slowdown: Int = 1, cleanup: SPOfflineCleanup = .none) -> String {
+    static func copy(of source: URL, upscale: SPOfflineUpscale, rate: Double?, slowdown: Int = 1, cleanup: SPOfflineCleanup = .none, animation: Bool = false) -> String {
         var name = [source.deletingPathExtension().lastPathComponent]
         if upscale.rawValue != 0 { name.append(upscale.rawValue == 2160 ? "4K" : "1440p") }
         if let rate { name.append("\(Int(rate.rounded()))fps") }
         if slowdown > 1 { name.append("slow\(slowdown)x") }
         if let word = [SPOfflineCleanup.noise: "denoised", .compression: "cleaned"][cleanup] { name.append(word) }
+        if animation { name.append("animation") }
         return name.joined(separator: " ")
     }
 }

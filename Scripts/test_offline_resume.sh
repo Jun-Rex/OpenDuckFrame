@@ -27,11 +27,11 @@ from fractions import Fraction
 probe, movie, folder, codec, fps = sys.argv[1:]
 root = pathlib.Path(folder)
 suffix = ".mp4" if codec == "hevc" else ".mov"
-direct, reference, control, recovered = [root / (name + suffix) for name in ("direct", "full", "control", "resumed")]
+direct, reference, recovered = [root / (name + suffix) for name in ("direct", "full", "resumed")]
 
 def command(path):
     return [probe, "--in", movie, "--out", str(path), "--fps", fps, "--codec", codec] + (
-        [] if path in (direct, control) else ["--keep-progress"])
+        [] if path == direct else ["--keep-progress"])
 
 def working_bytes():
     total = 0
@@ -43,12 +43,14 @@ def working_bytes():
             pass
     return total
 
-peak = 0
+peaks = {path: 0 for path in (direct, reference, recovered)}
+def sample(path):
+    peaks[path] = max(peaks[path], working_bytes())
+
 def run(path):
-    global peak
     with subprocess.Popen(command(path), stdout=subprocess.PIPE, text=True) as child:
         while child.poll() is None:
-            peak = max(peak, working_bytes())
+            sample(path)
             time.sleep(.01)
         output = child.stdout.read()
         print(path.name, output.strip(), flush=True)
@@ -117,9 +119,8 @@ sound = audio(direct)
 assert expected and sound and len(sound) == info["audio_tracks"]
 full = run(reference)
 assert times(reference) == expected and audio(reference) == sound
-run(control)
-jitter = psnr(control, len(expected))
-control.unlink()
+# The encoder starts anew with every segment, so an export nobody stopped shows how much that changes.
+jitter = psnr(reference, len(expected))
 
 # Kill only our own child, twice after new checkpoints and once inside final assembly.
 saved = []
@@ -127,7 +128,7 @@ for attempt in range(3):
     child = subprocess.Popen(command(recovered), stdout=subprocess.PIPE, text=True)
     try:
         while child.poll() is None:
-            peak = max(peak, working_bytes())
+            sample(recovered)
             records = list(root.glob(".odf-*.progress/progress.plist"))
             if records:
                 assert len(records) == 1
@@ -154,14 +155,19 @@ assert not list(root.glob(".odf-*.progress"))
 assert times(recovered) == expected
 assert audio(recovered) == sound
 quality = psnr(recovered, len(expected))
+# Separate encodes can have different byte lengths. Check each observed peak
+# against the movie that produced it, including all attempts at recovery.
+space = [(path.name, peaks[path], path.stat().st_size) for path in (direct, reference, recovered)]
 direct.unlink()
-print("frames", len(expected), "audio tracks", len(sound), "control vs resumed (min PSNR, mean MSE)", jitter, quality)
+print("frames", len(expected), "audio tracks", len(sound), "uninterrupted vs resumed (min PSNR, mean MSE)", jitter, quality)
 ratio = full["total_seconds"] / base["total_seconds"]
-print("uninterrupted time ratio", ratio, "peak work bytes", peak, "output bytes", recovered.stat().st_size)
-# Every sealed segment starts its own key frame, so allow a little more than two whole exports differ by.
+print("uninterrupted time ratio", ratio, "peak work bytes", peaks[recovered], "output bytes", recovered.stat().st_size)
+for name, peak, size in space:
+    print(name, "peak work bytes", peak, "output bytes", size)
 assert quality[0] >= jitter[0] - 2 and quality[1] <= 1.5 * jitter[1], "Difference exceeds measured encoder variation"
 assert ratio <= 1.03, ratio
-assert peak <= 2 * recovered.stat().st_size, peak
+for name, peak, size in space:
+    assert peak <= 2 * size, (name, peak, size)
 # Check a nonzero source range and a silent slow-motion render through the same public request.
 for slow in (1, 2):
     clip = root / ("clip" + str(slow) + suffix)

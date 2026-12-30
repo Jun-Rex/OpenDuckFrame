@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace sp::offline {
@@ -53,6 +54,12 @@ inline int detailPasses(CGSize source, CGSize target) {
     return passes;
 }
 
+// One interpolation session leaves most of a large chip idle, so two take turns there. A base chip has nothing left for
+// a second one while it also upscales: the export gets no faster and other apps wait. Each session holds up to 1 GB.
+inline int interpolationLanes(bool upscales, int performanceCores, uint64_t memory) {
+    return memory <= 8ull << 30 || (upscales && performanceCores <= 4) ? 1 : 2;
+}
+
 inline NSInteger mediaError(bool protectedContent, bool hdr, bool interlaced) {
     if (protectedContent) return SPOfflineErrorProtected;
     if (hdr) return SPOfflineErrorHDR;
@@ -75,7 +82,7 @@ inline double remainingSeconds(double elapsedAfterWarmup, double warmupFraction,
 }
 
 enum class Mode { none, generate, repeat };
-struct Step { Mode mode; CMTime pts; float phase = 0; bool next = false; };
+struct Step { Mode mode; CMTime pts; float phase = 0; bool next = false; int64_t copies = 1; };
 inline Step between(CMTime a, CMTime b, bool twice, bool cut, double nominalFPS = 0) {
     if (!twice || CMTimeCompare(b, a) <= 0) return {Mode::none, kCMTimeInvalid};
     CMTime delta = CMTimeSubtract(b, a);
@@ -94,6 +101,12 @@ inline CMTimeRange clipRange(CMTime total, double start, double seconds) {
     CMTime end = seconds > 0 && start + seconds < CMTimeGetSeconds(total)
         ? CMTimeAdd(begin, CMTimeMakeWithSeconds(seconds, 600000)) : total;
     return CMTimeCompare(begin, end) < 0 ? CMTimeRangeFromTimeToTime(begin, end) : kCMTimeRangeInvalid;
+}
+
+// Drawings change on every second or third picture of 24, now and then the fourth.
+// Anything held longer rests, and its next movement starts when the source says so.
+inline bool withinHold(CMTime drawn, CMTime repeat) {
+    return CMTimeGetSeconds(CMTimeSubtract(repeat, drawn)) < 0.13;
 }
 
 inline bool fractionalRate(double fps) {
@@ -128,29 +141,39 @@ struct Grid {
         return CMTimeAdd(start, CMTimeMultiply(CMTimeSubtract(time, start), slow));
     }
 
+    CMTime fixedTick(CMTime base, int64_t index) const {
+        return CMTimeAdd(base, CMTimeMake(index * (fractionalRate(fps) ? 1001 : 1000), int(rate) * 1000));
+    }
+
     // Half-open pairs share no ticks. Seek and resume use the same absolute grid.
-    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false) const {
+    std::vector<Step> interval(CMTime a, CMTime b, bool cut, bool last = false,
+                               CMTime resume = kCMTimeInvalid, bool still = false) const {
         CMTime left = output(a), right = output(b);
         if (CMTimeCompare(right, left) <= 0) return {};
         auto mode = between(a, b, true, cut || last, fps).mode;
+        const bool hold = mode == Mode::none || still;
         std::vector<Step> steps;
         auto add = [&](CMTime time) {
             double phase = CMTimeGetSeconds(CMTimeSubtract(time, left)) / CMTimeGetSeconds(CMTimeSubtract(right, left));
-            steps.push_back({CMTimeCompare(time, left) == 0 || mode == Mode::none ? Mode::none : mode,
-                             time, float(phase), !last && phase > .5});
+            steps.push_back({CMTimeCompare(time, left) == 0 || hold ? Mode::none : mode,
+                             time, float(phase), !hold && !last && phase > .5});
         };
         if (rate == SPOfflineRate60 || rate == SPOfflineRate120) {
-            int unit = fractionalRate(fps) ? 1001 : 1000;
-            int scale = int(rate) * 1000;
-            CMTime offset = CMTimeSubtract(CMTimeMaximum(left, start), start);
-            int64_t ticks = CMTimeConvertScale(offset, scale, kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
-            for (int64_t i = (ticks + unit - 1) / unit; ; ++i) {
-                CMTime time = CMTimeAdd(start, CMTimeMake(i * unit, scale));
-                if (CMTimeCompare(time, right) >= 0) break;
-                add(time);
-                if (mode == Mode::none) break;
-            }
+            auto firstTick = [&](CMTime time) {
+                const int unit = fractionalRate(fps) ? 1001 : 1000;
+                CMTime offset = CMTimeSubtract(CMTimeMaximum(time, start), start);
+                int64_t ticks = CMTimeConvertScale(offset, int(rate) * 1000, kCMTimeRoundingMethod_RoundTowardPositiveInfinity).value;
+                return (ticks + unit - 1) / unit;
+            };
+            const int64_t first = firstTick(CMTIME_IS_NUMERIC(resume) ? CMTimeMaximum(left, resume) : left);
+            const int64_t end = firstTick(right);
+            // Hold the last known source picture until the next one arrives, even across
+            // a cut. A long pause needs one resize and a count, not a vector per tick.
+            if (hold && end > first)
+                return {{Mode::none, fixedTick(start, first), 0, false, end - first}};
+            for (int64_t i = first; i < end; ++i) add(fixedTick(start, i));
         } else {
+            // Still pairs keep all requested output timestamps, unlike gaps.
             int count = mode == Mode::none ? 1 : slow * (rate == SPOfflineRateTwice ? 2 : 1);
             CMTime delta = CMTimeSubtract(right, left);
             for (int i = 0; i < count; ++i) {
@@ -159,6 +182,22 @@ struct Grid {
                 add(CMTimeAdd(left, offset));
             }
         }
+        return steps;
+    }
+
+    // One drawing held from `a` over `repeats`, then the next one at `b`. Output times stay those
+    // of the separate intervals. A movement is spread over the whole hold instead of its last interval.
+    std::vector<Step> held(CMTime a, const std::vector<CMTime> &repeats, CMTime b) const {
+        const CMTime left = output(a);
+        const double span = CMTimeGetSeconds(CMTimeSubtract(output(b), left));
+        std::vector<Step> steps;
+        for (size_t i = 0; i <= repeats.size(); ++i)
+            for (Step step : interval(i ? repeats[i-1] : a, i < repeats.size() ? repeats[i] : b, false)) {
+                step.mode = CMTimeCompare(step.pts, left) == 0 ? Mode::none : Mode::generate;
+                step.phase = float(CMTimeGetSeconds(CMTimeSubtract(step.pts, left)) / span);
+                step.next = false;
+                steps.push_back(step);
+            }
         return steps;
     }
 };
@@ -184,5 +223,20 @@ inline int64_t estimateBytes(double videoBits, double audioBits, double seconds)
 
 inline NSInteger spaceError(int64_t required, int64_t available) {
     return available < required ? SPOfflineErrorDiskSpace : 0;
+}
+
+// macOS keeps its swap files here. When memory and this space both run out, the Mac can freeze and restart.
+constexpr const char *swapVolume = "/System/Volumes/VM";
+constexpr int64_t swapReserve = 4'000'000'000, swapMinimum = 2'000'000'000;
+
+// A short export takes too little to matter. One that goes on may use the space down to where it would pause.
+inline int64_t roomForSwap(int64_t bytes, bool resumed) {
+    return std::min(bytes, resumed ? swapMinimum : swapReserve);
+}
+
+// The volumes of a disk share its free space: disk3s5 and disk3s6 are both on disk3.
+inline std::string_view wholeDisk(std::string_view device) {
+    const size_t number = device.find_first_of("0123456789");
+    return number == std::string_view::npos ? device : device.substr(0, device.find('s', number));
 }
 } // namespace sp::offline

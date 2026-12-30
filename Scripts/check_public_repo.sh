@@ -20,6 +20,6 @@ python3 Scripts/l10n.py check --full
 for plist in Apps/Mac/Info.plist Apps/Mac/OpenDuckFrame.entitlements \
              Apps/Mac/QuickLook/Info.plist Apps/Mac/QuickLook/OpenDuckFrameQuickLook.entitlements \
              Apps/Mac/Resources/PrivacyInfo.xcprivacy; do
-  plutil -lint "$plist" >/dev/null
+  python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$plist"
 done
 echo "Public repository checks passed."

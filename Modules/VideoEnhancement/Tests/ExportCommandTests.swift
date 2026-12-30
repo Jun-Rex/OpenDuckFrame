@@ -75,7 +75,9 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(mounted(share + "/Shows", on: share))
         precondition(!mounted(share + "2/Shows", on: share))
         var retry = DestinationRetry(minutes: 1)
+        precondition(!retry.waited)
         for i in 0..<6 { precondition(retry.delay(now: Double(i * 10)) == 10) }
+        precondition(retry.waited)
         precondition(retry.delay(now: 60) == nil)
         var job = Job(input: "/trip.mp4", arguments: [])
         precondition(job.state == .queued)
@@ -88,6 +90,29 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(job.state == .failed && job.error == "processing")
         job.retry()
         precondition(job.state == .queued && job.restarts == 0 && job.error == nil)
+        // A restart of the Mac slows the job down once. The second one ends it.
+        job.start()
+        job.start()
+        precondition(job.restarts == 1 && job.eased == nil)
+        job.phase = "waiting"
+        job.start(written: .distantPast)
+        precondition(job.restarts == 2 && job.eased == nil, "Waiting for a share can't bring the Mac down")
+        job.restarts = 0
+        (job.phase, job.reason) = ("paused", "battery")
+        job.start(written: .distantPast)
+        precondition(job.restarts == 1 && job.eased == nil, "Waiting for the charger can't bring the Mac down")
+        job.retry()
+        job.start()
+        job.start(written: .distantPast)
+        precondition(job.state == .running && job.restarts == 1 && job.eased == true)
+        job.start(written: .distantPast)
+        precondition(job.state == .failed && job.error == "mac_restarted")
+        // Asking again starts the count anew, but the load stays down.
+        job.retry()
+        job.start()
+        job.start(written: .distantPast)
+        precondition(job.state == .running && job.eased == true)
+        job.retry()
         job.cancel()
         precondition(job.exitCode == 130)
         let store = JobStore(root: root)
@@ -135,24 +160,94 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
             preconditionFailure("HTML accepted")
         } catch TransferError.html {}
         let folder = try Destination(root.appendingPathComponent("out/nested", isDirectory: true))
+        // A copy cut off by a lost share, a crash or a power failure is removed as soon as its folder is back.
+        let work = root.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        func left(_ folder: URL) -> Int { (try? FileManager.default.contentsOfDirectory(atPath: folder.path).count) ?? -1 }
+        let copying = try PartialCopy(in: folder.folder, work: work)
+        try Data("half".utf8).write(to: copying.url)
+        PartialCopy.sweep(work)
+        precondition(FileManager.default.fileExists(atPath: copying.url.path), "A copy under way must stay")
+        copying.close()
+        let away = root.appendingPathComponent("away", isDirectory: true)
+        try FileManager.default.moveItem(at: folder.folder, to: away)
+        PartialCopy.sweep(work)
+        precondition(left(work) == 1, "The record must outlive a lost share")
+        try FileManager.default.moveItem(at: away, to: folder.folder)
+        try Data("mine".utf8).write(to: folder.folder.appendingPathComponent(".odf-other"))
+        PartialCopy.sweep(work)
+        precondition(left(work) == 0 && left(folder.folder) == 1, "Only the recorded copy may go")
         let target = folder.folder.appendingPathComponent("verified.mp4")
-        _ = try await folder.copy(movie) { temp in
-            precondition(temp.lastPathComponent.hasPrefix("."))
+        let partial = folder.folder.appendingPathComponent(".odf-partial")
+        _ = try await folder.copy(movie, through: partial) { temp in
+            precondition(temp == partial)
             return rename(temp.path, target.path) == 0 ? target : nil
         }
+        precondition(!FileManager.default.fileExists(atPath: partial.path))
         let verified = try Data(contentsOf: target)
         precondition(verified == Data(content.utf8))
-        precondition(Origin.read(target) == nil)
+        func expectOrigin(_ expected: String?) throws {
+            let actual = try Origin.read(target)
+            precondition(actual == expected)
+        }
+        try expectOrigin(nil)
         try "previous\n6".write(to: Origin.record(target), atomically: true, encoding: .utf8)
-        precondition(Origin.read(target) == "previous")
+        try expectOrigin("previous")
         try "previous\n7".write(to: Origin.record(target), atomically: true, encoding: .utf8)
-        precondition(Origin.read(target) == nil, "A record must not vouch for another movie")
-        Origin.write("current", to: target)
-        precondition(Origin.read(target) == "current")
+        try expectOrigin(nil)
+        try Origin.write("current", to: target)
+        try expectOrigin("current")
         let base = "6 3840x2160 48 mp4"
-        Origin.write(base, to: target)
+        try Origin.write(base, to: target)
         let same = Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0)
-        let legacy = Origin.read(target) == same
+        let sourceHash = try await Origin.fingerprint(movie)
+        let copyHash = try await Origin.fingerprint(target)
+        let result = Origin.result(same, source: sourceHash)
+        let legacy = try Origin.read(target)
+        precondition(legacy != result, "A legacy size-only record cannot prove it is the same source")
+        precondition(copyHash == sourceHash, "A different path must not change the source fingerprint")
+        let old = try await Origin.check(target, recipe: result)
+        precondition(old == .other)
+        try await receiptFailures(root, recipe: result)
+        try await numberedReceipts(root, recipe: result)
+        let captions = target.deletingPathExtension().appendingPathExtension("en.ass")
+        let secondTrack = target.deletingPathExtension().appendingPathExtension("zh.mks")
+        try Data("caption".utf8).write(to: captions)
+        try Data("picture".utf8).write(to: secondTrack)
+        try await Origin.finish(target, subtitles: [captions, secondTrack], recipe: result)
+        func verify(_ match: Origin.Match) async throws {
+            let actual = try await Origin.check(target, recipe: result)
+            precondition(actual == match)
+        }
+        try await verify(.intact)
+        try Data("edited!".utf8).write(to: captions)
+        try await verify(.changed)
+        try Data("caption".utf8).write(to: captions)
+        try FileManager.default.removeItem(at: secondTrack)
+        try await verify(.changed)
+        try Data("picture".utf8).write(to: secondTrack)
+        try await verify(.intact)
+        let edit = try FileHandle(forWritingTo: target)
+        try edit.write(contentsOf: Data("swap!!".utf8))
+        try await verify(.changed)
+        try edit.seek(toOffset: 0)
+        try edit.write(contentsOf: verified)
+        try edit.close()
+        try await verify(.intact)
+        let blockMovie = root.appendingPathComponent("blocks.mp4")
+        var blocks = Data(count: 3 * 1024 * 1024)
+        try blocks.write(to: blockMovie)
+        let before = try await Origin.fingerprint(blockMovie)
+        blocks[blocks.count / 2] = 1
+        try blocks.write(to: blockMovie)
+        let after = try await Origin.fingerprint(blockMovie)
+        precondition(before != after, "Same-size edits in the middle of the original must invalidate a skip")
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await Origin.fingerprint(blockMovie)
+        }
+        do { _ = try await cancelled.value; preconditionFailure("Cancelled fingerprint completed") }
+        catch is CancellationError {}
         let planned = folder.folder.appendingPathComponent("Trip.mp4")
         let actual = folder.folder.appendingPathComponent("Trip 2.mp4")
         let source = try StagedMovie.identity(movie)
@@ -160,18 +255,21 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         let subtitle = path.deletingPathExtension().appendingPathExtension("zh.ass")
         try Data("movie".utf8).write(to: path)
         try Data("words".utf8).write(to: subtitle)
-        let stage = StagedMovie(movie: path, subtitles: [subtitle])
+        let stage = try await StagedMovie(movie: path, subtitles: [subtitle])
         try stage.save(path)
         precondition(StagedMovie.load(path)?.subtitles == [subtitle])
         precondition(StagedMovie.path(in: root, source: source, settings: same + " clip", target: planned) != path)
         try Data("change".utf8).write(to: movie, options: .atomic)
+        let replacementHash = try await Origin.fingerprint(movie)
+        let different = try await Origin.check(target, recipe: Origin.result(same, source: replacementHash))
+        precondition(different == .other)
         let replaced = try StagedMovie.identity(movie)
         precondition(StagedMovie.path(in: root, source: replaced, settings: same, target: planned) != path)
         var order: [String] = []
         let (_, copies) = try await deliverMovie(path, subtitles: [subtitle], target: planned) { source, proposed in
             order.append(source.lastPathComponent)
             let final = source == path ? actual : proposed
-            return try await folder.copy(source) { temp in rename(temp.path, final.path) == 0 ? final : nil }
+            return try await folder.copy(source, through: root.appendingPathComponent(".odf-copy")) { temp in rename(temp.path, final.path) == 0 ? final : nil }
         }
         precondition(order == [path.lastPathComponent, subtitle.lastPathComponent] && copies.first?.lastPathComponent == "Trip 2.zh.ass")
         order = []
@@ -187,11 +285,52 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(Origin.movie(base, rate: 0, slow: 1, start: 0, duration: 0, cleanup: 0) == base)
         precondition(Origin.movie(base, rate: 60, slow: 1, start: 0, duration: 0, cleanup: 0) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 1) != base)
-        precondition(legacy)
+        precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0, animation: true) != base)
+        precondition(same == base, "Keep the staging keys of unfinished transfers stable")
         var interrupted = stage
         interrupted.deliver(path, as: actual)
+        interrupted.deliver(subtitle, as: copies[0])
         try interrupted.save(path)
         precondition(StagedMovie.load(path)?.delivered[path] == actual)
+        if geteuid() != 0 {
+            let original = try FileManager.default.attributesOfItem(atPath: folder.folder.path)
+            let mode = original[.posixPermissions] as! NSNumber
+            precondition(chmod(folder.folder.path, 0) == 0)
+            let inaccessible = StagedMovie.load(path)
+            precondition(chmod(folder.folder.path, mode.uint16Value) == 0)
+            precondition(inaccessible?.delivered[path] == actual, "A lookup failure must not forget a delivered movie")
+            try await inaccessible!.verify()
+        }
+        try await interrupted.verify()
+        let stamp = try actual.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        try Data("wrong".utf8).write(to: actual)
+        try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: actual.path)
+        do {
+            try await StagedMovie.load(path)!.verify()
+            preconditionFailure("The delivered movie was edited without changing its size or timestamp")
+        } catch TransferError.resultChanged {}
+        try Data("movie".utf8).write(to: actual)
+        let stale = actual.deletingLastPathComponent().appendingPathComponent("Trip 2.en 2.ass")
+        try Data("other".utf8).write(to: stale)
+        do {
+            try await interrupted.verify()
+            preconditionFailure("An unrelated subtitle arrived while the transfer was suspended")
+        } catch TransferError.resultChanged {}
+        try FileManager.default.removeItem(at: stale)
+        try await interrupted.verify()
+        let late = actual.deletingLastPathComponent().appendingPathComponent("Trip 2.zh 2.ass")
+        try Data("new caption".utf8).write(to: late)
+        do {
+            try await Origin.finish(actual, subtitles: [late], recipe: result, staged: stage)
+            preconditionFailure("A competing subtitle must prevent a successful receipt")
+        } catch TransferError.resultChanged {}
+        let competing = try Data(contentsOf: copies[0]), incoming = try Data(contentsOf: late)
+        let rejected = try Origin.read(actual)
+        precondition(rejected == nil && competing == Data("words".utf8) && incoming == Data("new caption".utf8))
+        try FileManager.default.removeItem(at: late)
+        try await Origin.finish(actual, subtitles: copies, recipe: result, staged: stage)
+        let confirmed = try await Origin.check(actual, recipe: result)
+        precondition(confirmed == .intact)
         try Data("another movie".utf8).write(to: actual)
         precondition(StagedMovie.load(path)?.delivered.isEmpty == true, "A file put in the movie's place is not the delivered one")
         interrupted.deliver(path, as: actual)
@@ -199,13 +338,98 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         try Data("other".utf8).write(to: subtitle)
         try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: subtitle.path)
         precondition(StagedMovie.load(path) == nil, "A changed stage must be rendered again")
-        try StagedMovie(movie: path, subtitles: [subtitle]).save(path)
+        try await StagedMovie(movie: path, subtitles: [subtitle]).save(path)
         try FileManager.default.removeItem(at: actual)
         precondition(StagedMovie.load(path)?.delivered.isEmpty == true, "Missing movie must be copied before its subtitles")
-        try StagedMovie(movie: movie, subtitles: []).save(path)
+        try await StagedMovie(movie: movie, subtitles: []).save(path)
         precondition(StagedMovie.load(path) == nil, "A stage must not claim the original movie")
         stage.remove(path)
         precondition(StagedMovie.load(path) == nil && !FileManager.default.fileExists(atPath: path.path))
         print("Export command logic passed.")
+    }
+
+    private static func numberedReceipts(_ root: URL, recipe: String) async throws {
+        let folder = root.appendingPathComponent("Numbered", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        let target = file("Trip.mp4"), requested = file("Trip 2.mp4")
+        let movie = file("Trip 3.mp4"), sub = file("Trip 3.en.ass")
+        for name in ["Trip.zh.srt", "Trip 2.mp4", "Trip 3.mp4", "Trip 3.en.ass",
+                     "Trip 3 Extended.mkv", "Trip 3 Extended.fr.vtt"] {
+            try Data(name.utf8).write(to: file(name))
+        }
+        // Same source and options are insufficient: the numbered path can
+        // itself be a user's explicit request.
+        try await Origin.finish(requested, subtitles: [], recipe: recipe, requested: requested)
+        let absent = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(absent?.verified == false && absent?.file == file("Trip 4.mp4"))
+        try await Origin.finish(movie, subtitles: [sub], recipe: recipe, requested: target)
+        let match = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(match?.file == movie && match?.verified == true)
+        try FileManager.default.removeItem(at: file("Trip.zh.srt"))
+        try Data("other".utf8).write(to: file("Trip.en.mkv"))
+        let shadow = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(shadow?.file == movie && shadow?.verified == true)
+        try FileManager.default.removeItem(at: file("Trip.en.mkv"))
+        try Data("old".utf8).write(to: file("Trip.zh.srt"))
+        try Data("other".utf8).write(to: file("Trip 3.en.mkv"))
+        let stolen = try await Origin.check(movie, recipe: recipe)
+        precondition(stolen == .changed)
+        try FileManager.default.removeItem(at: file("Trip 3.en.mkv"))
+        try Data("other".utf8).write(to: file("Trip 3.mkv"))
+        let shared = try await Origin.check(movie, recipe: recipe)
+        precondition(shared == .changed)
+        try FileManager.default.removeItem(at: file("Trip 3.mkv"))
+        let different = try await Origin.numberedTarget(for: target, recipe: recipe + " other")
+        precondition(different?.verified == false)
+        for name in ["Trip 3.srt", "Trip 3【粤语】.ssa", "Trip 3.zh.forced.ass", "Trip 3.fr.vtt", "Trip 3.zh.mks"] {
+            try Data("stray".utf8).write(to: file(name))
+            let result = try await Origin.check(movie, recipe: recipe)
+            precondition(result == .changed, name)
+            try FileManager.default.removeItem(at: file(name))
+        }
+        try Data("changed".utf8).write(to: sub)
+        do {
+            _ = try await Origin.numberedTarget(for: target, recipe: recipe)
+            preconditionFailure("A numbered result needs all of its original tracks")
+        } catch TransferError.resultChanged {}
+        try FileManager.default.removeItem(at: file("Trip.zh.srt"))
+        let available = try await Origin.numberedTarget(for: target, recipe: recipe)
+        precondition(available == nil, "A free explicit target should be used")
+    }
+
+    private static func receiptFailures(_ root: URL, recipe: String) async throws {
+        let disconnected = POSIXError(.ENOTCONN)
+        let wrapped = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError,
+                              userInfo: [NSUnderlyingErrorKey: disconnected])
+        precondition(TransferError.receipt(disconnected) == .unavailable)
+        precondition(TransferError.receipt(wrapped) == .unavailable)
+        precondition(TransferError.receipt(POSIXError(.EACCES)) == .writing)
+        precondition(TransferError.receipt(POSIXError(.ENOENT)) == .resultChanged)
+        guard geteuid() != 0 else { return } // root can write read-only test files
+
+        let folder = root.appendingPathComponent("receipts")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let movie = folder.appendingPathComponent("video.mp4")
+        let subtitle = folder.appendingPathComponent("video.en.ass")
+        try Data("movie".utf8).write(to: movie)
+        try Data("subtitle".utf8).write(to: subtitle)
+        defer { _ = chmod(folder.path, 0o700); _ = chmod(movie.path, 0o600); _ = chmod(subtitle.path, 0o600) }
+        precondition(chmod(movie.path, 0o400) == 0 && chmod(folder.path, 0o500) == 0)
+        do {
+            try await Origin.finish(movie, subtitles: [subtitle], recipe: recipe)
+            preconditionFailure("Both receipt locations are read-only")
+        } catch TransferError.writing {}
+        precondition(chmod(folder.path, 0o700) == 0)
+        try await Origin.finish(movie, subtitles: [subtitle], recipe: recipe)
+        precondition(FileManager.default.fileExists(atPath: Origin.record(movie).path))
+        precondition(chmod(subtitle.path, 0) == 0)
+        do {
+            _ = try await Origin.check(movie, recipe: recipe)
+            preconditionFailure("A permission failure is not a changed result")
+        } catch TransferError.writing {}
+        precondition(chmod(subtitle.path, 0o600) == 0)
+        let recovered = try await Origin.check(movie, recipe: recipe)
+        precondition(recovered == .intact)
     }
 }

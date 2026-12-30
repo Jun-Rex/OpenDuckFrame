@@ -56,7 +56,7 @@ def write_plist(path, value):
 def configure_activity(staged, info, enabled):
     """Only the staged main app gets the opt-out setting and collection declarations."""
     inherited = info.pop('ODFAppActivityEnabled', False)
-    if not enabled and not inherited and not info.get('SPUpdateUsageEnabled'):
+    if not enabled and not inherited:
         return
     path = staged / 'Contents/Resources/PrivacyInfo.xcprivacy'
     manifest = plist(path)
@@ -168,10 +168,10 @@ def main():
     value = plist(info)
     configure_activity(staged, value, args.app_activity)
     for k in list(value):
-        if k.startswith('SU') or k == 'SPUpdateUsageEnabled':
+        if k.startswith('SU'):
             del value[k]
     value.update(CFBundleVersion=str(args.build_number), SUFeedURL=feed,
-                 SUPublicEDKey=key, SUEnableAutomaticChecks=True,
+                 SUPublicEDKey=key, SUEnableAutomaticChecks=True, SUScheduledCheckInterval=14400,
                  SUEnableSystemProfiling=False, SUVerifyUpdateBeforeExtraction=True,
                  SURequireSignedFeed=True, SUAutomaticallyUpdate=False,
                  ODFRepositoryURL='https://github.com/' + repo)

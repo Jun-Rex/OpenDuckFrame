@@ -1,7 +1,10 @@
 #import "SPOfflineThrottle.h"
+#import "SPOfflinePolicy.hpp"
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #include <chrono>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
 
 using namespace sp::offline;
 
@@ -19,6 +22,13 @@ dispatch_queue_t Throttle::queue() const {
 }
 
 NSString *Throttle::pauseReason(bool battery, bool hot) {
+    // An export holds 2 to 4 GB. Going on while the system is out of memory can freeze the whole Mac.
+    int pressure = 0;
+    size_t size = sizeof(pressure);
+    if (!sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) && pressure >= 4)
+        return @"memory";
+    struct statfs swap;
+    if (pressure >= 2 && !statfs(swapVolume, &swap) && int64_t(swap.f_bavail * swap.f_bsize) < swapMinimum) return @"disk";
     if (hot && NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious) return @"hot";
     if (battery) {
         CFTypeRef info = IOPSCopyPowerSourcesInfo();

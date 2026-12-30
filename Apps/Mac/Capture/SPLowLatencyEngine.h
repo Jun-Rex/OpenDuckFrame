@@ -5,6 +5,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef void (^SPLiveFirstQuarter)(SPOwnedPixelBuffer *frame);
+
 /// Temporal Apple low-latency interpolation. Spatial 2x stays on the existing scaler.
 /// Session levels 1, 2 and 3 accept halves, quarters and eighths respectively.
 @interface SPLowLatencyEngine : NSObject
@@ -15,6 +17,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) int height;
 @property (nonatomic, readonly, copy) NSString *modelID;
 @property (nonatomic, readonly, copy) NSString *preparationFallbackReason;
+/// Elapsed time of the inference that admitted this live size.
+@property (nonatomic, readonly) double liveVerificationSeconds;
 
 + (BOOL)supportsPhaseNumerator:(int64_t)numerator
                    denominator:(int64_t)denominator
@@ -74,6 +78,20 @@ NS_ASSUME_NONNULL_BEGIN
        currentIdentity:(uint64_t)currentID
                 phases:(NSArray<NSNumber *> *)phases
                  token:(uint64_t)token
+            completion:(SPFRCPhasesCompletion)completion;
+
+/// Optional early delivery on a deadline-limited game. The first-quarter
+/// block runs at most once before completion. A successful completion still
+/// returns the full ordered group. Do not schedule its first frame twice.
+- (BOOL)submitPrevious:(CVPixelBufferRef)previous
+               current:(CVPixelBufferRef)current
+           previousPTS:(CMTime)previousPTS
+            currentPTS:(CMTime)currentPTS
+      previousIdentity:(uint64_t)previousID
+       currentIdentity:(uint64_t)currentID
+                phases:(NSArray<NSNumber *> *)phases
+                 token:(uint64_t)token
+          firstQuarter:(nullable SPLiveFirstQuarter)firstQuarter
             completion:(SPFRCPhasesCompletion)completion;
 
 - (void)invalidate;

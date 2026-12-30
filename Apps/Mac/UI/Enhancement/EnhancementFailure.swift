@@ -22,7 +22,7 @@ struct EnhancementFailure: Equatable {
     var interrupted: Bool { reason.hasPrefix("准备已取消") || reason.hasPrefix("视频已改变") }
 
     private static let rules: [(cause: Cause, words: [String])] = [
-        (.settings, ["请先关闭帧生成", "倍率只接受", "分子和分母", "固定帧率里", "低延迟只提供", "整数倍率", "宽高比", "2× 来源尺寸"]),
+        (.settings, ["请先关闭帧生成", "游戏预测或高倍率", "游戏预测比例", "鼠标辅助仅适用", "倍率只接受", "分子和分母", "固定帧率里", "低延迟只提供", "整数倍率", "宽高比", "2× 来源尺寸"]),
         (.unsupported, ["这台 Mac 不支持", "这台系统没有", "这台系统上不可用", "需要 macOS", "没有 Metal 设备", "不可用。", "运行库"]),
         (.resources, ["分配", "缓冲", "输出池", "纹理"]),
         (.format, ["SDR", "HDR", "NV12", "BGRA", "色彩信息", "色彩矩阵", "裁切", "画面格式"]),
@@ -37,6 +37,7 @@ struct EnhancementFailure: Equatable {
         if reason.contains("采集尺寸或几何已改变") {
             return ("The window changed size. Start enhancement again.", "窗口大小刚刚变了，请重新开启增强。")
         }
+        if reason.hasPrefix("游戏预测") { return (EnhancementText.english(reason), reason) }
         // The output size comes from the upscaling settings.
         let scaling = scales && (mentionsScaling || !interpolates || reason.contains("输出尺寸"))
         switch (cause, scaling) {
@@ -63,19 +64,19 @@ struct EnhancementFailure: Equatable {
             return source == .file
                 ? ("The selected upscaler doesn't support this video's size. Choose another, or turn off upscaling.",
                    "所选的超分不支持这个视频的尺寸，请换一种，或关掉超分。")
-                : ("Upscaling doesn't support this picture size. Turn off upscaling, or choose a smaller input size.",
-                   "这个画面尺寸不能超分。请关掉超分，或把超分输入尺寸改小。")
+                : ("Upscaling doesn't support this picture size. Set Output size to Automatic, or turn off upscaling.",
+                   "这个画面尺寸不能超分。请把「输出尺寸」改成自动，或关掉超分。")
         case (.size, false):
             switch source {
             case .file:
                 return ("The selected engine can't enhance this video. Choose another in Engine & quality.",
                         "所选引擎不能增强这个视频，请在「引擎与画质」里换一个。")
             case .display:
-                return ("This display has too many pixels for frame generation. Choose a single window instead.",
-                        "屏幕分辨率太高，没法补帧。请改选单个窗口。")
+                return ("This display has too many pixels for frame generation. Use Select Area to enhance only a part.",
+                        "屏幕分辨率太高，没法补帧。请用「框选区域」只增强一部分。")
             case .window:
-                return ("This picture is too large for frame generation. Make the window smaller and try again.",
-                        "画面太大，没法补帧。请把窗口缩小一些再试。")
+                return ("This picture is too large for frame generation. Make the window smaller, or use Select Area to enhance only a part.",
+                        "画面太大，没法补帧。请把窗口缩小一些，或用「框选区域」只增强一部分。")
             }
         case (.engine, true):
             return ("Upscaling didn't start. Try again, or turn off upscaling.", "超分没能启动。请再试一次，或先关掉超分。")

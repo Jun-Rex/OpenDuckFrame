@@ -96,6 +96,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
     private var core: SPPlayerCore?
     private let playbackSleep = SPPlaybackSleepController()
+#if !SP_APP_STORE
+    private let libraryPlayback = LibraryPlayback.Session()
+#endif
 
     private lazy var dragEffect = WindowDragEffect()
 
@@ -287,7 +290,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private var warmerStreamingEngaged = false
 
-    private(set) var openMediaPath: String?
+    private var fileWarmupPending = false
+    private(set) var openMediaPath: String? {
+        didSet { fileWarmupPending = openMediaPath != nil }
+    }
 
     private var externalSubtitleCandidates: [URL] = []
     private var directoryAutoSubtitleCandidates: [URL] = []
@@ -754,7 +760,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.onFullscreen = { [weak self] in self?.perform(.toggleFullscreen) }
         c.onRateSelected = { [weak self] rate in self?.perform(.setPlaybackRate(rate)) }
         c.onMotionSmoothingToggle = { [weak self] in
-            self?.perform(.toggleFrameInterpolation)
+            guard let self else { return }
+            if currentMotionPresentation().requested { perform(.setFrameInterpolation(false)) }
+            else if hasVideoSession { EnhancementWorkbenchController.shared.startFileEnhancement(for: self) }
         }
         c.onXDRToggle = { [weak self] in self?.perform(.toggleXDR) }
         c.durationProvider = { [weak self] in self?.core?.duration ?? 0 }
@@ -1815,15 +1823,20 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     @discardableResult
     func handleDuplicateMediaOpen(url: URL,
-                                  incomingSecurityScopedGrant: Bool = true) -> Bool {
+                                  incomingSecurityScopedGrant: Bool = true,
+                                  resumePaused: Bool = false) -> Bool {
         let path = SPMainThreadSentinel.phase("open.normalizePath") {
             url.standardizedFileURL.path
         }
         guard openMediaPath == path, hasMediaSession, let core else { return false }
         let replaying = core.state == .ended
         switch core.state {
-        case .opening, .playing, .paused:
+        case .opening, .playing:
             break
+        case .paused:
+            // An explicit Play in the NAS queue should resume this window.
+            // Finder's normal duplicate-open action only brings it forward.
+            if resumePaused { core.play() }
         case .ended:
             yieldDirectoryScanToForegroundIO()
             core.play()
@@ -1942,6 +1955,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 videoFileName: videoFileName,
                 candidates: subtitleFileNames,
                 uiLanguage: uiLanguage,
+                mediaFiles: snapshot.mediaFiles,
                 shouldCancel: { cancellation.isCancelled })
             guard !cancellation.isCancelled else { return }
             let names = Array(rankedNames.prefix(12))
@@ -2249,6 +2263,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     func handleWindowClose(destroyingWindow: Bool = false) {
         playbackSleep.stop()
+#if !SP_APP_STORE
+        libraryPlayback.update(false)
+#endif
         playbackCursor?.setHasVideo(false)
         if destroyingWindow { windowDestructionPending = true }
         dismissOpenPanelPresentation() // Close a standalone panel but retain its cached instance.
@@ -2413,6 +2430,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             installPendingChromeSoon()
         }
         playbackSleep.update(isPlaying: state == .playing, hasVideo: hasVideoSession)
+#if !SP_APP_STORE
+        libraryPlayback.update(state == .playing && hasVideoSession)
+#endif
         playbackCursor?.setHasVideo(hasVideoSession)
         WindowDragEffect.applyTestHookIfNeeded(core: core, state: state, view: playerView)
 
@@ -2589,6 +2609,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     func playerCore(_ core: SPPlayerCore, didUpdatePosition position: Double, duration: Double) {
         captionsAttachIfNeeded()
         captionsAutomationHookIfNeeded()
+        if fileWarmupPending, core.hasEverPresentedThisSession || core.audioOnlySession {
+            fileWarmupPending = false
+            if SPFeatures.enhancements, hasVideoSession, core.hdrDescription == "SDR",
+               !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                EnhancementWorkbenchController.prewarmFileIfSelected(self)
+            }
+        }
         // First-frame presentation publishes a position edge. This makes the
         // catalogue event-driven in the normal path; exponential polling is
         // only a malformed-stream/lost-edge safety net.
@@ -3587,6 +3614,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             EnhancementWorkbenchController.shared.showFileEnhancement(for: self)
             return
         }
+        if EnhancementWorkbenchController.existing?.stopFileEnhancement(for: self) == true { return }
         core.selectDefaultFileInterpolationEngine()
         core.frameInterpolationMode = .off
         refreshMotionSmoothingControl()
@@ -3609,9 +3637,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let provider = SPFileRifeEngine(modelID: modelID, quality: quality)
         core.prepare(provider, completion: completion)
     }
-    func workbenchPrepareFileLowLatency(completion: @escaping (Bool, String) -> Void) {
+    func workbenchPrepareFileLowLatency(pictures: Double, preserveDetail: Bool, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
-        core.prepare(SPFileLowLatencyEngine(), completion: completion)
+        let provider = SPFileLowLatencyEngine(sourceFPS: workbenchSourceFPS, pictures: pictures)
+        provider.preserveDetail = preserveDetail
+        core.prepare(provider, completion: completion)
     }
     func workbenchPrepareFileDistil(completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
@@ -3628,11 +3658,17 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         return committed
     }
 
-    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, completion: @escaping (Bool, String) -> Void) {
+    func prewarmFile(pictures: Double, appleSR: Bool) {
+        core?.prewarmFile(pictures: pictures, appleSR: appleSR)
+    }
+
+    func workbenchPrepareFileScaler(engine: String, variant: String, width: Int, height: Int, pictures: Double, priority: String, completion: @escaping (Bool, String) -> Void) {
         guard hasVideoSession, let core else { completion(false, "请先打开视频。"); return }
+        core.fileScalerPictures = pictures
+        core.fileScalerPriority = priority
         workbenchScalerPreparationGeneration &+= 1
         let generation = workbenchScalerPreparationGeneration
-        if engine == "apple.low-sr" && width == 0 && height == 0 {
+        if (["apple.low-sr", "artcnn.c4f16"].contains(engine) || ScalerSelection.fileSpatial.contains(engine)) && width == 0 && height == 0 {
             core.prepareFileScalerWidth(0, height: 0, engine: engine, variant: variant, completion: completion)
             return
         }
@@ -3644,6 +3680,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             guard input.width > 0, input.height > 0, output.width > 0, output.height > 0,
                   output.width / input.width == output.height / input.height else {
                 completion(false, "苹果视频超分不支持当前输入尺寸或倍率。"); return
+            }
+            // It would reduce this movie first and add nothing. The real-time one keeps the original size.
+            if automatic, Int(output.width) <= sourceWidth, Int(output.height) <= sourceHeight {
+                core.prepareFileScalerWidth(0, height: 0, engine: "apple.low-sr", variant: "optional", completion: completion)
+                return
             }
             let factor = Int32(output.width / input.width)
             let originalCore = ObjectIdentifier(core)
@@ -3673,8 +3714,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     func workbenchCancelFileLanczosPreparation() { workbenchScalerPreparationGeneration &+= 1; core?.cancelPreparedFileLanczos() }
     func workbenchDisableFileLanczos() { core?.disableFileLanczos() }
     var workbenchFileLanczosActive: Bool { core?.fileLanczosActive ?? false }
+    var workbenchFileScalerID: String { core?.fileScalerID ?? "" }
     var workbenchSourceDetailPreserved: Bool { core?.fileSourceDetailPreserved ?? false }
+    var workbenchScaleTooSlow: Bool { core?.fileScaleTooSlow ?? false }
+    var workbenchScalerRetrying: Bool { core?.fileScalerRetrying ?? false }
     var workbenchFileInferenceSize: CGSize { core?.fileInferenceSize ?? .zero }
+    var workbenchFileMotionGuideActive: Bool { core?.fileMotionGuideActive == true }
     var workbenchFileLanczosStatus: String { core?.fileLanczosStatus ?? "" }
     var workbenchFileScalerDiagnostics: [String: Any] { core?.fileScalerDiagnostics ?? [:] }
     var workbenchFileLanczosSize: (Int, Int) { (Int(core?.fileLanczosWidth ?? 0), Int(core?.fileLanczosHeight ?? 0)) }
@@ -3723,6 +3768,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
     var workbenchInterpolationCoverage: Double { core?.frameInterpolationCoverage ?? 0 }
     var workbenchInterpolationMissed: Double { core?.frameInterpolationMissed ?? -1 }
+    /// What a movie runs at while this Mac can't carry the rate it was asked for, otherwise 0.
+    var workbenchReducedFPS: Double { core?.frameInterpolationReducedFPS ?? 0 }
     var workbenchIsPlaying: Bool { core?.isPlaying ?? false }
     var workbenchPlaybackEnded: Bool { core?.state == .ended }
     func workbenchTogglePlayback() { perform(.togglePlayback) }
@@ -3810,7 +3857,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     var workbenchMotionPlusStatus: String { core?.frameInterpolationStatus ?? "" }
     var workbenchMotionPlusAwaitingScan: Bool { core?.frameInterpolationAwaitingScan ?? false }
 
-    private func refreshMotionSmoothingControl() {
+    func refreshMotionSmoothingControl() {
         guard let core else { return }
         transitionPresentation(.motionChanged(currentMotionPresentation(core: core)))
     }
@@ -3841,7 +3888,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         guard let core = core ?? self.core else { return .idle }
         return MotionPresentation(
             hasMedia: hasVideoSession,
-            requested: core.frameInterpolationMode.rawValue != 0,
+            requested: core.frameInterpolationMode.rawValue != 0
+                || EnhancementWorkbenchController.existing?.isPreparing(self) == true,
             available: core.frameInterpolationAvailable,
             active: core.frameInterpolationActive,
             contentBypassed: core.frameInterpolationContentBypassed,

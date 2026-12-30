@@ -33,6 +33,11 @@ typedef NS_ENUM(NSInteger, SPLiveScaleEngine) {
     SPLiveScaleRealCUGAN = 6,
     SPLiveScaleArtCNN16 = 7,
     SPLiveScaleArtCNN32 = 8,
+    SPLiveScaleInteger = 9,
+    SPLiveScaleBilinear = 10,
+    SPLiveScaleEdgeAdaptive = 11,
+    SPLiveScaleCatmullRom = 12,
+    SPLiveScaleFSR1 = 13,
 };
 
 typedef NS_ENUM(NSInteger, SPLiveViewMode) {
@@ -42,6 +47,13 @@ typedef NS_ENUM(NSInteger, SPLiveViewMode) {
     SPLiveViewCompare = 2,
 };
 
+/// Why the picture keeps its size although upscaling was asked for. File playback says the same.
+FOUNDATION_EXPORT NSString *const SPScaleNoteSlow;
+FOUNDATION_EXPORT NSString *const SPScaleNoteOutput;
+FOUNDATION_EXPORT NSString *const SPScaleNoteFailed;
+FOUNDATION_EXPORT NSString *const SPScaleNoteSize;
+FOUNDATION_EXPORT NSString *const SPScaleNoteUnsupported;
+FOUNDATION_EXPORT NSString *const SPScaleNoteFormat;
 /// Maximum-box preset: 0 keeps capture size, otherwise 480, 720 or 1080.
 FOUNDATION_EXPORT NSSize SPLiveSRInputSize(int width, int height, int preset);
 FOUNDATION_EXPORT BOOL SPLiveCanPrepareMetalFX(int width, int height);
@@ -80,6 +92,7 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL scaleEnabled;
 @property (nonatomic) SPLiveScaleEngine scaleEngine;
 @property (nonatomic, copy) NSString *scaleQualityID;
+/// -1 is automatic live dual sizing. Explicit 480/720/1080 limits stay fixed.
 @property (nonatomic) int srInputPreset;
 /// Opt-in minimum supported factor for automatic Apple low-latency SR output.
 @property (nonatomic) BOOL efficientSuperResolution;
@@ -105,12 +118,29 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL rifeStreamEnabled;
 /// Opt-in visible 24/25/30 FPS estimation and retiming for live Apple low latency.
 @property (nonatomic) BOOL automaticVideoCadence;
+/// Live Apple multiplier pacing without movie detection or display matching.
+@property (nonatomic) BOOL favorsLatency;
+/// Forecast the first added picture on an integer 2x, 3x or 4x game timeline.
+@property (nonatomic) BOOL predictsGameFrames;
+/// Target share of eligible first slots (0...100). Zero selects ordinary interpolation.
+@property (nonatomic) int32_t predictionPercent;
+/// Opt-in variable game grid. Zero means the current screen's refresh rate.
+@property (nonatomic) BOOL gameAdaptiveRate;
+@property (nonatomic) int32_t gameTargetFPS;
+/// Limit the forecast share using measured motion, direction and load.
+@property (nonatomic) BOOL automaticPrediction;
+/// Try the bundled Core ML motion search when supported, retaining Metal fallback.
+@property (nonatomic) BOOL neuralMotion;
+/// Both options are off by default and require a selected foreground window.
+@property (nonatomic) BOOL mouseWarpEnabled;
+@property (nonatomic) BOOL measureMouseLatency;
+@property (nonatomic) int32_t gameTargetPID;
 /// Global window shortcut only. Use capture timestamps during bounded initial detection.
 @property (nonatomic) BOOL interpolateDuringStartup;
-/// Live Apple inference budget: 0 preserves API limits, 720 favors throughput.
+/// For window and display video, 0 keeps the largest verified Apple input.
+/// An explicit 720 caps inference for throughput. Games adapt independently.
 @property (nonatomic) int lowLatencyProcessingPreset;
-/// For Macs with little to spare: begin at the smaller size unless the
-/// full one takes under half of a 24 FPS picture. Detail returns once playback keeps up.
+/// Start games conservatively. Matched video limits the burst without shrinking the motion input.
 @property (nonatomic) BOOL startsLight;
 /// Run X4 while the display showing the picture reaches 95 Hz and X2 elsewhere,
 /// also when the picture moves to another display.
@@ -124,8 +154,10 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 @property (nonatomic) BOOL committed;
 @property (nonatomic) BOOL interpolationActive;
 @property (nonatomic) BOOL scaleActive;
-/// Automatic Apple SR would reduce or merely restore the source size.
+/// Upscaling was asked for, but the picture keeps the source size.
 @property (nonatomic, readonly) BOOL sourceDetailPreserved;
+/// Why, in one phrase for the viewer. Empty when the picture is large enough already.
+@property (nonatomic, readonly, copy) NSString *scaleNote;
 @property (nonatomic, copy) NSString *engineID;
 @property (nonatomic, copy) NSString *modelID;
 @property (nonatomic, copy) NSString *scaleEngineID;
@@ -171,6 +203,13 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 - (void)setSurfaceToken:(uint64_t)token;
 /// Divider position for SPLiveViewCompare, from 0 (all enhanced) to 1 (all original).
 @property (atomic) double compareSplit;
+/// Main thread. The three display effects stack. Sharpness is 0…1.
+/// HDR lifts SDR highlights only while the output screen has EDR headroom.
+- (void)setLiveLookCRT:(BOOL)crt scanlines:(BOOL)scanlines grid:(BOOL)grid
+             sharpness:(double)sharpness hdr:(BOOL)hdr
+    NS_SWIFT_NAME(setLiveLookCRT(_:scanlines:grid:sharpness:hdr:));
+@property (nonatomic, readonly) BOOL hdrSupported;
+@property (nonatomic, readonly) BOOL hdrActive;
 /// Fill the selected target content rectangle for same-geometry window output.
 - (void)setFollowTargetContent:(BOOL)follow;
 /// Per-instance window recipe. A false return leaves this view on its ordinary path.
@@ -268,6 +307,11 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 - (void)setViewMode:(SPLiveViewMode)mode;
 /// Clear FPS samples when the visible endpoint or pause state changes.
 - (void)resetFPSObservations;
+/// Revoke the current game's input subscription, including a plan still preparing.
+- (void)disableGameInput;
+/// Revoke only the specified channels. A draft can never grant access.
+- (void)disableGameInputWarp:(BOOL)warp measurement:(BOOL)measurement
+    NS_SWIFT_NAME(disableGameInput(warp:measurement:));
 - (void)adoptSourceGeneration:(uint64_t)generation;
 - (uint64_t)resumeSource;
 - (void)stop;
@@ -346,6 +390,8 @@ FOUNDATION_EXPORT BOOL SPDisplayMatchRate(double sourceFPS, double displayHz, do
 + (NSDictionary<NSString *, id> *)runPendingReplacementContract;
 + (NSDictionary<NSString *, id> *)runRejectedPTSContract;
 + (NSDictionary<NSString *, id> *)runPresentationBudgetContract;
+/// A game this Mac can't keep up with: one longer wait, then only originals for a while.
++ (NSDictionary<NSString *, id> *)runGameOverloadContract;
 /// CPU-only production-queue budget, recovery and stale callback contract.
 + (NSDictionary<NSString *, id> *)runR9FRCBudgetContract;
 @end

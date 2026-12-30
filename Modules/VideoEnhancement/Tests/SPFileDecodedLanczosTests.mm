@@ -4,6 +4,8 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import "SPFileLanczosScaler.h"
+#include <cstdlib>
+#include <cstring>
 
 int main(int argc,const char **argv) { @autoreleasepool {
     if(argc!=2) return 2;
@@ -12,7 +14,10 @@ int main(int argc,const char **argv) { @autoreleasepool {
     AVAssetTrack *audio=[asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
     if(!video || !audio) { fprintf(stderr,"fixture must contain video and audio\n"); return 3; }
     NSError *error=nil;AVAssetReader *reader=[[AVAssetReader alloc] initWithAsset:asset error:&error];
-    NSDictionary *videoSettings=@{(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    const char *requested = std::getenv("ODF_TEST_MAIN10_SDR");
+    const bool ten = requested && !std::strcmp(requested,"1");
+    const OSType desired = ten ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    NSDictionary *videoSettings=@{(id)kCVPixelBufferPixelFormatTypeKey:@(desired),
         (id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
     AVAssetReaderTrackOutput *videoOut=[[AVAssetReaderTrackOutput alloc] initWithTrack:video outputSettings:videoSettings];
     AVAssetReaderTrackOutput *audioOut=[[AVAssetReaderTrackOutput alloc] initWithTrack:audio outputSettings:@{AVFormatIDKey:@(kAudioFormatLinearPCM)}];
@@ -32,13 +37,29 @@ int main(int argc,const char **argv) { @autoreleasepool {
         if(dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC))!=0) { CFRelease(sample);return 7; }
         if(!result) { fprintf(stderr,"scale failed: %s\n",failure.localizedDescription.UTF8String);CFRelease(sample);return 8; }
         dimensions &= CVPixelBufferGetWidth(result)==640 && CVPixelBufferGetHeight(result)==384;
-        format &= CVPixelBufferGetPixelFormatType(result)==sourceFormat;
+        format &= sourceFormat==desired && CVPixelBufferGetPixelFormatType(result)==sourceFormat;
+        if (format && ten) {
+            if (CVPixelBufferLockBaseAddress(result,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess) return 9;
+            for (int plane=0; plane<2; ++plane) {
+                const auto *data=(const uint16_t *)CVPixelBufferGetBaseAddressOfPlane(result,plane);
+                const auto stride=CVPixelBufferGetBytesPerRowOfPlane(result,plane)/2;
+                unsigned lowBits=0;
+                for (int y=0; y<(384>>plane); ++y)
+                    for (int x=0; x<640; ++x) {
+                        const uint16_t word=data[y*stride+x];
+                        format &= (word & 63)==0;
+                        lowBits |= 1u << ((word>>6) & 3);
+                    }
+                format &= lowBits==15;
+            }
+            CVPixelBufferUnlockBaseAddress(result,kCVPixelBufferLock_ReadOnly);
+        }
         CVPixelBufferRelease(result);CFRelease(sample);frames++;
     }
     CMSampleBufferRef sound=[audioOut copyNextSampleBuffer];bool audioPresent=sound!=NULL;
     double audioPTS=sound?CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sound)):-1;
     if(sound)CFRelease(sound);[reader cancelReading];
     bool ok=frames==6 && monotonic && dimensions && format && audioPresent;
-    printf("{\"ok\":%s,\"decodedVideoFrames\":%d,\"monotonicPTS\":%s,\"size640x384\":%s,\"sameNV12Range\":%s,\"audioTrackDecoded\":%s,\"audioFirstPTS\":%.6f,\"scope\":\"headless real-file decode and GPU scaling; no player, drawable presentation, audible playback or A/V sync measurement\"}\n",ok?"true":"false",frames,monotonic?"true":"false",dimensions?"true":"false",format?"true":"false",audioPresent?"true":"false",audioPTS);
+    printf("{\"ok\":%s,\"decodedVideoFrames\":%d,\"monotonicPTS\":%s,\"size640x384\":%s,\"%s\":%s,\"audioTrackDecoded\":%s,\"audioFirstPTS\":%.6f,\"scope\":\"headless real-file decode and GPU scaling; no player, drawable presentation, audible playback or A/V sync measurement\"}\n",ok?"true":"false",frames,monotonic?"true":"false",dimensions?"true":"false",ten?"sameP010Range":"sameNV12Range",format?"true":"false",audioPresent?"true":"false",audioPTS);
     return ok?0:9;
 }}

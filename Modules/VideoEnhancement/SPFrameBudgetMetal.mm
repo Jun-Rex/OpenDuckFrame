@@ -308,6 +308,14 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
                     toRGBA:(CVPixelBufferRef)rgba
              commandBuffer:(id<MTLCommandBuffer>)commandBuffer
                     owners:(NSMutableArray *)owners {
+    id<MTLTexture> out = [self textureForPlane:0 ofFrame:rgba format:MTLPixelFormatRGBA16Float owners:owners];
+    return out && [self encodeConvertFrame:frame toRGBATexture:out commandBuffer:commandBuffer owners:owners];
+}
+
+- (BOOL)encodeConvertFrame:(CVPixelBufferRef)frame
+             toRGBATexture:(id<MTLTexture>)out
+             commandBuffer:(id<MTLCommandBuffer>)commandBuffer
+                    owners:(NSMutableArray *)owners {
     const MTLPixelFormat lumaFmt = _tenBit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
     const bool planar = spPixelFormatIsPlanar3(CVPixelBufferGetPixelFormatType(frame)) &&
                         CVPixelBufferGetPlaneCount(frame) == 3;
@@ -317,7 +325,6 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
                                                          : (_tenBit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm)
                                            owners:owners];
     id<MTLTexture> chromaV = planar ? [self textureForPlane:2 ofFrame:frame format:lumaFmt owners:owners] : nil;
-    id<MTLTexture> out = [self textureForPlane:0 ofFrame:rgba format:MTLPixelFormatRGBA16Float owners:owners];
     if (!luma || !chroma || !out || (planar && !chromaV)) return NO;
     if (_doviReconstruction) {
         if (!sp::spMotionDoviFrameEligible(frame)) return NO;
@@ -346,6 +353,7 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
         return YES;
     }
     id<MTLComputeCommandEncoder> enc = [commandBuffer computeCommandEncoder];
+    if (!enc) return NO;
     [enc setComputePipelineState:planar ? _toRGBAPlanar : _toRGBA];
     [enc setTexture:luma atIndex:0];
     [enc setTexture:chroma atIndex:1];
@@ -362,6 +370,13 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
             commandBuffer:(id<MTLCommandBuffer>)commandBuffer
                    owners:(NSMutableArray *)owners {
     id<MTLTexture> in = [self textureForPlane:0 ofFrame:rgba format:MTLPixelFormatRGBA16Float owners:owners];
+    return in && [self encodeConvertRGBATexture:in toFrame:frame commandBuffer:commandBuffer owners:owners];
+}
+
+- (BOOL)encodeConvertRGBATexture:(id<MTLTexture>)in
+                         toFrame:(CVPixelBufferRef)frame
+                   commandBuffer:(id<MTLCommandBuffer>)commandBuffer
+                          owners:(NSMutableArray *)owners {
     id<MTLTexture> luma = [self textureForPlane:0 ofFrame:frame
                                          format:(_tenBit || _doviReconstruction) ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm
                                          owners:owners];
@@ -370,6 +385,7 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
                                            owners:owners];
     if (!in || !luma || !chroma) return NO;
     id<MTLComputeCommandEncoder> enc = [commandBuffer computeCommandEncoder];
+    if (!enc) return NO;
     [enc setComputePipelineState:_fromRGBA];
     [enc setTexture:in atIndex:0];
     [enc setTexture:luma atIndex:1];

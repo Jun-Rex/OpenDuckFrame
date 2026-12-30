@@ -30,46 +30,6 @@ inline bool spLiveSceneFlash(const SPFileSceneSignature &a, const SPFileSceneSig
     return 4 * spScenePaletteMoved(adjusted, brighter) <= a.count;
 }
 
-// Only run for a proposed extra cut. A pan or centred zoom can bring a
-// different palette into view. Keep interpolating if aligning the grids
-// removes at least a third of the difference in the overlapping picture.
-inline bool spLiveSceneMotion(const SPFileSceneSignature &a, const SPFileSceneSignature &b) {
-    constexpr int w = SPFileSceneSignature::columns, h = SPFileSceneSignature::rows;
-    auto pan = [&](int dx, int dy) {
-        int before = 0, after = 0, forward = 0, reverse = 0;
-        for (int y = 0; y < h-dy; ++y) {
-            for (int x = 0; x < w-dx; ++x) {
-                const int i = y*w + x, j = i + dy*w + dx;
-                before += a.cells[i].distance(b.cells[i]);
-                after += a.cells[j].distance(b.cells[j]);
-                forward += a.cells[i].distance(b.cells[j]);
-                reverse += a.cells[j].distance(b.cells[i]);
-            }
-        }
-        // A static border alone must not count as an improvement.
-        return 3 * std::min(forward, reverse) < 2 * std::min(before, after);
-    };
-    for (int dx = 1; dx <= w/2; ++dx) if (pan(dx, 0)) return true;
-    for (int dy = 1; dy <= h/2; ++dy) if (pan(0, dy)) return true;
-
-    for (int zoom : {125, 150, 200}) {
-        auto centred = [zoom](int i, int size) {
-            return ((2*i + 1)*100 + size*(zoom-100)) / (2*zoom);
-        };
-        int original = 0, in = 0, out = 0;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                const int i = y*w + x, j = centred(y, h)*w + centred(x, w);
-                original += a.cells[i].distance(b.cells[i]);
-                in += a.cells[j].distance(b.cells[i]);
-                out += a.cells[i].distance(b.cells[j]);
-            }
-        }
-        if (3 * std::min(in, out) < 2 * original) return true;
-    }
-    return false;
-}
-
 // A change of sampling area (for example, the player controls appearing)
 // isn't evidence of a cut. Compare only like-for-like video samples.
 struct SPLiveVideoScene {
@@ -88,32 +48,9 @@ struct SPLiveVideoScene {
                (spSceneJump(previous.signature, signature, previous.change) ||
                 spFileSceneCut(previous.signature, signature)) &&
                !spLiveSceneFlash(previous.signature, signature, white) &&
-               !spLiveSceneMotion(previous.signature, signature);
+               !spSceneMotion(previous.signature, signature);
     }
 };
-
-// Probe both black bands together. Stop at the narrower edge and keep the
-// grid chroma-aligned. A dark centre is ambiguous, so use the whole frame.
-inline size_t spLiveLetterboxInset(const uint8_t *y, size_t pitch, size_t width,
-                                   size_t height, int black) {
-    auto dark = [&](size_t row) {
-        const auto *top = y + row * pitch;
-        const auto *bottom = y + (height - 1 - row) * pitch;
-        for (int i = 0; i < 8; ++i) {
-            const size_t x = (2*i + 1) * width / 16;
-            if (top[x] > black || bottom[x] > black) return false;
-        }
-        return true;
-    };
-    size_t lo = 0, hi = height / 4;
-    if (!dark(lo) || dark(hi)) return 0;
-    while (hi - lo > 1) {
-        const size_t mid = (lo + hi) / 2;
-        if (dark(mid)) lo = mid;
-        else hi = mid;
-    }
-    return hi & ~size_t{1};
-}
 
 // Called inside the live luma sampler's existing read lock.
 inline SPLiveVideoScene spLiveVideoSceneLocked(CVPixelBufferRef frame) {
@@ -121,13 +58,8 @@ inline SPLiveVideoScene spLiveVideoSceneLocked(CVPixelBufferRef frame) {
     if ((format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
          format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
         CVPixelBufferGetPlaneCount(frame) != 2) return {};
-    const auto *y = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(frame, 0));
-    const size_t width = CVPixelBufferGetWidthOfPlane(frame, 0);
-    const size_t height = CVPixelBufferGetHeightOfPlane(frame, 0);
-    if (!y || !width || !height) return {};
     const bool limited = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    const auto inset = spLiveLetterboxInset(y, CVPixelBufferGetBytesPerRowOfPlane(frame, 0),
-                                            width, height, limited ? 20 : 4);
+    const auto inset = spSceneLetterboxInsetLocked(frame);
     return {spSceneSignatureLocked(frame, inset), inset, limited ? 235 : 255};
 }
 

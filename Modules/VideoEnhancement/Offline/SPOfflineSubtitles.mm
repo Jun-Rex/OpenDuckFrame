@@ -202,8 +202,8 @@ NSError *sp::offline::openSubtitles(SourceTracks &tracks, SPOfflineMediaInfo *in
         if (stream == video) stream->discard = AVDISCARD_NONKEY;
         else if (!subs.contains(i)) stream->discard = AVDISCARD_ALL;
     }
-    if (!packets.seek(video, CMTimeSubtract(range.start, CMTimeMake(30, 1))))
-        return failure(SPOfflineErrorUnreadable, @"Cannot seek subtitles");
+    // A cue can start arbitrarily far before the clip and still be on screen.
+    // Scan to the end bound without seeking past those starts.
     CMTime stop = CMTimeAdd(CMTimeRangeGetEnd(range), CMTimeMake(2, 1));
     NSError *error = nil;
     while (auto packet = packets.next(error)) @autoreleasepool {

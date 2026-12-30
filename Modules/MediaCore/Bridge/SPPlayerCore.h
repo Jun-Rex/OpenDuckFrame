@@ -142,9 +142,18 @@ NS_SWIFT_UI_ACTOR
 - (void)selectDefaultFileInterpolationEngine;
 /// Commit a completely prepared file plan as one generation-checked transaction.
 - (BOOL)commitFilePlanWithInterpolation:(BOOL)interpolation usePreparedProvider:(BOOL)useProvider cadence:(NSInteger)mode numerator:(int64_t)numerator denominator:(int64_t)denominator usePreparedScaler:(BOOL)useScaler;
+/// Optional file-profile hint after first presentation. Does not apply a plan.
+- (void)prewarmFileAppleSRWithPictures:(double)pictures NS_SWIFT_NAME(prewarmFileAppleSR(pictures:));
+- (void)prewarmFileWithPictures:(double)pictures appleSR:(BOOL)appleSR NS_SWIFT_NAME(prewarmFile(pictures:appleSR:));
 - (void)prepareFileLanczosWidth:(int)width height:(int)height completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine completion:(void (^)(BOOL ready, NSString *message))completion;
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant completion:(void (^)(BOOL ready, NSString *message))completion;
+/// Pictures the scaler gets for each one in the movie: more than one with added frames. Set it before preparing.
+@property (nonatomic) double fileScalerPictures;
+/// File-only choice for the next plan: balanced (default), quality or smooth.
+@property (nonatomic, copy) NSString *fileScalerPriority;
+/// A background capacity check is in flight. Playback keeps its current plan.
+@property (nonatomic, readonly) BOOL fileScalerRetrying;
 - (BOOL)activatePreparedFileLanczos;
 - (void)cancelPreparedFileLanczos;
 - (void)disableFileLanczos;
@@ -152,8 +161,14 @@ NS_SWIFT_UI_ACTOR
 /// Automatic real-time SR would shrink or reconstruct at native size. The
 /// file plan remains selected, but its scaler is not installed in the renderer.
 @property (nonatomic, readonly) BOOL fileSourceDetailPreserved;
+/// The picture keeps its size only because this Mac can't upscale it fast enough.
+@property (nonatomic, readonly) BOOL fileScaleTooSlow;
+/// The upscaler at work. It can differ from the chosen one when that is too slow for this movie.
+@property (nonatomic, readonly, copy) NSString *fileScalerID;
 /// Actual provider geometry, or zero when the selected engine does not report it.
 @property (nonatomic, readonly) CGSize fileInferenceSize;
+/// The last completed group used the Apple midpoint and a Metal motion field.
+@property (nonatomic, readonly) BOOL fileMotionGuideActive;
 @property (nonatomic, readonly) int fileLanczosWidth;
 @property (nonatomic, readonly) int fileLanczosHeight;
 @property (nonatomic, readonly, copy) NSString *fileLanczosStatus;
@@ -161,6 +176,8 @@ NS_SWIFT_UI_ACTOR
 
 @property (nonatomic, readonly) double frameInterpolationCoverage;
 @property (nonatomic, readonly) double frameInterpolationMissed;
+/// Pictures per second while a movie runs below its requested rate because this Mac can't keep up, otherwise 0.
+@property (nonatomic, readonly) double frameInterpolationReducedFPS;
 
 - (void)setMotionCompareEnabled:(BOOL)enabled;
 /// 0 enhanced, 1 original, 2 side-by-side; source is bound to each output frame.

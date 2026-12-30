@@ -3,12 +3,97 @@
 #import "../Offline/SPOfflineProgress.hpp"
 #include "SPOfflineResampleReference.hpp"
 #import "../SPFileSceneCut.hpp"
+#import "../Offline/SPOfflineColor.hpp"
+#import "../Offline/SPOfflineDrawing.hpp"
+#import "../SPFRCLevels.hpp"
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <thread>
 
 using namespace sp::offline;
+
+static void testHDRColor() {
+    auto m = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_2020, true).value();
+    auto decode = [&](int y, int u, int v) {
+        float l = (y - 64) / 876.f;
+        float r = 2 * (1 - m.weights.x) * (v - 512) / 896;
+        float b = 2 * (1 - m.weights.z) * (u - 512) / 896;
+        return simd_float3{l+r, l-(r*m.weights.x+b*m.weights.z)/m.weights.y, l+b};
+    };
+    // BT.2020 NCL red, rounded to the nearest video-range code.
+    auto red = decode(294, 387, 960);
+    assert(std::abs(red.x-1) < .001 && std::abs(red.y) < .001 && std::abs(red.z) < .001);
+    assert(decode(16*4, 128*4, 128*4).x == 0 && decode(235*4, 128*4, 128*4).z == 1);
+    assert(decode(16, 512, 512).x < 0 && decode(990, 512, 512).y > 1);
+    for (int y = 4; y <= 1019; ++y) {
+        auto half = __builtin_convertvector(decode(y, 600, 400), simd_half3);
+        auto rgb = __builtin_convertvector(half, simd_float3);
+        float l = std::clamp(roundf(simd_dot(rgb, m.weights)*876 + 64), m.limits.x, m.limits.y);
+        float cb = 512 + (rgb.z-rgb.y)*448 + (rgb.y-rgb.x)*m.chroma.x;
+        float cr = 512 + rgb.x*448 + rgb.y*m.chroma.y + rgb.z*m.chroma.z;
+        assert(std::abs(l-y) <= 1 && std::abs(cb-600) <= 1 && std::abs(cr-400) <= 1);
+    }
+    auto sdr = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_709_2, false).value();
+    assert(sdr.limits.x == 64 && sdr.limits.y == 940 && sdr.limits.z == 960);
+}
+
+// Stripes around a color, as bright and as contrasty as asked.
+static SPFRCLevels striped(double red, double green, double blue, double spread) {
+    const simd_double3 mean = {red, green, blue};
+    CVPixelBufferRef picture = nullptr;
+    assert(!CVPixelBufferCreate(nullptr, 1920, 1080, kCVPixelFormatType_64RGBAHalf, nullptr, &picture));
+    CVPixelBufferLockBaseAddress(picture, 0);
+    for (int y = 0; y < 1080; ++y) {
+        auto row = (simd_half4 *)((char *)CVPixelBufferGetBaseAddress(picture) + y * CVPixelBufferGetBytesPerRow(picture));
+        for (int x = 0; x < 1920; ++x) {
+            simd_float3 value = simd_float(mean + (x / 32 % 2 ? spread : -spread));
+            row[x] = simd_half(simd_make_float4(value, 1));
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(picture, 0);
+    const SPFRCLevels levels = spFRCLevels(picture);
+    CVPixelBufferRelease(picture);
+    return levels;
+}
+
+static void testGeneratedLevels() {
+    const auto dark = striped(.2, .2, .2, .1), bright = striped(.6, .6, .6, .2), black = striped(0, 0, 0, 0);
+    assert(simd_reduce_max(simd_abs(bright.mean - .6)) < .001 && simd_reduce_max(simd_abs(bright.spread - .2)) < .001);
+    auto took = [](SPFRCLevels made, SPFRCPairLevels pair, SPFRCPairLevels previous, double phase = .5) {
+        return spFRCCheck(made, phase, pair, previous, false) == SPFRCAction::retry;
+    };
+    // A successful VT callback can deliver a non-finite first destination.
+    const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const auto greenFlash = striped(nan, nan, nan, 0);
+    const auto badChannel = striped(.2, -inf, .2, .1);
+    assert(took(greenFlash, {dark, dark}, {}));
+    assert(took(badChannel, {dark, dark}, {dark, dark}));
+    assert(spFRCCheck(greenFlash, .2, {dark, dark}, {}, true) == SPFRCAction::fail);
+    assert(spFRCCheck(badChannel, .8, {dark, dark}, {}, true) == SPFRCAction::fail);
+    assert(spFRCCheck(dark, .8, {dark, dark}, {}, true) == SPFRCAction::accept);
+    // Finite out-of-gamut values and intentional solid colors are valid pictures.
+    const auto extended = striped(-.03, .55, 1.12, .05);
+    assert(!took(extended, {extended, extended}, {}));
+    assert(!took(black, {black, black}, {}));
+    // The pair before was another scene. The contrast can stay as it should be.
+    assert(!took(dark, {dark, dark}, {bright, bright}) && took(bright, {dark, dark}, {bright, bright}));
+    assert(took(striped(.6, .6, .6, .1), {dark, dark}, {bright, bright}));
+    assert(!took(black, {black, black}, {bright, bright}) && took(bright, {black, black}, {bright, bright}));
+    // A session's first pair has none before.
+    assert(!took(dark, {dark, dark}, {}) && took(black, {dark, dark}, {}));
+    // A fade: a third of the way to the next picture, or to the picture before.
+    const auto before = striped(.37, .37, .37, .1), from = striped(.40, .40, .40, .1), to = striped(.43, .43, .43, .1);
+    assert(!took(striped(.41, .41, .41, .1), {from, to}, {before, from}, 1 / 3.));
+    assert(took(striped(.38, .38, .38, .1), {from, to}, {before, from}, 1 / 3.));
+    // Equally bright in total, but of another color.
+    const auto red = striped(.5, .3, .1, .1), blue = striped(.1, .3, .5, .1);
+    assert(!took(blue, {blue, blue}, {red, red}) && took(red, {blue, blue}, {red, red}));
+    // A picture that differs from both, like a flash of light, stays. So does what is too small to see.
+    assert(!took(striped(.35, .35, .35, .1), {dark, bright}, {dark, dark}));
+    assert(!took(striped(.2005, .2005, .2005, .1), {dark, dark}, {striped(.2005, .2005, .2005, .1), striped(.2005, .2005, .2005, .1)}));
+}
 
 static void testHandoff() {
     Handoff<int> items;
@@ -28,7 +113,7 @@ static void testHandoff() {
     assert(full.receive(item) && full.receive(item) && item == 2 && !full.receive(item));
 }
 
-enum class Scenario { empty, occupied, replaced, original, approvedOriginal, approved, lateCollision };
+enum class Scenario { empty, occupied, replaced, original, approvedOriginal, approved, lateCollision, heldSibling, trackOwner };
 
 static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) {
     NSURL *dir = [root URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
@@ -54,12 +139,23 @@ static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) 
     if (scenario == Scenario::replaced || scenario == Scenario::approvedOriginal) assert(!unlink(dst.fileSystemRepresentation));
     if (scenario == Scenario::occupied || scenario == Scenario::replaced) put(dst, @"other");
     if (scenario == Scenario::occupied) put(second, @"busy");
+    if (scenario == Scenario::trackOwner) {
+        files.protectSubtitles = true;
+        files.subtitleSuffixes = @[@"en 2.ass"];
+        put(file(@"Movie.EN.mkv"), @"different movie");
+        put(file(@"movie 2.mkv"), @"unrelated");
+    }
+    if (scenario == Scenario::heldSibling) {
+        files.protectSubtitles = true;
+        put(file(@"movie.srt"), @"old");
+        files.reservedSibling = ^NSNumber *(NSURL *candidate) { return @([candidate.lastPathComponent isEqual:@"movie 3.mp4"]); };
+    }
     if (scenario == Scenario::original || scenario == Scenario::approvedOriginal) assert(!link(src.fileSystemRepresentation, dst.fileSystemRepresentation));
 
     bool raced = false;
     auto move = [&](int fromDir, const char *from, int toDir, const char *to, unsigned flags) {
-        if (!raced && scenario == Scenario::lateCollision) {
-            put(dst, @"other");
+        if (!raced && (scenario == Scenario::lateCollision || scenario == Scenario::heldSibling)) {
+            put(scenario == Scenario::heldSibling ? second : dst, @"other");
             raced = true;
         }
         if (exclusiveError) { errno = exclusiveError; return -1; }
@@ -67,14 +163,113 @@ static void testPublication(NSURL *root, Scenario scenario, int exclusiveError) 
     };
     NSURL *result = files.publish(src, dst, move);
     NSURL *expected = scenario == Scenario::empty || scenario == Scenario::approved ? dst :
-                      scenario == Scenario::occupied ? file(@"movie 3.mp4") : second;
+                      scenario == Scenario::occupied || scenario == Scenario::trackOwner ? file(@"movie 3.mp4") :
+                      scenario == Scenario::heldSibling ? file(@"movie 4.mp4") : second;
     assert([result isEqual:expected] && [read(result) isEqual:@"render"]);
     assert(identity(src) == files.source && [read(src) isEqual:@"source"]);
     if (scenario == Scenario::original || scenario == Scenario::approvedOriginal) assert(identity(dst) == files.source);
     if (scenario == Scenario::occupied || scenario == Scenario::replaced || scenario == Scenario::lateCollision)
         assert([read(dst) isEqual:@"other"]);
     if (scenario == Scenario::occupied) assert([read(second) isEqual:@"busy"]);
-    assert(raced == (scenario == Scenario::lateCollision));
+    if (scenario == Scenario::heldSibling) assert([read(second) isEqual:@"other"] && !identity(file(@"movie 3.mp4")));
+    assert(raced == (scenario == Scenario::lateCollision || scenario == Scenario::heldSibling));
+}
+
+static void testHeldDrawings() {
+    // On threes at 24: the held grid emits the same times as three separate intervals.
+    for (SPOfflineRate rate : {SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120}) for (int first : {0, 5, 7}) {
+        Grid grid{24, rate, 1, kCMTimeZero};
+        auto at = [&](int i) { return CMTimeMake(first + i, 24); };
+        auto steps = grid.held(at(0), {at(1), at(2)}, at(3));
+        std::vector<Step> apart;
+        for (int i = 0; i < 3; ++i) for (auto step : grid.interval(at(i), at(i+1), false)) apart.push_back(step);
+        assert(steps.size() == apart.size());
+        for (size_t i = 0; i < steps.size(); ++i) {
+            assert(CMTimeCompare(steps[i].pts, apart[i].pts) == 0);
+            // The drawing itself appears once. Everything after it is on the way to the next one.
+            const double phase = (CMTimeGetSeconds(steps[i].pts) - first / 24.) * 8;
+            assert(std::abs(steps[i].phase - phase) < 1e-6 && steps[i].phase < 1);
+            assert(steps[i].mode == (phase < 1e-9 ? Mode::none : Mode::generate));
+        }
+    }
+    assert(withinHold(CMTimeMake(0, 24), CMTimeMake(3, 24)) && !withinHold(CMTimeMake(0, 24), CMTimeMake(4, 24)));
+
+    const int w = 320, h = 180;
+    auto picture = [&](int line, int noise) {
+        CVPixelBufferRef p = nullptr;
+        assert(!CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, nullptr, &p));
+        CVPixelBufferLockBaseAddress(p, 0);
+        auto y = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(p, 0);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(p, 0) / 2;
+        for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) {
+            const bool ink = j >= 80 && j < 96 && i >= line && i < line + 3; // a mouth, not a character
+            y[j*stride+i] = uint16_t((ink ? 120 : 760) + (noise ? ((i*7 + j*13) % (2*noise+1)) - noise : 0)) << 6;
+        }
+        auto uv = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(p, 1);
+        const size_t chromaStride = CVPixelBufferGetBytesPerRowOfPlane(p, 1) / 2;
+        for (int j = 0; j < h / 2; ++j) std::fill_n(uv + j * chromaStride, w, uint16_t(512 << 6));
+        CVPixelBufferUnlockBaseAddress(p, 0);
+        return p;
+    };
+    const CGRect all = CGRectMake(0, 0, w, h);
+    auto drawn = picture(160, 0), again = picture(160, 60), moved = picture(166, 0);
+    assert(sameDrawing(drawn, again, all) && !sameDrawing(drawn, moved, all));
+    // Outside the visible area nothing counts.
+    assert(sameDrawing(drawn, moved, CGRectMake(0, 0, w, 80)));
+    for (auto p : {drawn, again, moved}) CVPixelBufferRelease(p);
+}
+
+static void testStillPairs() {
+    // A one-bit change to a subtitle or a highlight must still reach FRC. Ignore only row padding.
+    auto picture = [](uint8_t pad) {
+        CVPixelBufferRef p = nullptr;
+        assert(!CVPixelBufferCreate(nullptr, 18, 70, kCVPixelFormatType_64RGBAHalf, nullptr, &p));
+        assert(!CVPixelBufferLockBaseAddress(p, 0));
+        auto base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(p));
+        const auto stride = CVPixelBufferGetBytesPerRow(p);
+        std::memset(base, pad, stride * 70);
+        for (size_t y = 0; y < 70; ++y) std::memset(base + y * stride, 0, 18 * 8);
+        CVPixelBufferUnlockBaseAddress(p, 0);
+        return p;
+    };
+    auto a = picture(0), b = picture(255);
+    assert(identicalInputs(a, b));
+    for (size_t y : {0, 32, 47, 69}) {
+        for (int i = 0; i < 2; ++i) {
+            assert(!CVPixelBufferLockBaseAddress(b, 0));
+            auto base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(b));
+            base[y * CVPixelBufferGetBytesPerRow(b) + 17 * 8 + 4] ^= 1;
+            CVPixelBufferUnlockBaseAddress(b, 0);
+            assert(identicalInputs(a, b) == (i == 1));
+        }
+    }
+    CVPixelBufferRelease(a);
+    CVPixelBufferRelease(b);
+
+    // A fixed-rate hold uses copies. Other rates keep each timestamp, including slow motion.
+    for (auto rate : {SPOfflineRateOriginal, SPOfflineRateTwice, SPOfflineRate60, SPOfflineRate120})
+        for (int slow : {1, 2, 4}) {
+            Grid grid{24000./1001, rate, slow, CMTimeMake(7,10)};
+            const auto at = [&](int i) { return CMTimeAdd(grid.start, CMTimeMake(i * 1001, 24000)); };
+            for (int i : {0, 1}) {
+                auto moving = grid.interval(at(i), at(i+1), false);
+                for (size_t first = 0; first < moving.size(); ++first) {
+                    const auto resume = moving[first].pts;
+                    auto held = grid.interval(at(i), at(i+1), false, false, resume, true);
+                    size_t count = 0;
+                    for (auto step : held) {
+                        assert(step.mode == Mode::none && !step.next);
+                        for (int64_t j = 0; j < step.copies; ++j) {
+                            auto pts = j ? grid.fixedTick(step.pts, j) : step.pts;
+                            if (CMTimeCompare(pts, resume) < 0) continue;
+                            assert(first + count < moving.size() && CMTimeCompare(pts, moving[first + count].pts) == 0);
+                            ++count;
+                        }
+                    }
+                    assert(count == moving.size() - first);
+                }
+            }
+        }
 }
 
 static void testGrid() {
@@ -108,7 +303,35 @@ static void testGrid() {
     assert(std::abs(first[1].phase - .4) < 1e-6 && std::abs(second[0].phase - .2) < 1e-6);
     auto cut = film.interval(kCMTimeZero, CMTimeMake(1,24), true);
     assert(cut[1].mode == Mode::repeat && !cut[1].next && cut[2].mode == Mode::repeat && cut[2].next);
-    assert(film.interval(kCMTimeZero, CMTimeMake(1,2), false).size() == 1);
+    // A recording paused for half a second must still have 120 pictures in two seconds.
+    int written = 0;
+    for (int i = 0; i < 48;) {
+        int next = i == 11 ? 24 : i + 1;
+        for (auto step : film.interval(CMTimeMake(i,24), CMTimeMake(next,24), false)) {
+            if (i == 11) assert(step.mode == Mode::none && !step.next && step.copies == 32);
+            for (int64_t j = 0; j < step.copies; ++j, ++written)
+                assert(CMTimeCompare(film.fixedTick(step.pts, j), CMTimeMake(written,60)) == 0);
+        }
+        i = next;
+    }
+    assert(written == 120);
+    for (auto rate : {SPOfflineRateOriginal, SPOfflineRateTwice}) {
+        auto gap = Grid{24, rate, 1, kCMTimeZero}.interval(kCMTimeZero, CMTimeMake(1,2), false);
+        assert(gap.size() == 1 && gap[0].copies == 1);
+    }
+    for (auto rate : {SPOfflineRate60, SPOfflineRate120}) {
+        Grid pause{24000./1001, rate, 4, CMTimeMake(71,100)};
+        CMTime end = CMTimeAdd(pause.start, CMTimeMake(1001,1000));
+        auto gap = pause.interval(pause.start, end, true, true);
+        assert(gap.size() == 1 && gap[0].copies == 4 * int(rate) && !gap[0].next && gap[0].mode == Mode::none);
+        CMTime resume = CMTimeAdd(pause.start, CMTimeMake(1001,1000));
+        auto rest = pause.interval(pause.start, end, true, false, resume);
+        assert(rest.size() == 1 && rest[0].copies == 3 * int(rate) && CMTimeCompare(rest[0].pts, resume) == 0);
+        assert(CMTimeCompare(pause.fixedTick(rest[0].pts, rest[0].copies), pause.output(end)) == 0);
+        assert(pause.interval(pause.start, end, true, false, pause.output(end)).empty());
+    }
+    auto longGap = film.interval(kCMTimeZero, CMTimeMake(86400,1), false);
+    assert(longGap.size() == 1 && longGap[0].copies == 86400 * 60);
     auto vfr = film.interval(CMTimeMake(10,1000), CMTimeMake(50,1000), false);
     assert(vfr.size() == 2 && std::abs(vfr[0].phase - 1.0/6) < 1e-6);
     for (int fps : {24, 30}) for (auto rate : {SPOfflineRate60, SPOfflineRate120}) {
@@ -134,6 +357,13 @@ static void testResume(NSURL *root) {
     auto key = [&] { return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10); };
     NSDictionary *initial = key();
     assert([initial isEqual:key()]);
+    auto signedKey = [&](NSString *digest) {
+        return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
+                      SPOfflineCleanupNone, false, digest);
+    };
+    assert(![initial isEqual:signedKey(@"red")]);
+    assert([signedKey(@"red") isEqual:signedKey(@"red")]);
+    assert(![signedKey(@"red") isEqual:signedKey(@"blue")]); // Same file metadata, different content.
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate120, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 2, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 1, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
@@ -215,10 +445,14 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     @autoreleasepool {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
+        testHDRColor();
+        testStillPairs();
         testGrid();
+        testHeldDrawings();
         testResume(root);
         for (auto scenario : {Scenario::empty, Scenario::occupied, Scenario::replaced, Scenario::original,
-                              Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision})
+                              Scenario::approvedOriginal, Scenario::approved, Scenario::lateCollision, Scenario::heldSibling,
+                              Scenario::trackOwner})
             for (int error : {0, ENOTSUP, EINVAL}) testPublication(root, scenario, error);
         // A missing render forces the ordinary rename to fail after reservation.
         NSURL *missing = [root URLByAppendingPathComponent:@"missing.mp4"];
@@ -237,6 +471,11 @@ int main(int argc, char **argv) {
     assert(planError({1922,1080}, {1922,1080}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
     assert(planError({3840,2160}, {3840,2160}, SPOfflineUpscaleNone, true) == 0);
     assert(planError({1920,1080}, {2560,1440}, SPOfflineUpscale1440, true) == SPOfflineErrorNothingToDo);
+    const uint64_t gigabyte = 1ull << 30;
+    assert(interpolationLanes(true, 4, 16 * gigabyte) == 1);
+    assert(interpolationLanes(false, 4, 16 * gigabyte) == 2);
+    assert(interpolationLanes(false, 4, 8 * gigabyte) == 1);
+    assert(interpolationLanes(true, 6, 18 * gigabyte) == 2);
     assert(detailPasses({1920,1080}, {2560,1440}) == 1);
     assert(detailPasses({1920,1080}, {3840,2160}) == 1);
     assert(detailPasses({1280,720}, {3840,2160}) == 1); // 2560 x 1440 no longer fits the model
@@ -306,6 +545,7 @@ int main(int argc, char **argv) {
     assert([numberedName(@"cut.v2.mov", 13) isEqual:@"cut.v2 13.mov"]);
     assert([numberedName(@"movie", 3) isEqual:@"movie 3"]);
 
+    testGeneratedLevels();
     testHandoff();
     assert(validAperture({1920,1088}, {{0,4},{1920,1080}}));
     assert(validAperture({1920,1080}, {{12,6},{1888,1060}}));
@@ -328,5 +568,10 @@ int main(int argc, char **argv) {
     assert(bytes > estimateBytes(rate, 128000, 60));
     assert(spaceError(bytes, bytes - 1) == SPOfflineErrorDiskSpace);
     assert(spaceError(bytes, bytes) == 0);
+    // Room for swap files only counts on the disk that holds them, and a ten-second trial still fits.
+    for (const char *device : {"/dev/disk3s5", "/dev/disk3s1s1", "/dev/disk3"}) assert(wholeDisk(device) == wholeDisk("/dev/disk3s6"));
+    for (const char *device : {"/dev/disk4s1", "/dev/disk31s5", "//nas3/share", "map"}) assert(wholeDisk(device) != wholeDisk("/dev/disk3s6"));
+    assert(roomForSwap(100'000'000, false) == 100'000'000 && roomForSwap(50'000'000'000, false) == swapReserve);
+    assert(roomForSwap(50'000'000'000, true) == swapMinimum && swapMinimum < swapReserve);
     puts("Offline render policy passed");
 }

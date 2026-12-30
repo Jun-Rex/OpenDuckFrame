@@ -26,6 +26,7 @@ REQUIRED_METALLIBS = (
 # framework. Every required file is also part of the embedded artifact hashes.
 THIRD_PARTY_LICENSES = (
     "ArtCNN-MIT.txt",
+    "FidelityFX-FSR-MIT.txt",
     "THIRD_PARTY_NOTICES.txt",
     "FFmpeg/LICENSE.md",
     "FFmpeg/COPYING.LGPLv2.1",

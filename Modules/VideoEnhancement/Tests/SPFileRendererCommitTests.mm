@@ -6,7 +6,7 @@
 // Interrupt submission exactly during callback registration, after encoding.
 // The queue records present/commit requests without sending a drawable to Metal.
 static dispatch_semaphore_t finished;
-static std::atomic<int> presentations{0}, commits{0};
+static std::atomic<int> presentations{0}, commits{0}, abandonedCompletions{0};
 static void (^interrupt)(void);
 
 @interface SPFenceLayer : CAMetalLayer
@@ -15,6 +15,16 @@ static void (^interrupt)(void);
 @implementation SPFenceLayer
 - (id<CAMetalDrawable>)nextDrawable { return (id)self; }
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler {}
+@end
+
+// Upscaling can stop working during a movie. The picture must still be shown.
+@interface SPFailingScaler : NSObject
+@end
+@implementation SPFailingScaler
+- (BOOL)submit:(CVPixelBufferRef)source ptsUs:(int64_t)ptsUs completion:(void (^)(CVPixelBufferRef, NSError *))completion {
+    completion(NULL, [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey:@"scaler stopped"}]);
+    return YES;
+}
 @end
 
 @interface SPFenceCommand : NSObject
@@ -33,8 +43,18 @@ static void (^interrupt)(void);
 - (void)commit {
     ++commits;
     self.completion(self.actual);
+    self.completion = nil;
 }
-- (void)dealloc { dispatch_semaphore_signal(finished); }
+- (void)dealloc {
+    // Metal can deliver a completion even for a command dropped before commit.
+    // Exercise both this case and silent cancellation in a single run.
+    if (_completion && !abandonedCompletions.load()) {
+        assert(_actual.status == MTLCommandBufferStatusNotEnqueued);
+        _completion(_actual);
+        ++abandonedCompletions;
+    }
+    dispatch_semaphore_signal(finished);
+}
 @end
 @interface SPFenceQueue : NSObject
 @property (nonatomic, strong) id<MTLCommandQueue> actual;
@@ -72,6 +92,7 @@ int main() { @autoreleasepool {
         interrupt = nil;
     };
     submit(^{ [renderer discardPendingSubmits]; });
+    assert(abandonedCompletions == 1);
     submit(^{ [renderer setFileLanczosScaler:nil]; });
     submit(^{ [renderer setFileViewMode:1]; });
     submit(^{ [renderer setSubmitsSuspended:YES]; });
@@ -79,8 +100,19 @@ int main() { @autoreleasepool {
     [renderer setSubmitsSuspended:NO];
     fprintf(stderr, "Interrupted frames present=%d commit=%d counted=%llu\n", presentations.load(), commits.load(), renderer.committedFrameCount);
     assert(!presentations && !commits && !renderer.committedFrameCount);
+    assert(renderer.lastCommittedPTSUs==INT64_MIN);
     submit(^{});
     assert(presentations == 1 && commits == 1 && renderer.committedFrameCount == 1);
+    assert(renderer.lastCommittedPTSUs==111);
+    [renderer discardPendingSubmits];
+    assert(renderer.lastCommittedPTSUs==INT64_MIN && renderer.committedFrameCount==1);
+    [renderer setFileViewMode:0];
+    [renderer setFileLanczosScaler:(id)[SPFailingScaler new]];
+    submit(^{}); submit(^{});
+    assert(presentations == 3 && renderer.committedFrameCount == 3 && [renderer.fileScaleStatus isEqual:@"scaler stopped"]);
+    [renderer setFileLanczosScaler:nil];
+    submit(^{});
+    assert(presentations == 4 && !renderer.fileScaleStatus.length);
     CVPixelBufferRelease(source);
     puts("Renderer commit fence regression passed");
 }}

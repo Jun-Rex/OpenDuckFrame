@@ -28,6 +28,7 @@ static OSType SPVideoSRFormat(NSDictionary *attrs, NSArray<NSNumber *> *fallback
     for (NSNumber *item in formats) if (item.unsignedIntValue==kCVPixelFormatType_64RGBAHalf) return kCVPixelFormatType_64RGBAHalf;
     return 0;
 }
+static NSHashTable<SPAppleVideoSR *> *SPVideoSRReady; // guarded by the class
 static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrameProcessor *)processor endSession]; }
 
 @implementation SPAppleVideoSR {
@@ -164,9 +165,43 @@ static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrame
             _sourceFormat=SPVideoSRFormat(_sourceAttributes,config.frameSupportedPixelFormats); _destinationFormat=SPVideoSRFormat(_destinationAttributes,config.frameSupportedPixelFormats);
             _width=width;_height=height;_outWidth=width*scale;_outHeight=height*scale;_epoch++;
         }
+        if (![self measure:error]) { [self invalidate]; return NO; }
         return YES;
     }
     if(error)*error=SPVideoSRError(5,@"视频超分需要 macOS 26 或更高版本。"); return NO;
+}
+// A flat picture takes as long as any other. The first one also loads the model.
+- (BOOL)measure:(NSError **)error {
+    CVPixelBufferRef sample=NULL;
+    CVPixelBufferCreate(NULL,_width,_height,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}},&sample);
+    __block NSError *failure=sample ? nil : SPVideoSRError(8,@"视频超分缓冲池创建失败。");
+    _secondsPerFrame=INFINITY;
+    for (int i=0;i<3 && !failure;++i) {
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        __block double seconds=INFINITY;
+        BOOL accepted=[self submitRandomSource:sample pts:CMTimeMake(i,30) token:0 completion:^(uint64_t token,CVPixelBufferRef output,double elapsed,NSError *problem){
+            (void)token;
+            if (output) CVPixelBufferRelease(output);
+            else failure=problem ?: SPVideoSRError(9,@"视频超分参数创建失败。");
+            seconds=elapsed;
+            dispatch_semaphore_signal(done);
+        }];
+        if (!accepted || dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC))) break;
+        if (i && !failure) _secondsPerFrame=MIN(_secondsPerFrame,seconds);
+    }
+    if (sample) CVPixelBufferRelease(sample);
+    @synchronized(self) { _randomSubmissions=0; }
+    static NSMutableDictionary<NSString *,NSNumber *> *times;
+    if (!failure && isfinite(_secondsPerFrame)) @synchronized(self.class) {
+        if (!times) { times=[NSMutableDictionary dictionary]; SPVideoSRReady=[NSHashTable weakObjectsHashTable]; }
+        NSString *size=[NSString stringWithFormat:@"%dx%d",_width,_height];
+        // The session this one replaces may still be working and slow it down.
+        if (SPVideoSRReady.allObjects.count && times[size]) _secondsPerFrame=MIN(_secondsPerFrame,times[size].doubleValue);
+        times[size]=@(_secondsPerFrame); [SPVideoSRReady addObject:self];
+    }
+    if (failure && error) *error=failure;
+    return !failure;
 }
 - (void)clearHistoryOnQueue {
     if (_previousSource) { CVPixelBufferRelease(_previousSource); _previousSource=NULL; }
@@ -247,6 +282,7 @@ static void SPVideoSREnd(id processor) { if (@available(macOS 15.4,*)) [(VTFrame
     return YES;
 }
 - (void)invalidate {
+    @synchronized(self.class){[SPVideoSRReady removeObject:self];}
     id old=nil;BOOL active;
     @synchronized(self){_epoch++;old=_processor;_processor=nil;active=_inflight;}
     dispatch_async(_queue, ^{[self clearHistoryOnQueue];if(old && !active)SPVideoSREnd(old);});

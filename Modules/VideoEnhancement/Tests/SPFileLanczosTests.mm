@@ -3,6 +3,133 @@
 #import <Metal/Metal.h>
 #import "SPFileLanczosScaler.h"
 #include <cmath>
+#include <algorithm>
+
+// Two blue/red bars meet between chroma columns (or rows) 3 and 4.
+// Evaluate the continuous step in luma coordinates, then sample at 2x.
+static int expectedChroma(int coordinate, double firstCenter, bool cr) {
+    const double center = (2 * coordinate + firstCenter) / 2;
+    double sum = 0, weight = 0;
+    for (int i = -2; i < 10; ++i) {
+        double distance = (center - (2 * i + firstCenter)) / 2;
+        if (std::abs(distance) >= 2) continue;
+        double x = M_PI * distance;
+        double w = x == 0 ? 1 : std::sin(x) / x * std::sin(x/2) / (x/2);
+        sum += w * ((i < 4) != cr ? 768 : 256);
+        weight += w;
+    }
+    return std::lround(sum / weight);
+}
+
+static bool lanczos10(SPFileLanczosScaler *scale, OSType fmt) {
+    NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferMetalCompatibilityKey:@YES};
+    CVPixelBufferRef src=nullptr;
+    if (CVPixelBufferCreate(nullptr,16,16,fmt,(__bridge CFDictionaryRef)attrs,&src)) return false;
+    CVBufferSetAttachment(src,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(src,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldNotPropagate);
+    CVBufferSetAttachment(src,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+    auto scaleFrame = [&]() {
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        __block CVPixelBufferRef result=nullptr;
+        if (![scale submit:src completion:^(CVPixelBufferRef out,NSError *failure){
+            if (!failure) result=out;
+            else if (out) CVPixelBufferRelease(out);
+            dispatch_semaphore_signal(done);
+        }]) return (CVPixelBufferRef)nullptr;
+        if (dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC))) return (CVPixelBufferRef)nullptr;
+        return result;
+    };
+    bool ok=true;
+    unsigned maxError=0, samples=0;
+    for (unsigned low=0; low<4; ++low) {
+        // All four frames are identical at eight bits. The output must distinguish them.
+        auto value=[low](size_t plane,size_t x){return (plane ? (x&1 ? 608u : 388u) : 512u) + low;};
+        if (CVPixelBufferLockBaseAddress(src,0)) {ok=false;break;}
+        for(size_t plane=0;plane<2;++plane) {
+            auto *p=(uint16_t *)CVPixelBufferGetBaseAddressOfPlane(src,plane);
+            size_t pitch=CVPixelBufferGetBytesPerRowOfPlane(src,plane)/2;
+            for(size_t y=0;y<(16u>>plane);++y)for(size_t x=0;x<16;++x)p[y*pitch+x]=(uint16_t)(value(plane,x)<<6);
+        }
+        CVPixelBufferUnlockBaseAddress(src,0);
+        CVPixelBufferRef out=scaleFrame();
+        if (!out) {ok=false;break;}
+        ok=ok && CVPixelBufferGetPixelFormatType(out)==fmt && CVPixelBufferGetWidth(out)==32 &&
+            CVPixelBufferGetHeight(out)==32 && CVBufferHasAttachment(out,kCVImageBufferTransferFunctionKey);
+        if (ok && CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly)==kCVReturnSuccess) {
+            for(size_t plane=0;plane<2;++plane) {
+                auto *p=(const uint16_t *)CVPixelBufferGetBaseAddressOfPlane(out,plane);
+                size_t pitch=CVPixelBufferGetBytesPerRowOfPlane(out,plane)/2;
+                for(size_t y=0;y<(32u>>plane);++y)for(size_t x=0;x<32;++x){
+                    unsigned word=p[y*pitch+x];
+                    if(word&63)ok=false;
+                    unsigned diff=std::abs(int(word>>6)-int(value(plane,x)));
+                    if(diff>maxError)maxError=diff;
+                    ++samples;
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+        } else ok=false;
+        CVPixelBufferRelease(out);
+    }
+    struct Location { CFStringRef tag; double x, y; };
+    const Location locations[] = {
+        {kCVImageBufferChromaLocation_Left, 0.5, 1.0},
+        {kCVImageBufferChromaLocation_Center, 1.0, 1.0},
+        {kCVImageBufferChromaLocation_TopLeft, 0.5, 0.5},
+        {kCVImageBufferChromaLocation_Top, 1.0, 0.5},
+        {kCVImageBufferChromaLocation_BottomLeft, 0.5, 1.5},
+        {kCVImageBufferChromaLocation_Bottom, 1.0, 1.5},
+        {nullptr, 1.0, 1.0}
+    };
+    auto key = kCVImageBufferChromaLocationTopFieldKey;
+    for (auto location : locations) {
+        if (location.tag) CVBufferSetAttachment(src,key,location.tag,kCVAttachmentMode_ShouldNotPropagate);
+        else CVBufferRemoveAttachment(src,key);
+        int worst = 0;
+        for (int axis=0; axis<2; ++axis) {
+            if (CVPixelBufferLockBaseAddress(src,0)) {ok=false;break;}
+            auto *uv=(uint16_t *)CVPixelBufferGetBaseAddressOfPlane(src,1);
+            size_t pitch=CVPixelBufferGetBytesPerRowOfPlane(src,1)/2;
+            for (int y=0;y<8;++y) for (int x=0;x<8;++x) {
+                bool blue = (axis ? y : x) < 4;
+                uv[y*pitch+2*x] = (blue ? 768 : 256) << 6;
+                uv[y*pitch+2*x+1] = (blue ? 256 : 768) << 6;
+            }
+            CVPixelBufferUnlockBaseAddress(src,0);
+            CVPixelBufferRef out=scaleFrame();
+            if (!out) {ok=false;break;}
+            CFTypeRef tag=CVBufferCopyAttachment(out,key,nullptr);
+            ok &= (tag == location.tag || (tag && location.tag && CFEqual(tag,location.tag)));
+            if (tag) CFRelease(tag);
+            if (CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly)==kCVReturnSuccess) {
+                auto *row=(const uint16_t *)CVPixelBufferGetBaseAddressOfPlane(out,1);
+                pitch=CVPixelBufferGetBytesPerRowOfPlane(out,1)/2;
+                for (int t=0;t<16;++t) for (int cr=0;cr<2;++cr) {
+                    int observed=row[(axis ? t : 8)*pitch+2*(axis ? 8 : t)+cr] >> 6;
+                    int reference=expectedChroma(t,axis ? location.y : location.x,cr);
+                    worst=std::max(worst,std::abs(observed-reference));
+                }
+                CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+            } else ok=false;
+            CVPixelBufferRelease(out);
+        }
+        printf("P010 %u, chroma location %s, bar maximum error %d\n",fmt,
+               location.tag ? [(__bridge NSString *)location.tag UTF8String] : "untagged",worst);
+        ok &= worst <= 1;
+    }
+    // Field-dependent siting cannot be represented by a progressive UV plane.
+    CVBufferSetAttachment(src,key,kCVImageBufferChromaLocation_Left,kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(src,kCVImageBufferChromaLocationBottomFieldKey,kCVImageBufferChromaLocation_TopLeft,kCVAttachmentMode_ShouldPropagate);
+    CVPixelBufferRef mixed=scaleFrame();
+    if(mixed){CVPixelBufferRelease(mixed);ok=false;}
+    CVBufferRemoveAttachment(src,kCVImageBufferChromaLocationBottomFieldKey);
+    CVBufferRemoveAttachment(src,kCVImageBufferColorPrimariesKey);
+    CVPixelBufferRef invalid=scaleFrame();
+    if(invalid){CVPixelBufferRelease(invalid);ok=false;}
+    CVPixelBufferRelease(src);
+    printf("P010 %u, %u samples, max error %u, range and tags %s\n",fmt,samples,maxError,ok?"ok":"failed");
+    return ok && samples==6144 && maxError==0;
+}
 
 int main() { @autoreleasepool {
     NSError *error = nil;
@@ -85,7 +212,9 @@ int main() { @autoreleasepool {
         dispatch_semaphore_wait(fullDone,dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC));
         CVPixelBufferRelease(full);
     }
-    bool ok=size&&format&&color&&clean&&pixels&&rejected&&cropRejected&&fullRange;
+    bool high=lanczos10(scale,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) &&
+        lanczos10(scale,kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+    bool ok=high&&size&&format&&color&&clean&&pixels&&rejected&&cropRejected&&fullRange;
     printf("{\"ok\":%s,\"size\":%s,\"nv12\":%s,\"fullRange\":%s,\"colorAttachments\":%s,\"cleanAperture\":%s,\"gradientAndChroma\":%s,\"hdrRejected\":%s,\"cropRejected\":%s,\"sample\":[%d,%d,%d,%d],\"scope\":\"synthetic GPU component; no file playback or GUI\"}\n",ok?"true":"false",size?"true":"false",format?"true":"false",fullRange?"true":"false",color?"true":"false",clean?"true":"false",pixels?"true":"false",rejected?"true":"false",cropRejected?"true":"false",l,r,u,v);
     return ok?0:6;
 }}

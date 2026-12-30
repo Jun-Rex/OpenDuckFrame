@@ -4,7 +4,7 @@
 #include <cstdlib>
 
 static void require(bool ok, const char *message) { if (!ok) { std::fprintf(stderr,"%s\n",message); std::exit(1); } }
-static void feed(sp::VideoCadenceDetector &detector, int fps, int capture, double begin, double seconds, int zones = 6) {
+static void feed(sp::VideoCadenceDetector &detector, double fps, int capture, double begin, double seconds, int zones = 6) {
     int previous = -1;
     for (int tick = 0; tick < int(seconds*capture); ++tick) {
         double time = begin + double(tick)/capture;
@@ -138,17 +138,17 @@ static void checkMoviePause(int fps, int pauseTicks, int phase, int zones) {
     require(!run.skipped && run.last == previous, "resume skipped a movie picture");
 }
 
-enum class Motion { None, Page, Comments, Row, Spinner, Subtitles, Controls, Local, Drop, Switch, Burst };
+enum class Motion { None, Page, Copies, Comments, Row, Spinner, Subtitles, Controls, Local, Drop, Switch, Burst };
 
 // Run both policies on the same two minutes of captures. A repaint keeps
 // the original picture's arrival time, even when it opens a new bucket.
 static double checkPictureOrder(int fps, int capture, bool fractional, Motion motion, bool jitter,
-                                int phase, double quiet) {
+                                int phase, double quiet, bool fractionalCapture = false) {
     sp::VideoCadenceDetector detector;
     PictureRun wait, early;
     int input = -1, nextExtra = 10 * capture, direct = 0, singles = 0;
     int64_t appeared = 0;
-    const bool steady = motion == Motion::None || motion == Motion::Page;
+    const bool steady = motion == Motion::None || motion == Motion::Page || motion == Motion::Copies;
     const int other = fps == 24 ? 30 : 24;
     bool dropped = false;
     // Warm the rate estimator before measuring steady playback. End on a
@@ -157,7 +157,8 @@ static double checkPictureOrder(int fps, int capture, bool fractional, Motion mo
         const int after = tick - 70 * capture;
         const int rate = motion == Motion::Switch && after >= 0 ? other : fps;
         const int frames = tick * fps + after * (rate - fps);
-        const int picture = (frames * 1000 + phase * capture * 1000 / 9) / (capture * (fractional ? 1001 : 1000));
+        const int picture = (frames * (fractionalCapture ? 1001 : 1000) + phase * capture * 1000 / 9) /
+                            (capture * (fractional ? 1001 : 1000));
         const bool fresh = picture != input;
         if (motion == Motion::Drop && !dropped && after >= 0 && fresh) {
             dropped = true;
@@ -169,7 +170,7 @@ static double checkPictureOrder(int fps, int capture, bool fractional, Motion mo
         const bool extra = (motion == Motion::Spinner || motion == Motion::Subtitles) && !fresh && tick >= nextExtra;
         if (extra) nextExtra += motion == Motion::Spinner ? capture / 5 : capture;
         const bool row = motion == Motion::Row || (motion == Motion::Controls && after >= 0 && after < capture * 3 / 10);
-        if (!fresh && !comments && !extra && !row) continue;
+        if (!fresh && !comments && !extra && !row && motion != Motion::Copies) continue;
         std::array<bool, 6> changed{};
         changed.fill(fresh);
         if (comments) std::fill_n(changed.begin(), motion == Motion::Comments ? 1 : 2, true);
@@ -178,7 +179,7 @@ static double checkPictureOrder(int fps, int capture, bool fractional, Motion mo
         if (extra && motion == Motion::Subtitles) changed[4] = changed[5] = true;
         if (row) changed[0] = changed[1] = changed[2] = true;
         input = picture;
-        int64_t ns = std::llround(tick * 1e9 / capture);
+        int64_t ns = std::llround(tick * (fractionalCapture ? 1.001e9 : 1e9) / capture);
         if (jitter) ns += ((tick * 7919) % 4001 - 2000) * 1000;
         if (fresh) appeared = ns;
         detector.observeChanges(changed, ns);
@@ -219,7 +220,7 @@ static double checkPictureOrder(int fps, int capture, bool fractional, Motion mo
         // A nominal grid has one extra slot per thousand fractional pictures.
         const int extraSlots = fractional ? (early.emitted + 999) / 1000 : 0;
         require(early.repeated <= extraSlots && early.skipped == 0, "cadence drift repeated or skipped video pictures");
-        if (motion == Motion::Page || (!fractional && !intermittent))
+        if (motion == Motion::Page || (motion == Motion::Copies && fps < 30) || (!fractional && !intermittent))
             require(early.prompt >= early.emitted * 0.95, "the movie's own pictures waited for their buckets to close");
         require(latency <= baseline && (motion == Motion::None || (intermittent && !quiet) || latency <= quiet + 6), "excessive movie latency");
     }
@@ -842,7 +843,78 @@ static void checkSparseFilmControls(bool moving, int stride) {
     }
 }
 
+// Replay the same visible motion as deduplicated captures, display copies,
+// and a page repainting two regions continuously above the player.
+static void checkPlaybackRate(double rate, int fastFPS, int mode, bool jitter,
+                              int capture = 60, int zones = 6, int dropEvery = 0) {
+    sp::VideoCadenceDetector detector;
+    int previous = -1;
+    for (int tick = 0; tick < capture * 10; ++tick) {
+        const int frame = int(tick * rate / capture);
+        if (dropEvery && frame % dropEvery == dropEvery - 2) continue;
+        if (!mode && frame == previous) continue;
+        std::array<bool, 6> changed{};
+        std::fill_n(changed.rbegin(), zones, previous >= 0 && frame != previous);
+        if (mode == 2) changed[0] = changed[1] = true;
+        previous = frame;
+        const int offset = jitter ? (tick * 7919 % 4001 - 2000) * 1000 : 0;
+        detector.observeChanges(changed, 10000000000LL + std::llround(tick * 1e9 / capture) + offset);
+        const auto timing = detector.timing();
+        require(!timing.fps, "playback speed acquired a spurious movie clock");
+        if (!fastFPS || tick >= 3 * capture)
+            require(timing.fastFPS == fastFPS, "wrong high-rate motion hint");
+    }
+}
+
+static void checkSpeedChanges() {
+    sp::VideoCadenceDetector detector;
+    feed(detector, 24, 60, 10, 8);
+    require(detector.fps() == 24, "normal playback never locked");
+    feed(detector, 18, 60, 18, 2);
+    require(!detector.fps(), "0.75x playback kept the original movie clock");
+    feed(detector, 30, 60, 20, 8);
+    require(detector.fps() == 30, "1.25x playback failed to reacquire 30 FPS");
+    feed(detector, 60, 60, 28, 2);
+    require(!detector.fps() && detector.timing().fastFPS == 60, "new 60 FPS scene retained the old clock");
+    detector.observeChanges({}, 31000000000LL);
+    require(!detector.timing().fastFPS, "pause kept the high-rate motion hint");
+    feed(detector, 60, 60, 32, 1);
+    require(!detector.timing().fastFPS, "brief scroll identified as high-rate content");
+    feed(detector, 60, 60, 33, 4, 3);
+    require(!detector.timing().fastFPS, "a row of comments identified as high-rate content");
+    feed(detector, 50, 60, 37, 4);
+    require(detector.timing().fastFPS == 50, "50 FPS did not recover after a pause");
+    feed(detector, 24, 60, 41, 0.2);
+    require(!detector.timing().fastFPS, "film inherited a high-rate hint");
+    feed(detector, 24, 60, 42, 8);
+    require(detector.fps() == 24, "film did not relock after a high-rate scene");
+    feed(detector, 18, 60, 55, 2);
+    require(!detector.fps(), "slow playback inherited a paused movie clock");
+    feed(detector, 25, 60, 57, 8);
+    require(detector.fps() == 25, "25 FPS did not recover after slow playback");
+    feed(detector, 31.25, 60, 65, 2);
+    require(!detector.fps(), "1.25x playback kept the 25 FPS clock");
+}
+
 int main() {
+    for (int mode : {0, 1, 2}) for (bool jitter : {false, true}) {
+        // At 48 Hz the phases for 23 and 25 Hz mirror each other. At
+        // 50 Hz the same ambiguity applies to 26 and 24 Hz.
+        for (int skip : {0, 71}) {
+            checkPlaybackRate(23., 0, mode, jitter, 48, 6, skip);
+            checkPlaybackRate(26., 0, mode, jitter, 50, 6, skip);
+            checkPlaybackRate(23., 0, mode, jitter, 30, 6, skip);
+        }
+        for (double rate : {18., 18000. / 1001, 18.75, 22.5, 31.25, 36., 37.5, 45.})
+            checkPlaybackRate(rate, 0, mode, jitter);
+        for (double rate : {48., 50., 60000. / 1001, 60.})
+            checkPlaybackRate(rate, std::lround(rate), mode, jitter);
+    }
+    checkPlaybackRate(18., 0, 2, true, 60, 2, 71);
+    checkPlaybackRate(22.5, 0, 2, true, 30);
+    checkPlaybackRate(48., 48, 0, true, 50);
+    checkPlaybackRate(60., 60, 0, true, 60, 6, 31); // Occasional missed capture on a 60 Hz clock.
+    checkSpeedChanges();
     {
         sp::VideoCadenceStartup startup;
         constexpr int64_t first = 5000000000;
@@ -948,6 +1020,21 @@ int main() {
             if (fractional && fps == 25) continue;
             const double quiet = checkPictureOrder(fps, capture, fractional, Motion::None, jitter, phase, 0);
             checkPictureOrder(fps, capture, fractional, Motion::Page, jitter, phase, quiet);
+            // A 30 or 29.97 Hz capture can deliver every tick while all
+            // sampled regions still show the previous movie picture.
+            if (capture == 30) {
+                checkPictureOrder(fps, capture, fractional, Motion::Copies, jitter, phase, quiet);
+                if (fps < 30 || fractional) {
+                    const double base = checkPictureOrder(fps, capture, fractional, Motion::None, jitter, phase, 0, true);
+                    checkPictureOrder(fps, capture, fractional, Motion::Copies, jitter, phase, base, true);
+                }
+            }
+            // At 49.95 Hz an occasional single tick between 25 FPS
+            // pictures is a phase slip, not a switch to 26 FPS.
+            if (capture == 50 && fps == 25) {
+                const double base = checkPictureOrder(fps, capture, false, Motion::None, jitter, phase, 0, true);
+                checkPictureOrder(fps, capture, false, Motion::Page, jitter, phase, base, true);
+            }
             if (capture == 48 || capture == 60)
                 checkPictureOrder(fps, capture, fractional, Motion::Row, jitter, phase, 0);
         }

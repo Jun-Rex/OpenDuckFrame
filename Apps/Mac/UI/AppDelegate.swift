@@ -112,12 +112,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         windowControllers.first { $0.playerViewController.openMediaPath == path }
     }
 
+#if !SP_APP_STORE
+    @MainActor @objc func showLibraryWindow(_ sender: Any?) {
+        LibraryWindow.show { [weak self] url in
+            self?.openInWindow(url: url, resumePaused: true)
+        }
+    }
+#endif
+
     @discardableResult
-    @MainActor private func openInWindow(url: URL) -> PlayerWindowController {
+    @MainActor private func openInWindow(url: URL, resumePaused: Bool = false) -> PlayerWindowController {
         let std = url.standardizedFileURL.path
         if let existing = windowController(forOpenPath: std) {
 
-            if existing.playerViewController.handleDuplicateMediaOpen(url: url) {
+            if existing.playerViewController.handleDuplicateMediaOpen(url: url, resumePaused: resumePaused) {
                 return existing
             }
         }
@@ -675,11 +683,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         alert.alertStyle = .informational
         alert.messageText = L("privacy.summary.title")
         alert.informativeText = L("privacy.summary.message")
-#if !SP_APP_STORE
-        if SPSoftwareUpdater.usageReportingConfigured {
-            alert.informativeText = L("privacy.updateUsage.message")
-        }
-#endif
         alert.addButton(withTitle: L("privacy.summary.ok"))
         if let window = sheetHostWindow {
             alert.beginSheetModal(for: window)

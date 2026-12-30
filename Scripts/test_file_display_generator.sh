@@ -10,6 +10,6 @@ xcrun clang++ -std=c++17 -O2 -fobjc-arc -Wno-deprecated-declarations -Wno-nullab
     -I "$media" -I "$bridge" -I Modules/MediaCore/Core -I ThirdParty/ffmpeg-min/include \
     "$media/SPFrameBudgetGenerator.mm" "$media/SPFrameBudgetMetal.mm" "$media/SPFRCEngine.mm" \
     "$bridge/SPPlanarPixelFormat.mm" "$media/Tests/SPFileDisplayMatchTests.mm" \
-    -framework Foundation -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework Metal -framework VideoToolbox \
+    -framework Foundation -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework Metal -framework VideoToolbox -framework IOSurface \
     -o "$tmp/test"
 "$tmp/test"

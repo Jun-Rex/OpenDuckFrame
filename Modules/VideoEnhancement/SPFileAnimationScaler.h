@@ -5,4 +5,6 @@
 - (nullable instancetype)initWithSourceWidth:(int)width sourceHeight:(int)height
                                      engine:(NSString *)engine variant:(NSString *)variant
                              resourceBundle:(NSBundle *)bundle error:(NSError **)error;
+/// Measured while preparing ArtCNN; 0 for the other engines.
+@property (nonatomic, readonly) double secondsPerFrame;
 @end

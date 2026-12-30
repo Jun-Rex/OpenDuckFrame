@@ -219,21 +219,20 @@ verify_runtime_boundary() {
     SUFeedURL
     SUPublicEDKey
     SUEnableAutomaticChecks
+    SUScheduledCheckInterval
+    SUAutomaticallyUpdate
     SUEnableSystemProfiling
     SUVerifyUpdateBeforeExtraction
     SURequireSignedFeed
-    SPUpdateUsageEnabled
     ODFAppActivityEnabled
-    SPUpdateUsageInstallationV1
-    odf_usage
   )
   local grep_args=()
 
   [ ! -e "$app/Contents/Frameworks/Sparkle.framework" ] || \
     die "App Store archive must not contain Sparkle.framework"
   for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks \
-                    SUEnableSystemProfiling \
-                    SUVerifyUpdateBeforeExtraction SURequireSignedFeed SPUpdateUsageEnabled ODFAppActivityEnabled; do
+                    SUScheduledCheckInterval SUAutomaticallyUpdate SUEnableSystemProfiling \
+                    SUVerifyUpdateBeforeExtraction SURequireSignedFeed ODFAppActivityEnabled; do
     if /usr/libexec/PlistBuddy -c "Print :$update_key" \
          "$app/Contents/Info.plist" >/dev/null 2>&1; then
       die "App Store Info.plist must not contain $update_key"
@@ -290,8 +289,8 @@ APPEX_PRIVACY="$APPEX/Contents/Resources/PrivacyInfo.xcprivacy"
 [ ! -e "$SPARKLE" ] || die "App Store archive must not contain Sparkle: $SPARKLE"
 [ ! -e "$APP/Contents/MacOS/odf" ] || die "App Store archive must not contain the odf command"
 for update_key in SUFeedURL SUPublicEDKey SUEnableAutomaticChecks \
-                  SUEnableSystemProfiling \
-                  SUVerifyUpdateBeforeExtraction SURequireSignedFeed SPUpdateUsageEnabled ODFAppActivityEnabled; do
+                  SUScheduledCheckInterval SUAutomaticallyUpdate SUEnableSystemProfiling \
+                  SUVerifyUpdateBeforeExtraction SURequireSignedFeed ODFAppActivityEnabled; do
   if /usr/libexec/PlistBuddy -c "Print :$update_key" "$MAIN_INFO" \
        >/dev/null 2>&1; then
     die "App Store Info.plist must not contain $update_key"

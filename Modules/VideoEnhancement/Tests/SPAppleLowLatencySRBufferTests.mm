@@ -1,5 +1,6 @@
 #import "SPAppleLowLatencySR.h"
 #include <cassert>
+#include <initializer_list>
 
 static CVPixelBufferRef scale(SPAppleLowLatencySR *engine, CVPixelBufferRef source, int index) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -20,6 +21,62 @@ static int luma(CVPixelBufferRef frame) {
     int value = ((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(frame, 0))[100];
     CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
     return value;
+}
+
+// Fine lines and noise in every column, so a seam has nowhere to hide.
+static CVPixelBufferRef texture(int x0, int width, int height) {
+    CVPixelBufferRef frame = NULL;
+    assert(CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{}}, &frame) == kCVReturnSuccess);
+    CVBufferSetAttachment(frame, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVPixelBufferLockBaseAddress(frame, 0);
+    for (int p = 0; p < 2; ++p) {
+        uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(frame, p);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(frame, p);
+        for (int y = 0; y < (p ? height / 2 : height); ++y) for (int i = 0; i < width; ++i) {
+            const uint32_t x = x0 + i, noise = ((x * 73856093u) ^ ((uint32_t)y * 19349663u)) * 2654435761u >> 27;
+            base[y * stride + i] = p ? 112 + noise : ((x + 2 * y) % 37 < 3 ? 210 : (x * x / 512 + y) % 160 + 20 + noise / 2);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(frame, 0);
+    return frame;
+}
+
+// 1920×1080 takes two halves. One session across the seam shows what an undivided picture would be.
+static void halves() {
+    assert([SPAppleLowLatencySR sessionWidthForWidth:1280 height:720 scale:1.5] == 1280);
+    const int session = [SPAppleLowLatencySR sessionWidthForWidth:1920 height:1080 scale:1.5];
+    if (!session || session == 1920) { printf("1920x1080 needs no halves here: %d\n", session); return; }
+    assert(NSEqualSizes([SPAppleLowLatencySR automaticOutputForWidth:1920 height:1080], NSMakeSize(2880, 1620)));
+    assert(NSEqualSizes([SPAppleLowLatencySR automaticOutputForWidth:3840 height:2160], NSZeroSize));
+    SPAppleLowLatencySR *engine = [SPAppleLowLatencySR new], *across = [SPAppleLowLatencySR new];
+    NSError *error = nil;
+    if (![engine prepareWidth:1920 height:1080 scale:1.5 error:&error] || ![across prepareWidth:1280 height:1080 scale:1.5 error:&error]) {
+        NSLog(@"Halves unavailable: %@", error); abort();
+    }
+    assert(engine.secondsPerFrame > 0 && across.secondsPerFrame == 0);
+    CVPixelBufferRef whole = texture(0, 1920, 1080), middle = texture(320, 1280, 1080);
+    CVPixelBufferRef joined = scale(engine, whole, 1), reference = scale(across, middle, 1);
+    assert(CVPixelBufferGetWidth(joined) == 2880 && CVPixelBufferGetHeight(joined) == 1620);
+    assert(!CVBufferHasAttachment(joined, kCVImageBufferDisplayDimensionsKey));
+    CVPixelBufferLockBaseAddress(joined, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(reference, kCVPixelBufferLock_ReadOnly);
+    int worst = 0;
+    for (int p = 0; p < 2; ++p) {
+        const uint8_t *a = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(joined, p), *b = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(reference, p);
+        const size_t as = CVPixelBufferGetBytesPerRowOfPlane(joined, p), bs = CVPixelBufferGetBytesPerRowOfPlane(reference, p);
+        for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(joined, p); ++y)
+            for (int x = 1440 - 300; x < 1440 + 300; ++x) worst = MAX(worst, abs(a[y * as + x] - b[y * bs + x - 480]));
+    }
+    CVPixelBufferUnlockBaseAddress(joined, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(reference, kCVPixelBufferLock_ReadOnly);
+    printf("1920x1080 in halves of %d: %.2f ms, largest difference at the seam %d\n", session, engine.secondsPerFrame * 1000, worst);
+    assert(worst <= 1);
+    for (CVPixelBufferRef buffer : {whole, middle, joined, reference}) CVPixelBufferRelease(buffer);
+    [engine invalidate]; [across invalidate];
+    // A retired engine prepares again at another size.
+    assert([engine prepareWidth:1280 height:720 scale:1.5 error:&error] && engine.secondsPerFrame == 0);
+    [engine invalidate];
 }
 
 int main() { @autoreleasepool {
@@ -69,5 +126,6 @@ int main() { @autoreleasepool {
     }}
     CVPixelBufferRelease(held);
     [engine invalidate];
+    halves();
     puts("Apple low-latency SR output geometry, color, ownership and HDR gates passed");
 }}

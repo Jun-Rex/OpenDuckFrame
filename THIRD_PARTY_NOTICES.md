@@ -12,6 +12,7 @@ is under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 |---|---|---|
 | RIFE Metal | 0.1.8, `cinemore/rife-metal` | Apache-2.0 |
 | Practical-RIFE weights | 4.25 (package resource), 4.26 (app resource) | MIT, hzwer |
+| AMD FidelityFX Super Resolution 1 | Metal port of EASU and RCAS, [GPUOpen-Effects/FidelityFX-FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR/blob/a21ffb8f6c13233ba336352bdff293894c706575/ffx-fsr/ffx_fsr1.h) | [MIT](ThirdParty/Licenses/FidelityFX-FSR-MIT.txt), AMD |
 | Anime4K shader | 4.0.1, `bloc97/Anime4K` | MIT |
 | ArtCNN C4F16 / C4F32 | Original coefficients, `Artoriuz/ArtCNN` at `0837e5326e710f49e2ab0a8d995da0708047442e`; Core ML format conversion | MIT |
 | Films behind the compression cleanup | [Tears of Steel](https://mango.blender.org) and [Hero](https://studio.blender.org/projects/hero/), Blender Foundation; used to train the model, not included | CC BY |

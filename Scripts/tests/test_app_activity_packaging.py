@@ -38,6 +38,7 @@ class ActivityPackagingTests(unittest.TestCase):
                          ODFWebsiteURL="https://openduckframe.cn/",
                          ODFRepositoryURL="https://github.com/" + config["repository"],
                          SUFeedURL=config["feedUrl"], SUPublicEDKey=self.key,
+                         SUEnableAutomaticChecks=True, SUScheduledCheckInterval=14400,
                          SUEnableSystemProfiling=False, SUVerifyUpdateBeforeExtraction=True,
                          SURequireSignedFeed=True)
 
@@ -75,10 +76,33 @@ class ActivityPackagingTests(unittest.TestCase):
         self.assertEqual(release.plist(self.app / "Contents/Info.plist"), self.info)
         self.assertEqual(self.privacy.read_bytes(), self.neutral)
         self.assertEqual((staged / quick / self.manifest).read_bytes(), self.neutral)
-        self.assertNotIn("ODFAppActivityEnabled", release.plist(staged / quick / "Contents/Info.plist"))
+        extension = release.plist(staged / quick / "Contents/Info.plist")
+        self.assertNotIn("ODFAppActivityEnabled", extension)
+        self.assertNotIn("SUScheduledCheckInterval", extension)
         info = release.plist(staged / "Contents/Info.plist")
-        verify.verify_update_usage_privacy(staged, info)
+        verify.verify_activity_privacy(staged, info)
         return info, (staged / self.manifest).read_bytes()
+
+    def test_community_update_schedule(self):
+        self.info["SUScheduledCheckInterval"] = 86400
+        info, _ = self.stage()
+        self.assertIs(info["SUEnableAutomaticChecks"], True)
+        self.assertEqual(info["SUScheduledCheckInterval"], 4 * 60 * 60)
+        self.assertIs(info["SUAutomaticallyUpdate"], False)
+
+    def test_update_schedule_verification(self):
+        verify.verify_update_schedule({})
+        verify.verify_update_schedule(self.info)
+        invalid = [
+            {"SUScheduledCheckInterval": 14400},
+            {k: v for k, v in self.info.items() if k != "SUScheduledCheckInterval"},
+            dict(self.info, SUScheduledCheckInterval=86400),
+            dict(self.info, SUScheduledCheckInterval="14400"),
+            dict(self.info, SUEnableAutomaticChecks=False),
+        ]
+        for info in invalid:
+            with self.subTest(info=info), self.assertRaises(verify.BundleError):
+                verify.verify_update_schedule(info)
 
     def test_default_stays_neutral(self):
         info, privacy = self.stage()
@@ -88,7 +112,6 @@ class ActivityPackagingTests(unittest.TestCase):
     def test_explicit_flag_enables_only_main_app_with_separate_diagnostics(self):
         info, privacy = self.stage("--app-activity")
         self.assertIs(info["ODFAppActivityEnabled"], True)
-        self.assertNotIn("SPUpdateUsageEnabled", info)
         manifest = plistlib.loads(privacy)
         declarations = manifest.pop("NSPrivacyCollectedDataTypes")
         self.assertEqual(dict(manifest, NSPrivacyCollectedDataTypes=[]), plistlib.loads(self.neutral))
@@ -110,7 +133,7 @@ class ActivityPackagingTests(unittest.TestCase):
                          {"NSPrivacyCollectedDataType" + category for category in
                           ("DeviceID", "ProductInteraction", "OtherDataTypes", "OtherDiagnosticData")})
         with self.assertRaises(verify.BundleError):
-            verify.verify_update_usage_privacy(self.directory / "out/staging/OpenDuckFrame.app",
+            verify.verify_activity_privacy(self.directory / "out/staging/OpenDuckFrame.app",
                                                dict(info, CFBundleShortVersionString="0.14.0"))
 
     def test_performance_cannot_be_linked_tracked_or_used_as_analytics(self):
@@ -124,7 +147,7 @@ class ActivityPackagingTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(verify.BundleError):
                 updated = [dict(row, **change) if row is perf else row for row in rows]
                 release.write_plist(self.privacy, dict(manifest, NSPrivacyCollectedDataTypes=updated))
-                verify.verify_update_usage_privacy(self.app, self.info)
+                verify.verify_activity_privacy(self.app, self.info)
 
     def test_switch_is_not_inherited(self):
         release.configure_activity(self.app, self.info, True)
@@ -157,23 +180,23 @@ class ActivityPackagingTests(unittest.TestCase):
         self.assertEqual(check.call_args.args[0][:3], ["codesign", "--verify", "--strict"])
         self.assertIn("certificate root =", check.call_args.args[0][3])
 
-    def test_reject_wrong_channel_old_binary_and_coexisting_statistics(self):
+    def test_reject_wrong_channel_and_old_binary(self):
         release.configure_activity(self.app, self.info, True)
         invalid = dict(CFBundleIdentifier="another.app", CFBundleShortVersionString="0.12.5",
                        ODFWebsiteURL="", ODFRepositoryURL="", SUFeedURL="https://example.invalid",
                        SUPublicEDKey="", SUEnableSystemProfiling=True, SURequireSignedFeed=False,
-                       SUVerifyUpdateBeforeExtraction=False, SPUpdateUsageEnabled=True,
+                       SUVerifyUpdateBeforeExtraction=False,
                        ODFAppActivityEnabled=1)
         for key, value in invalid.items():
             with self.subTest(key=key), self.assertRaises(verify.BundleError):
-                verify.verify_update_usage_privacy(self.app, {**self.info, key: value})
+                verify.verify_activity_privacy(self.app, {**self.info, key: value})
 
     def test_invalid_disclosures_rejected(self):
         with self.assertRaises(verify.BundleError):
-            verify.verify_update_usage_privacy(self.app, dict(self.info, ODFAppActivityEnabled=True))
+            verify.verify_activity_privacy(self.app, dict(self.info, ODFAppActivityEnabled=True))
         release.configure_activity(self.app, self.info, True)
         with self.assertRaises(verify.BundleError):
-            verify.verify_update_usage_privacy(self.app, dict(self.info, ODFAppActivityEnabled=False))
+            verify.verify_activity_privacy(self.app, dict(self.info, ODFAppActivityEnabled=False))
         manifest = release.plist(self.privacy)
         rows = manifest["NSPrivacyCollectedDataTypes"]
         for change in (rows[:-1], rows + rows[:1], [*rows[:-1], dict(rows[-1], NSPrivacyCollectedDataTypeLinked=True)],
@@ -181,18 +204,7 @@ class ActivityPackagingTests(unittest.TestCase):
                        [dict(rows[0], NSPrivacyCollectedDataTypePurposes=[]), *rows[1:]]):
             release.write_plist(self.privacy, dict(manifest, NSPrivacyCollectedDataTypes=change))
             with self.assertRaises(verify.BundleError):
-                verify.verify_update_usage_privacy(self.app, self.info)
-
-    def test_legacy_update_statistics_remain_separate(self):
-        release.configure_activity(self.app, self.info, True)
-        self.info.pop("ODFAppActivityEnabled")
-        self.info.update(SPUpdateUsageEnabled=True, SUFeedURL="https://openduckframe.app/updates/appcast.xml")
-        manifest = release.plist(self.privacy)
-        manifest["NSPrivacyCollectedDataTypes"] = [
-            row for row in manifest["NSPrivacyCollectedDataTypes"] if row["NSPrivacyCollectedDataTypeLinked"]
-        ]
-        release.write_plist(self.privacy, manifest)
-        verify.verify_update_usage_privacy(self.app, self.info)
+                verify.verify_activity_privacy(self.app, self.info)
 
 
 if __name__ == "__main__":

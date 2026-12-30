@@ -75,6 +75,15 @@ typedef struct SPBudgetProbeSummary {
 - (SPBudgetProbeSummary)summarizeBlockResults:(id<MTLBuffer>)results;
 
 // Color conversion
+// The texture variants keep MetalFX's private textures on the same command buffer.
+- (BOOL)encodeConvertFrame:(CVPixelBufferRef)frame
+             toRGBATexture:(id<MTLTexture>)out
+             commandBuffer:(id<MTLCommandBuffer>)commandBuffer
+                    owners:(NSMutableArray *)owners;
+- (BOOL)encodeConvertRGBATexture:(id<MTLTexture>)inTexture
+                         toFrame:(CVPixelBufferRef)frame
+                   commandBuffer:(id<MTLCommandBuffer>)commandBuffer
+                          owners:(NSMutableArray *)owners;
 - (BOOL)encodeConvertFrame:(CVPixelBufferRef)frame
                     toRGBA:(CVPixelBufferRef)rgba
              commandBuffer:(id<MTLCommandBuffer>)commandBuffer

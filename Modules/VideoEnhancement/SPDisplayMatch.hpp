@@ -5,6 +5,7 @@
 
 #include "SPRateSchedule.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace sp {
@@ -45,12 +46,70 @@ inline int spNearestEighth(SPRational phase) {
     return (int)std::lround(std::fmin(1, std::fmax(0, value)) * 8);
 }
 
+// The first grid above the current rate is excluded while the engine catches up.
+// Only moving, cool, on-time seconds from the detail monitor count towards a retry.
+struct SPLiveDisplayBudget {
+    SPRational below{};
+    int quietSeconds = 10;
+    double lastRaiseMs = -1;
+
+    // Start on a midpoint when even the faster of two warmed, full-size
+    // movie groups already takes longer than one source interval. Keep
+    // the requested grid available for the regular playback retry.
+    void startSpatial(int fps, double hz, double ratio, double groupSeconds) {
+        if (below.num || lastRaiseMs >= 0 || (fps!=24 && fps!=25 && fps!=30) ||
+            !std::isfinite(groupSeconds) || groupSeconds*fps <= 1) return;
+        const auto target = spDisplayTarget(fps,hz,ratio);
+        if (target.num > 2.02*fps*target.den) below=target;
+    }
+
+    bool lower(double nowMs, int fps, SPRational current) {
+        // A 59.94 Hz grid for 30 FPS is already effectively double.
+        if (current.num <= 2.02 * fps * current.den) return false;
+        if (lastRaiseMs >= 0) {
+            quietSeconds = nowMs - lastRaiseMs < 60000 ? std::min(120, quietSeconds * 2) : 10;
+            lastRaiseMs = -1;
+        }
+        below = current;
+        return true;
+    }
+
+    bool raise(double nowMs, int spare, int fps, double hz, double ratio) {
+        if (!below.num || spare < quietSeconds) return false;
+        // Walk back one step, e.g. 48 -> 60 -> 120. Each step has to prove itself.
+        SPRational higher{};
+        for (auto grid = spDisplayTarget(fps, hz, ratio); grid.num && spCmp(grid, below) > 0;
+             grid = spDisplayTarget(fps, hz, ratio, higher)) higher = grid;
+        below = higher;
+        lastRaiseMs = nowMs;
+        return true;
+    }
+};
+
+// A fast-motion hint limits work on capture timestamps. It never retimes those
+// pictures or promotes a manually selected multiplier. Allow fractional refresh.
+inline int spFastVideoMultiplier(int fps, double hz, int multiplier) {
+    if ((fps != 48 && fps != 50 && fps != 60) || !std::isfinite(hz) || hz < 24) return 0;
+    // Match display gives the 4x movie preset only to the unscaled high
+    // tier. Its ceiling is 120 FPS. Other presets stop at 60, so even a
+    // 48 FPS source cannot take another complete set of pictures there.
+    return multiplier >= 4 && hz >= 1.98 * fps ? 2 : 1;
+}
+
 inline SPRateRequest spLiveDisplayRate(int fps, double hz, double ratio, int multiplier, SPRational below = {}) {
     SPRateRequest rate;
     rate.multiplier = multiplier;
+    // Source-only output bypasses the scheduler, which has no 1x mode.
+    if (int fast = spFastVideoMultiplier(fps, hz, multiplier)) {
+        rate.multiplier = std::max(2, fast);
+        return rate;
+    }
     if (fps != 24 && fps != 25 && fps != 30) return rate;
-    const auto target = spDisplayTarget(fps, hz, ratio, below);
-    if (target.num && spCmp(target, {fps * multiplier, 1}) != 0) {
+    auto target = spDisplayTarget(fps, hz, ratio, below);
+    // With no lower divisor, keep one midpoint per pair instead of returning to
+    // the configured multiplier. Publish the temporary target even at exactly 2x.
+    if (!target.num && below.num > 2 * fps * below.den) target = {2 * fps, 1};
+    if (target.num && (below.num || spCmp(target, {fps * multiplier, 1}) != 0)) {
         rate.kind = SPRateKind::FixedFPS;
         rate.fps = target;
         rate.reuseSources = true;
@@ -61,7 +120,8 @@ inline SPRateRequest spLiveDisplayRate(int fps, double hz, double ratio, int mul
 // Keep the nearest original on the grid even at a cut. Only the intervening
 // motion samples become holds. A pause starts a new grid without a backlog.
 inline SPSchedulePushResult spPushDisplayFrame(SPRateScheduler &scheduler, SPRateRequest rate,
-                                               SPScheduleInput input, bool discontinuity) {
+                                               SPScheduleInput input, bool discontinuity,
+                                               bool retainMotionPhase = false) {
     if (discontinuity) scheduler.reset(rate, input.generation, {1, 2});
     const bool cut = input.sceneCutBefore;
     input.sceneCutBefore = false;
@@ -76,7 +136,7 @@ inline SPSchedulePushResult spPushDisplayFrame(SPRateScheduler &scheduler, SPRat
             event.frameA = event.sourceIdentity;
             event.frameB = 0;
             event.phase = {};
-        } else {
+        } else if (!retainMotionPhase) {
             event.phase = spMake(eighth, 8);
         }
     }

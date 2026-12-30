@@ -38,6 +38,7 @@ struct SPPerformanceMonitor {
     private struct Epoch: Equatable {
         let source, config, measurement, clock: UInt64
         let width, height, outputWidth, outputHeight, hz, multiplier, detectedFPS: Int
+        let captureFallback: Bool
     }
 
     private struct Point {
@@ -97,15 +98,18 @@ struct SPPerformanceMonitor {
 
         let delay = (stats["delayMs"] as? NSNumber)?.doubleValue ?? -1
         let automatic = stats["automaticVideoCadence"] as? Bool == true
-        let detected = automatic ? count("detectedVideoFPS") : -1
-        let searching = automatic && detected <= 0
+        let movie = automatic ? count("detectedVideoFPS") : -1
+        let fast = movie <= 0 ? LiveFPSOverlay.fastRate(stats) : nil
+        let detected = fast.map { Int($0.input) } ?? movie
+        let unknownRate = automatic && detected <= 0
+        let captureFallback = unknownRate && LiveFPSOverlay.usingCaptureTiming(stats)
         let hz = positive("displayRefreshHz")
         let multiplier = stats["rateKind"] as? String == "fixedFPS" ? 0 : count("rateRequestedMultiplier")
         let current = Epoch(source: source, config: config, measurement: measurement, clock: clock,
                             width: count("sourceWidth"), height: count("sourceHeight"),
                             outputWidth: count("resolvedOutputWidth"), outputHeight: count("resolvedOutputHeight"),
                             hz: Int(hz.rounded()), multiplier: (0...4).contains(multiplier) ? multiplier : 0,
-                            detectedFPS: detected)
+                            detectedFPS: detected, captureFallback: captureFallback)
         if current != epoch {
             reset()
             epoch = current
@@ -134,7 +138,8 @@ struct SPPerformanceMonitor {
                           budgetSkipped: count("rateBudgetSkippedPhases"), interrupted: count("interrupted"))
         let timed = observable && stats["outputPresentationUntimed"] as? Bool == false
         let rate = automatic ? ((1...1000).contains(detected) ? Double(detected) : -1) : positive("overlayInputEstimateFPS")
-        let target = searching ? -1 : positive("estimatedRequestedFPS")
+        let target = unknownRate ? -1 : fast?.target ?? positive("estimatedRequestedFPS")
+        let cadence = captureFallback ? "unknown" : unknownRate ? "searching" : automatic ? "locked" : "off"
         let budget = stats["rateBudgetLimit"] as? String
         let effective = count("rateEffectiveMultiplier")
         // A display may fit only a smaller whole multiplier, e.g. 2×24 on
@@ -165,7 +170,7 @@ struct SPPerformanceMonitor {
             let skipped = delta(point.budgetSkipped, base?.budgetSkipped)
             let fps = elapsed > 0 && min(originals, synthetic) >= 0 ? Double(originals + synthetic) / elapsed : -1
             return SPPerformanceSample(
-                reason: reason, cadence: automatic ? (searching ? "searching" : "locked") : "off", limit: limit,
+                reason: reason, cadence: cadence, limit: limit,
                 input: Self.size(current.width, current.height),
                 processing: Self.size(count("processingWidth"), count("processingHeight")),
                 output: Self.size(current.outputWidth, current.outputHeight),
@@ -213,7 +218,11 @@ struct SPPerformanceMonitor {
 
         let actual = Double(snapshot.original + snapshot.synthetic) / (now - prior.time)
         let problem: Condition?
-        if searching {
+        if captureFallback {
+            // A capture clock can deliver a complete conversion below the
+            // refresh rate. Only flag a sustained loss of all planned phases.
+            problem = snapshot.scheduled > 0 && snapshot.synthetic == 0 && actual < hz * 0.98 ? .lowRate : nil
+        } else if unknownRate {
             problem = actual < hz * 0.98 ? .searching : nil
         } else if rate > 0 && achievable > rate && actual < achievable * 0.90 {
             problem = .lowRate

@@ -18,6 +18,7 @@
 + (NSDictionary *)runPendingReplacementContract;
 + (NSDictionary *)runRejectedPTSContract;
 + (NSDictionary *)runPresentationBudgetContract;
++ (NSDictionary *)runGameOverloadContract;
 + (NSDictionary *)runR9FRCBudgetContract;
 + (NSDictionary *)runP0PassthroughContract;
 + (NSDictionary *)runSharedGeometryBridgeContract;
@@ -86,9 +87,10 @@ int main(int argc, const char **argv) {
         BOOL rejectedPTS=argc==4 && strcmp(argv[3],"rejected-pts")==0;
         BOOL budget=argc==4 && strcmp(argv[3],"budget")==0;
         BOOL r9Budget=argc==4 && strcmp(argv[3],"r9-budget")==0;
+        BOOL gameOverload=argc==4 && strcmp(argv[3],"game-overload")==0;
         BOOL rife60=argc==4 && strcmp(argv[3],"rife60")==0;
         BOOL rifeFull=argc==4 && strcmp(argv[3],"rife-fullsize")==0;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ result = r9Budget ? [type runR9FRCBudgetContract] : (rifeFull ? [type runRifeFullSizeWithBundle:bundle] : (rife60 ? [type runRife60to120WithBundle:bundle] : (budget ? [type runPresentationBudgetContract] : (rejectedPTS ? [type runRejectedPTSContract] : (pendingReplacement ? [type runPendingReplacementContract] : (sourceClock ? [type runSourceClockSchedulingContract] : (sourceLifecycle ? [type runSourceSizeLifecycleContract] : (nativeBridge ? [type runNativeBridgeQualityProbeWithBundle:bundle] : (low ? [type runLowLatency120Smoke] : (low2k ? [type runLowLatencyPrescaleSmoke] : (switching ? [type runLiveSwitchContract] : (quality ? [type runLiveQualityProbe] : (staticHold ? [type runStaticHoldContract] : [type runOutputRepairContractWithBundle:bundle]))))))))))))); dispatch_semaphore_signal(done); });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ result = gameOverload ? [type runGameOverloadContract] : r9Budget ? [type runR9FRCBudgetContract] : (rifeFull ? [type runRifeFullSizeWithBundle:bundle] : (rife60 ? [type runRife60to120WithBundle:bundle] : (budget ? [type runPresentationBudgetContract] : (rejectedPTS ? [type runRejectedPTSContract] : (pendingReplacement ? [type runPendingReplacementContract] : (sourceClock ? [type runSourceClockSchedulingContract] : (sourceLifecycle ? [type runSourceSizeLifecycleContract] : (nativeBridge ? [type runNativeBridgeQualityProbeWithBundle:bundle] : (low ? [type runLowLatency120Smoke] : (low2k ? [type runLowLatencyPrescaleSmoke] : (switching ? [type runLiveSwitchContract] : (quality ? [type runLiveQualityProbe] : (staticHold ? [type runStaticHoldContract] : [type runOutputRepairContractWithBundle:bundle]))))))))))))); dispatch_semaphore_signal(done); });
         while (dispatch_semaphore_wait(done,DISPATCH_TIME_NOW) != 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.02,false);
         NSData *json=[NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
         fwrite(json.bytes,1,json.length,stdout); putchar('\n');

@@ -1,0 +1,13 @@
+<h2>OpenDuckFrame 0.22.5</h2>
+<h3 lang="zh-Hans">修复导出与字幕问题并改进游戏补帧</h3>
+<ul lang="zh-Hans">
+  <li>导出视频中断后再次运行时，会核对原片内容，原片更换后将重新导出，避免混入旧画面。</li>
+  <li>截取 MKV 视频片段时，开始早于起点但仍在显示的字幕不再丢失，会按应有时间保留。</li>
+  <li>Apple 低延迟补帧在游戏 4× 持续过载时，会先试降 2×，稳定后再试 4×。</li>
+</ul>
+<h3 lang="en">Fixes for Video Exports, MKV Subtitles, and Game 4×</h3>
+<ul lang="en">
+  <li>When you resume an interrupted export, the app checks the source video and restarts if it changed so old footage is not mixed in.</li>
+  <li>When you clip an MKV video, subtitles that started before the cut and are still on screen are now kept for their remaining time.</li>
+  <li>With Apple low latency set to Game at 4×, the app tries dropping to 2× during sustained overload and tries 4× again once stable.</li>
+</ul>

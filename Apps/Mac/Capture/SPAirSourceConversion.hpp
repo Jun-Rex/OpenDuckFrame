@@ -5,6 +5,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include "SPRateSchedule.hpp"
+#include "SPFileOutputPool.hpp"
 #include <array>
 #include <memory>
 #include <mach/mach_time.h>
@@ -65,7 +66,8 @@ static CVPixelBufferRef SPCreateBuffer(int width, int height, OSType format) {
 // Both callers use the original conversion/session parameters and attachments.
 // A nonzero transfer bracket covers only the original VT API call.
 static CVPixelBufferRef SPAirTransferWithSession(VTPixelTransferSessionRef session, CVPixelBufferRef source,
-    OSType format, BOOL preserveSourceAttachments, int64_t &began, int64_t &ended, OSStatus &status) {
+    OSType format, BOOL preserveSourceAttachments, int64_t &began, int64_t &ended, OSStatus &status,
+    SPFileOutputPool *pool = nullptr) {
     began = ended = 0; status = noErr;
     if (!source || !session) { status = kCVReturnInvalidArgument; return NULL; }
     if (CVPixelBufferGetPixelFormatType(source) == format && !SPBufferIsHDR(source)) {
@@ -75,7 +77,8 @@ static CVPixelBufferRef SPAirTransferWithSession(VTPixelTransferSessionRef sessi
     int width = (int)CVPixelBufferGetWidth(source) & ~1;
     int height = (int)CVPixelBufferGetHeight(source) & ~1;
     if (width < 2 || height < 2) { status = kCVReturnInvalidSize; return NULL; }
-    CVPixelBufferRef destination = SPCreateBuffer(width, height, format);
+    CVPixelBufferRef destination = pool ? pool->createRaw(format, width, height) : nullptr;
+    if (!destination) destination = SPCreateBuffer(width, height, format);
     if (!destination) { status = kCVReturnAllocationFailed; return NULL; }
     if (!preserveSourceAttachments) SPForceSDRAttachments(source);
     SPForceSDRAttachments(destination);

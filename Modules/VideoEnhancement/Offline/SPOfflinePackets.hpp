@@ -22,14 +22,14 @@ struct Packets {
     std::atomic_bool *cancelled = nullptr;
     ~Packets() { av_packet_free(&packet); avformat_close_input(&file); }
 
-    bool open(NSURL *url, std::atomic_bool *stop = nullptr) {
+    bool open(NSURL *url, std::atomic_bool *stop = nullptr, const char *format = "matroska") {
         cancelled = stop;
         file = avformat_alloc_context();
         file->interrupt_callback = {[](void *ctx) -> int {
             auto flag = static_cast<std::atomic_bool *>(ctx);
             return flag && flag->load();
         }, stop};
-        return avformat_open_input(&file, url.fileSystemRepresentation, av_find_input_format("matroska"), nullptr) >= 0;
+        return avformat_open_input(&file, url.fileSystemRepresentation, av_find_input_format(format), nullptr) >= 0;
     }
     CMTime otherEnd = kCMTimeZero;
     bool select(int index, CMTime start, bool observeOtherTracks = false) {
@@ -69,6 +69,8 @@ struct Packets {
     }
 };
 
+AVCodecContext *videoDecoder(AVStream *stream, int threads);
+NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, AVFrame *frame, bool inspecting);
 NSDictionary *aacSettings(CMFormatDescriptionRef format);
 SPOfflineTrackHandling audioHandling(AVCodecParameters *par);
 NSError *openAudio(AuxiliaryTrack &track, SPOfflineTrack *meta, NSURL *url, AVAssetWriter *writer,

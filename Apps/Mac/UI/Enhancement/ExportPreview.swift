@@ -3,6 +3,8 @@ import AppKit
 
 /// Plays a trial export over the same moments of the original, in a loop, with a line to drag between them.
 @MainActor final class ExportPreview: NSView {
+    var onFailure: (() -> Void)?
+
     private let original = AVPlayer(), enhanced = AVPlayer()
     private let originalLayer = AVPlayerLayer(), enhancedLayer = AVPlayerLayer(), uncovered = CALayer()
     private let divider = CompareDivider()
@@ -10,7 +12,9 @@ import AppKit
     private var start = CMTime.zero
     private var speed: Float = 1
     private var observers: [NSKeyValueObservation] = []
-    private var ending: NSObjectProtocol?
+    private var notifications: [NSObjectProtocol] = []
+    private enum Phase { case waiting, seeking, playing }
+    private var phase = Phase.waiting
 
     init() {
         super.init(frame: .zero)
@@ -42,39 +46,71 @@ import AppKit
         stop()
         start = CMTime(seconds: begin, preferredTimescale: 600_000)
         speed = 1 / Float(slowdown)
-        original.replaceCurrentItem(with: AVPlayerItem(url: movie))
-        enhanced.replaceCurrentItem(with: AVPlayerItem(url: clip))
-        for item in [original, enhanced].compactMap(\.currentItem) {
-            observers.append(item.observe(\.status) { [weak self] _, _ in
-                Task { @MainActor in self?.restart() }
+        let left = AVPlayerItem(url: movie), right = AVPlayerItem(url: clip)
+        original.replaceCurrentItem(with: left)
+        enhanced.replaceCurrentItem(with: right)
+        let center = NotificationCenter.default
+        for item in [left, right] {
+            observers.append(item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                Task { @MainActor in self?.statusChanged(item) }
+            })
+            notifications.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+                                                     object: item, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.enhanced.currentItem === right else { return }
+                    self.fail()
+                }
             })
         }
-        ending = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
-                                                        object: enhanced.currentItem, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.restart() }
-        }
+        notifications.append(center.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,
+                                                 object: right, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.enhanced.currentItem === right, self.phase == .playing else { return }
+                self.restart()
+            }
+        })
     }
 
     func stop() {
         observers.removeAll()
-        if let ending { NotificationCenter.default.removeObserver(ending) }
-        ending = nil
+        notifications.forEach { NotificationCenter.default.removeObserver($0) }
+        notifications.removeAll()
+        phase = .waiting
         for player in [original, enhanced] {
             player.pause()
+            player.currentItem?.cancelPendingSeeks()
             player.replaceCurrentItem(with: nil)
         }
+    }
+
+    private func fail() {
+        stop()
+        onFailure?()
+    }
+
+    private func statusChanged(_ item: AVPlayerItem) {
+        guard original.currentItem === item || enhanced.currentItem === item else { return }
+        if item.status == .failed { fail() }
+        else if phase == .waiting { restart() }
     }
 
     /// Both start at the same instant of the host clock, so they stay on the same moment.
     private func restart() {
         guard let left = original.currentItem, let right = enhanced.currentItem,
               left.status == .readyToPlay, right.status == .readyToPlay else { return }
+        // Both ready callbacks can see two ready items. Claim this start before
+        // either seek can suspend, or duplicate pairs can cancel opposite sides.
+        phase = .seeking
         original.pause()
         enhanced.pause()
-        Task { @MainActor in
-            async let one = original.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
-            async let two = enhanced.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-            guard await one, await two, original.currentItem === left, enhanced.currentItem === right else { return }
+        Task { @MainActor [weak self, start] in
+            // Seek these items, never a replacement installed in the same players.
+            async let one = left.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+            async let two = right.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            let finished = await (one, two)
+            guard let self, original.currentItem === left, enhanced.currentItem === right else { return }
+            guard finished.0, finished.1 else { fail(); return }
+            phase = .playing
             let host = CMTimeAdd(CMClockGetTime(CMClockGetHostTimeClock()), CMTime(value: 1, timescale: 4))
             original.setRate(speed, time: start, atHostTime: host)
             enhanced.setRate(1, time: .zero, atHostTime: host)

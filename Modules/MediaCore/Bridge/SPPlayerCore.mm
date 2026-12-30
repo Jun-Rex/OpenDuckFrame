@@ -6,11 +6,13 @@
 #import "SPFrameBudgetGenerator.h"
 #include "SPVideoFrameQueueSizing.hpp"
 #include "SPFilePacing.hpp"
+#include "SPFileScaleRecovery.hpp"
 #include "SPFrameSelectionPolicy.hpp"
 #include "SPInterpolationRoutingPolicy.hpp"
 #include "SPMotionFrameCompatibility.hpp"
 #include "SPFPSMeter.hpp"
 #include "SPFileLanczosScaler.h"
+#include "SPFileSDRInput.hpp"
 #include "SPFileAppleSRScaler.h"
 #include "SPFileAppleVideoSRScaler.h"
 #include "SPFileAnimationScaler.h"
@@ -336,6 +338,17 @@ static uint64_t spVtWarmKey(const AVCodecParameters *par) {
            ((uint64_t)(depth & 0x3F) << 4) | (uint64_t)(chroma & 0xF);
 }
 }
+
+// A spatial preset can already be at its size limit. Keep that choice
+// in the same cancellable, generation-checked transaction as a scaler.
+// This plan never submits work or enters the renderer.
+@interface SPOriginalSpatialSize : SPFileLanczosScaler
+@property(nonatomic) CGSize size;
+@end
+@implementation SPOriginalSpatialSize
+- (int)outputWidth { return (int)_size.width; }
+- (int)outputHeight { return (int)_size.height; }
+@end
 
 // Built entirely on the serial prepare queue, then published to UI-visible
 // ivars only by the generation-checked main-queue finish block.  Keeping this
@@ -717,6 +730,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     CGFloat _edrLastPushed;
 
     sp::FilePresentationClock _fileClock;
+    int64_t _seekScaleStartUs; // main thread, video-only precise landing
     int64_t _paceDropped;
     int64_t _paceStarved;
     int64_t _pacePresented;
@@ -784,11 +798,22 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     id<SPFileFrameProvider> _preparingFileProvider, _preparedFileProvider, _selectedFileProvider;
     int64_t _preparedFileProviderGeneration;
     std::atomic<bool> _fileScalePreparationBusy;
+    void (^_waitingFileScalePreparation)(BOOL start); // the newest request while an older one still runs
     SPFileLanczosScaler *_preparedFileLanczos;
     int64_t _preparedFileGeneration;
+    sp::FileSDRInput _filePrepareInput;
     BOOL _fileLanczosActive;
     BOOL _fileSourceDetailPreserved;
+    BOOL _fileScaleTooSlow;
+    NSString *_fileScalerID;
     int _fileLanczosWidth, _fileLanczosHeight;
+    sp::FileScaleRecovery _fileRecovery;
+    __weak SPFileAppleSRScaler *_activeAutomaticScaler;
+    NSDictionary *_fileScaleAdmission;
+    BOOL _preparedAutomaticSR, _automaticFileSR, _fileScalerRetrying;
+    double _preparedScalePictures, _activeScalePictures;
+    NSString *_preparedScalePriority;
+    uint64_t _fileScalePlan;
     BOOL _interpolationDynamicHDRUnsafe;
     BOOL _interpolationInterlaced;
     BOOL _interpolationCodedInterlacedSeen;
@@ -1291,6 +1316,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         _fileProviderPrepareRevision.store(1);
         _preparedFileProviderGeneration=-1;
         _fileScalePreparationBusy.store(false);
+        _fileScalerPriority = @"balanced";
         _preparedFileGeneration = -1;
         _fileLanczosActive = NO;
         _fileLanczosWidth = 0; _fileLanczosHeight = 0;
@@ -2610,6 +2636,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
             ? NSLocalizedString(@"memc.status.waitingCompatibleFrames", nil) : NSLocalizedString(@"memc.status.off", nil);
     }
     _generation.store(0);
+    _seekScaleStartUs = 0;
     _seekBurstBaseGen.store(0);
 
     _audioRingStartGen.store(-1);
@@ -3427,6 +3454,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         return;
     }
     _paused = true;
+    _seekScaleStartUs = 0;
     _fileClock.reset();
     _rebufferHold = NO;
     {
@@ -3981,7 +4009,12 @@ static BOOL spThumbsEnabled(void) {
         completion(NO,@"文件插帧需要已打开的 SDR 视频帧。");return;
     }
     const int64_t generation=_generation.load();
-    CVPixelBufferRef sample=CVPixelBufferRetain(_lastFrameBuffer);
+    CVPixelBufferRef sample=sp::FileSDRInput::is10Bit(_lastFrameBuffer)
+        ? _filePrepareInput.copy(_lastFrameBuffer) : CVPixelBufferRetain(_lastFrameBuffer);
+    if (!sample) {
+        [provider invalidate];
+        completion(NO,@"10 位文件插帧需要色彩信息完整的 BT.709 SDR 视频。"); return;
+    }
     _preparingFileProvider=provider;
     __weak SPPlayerCore *weakSelf=self;
     [provider prepareWithSample:sample completion:^(BOOL ready,NSString *message){
@@ -4031,6 +4064,24 @@ static BOOL spThumbsEnabled(void) {
         if(useScaler){_preparedFileLanczos=nil;_preparedFileGeneration=-1;}
         _interpolationResetRequested.store(true);
     }
+    // The display link is stopped while paused. Do not leave the last
+    // generated picture on screen until the next seek or resume.
+    if (_state == SPPlayerStatePaused && !_seekPending.load() && !_firstFramePending.load() &&
+        _lastFrameBuffer && _lastFrameGeneration == generation && generation == _generation.load()) {
+        if (!interpolation && _lastFrameSynthetic && _lastFrameOriginal) {
+            CVPixelBufferRef original = CVPixelBufferRetain(_lastFrameOriginal->buffer);
+            CVPixelBufferRelease(_lastFrameBuffer);
+            _lastFrameBuffer = original;
+            _lastFramePTSUs = _lastFrameOriginal->ptsUs;
+            _lastFrameOriginal.reset();
+            _lastFrameSynthetic = NO;
+            _lastFrameGenerated = NO;
+            _lastFrameInterpolationEpoch = 0;
+        }
+        [self syncCompareSourceForSynthetic:_lastFrameSynthetic gen:generation];
+        [_renderer renderPixelBuffer:_lastFrameBuffer original:_lastFrameOriginal ? _lastFrameOriginal->buffer : NULL
+                                ptsUs:_lastFramePTSUs presented:nil];
+    }
     _frameInterpolationActiveValue.store(false);
     _interpolationPolicyStatusCode.store(-1);
     { std::lock_guard<std::mutex> lock(_interpolationStatusMtx); _frameInterpolationStatusValue=NSLocalizedString(interpolation ? @"memc.status.waitingCompatibleFrames" : @"memc.status.off",nil); }
@@ -4038,6 +4089,59 @@ static BOOL spThumbsEnabled(void) {
     if(_running.load()){_frames->interruptPushes();if(auto q=_motionFramesPublished.load())q->interruptPushes();}
     [self wakeDecodeThread];_interpolationTransitionCv.notify_all();[self notifyFrameInterpolationDidChange];return YES;
 #endif
+}
+
+static double SPFileScalerRate(double sourceFPS, double pictures) {
+    // The actual cadence, including fractional display matches, is
+    // evaluated by the file provider and the concurrent SR preflight.
+    return sourceFPS * pictures;
+}
+
+- (void)prewarmFileAppleSRWithPictures:(double)pictures {
+    [self prewarmFileWithPictures:pictures appleSR:YES];
+}
+
+- (void)prewarmFileWithPictures:(double)pictures appleSR:(BOOL)appleSR {
+    if ((!appleSR && pictures<=1) || NSProcessInfo.processInfo.isLowPowerModeEnabled ||
+        NSProcessInfo.processInfo.thermalState>=NSProcessInfoThermalStateSerious) return;
+    if (!_running.load() || !_lastFrameBuffer || _audioOnlySession.load() ||
+        ![_hdrDescription isEqualToString:@"SDR"] || _fileScalePreparationBusy.load() ||
+        _preparingFileProvider || _preparedFileProvider || _preparedFileLanczos ||
+        self.fileLanczosActive || self.frameInterpolationMode != SPFrameInterpolationModeOff ||
+        !(pictures >= 1 && std::isfinite(pictures))) return;
+    const OSType format = CVPixelBufferGetPixelFormatType(_lastFrameBuffer);
+    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+        format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+        !sp::FileSDRInput::accepts10Bit(_lastFrameBuffer)) return;
+    const int width = (int)CVPixelBufferGetWidth(_lastFrameBuffer);
+    const int height = (int)CVPixelBufferGetHeight(_lastFrameBuffer);
+    const int mask = appleSR ? 3 : 1;
+    if (width < 4 || height < 4 || width > 1920 || height > 1080 || ((width | height) & mask)) return;
+
+    const double rate = SPFileScalerRate(_videoFps > 0 ? _videoFps : 30, pictures);
+    // There is no queue of speculative work. Real preparation never waits on
+    // this gate; changing the source or starting a plan drops any later step.
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    const auto generation = _generation.load();
+    const auto revision = _fileScalePrepareRevision.load();
+    const auto providerRevision = _fileProviderPrepareRevision.load();
+    __weak SPPlayerCore *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL (^current)(void) = ^BOOL{
+            SPPlayerCore *player = weakSelf;
+            return player && player->_running.load() && player->_generation.load() == generation &&
+                   player->_fileScalePrepareRevision.load() == revision &&
+                   player->_fileProviderPrepareRevision.load() == providerRevision;
+        };
+        if (appleSR) {
+            [SPFileAppleSRScaler warmAutomaticWidth:width height:height picturesPerSecond:rate
+                             besideFrameGeneration:pictures > 1 current:current];
+        } else {
+            [SPFileAppleSRScaler warmInterpolationWidth:width height:height current:current];
+        }
+        busy.store(false);
+    });
 }
 
 - (void)prepareFileLanczosWidth:(int)width height:(int)height completion:(void (^)(BOOL, NSString *))completion {
@@ -4055,6 +4159,11 @@ static BOOL spThumbsEnabled(void) {
 // Injectable resource bundle keeps headless checks on the exact app resources;
 // the product entry point above always uses its own main bundle.
 - (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant resourceBundle:(NSBundle *)bundle completion:(void (^)(BOOL, NSString *))completion {
+    [self prepareFileScalerWidth:width height:height engine:engine variant:variant resourceBundle:bundle
+                       recovering:NO completion:completion];
+}
+
+- (void)prepareFileScalerWidth:(int)width height:(int)height engine:(NSString *)engine variant:(NSString *)variant resourceBundle:(NSBundle *)bundle recovering:(BOOL)recovering completion:(void (^)(BOOL, NSString *))completion {
     if (![engine isEqualToString:@"lanczos"] && ![engine isEqualToString:@"apple.low-sr"] && ![engine isEqualToString:@"apple.video-sr"] && ![engine isEqualToString:@"metalfx.spatial"] && ![engine isEqualToString:@"anime4k"] && ![engine isEqualToString:@"realcugan"] && ![engine isEqualToString:@"artcnn.c4f16"] && ![engine isEqualToString:@"artcnn.c4f32"]) {
         completion(NO, @"所选文件缩放引擎尚未接入。"); return;
     }
@@ -4066,44 +4175,115 @@ static BOOL spThumbsEnabled(void) {
         return;
     }
     const OSType format = _lastFrameBuffer ? CVPixelBufferGetPixelFormatType(_lastFrameBuffer) : 0;
-    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-        completion(NO, @"文件缩放需要已呈现的 SDR 8 位 NV12 视频帧。");
+    if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange &&
+        !sp::FileSDRInput::accepts10Bit(_lastFrameBuffer)) {
+        completion(NO, @"文件缩放需要已呈现的 8 位 SDR 或 10 位 BT.709 SDR 视频帧。");
         return;
     }
+    __weak SPPlayerCore *weakSelf = self;
     if (_fileScalePreparationBusy.exchange(true)) {
-        completion(NO, @"上一次文件缩放准备仍在结束，请稍后重试。");
+        // The one before was cancelled and is still on its way out.
+        if (_waitingFileScalePreparation) _waitingFileScalePreparation(NO);
+        _waitingFileScalePreparation = ^(BOOL start) {
+            SPPlayerCore *strong = weakSelf;
+            if (start && strong && revision == strong->_fileScalePrepareRevision.load())
+                [strong prepareFileScalerWidth:width height:height engine:engine variant:variant resourceBundle:bundle completion:completion];
+            else completion(NO, @"准备已取消，原设置保持不变。");
+        };
         return;
     }
     const int64_t generation = _generation.load();
     const int64_t samplePTS = _lastFramePTSUs;
+    const double sourceFPS = _videoFps > 0 ? _videoFps : 30;
+    const double pictures = recovering ? _activeScalePictures : MAX(1, _fileScalerPictures);
+    NSString *priority = _fileScalerPriority;
+    const auto plan = _fileScalePlan;
+    const double rate = recovering ? [self activeFileScaleFPS] : SPFileScalerRate(sourceFPS, pictures);
+#ifdef SP_ENHANCE
+    __weak SPFrameBudgetGenerator *generator = _generator;
+    void (^timing)(BOOL) = nil;
+    if (!recovering) timing = ^(BOOL active) { generator.pausesFileFrames = active; };
+#else
+    void (^timing)(BOOL) = nil;
+#endif
     id<MTLDevice> device = _renderer.device;
-    CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameBuffer);
-    __weak SPPlayerCore *weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // A generated frame can be an 8-bit working surface. Use the original
+    // for admission so the renderer sees the same range and depth at runtime.
+    CVPixelBufferRef sample = CVPixelBufferRetain(_lastFrameSynthetic && _lastFrameOriginal
+        ? _lastFrameOriginal->buffer : _lastFrameBuffer);
+    dispatch_async(dispatch_get_global_queue(recovering ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         SPFileLanczosScaler *candidate = nil;
-        if ([engine isEqualToString:@"apple.low-sr"]) {
-            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant error:&error];
+        const int sourceWidth = (int)CVPixelBufferGetWidth(sample);
+        const int sourceHeight = (int)CVPixelBufferGetHeight(sample);
+        const BOOL autoSpatial = !width && !height &&
+            ([engine isEqualToString:@"metalfx.spatial"] || [engine isEqualToString:@"lanczos"]);
+        if (autoSpatial && sourceWidth >= 16 && sourceHeight >= 16 && !((sourceWidth | sourceHeight) & 1) &&
+            [SPFileMetalFXScaler automaticOutputForWidth:sourceWidth height:sourceHeight].width == 0) {
+            SPOriginalSpatialSize *original = [SPOriginalSpatialSize new];
+            original.size = CGSizeMake(sourceWidth,sourceHeight);
+            candidate = original;
+        } else if ([engine isEqualToString:@"apple.low-sr"]) {
+            candidate = [[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height variant:variant picturesPerSecond:rate sourceFPS:sourceFPS sourceFormat:CVPixelBufferGetPixelFormatType(sample) onTiming:timing error:&error];
         } else if ([engine isEqualToString:@"apple.video-sr"]) {
-            candidate=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
+            SPFileAppleVideoSRScaler *video=[[SPFileAppleVideoSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
+            // When it can't follow the movie, the real-time upscaler takes over.
+            if (video && width==0 && height==0 && video.secondsPerFrame*sourceFPS*pictures>0.9)
+                candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate sourceFPS:sourceFPS sourceFormat:CVPixelBufferGetPixelFormatType(sample) onTiming:timing error:&error];
+            else candidate=video;
         } else if ([engine isEqualToString:@"metalfx.spatial"]) {
-            candidate=[[SPFileMetalFXScaler alloc] initWithDevice:device sourceWidth:(int)CVPixelBufferGetWidth(sample) sourceHeight:(int)CVPixelBufferGetHeight(sample) outputWidth:width outputHeight:height error:&error];
+            SPFileMetalFXScaler *spatial=[[SPFileMetalFXScaler alloc] initWithDevice:device
+                sourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:width outputHeight:height
+                sourceFormat:CVPixelBufferGetPixelFormatType(sample) error:&error];
+            if ([spatial prepareDenoising:variant error:&error]) candidate=spatial;
         } else if ([engine isEqualToString:@"anime4k"] || [engine isEqualToString:@"realcugan"] || [engine isEqualToString:@"artcnn.c4f16"] || [engine isEqualToString:@"artcnn.c4f32"]) {
-            int sourceWidth=(int)CVPixelBufferGetWidth(sample), sourceHeight=(int)CVPixelBufferGetHeight(sample);
-            if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
+            if (width==0 && height==0) {
+                // Doubled frames must leave half of the time free. Otherwise Apple's upscaler takes over.
+                SPFileAnimationScaler *animation=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:nil];
+                if (animation && animation.secondsPerFrame*sourceFPS*2<=0.5) candidate=animation;
+                else candidate=[[SPFileAppleSRScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight outputWidth:0 outputHeight:0 variant:@"optional" picturesPerSecond:rate sourceFPS:sourceFPS sourceFormat:CVPixelBufferGetPixelFormatType(sample) onTiming:timing error:&error];
+            } else if (width!=sourceWidth*2 || height!=sourceHeight*2) error=[NSError errorWithDomain:@"OpenDuckFrame.FileAnimation" code:10 userInfo:@{NSLocalizedDescriptionKey:@"动画超分使用来源尺寸的 2× 输出。"}];
             else candidate=[[SPFileAnimationScaler alloc] initWithSourceWidth:sourceWidth sourceHeight:sourceHeight engine:engine variant:variant resourceBundle:bundle error:&error];
         } else {
-            candidate=[[SPFileLanczosScaler alloc] initWithDevice:device width:width height:height error:&error];
+            NSSize size = NSMakeSize(width, height);
+            if (!width && !height)
+                size = [SPFileMetalFXScaler automaticOutputForWidth:(int)CVPixelBufferGetWidth(sample)
+                                                            height:(int)CVPixelBufferGetHeight(sample)];
+            if (size.width > 0 && size.height > 0)
+                candidate = [[SPFileLanczosScaler alloc] initWithDevice:device width:(int)size.width height:(int)size.height error:&error];
         }
         void (^finish)(BOOL, NSString *) = ^(BOOL valid, NSString *message) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 SPPlayerCore *strong = weakSelf;
-                if (strong) strong->_fileScalePreparationBusy.store(false);
+                void (^waiting)(BOOL) = nil;
+                if (strong) {
+                    waiting = strong->_waitingFileScalePreparation;
+                    strong->_waitingFileScalePreparation = nil;
+                    strong->_fileScalePreparationBusy.store(false);
+                }
                 if (!strong || revision != strong->_fileScalePrepareRevision.load() || generation != strong->_generation.load() || !strong->_running.load()) {
                     completion(NO, @"准备已取消，原设置保持不变。");
+                    if (waiting) waiting(YES);
                     return;
                 }
                 if (!valid) { completion(NO, message.length ? message : @"文件缩放准备失败。"); return; }
+                if (recovering) {
+                    // Do not consume a foreground preparation or reset the
+                    // generator. Only replace the scaler after revalidation.
+                    if (plan != strong->_fileScalePlan || !strong->_fileScaleTooSlow ||
+                        ![strong fileScaleRecoveryHealthy] || [strong activeFileScaleFPS] > rate + 0.01 ||
+                        ((SPFileAppleSRScaler *)candidate).usesNativePassthrough) {
+                        completion(NO, @"");
+                        return;
+                    }
+                    [strong installFileScaler:candidate recovering:YES];
+                    completion(YES, @"");
+                    return;
+                }
+                strong->_preparedAutomaticSR = !width && !height &&
+                    [candidate isKindOfClass:SPFileAppleSRScaler.class] && ![variant isEqualToString:@"efficient"];
+                strong->_preparedScalePictures = pictures;
+                strong->_preparedScalePriority = priority;
                 strong->_preparedFileLanczos = candidate;
                 strong->_preparedFileGeneration = generation;
                 completion(YES, @"");
@@ -4114,26 +4294,127 @@ static BOOL spThumbsEnabled(void) {
             finish(NO, error.localizedDescription ?: @"文件缩放准备失败。");
             return;
         }
+        if ([candidate isKindOfClass:SPOriginalSpatialSize.class]) {
+            CVPixelBufferRelease(sample);
+            finish(YES, @"");
+            return;
+        }
         const int expectedWidth = width == 0 ? candidate.outputWidth : width;
         const int expectedHeight = height == 0 ? candidate.outputHeight : height;
-        BOOL submitted = [candidate submit:sample ptsUs:samplePTS completion:^(CVPixelBufferRef output, NSError *failure) {
-            BOOL valid = output && CVPixelBufferGetWidth(output) == (size_t)expectedWidth && CVPixelBufferGetHeight(output) == (size_t)expectedHeight && CVPixelBufferGetPixelFormatType(output) == format;
+        // Exercise the same working format as the renderer. The playback
+        // surface and its original precision stay with the decoder.
+        sp::FileSDRInput converter;
+        CVPixelBufferRef input = [candidate acceptsNativeFile10Bit] && sp::FileSDRInput::is10Bit(sample)
+            ? CVPixelBufferRetain(sample) : converter.copy(sample);
+        CVPixelBufferRelease(sample);
+        if (!input) { finish(NO, @"无法准备文件缩放所需的视频帧。"); return; }
+        const OSType workingFormat = CVPixelBufferGetPixelFormatType(input);
+        BOOL submitted = [candidate submit:input ptsUs:samplePTS completion:^(CVPixelBufferRef output, NSError *failure) {
+            BOOL valid = output && CVPixelBufferGetWidth(output) == (size_t)expectedWidth && CVPixelBufferGetHeight(output) == (size_t)expectedHeight && CVPixelBufferGetPixelFormatType(output) == workingFormat;
             if (output) CVPixelBufferRelease(output);
             finish(valid, failure.localizedDescription ?: @"");
         }];
-        CVPixelBufferRelease(sample);
+        CVPixelBufferRelease(input);
         if (!submitted) finish(NO, @"文件缩放准备任务繁忙。");
     });
 }
 
 - (void)installFileScaler:(SPFileLanczosScaler *)scaler {
-    _fileSourceDetailPreserved = [scaler isKindOfClass:SPFileAppleSRScaler.class] &&
-                                 ((SPFileAppleSRScaler *)scaler).usesNativePassthrough;
+    [self installFileScaler:scaler recovering:NO];
+}
+
+- (void)installFileScaler:(SPFileLanczosScaler *)scaler recovering:(BOOL)recovering {
+    ++_fileScalePlan;
+    // A cancelled foreground request can leave different prepared metadata.
+    // A retry belongs to the playing plan and preserves its budget and backoff.
+    if (recovering) {
+        _fileRecovery.pressure = 0;
+        _fileRecovery.overload = _fileRecovery.stable = 0;
+    } else {
+        _automaticFileSR = scaler && _preparedAutomaticSR;
+        _activeScalePictures = scaler ? _preparedScalePictures : 0;
+        _fileRecovery = {};
+        if ([_preparedScalePriority isEqualToString:@"quality"])
+            _fileRecovery.preference = sp::FileScaleRecovery::Preference::quality;
+        else if ([_preparedScalePriority isEqualToString:@"smooth"])
+            _fileRecovery.preference = sp::FileScaleRecovery::Preference::smooth;
+    }
+    _fileScaleAdmission = [scaler isKindOfClass:SPFileAppleSRScaler.class]
+        ? ((SPFileAppleSRScaler *)scaler).submissionDiagnostics : nil;
+    SPOriginalSpatialSize *original = [scaler isKindOfClass:SPOriginalSpatialSize.class] ? (SPOriginalSpatialSize *)scaler : nil;
+    SPFileAppleSRScaler *apple = [scaler isKindOfClass:SPFileAppleSRScaler.class] ? (SPFileAppleSRScaler *)scaler : nil;
+    _fileSourceDetailPreserved = original != nil || apple.usesNativePassthrough;
+    _fileScaleTooSlow = apple.usesNativePassthrough && apple.tooSlow;
     _fileLanczosActive = scaler && !_fileSourceDetailPreserved;
+    _fileScalerID = [scaler isKindOfClass:SPFileAnimationScaler.class] ? @"artcnn.c4f16"
+        : ([scaler isKindOfClass:SPFileAppleVideoSRScaler.class] ? @"apple.video-sr"
+        : ([scaler isKindOfClass:SPFileAppleSRScaler.class] ? @"apple.low-sr"
+        : ([scaler isKindOfClass:SPFileMetalFXScaler.class] ? @"metalfx.spatial"
+        : (scaler && !original ? @"lanczos" : nil))));
     _fileLanczosWidth = scaler.outputWidth;
     _fileLanczosHeight = scaler.outputHeight;
     [_renderer setFileLanczosScaler:_fileLanczosActive ? scaler : nil];
+    _activeAutomaticScaler = _automaticFileSR && _fileLanczosActive ? (SPFileAppleSRScaler *)scaler : nil;
+    if (_automaticFileSR) {
+        _fileRecovery.nextCheck = spUptimeSec() + 1;
+        if (_fileScaleTooSlow) _fileRecovery.defer(spUptimeSec());
+        else _fileRecovery.last = [self currentFileScaleWork];
+    }
 }
+
+- (sp::FileScaleRecovery::Work)currentFileScaleWork {
+    SPFileAppleSRScaler *scaler = _activeAutomaticScaler;
+    return {scaler.submittedPictures, scaler.processingMicros, scaler.failedPictures};
+}
+
+- (double)activeFileScaleFPS {
+    const double requested = SPFileScalerRate(_videoFps > 0 ? _videoFps : 30, _activeScalePictures);
+    return sp::FileScaleRecovery::effectiveFPS(requested, self.frameInterpolationReducedFPS);
+}
+
+- (BOOL)fileScaleRecoveryHealthy {
+    if (!_running.load() || _state != SPPlayerStatePlaying || _paused.load() || _seekPending.load() ||
+        _seekFramePending.load() || !_lastFrameBuffer || _lastFrameGeneration != _generation.load() ||
+        _preparingFileProvider || _preparedFileProvider || _preparedFileLanczos ||
+        NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious ||
+        _playbackRate.load() > 1.001) return NO;
+    if (_activeScalePictures <= 1) return YES;
+    const double reduced = self.frameInterpolationReducedFPS;
+    return self.frameInterpolationActive && (reduced <= 0 || reduced > _videoFps + 0.01) &&
+           self.frameInterpolationMissed <= 0.05;
+}
+
+- (void)serviceAutomaticFileScale:(double)now {
+    if (!_automaticFileSR || now < _fileRecovery.nextCheck) return;
+    _fileRecovery.nextCheck = now + 1;
+    if (_fileScalePreparationBusy.load() || _fileScalerRetrying || _preparedFileLanczos ||
+        _seekPending.load() || _paused.load() || !_lastFrameBuffer ||
+        _lastFrameGeneration != _generation.load()) return;
+    if (_fileLanczosActive) {
+        const double fps = [self activeFileScaleFPS] * _playbackRate.load();
+        if (!_fileRecovery.overloaded([self currentFileScaleWork], fps)) return;
+        // The renderer fences old completions on replacement. Do not change
+        // the generator, input clock, media position, or the saved preference.
+        [_renderer setFileLanczosScaler:nil];
+        _activeAutomaticScaler = nil;
+        _fileLanczosActive = NO;
+        _fileSourceDetailPreserved = _fileScaleTooSlow = YES;
+        _fileLanczosWidth = (int)CVPixelBufferGetWidth(_lastFrameBuffer);
+        _fileLanczosHeight = (int)CVPixelBufferGetHeight(_lastFrameBuffer);
+        _fileRecovery.defer(now);
+        return;
+    }
+    if (!_fileScaleTooSlow || !_fileRecovery.canRetry(now, [self fileScaleRecoveryHealthy])) return;
+    _fileScalerRetrying = YES;
+    __weak SPPlayerCore *player = self;
+    [self prepareFileScalerWidth:0 height:0 engine:@"apple.low-sr" variant:@"none"
+                  resourceBundle:NSBundle.mainBundle recovering:YES completion:^(BOOL ok, NSString *message) {
+        SPPlayerCore *strong = player;
+        if (strong) strong->_fileScalerRetrying = NO;
+    }];
+}
+
+- (BOOL)fileScalerRetrying { return _fileScalerRetrying; }
 
 - (BOOL)activatePreparedFileLanczos {
     if (!_preparedFileLanczos || _preparedFileGeneration != _generation.load() || !_running.load()) return NO;
@@ -4157,14 +4438,30 @@ static BOOL spThumbsEnabled(void) {
 }
 - (BOOL)fileLanczosActive { return _fileLanczosActive; }
 - (BOOL)fileSourceDetailPreserved { return _fileSourceDetailPreserved; }
+- (BOOL)fileScaleTooSlow { return _fileScaleTooSlow; }
+- (NSString *)fileScalerID { return _fileLanczosActive ? _fileScalerID ?: @"" : @""; }
 - (CGSize)fileInferenceSize {
     id<SPFileFrameProvider> provider = _selectedFileProvider;
     return [provider respondsToSelector:@selector(fileInferenceSize)] ? [provider fileInferenceSize] : CGSizeZero;
 }
+- (BOOL)fileMotionGuideActive {
+    id<SPFileFrameProvider> provider = _selectedFileProvider;
+    return [provider respondsToSelector:@selector(fileMotionGuideActive)] && provider.fileMotionGuideActive;
+}
 - (int)fileLanczosWidth { return _fileLanczosWidth; }
 - (int)fileLanczosHeight { return _fileLanczosHeight; }
 - (NSString *)fileLanczosStatus { return _renderer.fileScaleStatus ?: @""; }
-- (NSDictionary<NSString *,id> *)fileScalerDiagnostics { return _renderer.fileScalerDiagnostics ?: @{}; }
+- (NSDictionary<NSString *,id> *)fileScalerDiagnostics {
+    if (!_fileScaleAdmission) return _renderer.fileScalerDiagnostics ?: @{};
+    NSMutableDictionary *info = [_fileScaleAdmission mutableCopy];
+    info[@"tooSlow"] = @(_fileScaleTooSlow);
+    info[@"nativePassthrough"] = @(_fileSourceDetailPreserved);
+    info[@"currentFPS"] = @([self activeFileScaleFPS]);
+    info[@"retryAttempts"] = @(_fileRecovery.attempts);
+    info[@"retrying"] = @(_fileScalerRetrying);
+    info[@"playbackPressure"] = @(_fileRecovery.pressure);
+    return info;
+}
 
 - (void)setPhysicalFPSObservationEnabled:(BOOL)enabled {
     bool old = _physicalFPSObserving.exchange(enabled);
@@ -4224,6 +4521,11 @@ static BOOL spThumbsEnabled(void) {
     return _generator ? [_generator missedRatio] : -1;
 }
 
+- (double)frameInterpolationReducedFPS {
+    if (_frameInterpolationModeValue.load() == (int)SPFrameInterpolationModeOff) return 0;
+    return _generator ? [_generator reducedFileFPS] : 0;
+}
+
 - (BOOL)frameInterpolationActive {
     return _frameInterpolationActiveValue.load();
 }
@@ -4253,7 +4555,7 @@ static BOOL spThumbsEnabled(void) {
     // refresh are known at open time, so publish the unavailable state before
     // interaction. Fast playback is transient; unknown FPS remains a runtime gate.
     const double cadenceRate = _playbackRate.load();
-    if (!_selectedFileProvider && cadenceRate <= 1.0001 && _videoFps > 0.0 &&
+    if (_generator.fileUsesDefaultDoubleRate && cadenceRate <= 1.0001 && _videoFps > 0.0 &&
         _videoFps * 2.0 * cadenceRate > _displayMaximumFPS.load() + 0.5) {
         return sp::SPInterpolationPolicyCode::DisplayCadence;
     }
@@ -4357,6 +4659,29 @@ static BOOL spThumbsEnabled(void) {
     [_subtitleRenderer invalidatePendingLoads];
 }
 
+static NSString *spExternalSubtitleText(NSData *data) {
+    // An ASCII cue in BOM-less UTF-16 is also valid UTF-8 with embedded NULs.
+    // Require subtitle syntax in the decoded text, as CaptionSubtitleFiles does.
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    // Foundation already distinguishes UTF-16 and UTF-32 with a byte order mark.
+    const bool bom = data.length >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) ||
+                                          (bytes[0] == 0xfe && bytes[1] == 0xff));
+    if (!bom && data.length >= 2 && data.length % 2 == 0 && memchr(bytes, 0, data.length)) {
+        const NSStringEncoding encodings[] = {NSUTF16LittleEndianStringEncoding, NSUTF16BigEndianStringEncoding};
+        for (NSStringEncoding encoding : encodings) {
+            NSString *text = [[NSString alloc] initWithData:data encoding:encoding];
+            if (([text containsString:@"-->"] || [text containsString:@"Dialogue:"]) && ![text containsString:@"\0"])
+                return text;
+        }
+    }
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (text) return text;
+    NSString *converted = nil;
+    NSStringEncoding enc = [NSString stringEncodingForData:data encodingOptions:nil
+                                          convertedString:&converted usedLossyConversion:nil];
+    return enc != 0 ? converted : nil;
+}
+
 - (BOOL)loadSubtitleFile:(NSString *)path {
     return [self loadSubtitleFile:path silent:NO completion:nil];
 }
@@ -4439,16 +4764,7 @@ static BOOL spThumbsEnabled(void) {
             reject(NSLocalizedString(@"subtitle.load.reason.tooManyLines", nil));
             return;
         }
-        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (!text) {
-
-            NSString *converted = nil;
-            NSStringEncoding enc = [NSString stringEncodingForData:data
-                                                   encodingOptions:nil
-                                                   convertedString:&converted
-                                               usedLossyConversion:nil];
-            if (enc != 0) text = converted;
-        }
+        NSString *text = spExternalSubtitleText(data);
         if (!text) {
             SPLOG(@"[Core] 外挂字幕编码无法识别（非 UTF-8），拒绝加载: %@",
                   pathCopy.lastPathComponent);
@@ -5029,6 +5345,10 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
     // cancelled frame can be submitted after stop returns/new open begins.
     {
         std::lock_guard<std::mutex> renderFence(_renderMtx);
+        // Invalidate readiness before publishing Idle or Opening. Waiting
+        // for the next decoder setup exposes the previous movie's flag.
+        _sessionEverPresented.store(false);
+        _lastSubmittedVideoGeneration.store(-1);
     }
     [_audioOnlyTimer invalidate];
     _audioOnlyTimer = nil;
@@ -6822,7 +7142,9 @@ static void spApplyDecodeQoS() {
             submit.generation = generation;
             submit.interlaced = interlaced;
             submit.scanUnknown = scanUnknown;
-            submit.catchUpActive = _catchUpTargetUs.valid();
+            const int64_t targetUs = _catchUpTargetUs.us();
+            submit.catchUpActive = targetUs >= 0;
+            submit.reachedSeekTarget = submit.catchUpActive && ptsUs >= targetUs;
             submit.interruptGeneration = interruptGeneration;
             result = [_generator submitSourceBuffer:buffer context:submit];
         }
@@ -8615,7 +8937,7 @@ static void spApplyDecodeQoS() {
     }
 }
 
-- (void)clearReachedSeekTargetAtPts:(int64_t)ptsUs direct:(BOOL)direct {
+- (BOOL)clearReachedSeekTargetAtPts:(int64_t)ptsUs direct:(BOOL)direct {
 
     if (_seekDisplayTargetUs.valid()) {
         const int64_t targetUs = _seekDisplayTargetUs.us();
@@ -8638,6 +8960,16 @@ static void spApplyDecodeQoS() {
         }
     }
 
+    // Without an audio master, decode time during a precise seek is
+    // not playback time. Start at the landing picture. Preserve the
+    // sample-trimmed audio anchor for A/V and the paused step clock.
+    const BOOL landed = _seekDisplayTargetUs.valid() && !_audioActive && _state==SPPlayerStatePlaying;
+    if (landed) {
+        [self reanchorClockToPts:ptsUs];
+        _seekScaleStartUs = _fileLanczosActive ? _mediaClockWallUs : 0;
+        _approxMediaNowUs.store(ptsUs);
+        _fileClock.reset();
+    }
     _seekDisplayTargetUs.clear();
     _catchUpTargetUs.clear();
     if (spDebug()) {
@@ -8646,6 +8978,7 @@ static void spApplyDecodeQoS() {
                            direct ? "(直达)" : "", ptsUs / 1e6,
                            (spNowUs() - req) / 1000.0);
     }
+    return landed;
 }
 
 - (BOOL)shouldReanchorForQueueHeadPts:(int64_t)headPtsUs clock:(int64_t)clockUs {
@@ -8866,8 +9199,11 @@ static void spApplyDecodeQoS() {
                 CVPixelBufferRelease(f.buffer);
                 continue;
             }
-            if (decision.reachesSeekTarget) {
-                [self clearReachedSeekTargetAtPts:f.ptsUs direct:NO];
+            if (decision.reachesSeekTarget && [self clearReachedSeekTargetAtPts:f.ptsUs direct:NO]) {
+                // The next iteration must not replace the landing picture
+                // using the timestamp from before the clock was reset.
+                *mediaNowUsInOut = f.ptsUs;
+                *presentUsInOut = f.ptsUs;
             }
             if (got) {
                 if (selectedFrame.generated) _generator.counters->dropped.fetch_add(1);
@@ -9205,6 +9541,21 @@ static void spApplyDecodeQoS() {
     }
     if (_state != SPPlayerStatePlaying) return;
 
+    // The file scaler accepts a new frame before a previous generation's
+    // GPU job has drained. Protect the precise landing from latest-frame
+    // replacement until its draw commits. Never block the display thread
+    // or wait indefinitely on an unavailable drawable.
+    if (_seekScaleStartUs) {
+        const int64_t now = spNowUs();
+        if (!_audioActive && _fileLanczosActive && !_presentRetryPending && _windowVisibleForRendering.load() &&
+            _lastFrameGeneration == _generation.load() && now - _seekScaleStartUs < 250000 &&
+            _renderer.lastCommittedPTSUs != _lastFramePTSUs) {
+            _mediaClockWallUs = now;
+            return;
+        }
+        _seekScaleStartUs = 0;
+    }
+
     if (_coarseAnchorPendingGen >= 0) [self adoptRingStartAnchorIfPublished];
 
     if (_pubSourceGrowing || _pubSourceWaiting || _pubContentSearching || !_pendingSpansUs.empty() || ((++_growthPublishTick) & 7u) == 0)
@@ -9519,6 +9870,7 @@ static void spApplyDecodeQoS() {
         NSTimeInterval now = spUptimeSec();
         if (now - _lastPosNotify >= 0.033) {
             _lastPosNotify = now;
+            [self serviceAutomaticFileScale:now];
             [self notifyPosition];
         }
     }
@@ -9579,6 +9931,7 @@ alignToleranceUs:(int64_t)alignToleranceUs {
         [_renderer discardPendingSubmits];
     }
     _seekSettleRetryGen.store(-1);
+    _seekScaleStartUs = 0;
 
     _settledCoarseLandingUs = -1;
     _coarseLandingGen = trimTargetUs < 0 ? newGen : -1;
