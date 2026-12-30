@@ -118,6 +118,7 @@ import UniformTypeIdentifiers
         /// AVFoundation can't play every container, so the original side may need its own clip.
         var original: SPOfflineRender?
         let folder: URL
+        var clip: URL?
         var comparable = false
         var paused: String?
         var began = ProcessInfo.processInfo.systemUptime
@@ -153,6 +154,12 @@ import UniformTypeIdentifiers
     private lazy var trialRange = ExportTrialRange(button: trialButton)
     private let bar = NSProgressIndicator()
     private let preview = ExportPreview()
+    private let saveTrialButton = NSButton(title: "", target: nil, action: nil)
+    private let expandButton = NSButton(title: "", target: nil, action: nil)
+    private var savingFolder: URL?
+    private var compactFrame: NSRect?
+    private var contentWidth: NSLayoutConstraint?
+    private var previewHeight: NSLayoutConstraint?
     private let message = NSTextField(wrappingLabelWithString: "")
     private let choose = NSButton(title: "", target: nil, action: nil)
     private let primary = NSButton(title: "", target: nil, action: nil)
@@ -264,6 +271,12 @@ import UniformTypeIdentifiers
 
     /// Exports run in their own process, so quitting only needs to say so.
     func confirmQuit() -> NSApplication.TerminateReply {
+        if savingFolder != nil {
+            let alert = NSAlert()
+            alert.messageText = EnhancementText.t("Wait for the clip to finish saving before quitting.", "试片正在保存，请保存完成后再退出。")
+            alert.runModal()
+            return .terminateCancel
+        }
         queue.refresh()
         guard !queue.runnable.isEmpty else { endTrial(quitting: true); return .terminateNow }
         let alert = NSAlert()
@@ -309,7 +322,9 @@ import UniformTypeIdentifiers
         }
         preview.onFailure = { [weak self] in
             guard let self, trial?.comparable == true else { return }
+            restoreComparison()
             trial?.comparable = false
+            refreshQueue()
             let estimate = verdict
             verdict = {
                 (estimate?() ?? "") + "\n" + EnhancementText.t("Can't play the comparison. Choose another clip and try again.",
@@ -317,19 +332,23 @@ import UniformTypeIdentifiers
             }
             refresh()
         }
+        saveTrialButton.target = self
+        saveTrialButton.action = #selector(saveTrialPressed)
+        expandButton.target = self
+        expandButton.action = #selector(toggleComparison)
         choose.target = self
         choose.action = #selector(choosePressed)
         primary.target = self
         primary.action = #selector(exportPressed)
-        primary.keyEquivalent = "\r"
         clearButton.target = self
         clearButton.action = #selector(clearFinished)
         clearButton.controlSize = .small
-        for button in [trialButton, choose, primary, clearButton] { button.bezelStyle = .rounded }
+        for button in [trialButton, choose, primary, clearButton, expandButton, saveTrialButton] { button.bezelStyle = .rounded }
         let spacer = NSView(), queueSpacer = NSView()
         for view in [spacer, queueSpacer] { view.setContentHuggingPriority(.init(1), for: .horizontal) }
-        let buttons = NSStackView(views: [choose, spacer, primary])
-        buttons.spacing = 10
+        let buttons = NSStackView(views: [choose, expandButton, spacer, saveTrialButton, primary])
+        buttons.spacing = 8
+        buttons.detachesHiddenViews = true
 
         separator.boxType = .separator
         queueTitle.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -351,6 +370,7 @@ import UniformTypeIdentifiers
         listHeight?.priority = .init(480)
         let previewHeight = preview.heightAnchor.constraint(equalTo: preview.widthAnchor, multiplier: 9 / 16)
         previewHeight.priority = .init(490)
+        self.previewHeight = previewHeight
 
         for view in [nameLabel, detailLabel, options, trialRange, bar, preview, message, buttons, separator, queueHeader, scroll] as [NSView] {
             stack.addArrangedSubview(view)
@@ -366,12 +386,14 @@ import UniformTypeIdentifiers
         content.accept = { [weak self] urls in self?.inspect(urls); self?.refresh() }
         window?.contentView = content
         content.addSubview(stack)
+        let width = content.widthAnchor.constraint(equalToConstant: Self.width)
+        contentWidth = width
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.inset),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.inset),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
-            content.widthAnchor.constraint(equalToConstant: Self.width),
+            width,
             previewHeight,
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: ExportJobRow.height),
             clip.widthAnchor.constraint(equalTo: scroll.widthAnchor),
@@ -523,7 +545,9 @@ import UniformTypeIdentifiers
             detailLabel.stringValue = "\(Int(info.displaySize.width))×\(Int(info.displaySize.height))  ·  \(OfflineExportName.rate(info.nominalFrameRate)) FPS  ·  \(OfflineExportText.clock(info.duration))"
             if let range = Self.ranges[info.dynamicRange] { detailLabel.stringValue += "  ·  \(range)" }
         }
-        detailLabel.isHidden = movies.isEmpty
+        let enlarged = compactFrame != nil && trial?.comparable == true
+        nameLabel.isHidden = enlarged
+        detailLabel.isHidden = movies.isEmpty || enlarged
         let titles = [EnhancementText.t("Size", "画面大小"), EnhancementText.t("Frame rate", "帧率"),
                       EnhancementText.t("Speed", "速度"), EnhancementText.t("Content", "内容"),
                       EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式"),
@@ -532,11 +556,11 @@ import UniformTypeIdentifiers
             (options.cell(atColumnIndex: 0, rowIndex: index).contentView as? NSTextField)?.stringValue = titles[index]
             control.setAccessibilityLabel(titles[index])
         }
-        options.isHidden = movies.isEmpty
+        options.isHidden = movies.isEmpty || enlarged
         options.row(at: 3).isHidden = !SPOfflineRender.supportsFrameDoubling
         contentPopup.isEnabled = interpolates
         options.row(at: 4).isHidden = cleanPopup.numberOfItems < 2
-        trialRange.isHidden = movies.isEmpty
+        trialRange.isHidden = movies.isEmpty || enlarged
         trialRange.configure(source: (candidate ?? movies.first)?.url, duration: info?.duration ?? 0, enabled: candidate != nil)
         let trying = trial?.job != nil || trial?.original != nil
         trialButton.title = if trying { EnhancementText.t("Stop", "停止") }
@@ -555,10 +579,21 @@ import UniformTypeIdentifiers
         // Progress and the time estimate must leave warnings about lost tracks and HDR visible.
         let validation = candidate == nil ? "" : trialRange.validationMessage ?? ""
         message.stringValue = ([status, validation] + (candidate == nil ? [] : notes)).filter { !$0.isEmpty }.joined(separator: "\n")
-        message.isHidden = message.stringValue.isEmpty
+        message.isHidden = enlarged || message.stringValue.isEmpty
         choose.title = movies.isEmpty ? EnhancementText.t("Choose Videos…", "选择视频…") : EnhancementText.t("Change Videos…", "更换视频…")
-        primary.title = EnhancementText.t("Export…", "导出…")
-        primary.isHidden = movies.isEmpty
+        let canSave = trial?.clip != nil && !trying
+        choose.isHidden = enlarged
+        if canSave { choose.title = EnhancementText.t("Change…", "更换视频…") }
+        expandButton.isHidden = preview.isHidden
+        expandButton.title = enlarged ? EnhancementText.t("Back to Settings", "返回设置") : EnhancementText.t("Enlarge", "放大对比")
+        expandButton.keyEquivalent = enlarged ? "\u{1b}" : ""
+        saveTrialButton.title = savingFolder == nil ? EnhancementText.t("Save Clip…", "保存试片…") : EnhancementText.t("Saving…", "保存中…")
+        saveTrialButton.isHidden = !canSave
+        saveTrialButton.isEnabled = savingFolder == nil
+        saveTrialButton.keyEquivalent = canSave ? "\r" : ""
+        primary.keyEquivalent = canSave || trying ? "" : "\r"
+        primary.title = movies.count > 1 ? EnhancementText.t("Export All…", "全部导出…") : EnhancementText.t("Export Full Video…", "导出整片…")
+        primary.isHidden = movies.isEmpty || enlarged
         primary.isEnabled = candidate != nil
         fitWindow()
     }
@@ -619,7 +654,7 @@ import UniformTypeIdentifiers
                      togglePause: { [weak self] in self?.togglePause(job) },
                      action: { [weak self] in self?.act(on: job) })
         }
-        let empty = jobs.isEmpty
+        let empty = jobs.isEmpty || compactFrame != nil
         separator.isHidden = empty
         queueHeader.isHidden = empty
         scroll.isHidden = empty
@@ -662,6 +697,14 @@ import UniformTypeIdentifiers
     private func fitWindow() {
         guard let window, let content = window.contentView else { return }
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+        if compactFrame != nil, let visible, trial?.comparable == true {
+            // Resize the same view so both players and the divider keep their state.
+            let frame = visible.insetBy(dx: 16, dy: 16)
+            contentWidth?.constant = window.contentRect(forFrameRect: frame).width
+            previewHeight?.isActive = false
+            if frame != window.frame { window.setFrame(frame, display: true) }
+            return
+        }
         let compact = !preview.isHidden && (visible?.height ?? .infinity) < 800
         options.rowSpacing = compact ? 5 : 10
         stack.spacing = compact ? 8 : 14
@@ -691,15 +734,86 @@ import UniformTypeIdentifiers
 
     // MARK: Trial
 
+    @objc private func toggleComparison() {
+        guard trial?.comparable == true, let window else { return }
+        if compactFrame == nil { compactFrame = window.frame }
+        else { restoreComparison() }
+        refreshQueue()
+        refresh()
+    }
+
+    private func restoreComparison() {
+        guard let frame = compactFrame else { return }
+        compactFrame = nil
+        contentWidth?.constant = Self.width
+        previewHeight?.isActive = true
+        if let window { window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true) }
+    }
+
+    @objc private func saveTrialPressed() {
+        guard let window, window.attachedSheet == nil, savingFolder == nil, trialRange.commit(),
+              let clip = trial?.clip, let movie = trialMovie else { return }
+        let panel = NSSavePanel()
+        panel.title = EnhancementText.t("Save Enhanced Clip", "保存增强试片")
+        panel.allowedContentTypes = [clip.pathExtension.lowercased() == "mov" ? .quickTimeMovie : .mpeg4Movie]
+        panel.directoryURL = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
+        let name = movie.url.deletingPathExtension().lastPathComponent
+        let time = OfflineExportText.clock(trialRange.start).replacingOccurrences(of: ":", with: "-")
+        panel.nameFieldStringValue = name + EnhancementText.t(" Clip ", " 试片 ") + time
+        panel.beginSheetModal(for: window) { [weak self] result in
+            guard result == .OK, let self, let url = panel.url, trial?.clip == clip else { return }
+            saveTrial(to: url)
+        }
+    }
+
+    private func saveTrial(to url: URL) {
+        guard savingFolder == nil, let folder = trial?.folder, let clip = trial?.clip else { return }
+        let sources = movies.map(\.url)
+        let mark = OfflineExportName.mark(url)
+        savingFolder = folder
+        refresh()
+        Task { @MainActor in
+            // Keep the trial directory alive even if the user closes the window or chooses another range.
+            let result = await Task.detached(priority: .userInitiated) {
+                try ExportTrialFile.save(clip, to: url, sources: sources, replacing: mark)
+            }.result
+            savingFolder = nil
+            if trial?.folder != folder { try? FileManager.default.removeItem(at: folder) }
+            refresh()
+            switch result {
+            case .success:
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            case .failure(let error):
+                let alert = NSAlert()
+                alert.messageText = EnhancementText.t("Couldn't save the clip", "试片保存失败")
+                switch error {
+                case ExportTrialFile.Failure.original:
+                    alert.informativeText = EnhancementText.t("Choose a different name so the original isn't replaced.", "请换个名字，别盖掉原片。")
+                case ExportTrialFile.Failure.changed:
+                    alert.informativeText = EnhancementText.t("The file has changed. Choose another name.", "目标文件有变化，请换个文件名。")
+                case ExportTrialFile.Failure.temporaryFolder:
+                    alert.informativeText = EnhancementText.t("Choose a folder outside the temporary preview.", "请把试片保存到临时预览目录以外的位置。")
+                default:
+                    alert.informativeText = error.localizedDescription
+                }
+                alert.runModal()
+            }
+        }
+    }
+
     /// Stops a running trial and removes its files.
     private func endTrial(quitting: Bool = false) {
+        let enlarged = compactFrame != nil
+        restoreComparison()
         preview.stop()
         verdict = nil
         guard let ended = trial else { return }
         trial = nil
+        if enlarged { refreshQueue() }
         ended.job?.cancel()
         ended.original?.cancel()
         // The renderer removes its own working files first, unless the app is about to go.
+        if ended.folder == savingFolder { return }
         if quitting { try? FileManager.default.removeItem(at: ended.folder) }
         else { SPOfflineRender.afterCleanup { try? FileManager.default.removeItem(at: ended.folder) } }
     }
@@ -713,7 +827,7 @@ import UniformTypeIdentifiers
         let begin = trialRange.start, slowdown = slowdown
         let request = SPOfflineRequest()
         request.sourceURL = movie.url
-        // Players accept either codec, so a trial never needs ProRes on disk.
+        // Keep the selected container and codec so the trial can also be saved as generated.
         request.destinationURL = folder.appendingPathComponent("trial.\(codec == .HEVC10 ? "mp4" : "mov")")
         request.upscale = movie.info.reaches(upscale) ? .upscaleNone : upscale
         request.rate = rate
@@ -743,6 +857,7 @@ import UniformTypeIdentifiers
                 refresh()
                 return
             }
+            trial?.clip = clip
             verdict = describeWhole(movie.info, job)
             // The AVPlayer on the original side cannot decode every HEVC
             // sample entry. Use the same short comparison copy as for MKV.
