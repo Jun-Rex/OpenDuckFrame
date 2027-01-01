@@ -82,6 +82,20 @@ private func checkOutcomes() {
  // Some frames were added without a net gain. That isn't "nothing".
  if case let .added(count, to) = outcomes(game, original: 54, synthetic: 6, planned: 60, late: 54, automatic: false).first { precondition(abs(count - 6) <= 1 && abs(to - 60) <= 1) }
  else { preconditionFailure("A few added frames") }
+ // Nor is a single frame in two seconds.
+ precondition(outcomes(movie, original: 24, synthetic: 0.48, planned: 36, late: 30).isEmpty)
+ // Blame needs two stretches in a row: a gap or another source rate starts over.
+ func slow(gap: Double = 0, then fps: Double = 60) -> LiveOutcome.Result? {
+  var outcome = LiveOutcome(), result: LiveOutcome.Result?
+  for step in 0...21 {
+   let late = step > 12, t = Double(step) * 0.25
+   result = result ?? outcome.observe(["overlayInputEstimateFPS": late ? fps : 60.0, "displayRefreshHz": 120.0, "rateBudgetLimit": "compute",
+                                       "epochPhysicalSource": step * 15, "epochPhysicalSynthetic": 0],
+                                      receipt: 1 + t + (late ? gap : 0), automatic: false)
+  }
+  return result
+ }
+ precondition(slow() == .behind && slow(then: 61) == .behind && slow(gap: 1) == nil && slow(then: 30) == nil)
  // Unknown original rate: never pass off the display's as the picture's.
  var unknown: [String: Any] = ["nativeBudgetActive": true, "displayRefreshHz": 120.0]
  precondition(outcomes(unknown, original: 60, synthetic: 0, automatic: false).isEmpty)

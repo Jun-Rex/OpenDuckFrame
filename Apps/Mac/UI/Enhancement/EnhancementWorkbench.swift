@@ -5751,7 +5751,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             DispatchQueue.main.async {
                 guard let self, self.capture.selectionRevision == revision, self.quickWindow?.restore == nil else { return }
                 // Another source chosen by hand replaces the window the shortcut session would return to.
-                if self.quickWindow == nil, self.autoPrevious == nil { self.quickReturn = nil; self.outcome = nil }
+                if self.quickWindow == nil, self.autoPrevious == nil { self.quickReturn = nil }
                 if bundle == AppWindow.iina && self.capture.target == nil { return }
                 if self.profile.sourceKind == "file" { self.endPreviousSource() }
 #if !SP_APP_STORE
@@ -5797,8 +5797,12 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         detail: message)
                 }
                 if let session = self.quickWindow, session.restore != nil {
-                    // A fullscreen video's own window closes with it. The video goes on where it was.
-                    if failed { if session.id == session.home { self.stopQuickWindow(message) } else { self.leaveQuickWindow() } }
+                    // A fullscreen video's own window closes with it, and the video goes on where it was.
+                    // While that window is still in front, something else ended the capture. Don't start it again.
+                    if failed {
+                        if session.id != session.home, !self.targetWindowState(session.target).front { self.leaveQuickWindow() }
+                        else { self.stopQuickWindow(message) }
+                    }
                     return
                 }
                 if failed { self.cancelCountdown(); self.outcome = nil }
@@ -10560,7 +10564,7 @@ extension EnhancementWorkbenchController {
         let id: CGWindowID
         /// Where the shortcut was pressed.
         let home: CGWindowID
-        private let newest: CGWindowID
+        private var newest: CGWindowID
         /// Safari moves a fullscreen video into a window of its own.
         private var video: CGWindowID?
         private var left: TimeInterval = 0
@@ -10574,35 +10578,57 @@ extension EnhancementWorkbenchController {
         var reassured = false
 
         init(_ window: TargetOverlayPolicy.WindowMetadata) {
-            (owner, id, home, resuming) = (window.owner, window.id, window.id, false)
-            let all = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
-            newest = all.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }.max() ?? .max
+            (owner, id, home, newest, resuming) = (window.owner, window.id, window.id, Self.newestWindow(), false)
         }
 
         init(continuing session: QuickWindow, in window: CGWindowID) {
-            (owner, id, home, newest, resuming) = (session.owner, window, session.home, session.newest, true)
+            (owner, id, home, newest, resuming) = (session.owner, window, session.home, Self.newestWindow(), true)
             video = session.video
+        }
+
+        private static func newestWindow() -> CGWindowID {
+            let all = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+            return all.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }.max() ?? .max
+        }
+
+        private static func fillsDisplay(_ bounds: CGRect) -> Bool {
+            TargetOverlayPolicy.displayBounds.contains {
+                // Beside a notch the picture starts below it.
+                abs(bounds.minX - $0.minX) <= 1 && abs(bounds.width - $0.width) <= 1 &&
+                    abs(bounds.maxY - $0.maxY) <= 1 && bounds.minY - $0.minY <= 50
+            }
         }
 
         func leave() {
             restore = nil
             left = ProcessInfo.processInfo.systemUptime
+            ruleOutNewWindow()
         }
 
-        /// The window this video went fullscreen in. It is made after the shortcut was pressed and takes over at once.
-        /// A fullscreen window the user opens later is another picture, which nobody asked to enhance.
+        private func frontWindow() -> TargetOverlayPolicy.WindowMetadata? {
+            guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+            else { return nil }
+            return TargetOverlayPolicy.focusedWindow(list, frontPID: owner, ownPID: ProcessInfo.processInfo.processIdentifier,
+                                                     minimumSize: CGSize(width: 100, height: 80), displays: TargetOverlayPolicy.displayBounds)
+        }
+
+        /// A new window that starts out smaller than the display is one the user opened, even if it goes fullscreen next.
+        func ruleOutNewWindow() {
+            if let front = frontWindow(), front.id > newest, !Self.fillsDisplay(front.bounds) { newest = front.id }
+        }
+
+        /// The window this video went fullscreen in. It is made while the original window is being enhanced and takes
+        /// over at once. Any other fullscreen window is another picture, which nobody asked to enhance. A new window
+        /// beside an original that already fills the display can't be told apart, so it never counts.
         func fullscreenVideo() -> CGWindowID? {
-            guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
-                  let front = TargetOverlayPolicy.focusedWindow(list, frontPID: owner, ownPID: ProcessInfo.processInfo.processIdentifier,
-                                                                minimumSize: CGSize(width: 100, height: 80), displays: TargetOverlayPolicy.displayBounds),
-                  front.id == video || (front.id > newest && ProcessInfo.processInfo.systemUptime - left < 3),
-                  TargetOverlayPolicy.displayBounds.contains(where: {
-                      // Beside a notch the picture starts below it.
-                      abs(front.bounds.minX - $0.minX) <= 1 && abs(front.bounds.width - $0.width) <= 1 &&
-                          abs(front.bounds.maxY - $0.maxY) <= 1 && front.bounds.minY - $0.minY <= 50
-                  }) else { return nil }
+            guard let front = frontWindow(), Self.fillsDisplay(front.bounds) else { return nil }
+            if front.id == video { return video }
+            guard id == home, front.id > newest, ProcessInfo.processInfo.systemUptime - left < 3,
+                  let record = (CGWindowListCopyWindowInfo(.optionIncludingWindow, home) as? [[String: Any]])?.first,
+                  let frame = record[kCGWindowBounds as String] as? NSDictionary,
+                  let original = CGRect(dictionaryRepresentation: frame), !Self.fillsDisplay(original) else { return nil }
             video = front.id
-            return front.id
+            return video
         }
 
         static func focused() -> TargetOverlayPolicy.WindowMetadata? {
@@ -10769,7 +10795,7 @@ extension EnhancementWorkbenchController {
         guard front == session.owner else { return }
         var window = session.home
         if state.onscreen {
-            guard state.front else { return }
+            guard state.front else { session.ruleOutNewWindow(); return }
         } else {
             guard let video = session.fullscreenVideo(),
                   targetWindowState(.window(id: video, owner: session.owner)).front else { return }

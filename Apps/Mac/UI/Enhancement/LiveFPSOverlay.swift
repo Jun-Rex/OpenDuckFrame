@@ -305,21 +305,22 @@ struct LiveOutcome {
     private var source: Int?
     private var first: Sample?
     private var last: TimeInterval = 0
-    private var flat = 0
+    /// Measurements in a row without a net gain, and those of them without one added frame.
+    private var flat = (slow: 0, empty: 0)
     private var reportedStill = false
 
     /// The output is hidden. Frames from before and after never share one measurement.
     mutating func pause() {
         began = nil
         first = nil
-        flat = 0
+        flat = (0, 0)
     }
 
     /// Call while the output is visible. Returns each result once.
     mutating func observe(_ stats: [String: Any], receipt time: TimeInterval, automatic: Bool) -> Result? {
         // The counters belong to the moment they arrived. Across a gap they describe neither side.
         guard time > last else { return nil }
-        if time - last > 1 { first = nil }
+        if time - last > 1 { first = nil; flat = (0, 0) }
         last = time
         // Without presentation times nothing can be counted.
         guard stats["outputPresentationUntimed"] as? Bool != true else { pause(); return nil }
@@ -328,11 +329,13 @@ struct LiveOutcome {
                             planned: count("epochScheduled") - count("epochStaticHoldPhases"),
                             late: count("epochDeadline") + count("epochTurnedAway"))
         let current = "\(count("sourceGeneration")):\(count("configVersion")):\(count("measurementEpoch"))"
-        if current != key { key = current; first = nil; flat = 0 }
+        if current != key { key = current; first = nil; flat = (0, 0) }
         if began == nil { began = time; ready = time + 1 }
         // Until a movie's rate is found, its frames are spaced more coarsely.
         let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
-        if automatic, source != self.source { first = nil; flat = 0; ready = max(ready, time + 0.5) }
+        if automatic, source != self.source { first = nil; flat = (0, 0); ready = max(ready, time + 0.5) }
+        // A game's estimate wavers by a frame or two.
+        if let source, let old = self.source, abs(source - old) * 10 > old { flat = (0, 0) }
         self.source = source
         guard let start = first, sample.original >= start.original, sample.synthetic >= start.synthetic else {
             if time >= ready { first = sample }
@@ -342,12 +345,12 @@ struct LiveOutcome {
         guard seconds >= 2, let began else { return nil }
         first = sample
         func rate(_ count: Int) -> Int { Int((Double(count) / seconds).rounded()) }
-        let added = rate(sample.synthetic - start.synthetic)
-        let shown = rate(sample.original - start.original + sample.synthetic - start.synthetic)
+        let made = sample.synthetic - start.synthetic, added = rate(made)
+        let shown = rate(sample.original - start.original + made)
         let planned = sample.planned - start.planned
 
         guard shown >= 5 || rate(planned) >= 10 else {
-            flat = 0
+            flat = (0, 0)
             self.began = time
             defer { reportedStill = true }
             return reportedStill ? nil : .still
@@ -363,11 +366,13 @@ struct LiveOutcome {
             if added >= 5 { return .added(added, to: shown) }
         }
         // One slow stretch can be the engine warming up.
-        flat += 1
-        guard flat >= 2 else { return nil }
+        flat = (flat.slow + 1, made == 0 ? flat.empty + 1 : 0)
+        guard flat.slow >= 2 else { return nil }
         let overloaded = stats["rateBudgetLimit"] as? String == "compute" || stats["rateBudgetPassthrough"] as? Bool == true ||
             (planned >= 24 && (sample.late - start.late) * 2 >= planned)
         if added > 0 { return overloaded || source != nil ? .added(added, to: shown) : nil }
+        // Even one added frame makes "nothing was added" untrue.
+        guard flat.empty >= 2 else { return nil }
         if overloaded { return .behind }
         // Small changes, such as a cursor, add nothing on a Mac that keeps up well.
         return source.flatMap { $0 >= 24 ? enough($0) : nil }
