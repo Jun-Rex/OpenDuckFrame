@@ -2610,6 +2610,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private func selectFile(of player: PlayerViewController) -> Bool {
         guard player.workbenchHasVideo, let path = player.openMediaPath else { return false }
         showPage(0)
+        quickReturn = nil
         endPreviousSource()
         fileApplyError = ""
         statusLabel.textColor = .labelColor
@@ -4394,7 +4395,6 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func endPreviousSource() {
-        quickReturn = nil
 #if !SP_APP_STORE
         SPActivityPrivacy.shared?.resetPerformanceDraft()
 #endif
@@ -5225,7 +5225,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         }
         // Source preview and a failed initial plan still own a live capture.
         let liveCaptureRunning = profile.sourceKind != "file" && capture.running
-        stopButton?.isHidden = !enhancing && !filePreparing && !liveCaptureRunning
+        stopButton?.isHidden = !enhancing && !filePreparing && !liveCaptureRunning && quickReturnName == nil
         let originalOnly = processor.resolvedPlan.committed && processor.resolvedPlan.sourceDetailPreserved && !applied.hasLiveLook &&
             !processor.resolvedPlan.interpolationActive && !(applied.sourceKind == "window" && applied.windowOutputMode != "follow")
         stopButton?.title = filePreparing && !enhancing
@@ -5652,6 +5652,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     return
                 }
                 self.reportsPlan = false
+                self.outcome = nil
                 self.liveApplyFailure = message
                 self.statusLabel.stringValue = self.liveApplyFailure
                 self.statusLabel.textColor = .systemRed
@@ -5750,7 +5751,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             DispatchQueue.main.async {
                 guard let self, self.capture.selectionRevision == revision, self.quickWindow?.restore == nil else { return }
                 // Another source chosen by hand replaces the window the shortcut session would return to.
-                if self.quickWindow == nil, self.autoPrevious == nil { self.quickReturn = nil }
+                if self.quickWindow == nil, self.autoPrevious == nil { self.quickReturn = nil; self.outcome = nil }
                 if bundle == AppWindow.iina && self.capture.target == nil { return }
                 if self.profile.sourceKind == "file" { self.endPreviousSource() }
 #if !SP_APP_STORE
@@ -5795,8 +5796,9 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         : ("Screen Recording access is off. Allow it in System Settings, then try again.", "录屏权限没有打开，请在系统设置里允许后再试。"),
                         detail: message)
                 }
-                if self.quickWindow?.restore != nil {
-                    if failed { self.stopQuickWindow(message) }
+                if let session = self.quickWindow, session.restore != nil {
+                    // A fullscreen video's own window closes with it. The video goes on where it was.
+                    if failed { if session.id == session.home { self.stopQuickWindow(message) } else { self.leaveQuickWindow() } }
                     return
                 }
                 if failed { self.cancelCountdown(); self.outcome = nil }
@@ -5848,7 +5850,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 leaveQuickWindow()
                 return
             }
-            if app.processIdentifier == quickReturn?.session.owner {
+            if let session = quickReturn?.session, app.processIdentifier == session.owner {
                 quickReturnCheck = 0
                 resumeQuickWindow()
             }
@@ -6436,6 +6438,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             return
         }
         endPreviousSource()
+        quickReturn = nil
         fileURL = url
         fileApplied = nil
         fileApplyError = ""
@@ -7042,8 +7045,10 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
 #if ODF_AIR_BETA_DIAGNOSTIC
         if Self.betaSessionRecordingEnabled { finishBetaSession(reason: "stop") {}; return }
 #endif
-        stopImmediately(suppressAuto: true)
+        let left = quickReturn?.session
         quickReturn = nil
+        stopImmediately(suppressAuto: true)
+        if let left { holdAutomaticStart(for: left) }
     }
 
     private func stopImmediately(stopPipeline: Bool = true, suppressAuto: Bool = false) {
@@ -10370,7 +10375,7 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
         } else {
             if let app = quickReturnName {
                 add(EnhancementText.t("Continues when you return to \(app)", "切回 \(app) 就接着补帧"), nil)
-                add(EnhancementText.t("Stop Enhancement", "停止增强"), #selector(forgetQuickReturnFromStatusMenu))
+                add(EnhancementText.t("Stop Enhancement", "停止增强"), #selector(stopFromStatusMenu))
             }
             let entry = add(EnhancementText.t("Enhance Current Window", "给当前窗口补帧"),
                             canStartQuickWindow ? #selector(startFromStatusMenu) : nil)
@@ -10401,10 +10406,6 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
     @objc private func openFromStatusMenu() { showWorkbench() }
     @objc private func stopFromStatusMenu() {
         if let quickWindow { endQuickWindow(quickWindow) } else { stop() }
-    }
-    @objc private func forgetQuickReturnFromStatusMenu() {
-        if let session = quickReturn?.session { holdAutomaticStart(for: session) }
-        forgetQuickReturn()
     }
 
     private var autoStatusText: String {
@@ -10557,9 +10558,12 @@ extension EnhancementWorkbenchController {
     @MainActor private final class QuickWindow {
         let owner: pid_t
         let id: CGWindowID
-        /// Where the shortcut was pressed. Safari shows a fullscreen video in a second window, made later than any other.
+        /// Where the shortcut was pressed.
         let home: CGWindowID
         private let newest: CGWindowID
+        /// Safari moves a fullscreen video into a window of its own.
+        private var video: CGWindowID?
+        private var left: TimeInterval = 0
         var target: CaptureTarget { .window(id: id, owner: owner) }
         let start = ProcessInfo.processInfo.systemUptime
         /// The user came back to a window this shortcut was already on for.
@@ -10577,17 +10581,27 @@ extension EnhancementWorkbenchController {
 
         init(continuing session: QuickWindow, in window: CGWindowID) {
             (owner, id, home, newest, resuming) = (session.owner, window, session.home, session.newest, true)
+            video = session.video
         }
 
+        func leave() {
+            restore = nil
+            left = ProcessInfo.processInfo.systemUptime
+        }
+
+        /// The window this video went fullscreen in. It is made after the shortcut was pressed and takes over at once.
+        /// A fullscreen window the user opens later is another picture, which nobody asked to enhance.
         func fullscreenVideo() -> CGWindowID? {
             guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
                   let front = TargetOverlayPolicy.focusedWindow(list, frontPID: owner, ownPID: ProcessInfo.processInfo.processIdentifier,
                                                                 minimumSize: CGSize(width: 100, height: 80), displays: TargetOverlayPolicy.displayBounds),
-                  front.id > newest, TargetOverlayPolicy.displayBounds.contains(where: {
+                  front.id == video || (front.id > newest && ProcessInfo.processInfo.systemUptime - left < 3),
+                  TargetOverlayPolicy.displayBounds.contains(where: {
                       // Beside a notch the picture starts below it.
                       abs(front.bounds.minX - $0.minX) <= 1 && abs(front.bounds.width - $0.width) <= 1 &&
                           abs(front.bounds.maxY - $0.maxY) <= 1 && front.bounds.minY - $0.minY <= 50
                   }) else { return nil }
+            video = front.id
             return front.id
         }
 
@@ -10719,7 +10733,7 @@ extension EnhancementWorkbenchController {
         if session.restore == nil { holdAutomaticStart(for: session) }
         let owed = outcome
         stopQuickWindow()
-        session.restore = nil
+        session.leave()
         quickReturn = (session, owed)
         quickReturnCheck = ProcessInfo.processInfo.systemUptime + 0.6
         refreshActions()
@@ -10752,8 +10766,15 @@ extension EnhancementWorkbenchController {
             if targetDecisionReason != "window_list_unavailable" { forgetQuickReturn() }
             return
         }
-        guard front == session.owner,
-              let window = state.onscreen ? (state.front ? session.home : nil) : session.fullscreenVideo() else { return }
+        guard front == session.owner else { return }
+        var window = session.home
+        if state.onscreen {
+            guard state.front else { return }
+        } else {
+            guard let video = session.fullscreenVideo(),
+                  targetWindowState(.window(id: video, owner: session.owner)).front else { return }
+            window = video
+        }
         // Continuing only reports what the first part still owed.
         outcome = owed
         startQuickWindow(QuickWindow(continuing: session, in: window))
@@ -10767,7 +10788,7 @@ extension EnhancementWorkbenchController {
               targetFrontmost, fpsOutputObservable, outputWindow?.alphaValue == 1,
               lastStats["sourceGeneration"] as? UInt64 == capture.currentGeneration,
               lastStats["configVersion"] as? UInt64 == plan.configVersion else { outcome?.pause(); return }
-        guard let result = outcome?.observe(lastStats, receipt: lastStatsReceipt, now: ProcessInfo.processInfo.systemUptime,
+        guard let result = outcome?.observe(lastStats, receipt: lastStatsReceipt,
                                             automatic: applied.usesAutomaticVideoCadence) else { return }
         // Once the picture moves, the start still owes its result.
         if result != .still { outcome = nil }

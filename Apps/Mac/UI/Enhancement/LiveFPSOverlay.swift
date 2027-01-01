@@ -316,10 +316,10 @@ struct LiveOutcome {
     }
 
     /// Call while the output is visible. Returns each result once.
-    mutating func observe(_ stats: [String: Any], receipt: TimeInterval, now: TimeInterval, automatic: Bool) -> Result? {
-        // The counters belong to the moment they arrived. None arrive while nothing is captured.
-        let time = now - receipt >= 1 ? now : receipt
+    mutating func observe(_ stats: [String: Any], receipt time: TimeInterval, automatic: Bool) -> Result? {
+        // The counters belong to the moment they arrived. Across a gap they describe neither side.
         guard time > last else { return nil }
+        if time - last > 1 { first = nil }
         last = time
         // Without presentation times nothing can be counted.
         guard stats["outputPresentationUntimed"] as? Bool != true else { pause(); return nil }
@@ -328,11 +328,11 @@ struct LiveOutcome {
                             planned: count("epochScheduled") - count("epochStaticHoldPhases"),
                             late: count("epochDeadline") + count("epochTurnedAway"))
         let current = "\(count("sourceGeneration")):\(count("configVersion")):\(count("measurementEpoch"))"
-        if current != key { key = current; first = nil }
+        if current != key { key = current; first = nil; flat = 0 }
         if began == nil { began = time; ready = time + 1 }
         // Until a movie's rate is found, its frames are spaced more coarsely.
         let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
-        if automatic, source != self.source { first = nil; ready = max(ready, time + 0.5) }
+        if automatic, source != self.source { first = nil; flat = 0; ready = max(ready, time + 0.5) }
         self.source = source
         guard let start = first, sample.original >= start.original, sample.synthetic >= start.synthetic else {
             if time >= ready { first = sample }
@@ -353,10 +353,8 @@ struct LiveOutcome {
             return reportedStill ? nil : .still
         }
         let display = Int((stats["displayRefreshHz"] as? Double ?? 0).rounded())
-        if LiveFPSOverlay.native(stats) {
-            let fps = source ?? display
-            return fps > 0 ? .enough(fps, fillsDisplay: display > 0 && fps >= display - 1) : nil
-        }
+        func enough(_ fps: Int) -> Result { .enough(fps, fillsDisplay: display > 0 && fps >= display - 1) }
+        if LiveFPSOverlay.native(stats) { return source.map(enough) }
         if let source {
             if added > 0, shown > source { return .raised(from: source, to: shown) }
         } else {
@@ -367,11 +365,12 @@ struct LiveOutcome {
         // One slow stretch can be the engine warming up.
         flat += 1
         guard flat >= 2 else { return nil }
-        if stats["rateBudgetLimit"] as? String == "compute" || stats["rateBudgetPassthrough"] as? Bool == true ||
-            (planned >= 24 && (sample.late - start.late) * 2 >= planned) { return .behind }
+        let overloaded = stats["rateBudgetLimit"] as? String == "compute" || stats["rateBudgetPassthrough"] as? Bool == true ||
+            (planned >= 24 && (sample.late - start.late) * 2 >= planned)
+        if added > 0 { return overloaded || source != nil ? .added(added, to: shown) : nil }
+        if overloaded { return .behind }
         // Small changes, such as a cursor, add nothing on a Mac that keeps up well.
-        guard let source, source >= 24, added == 0 else { return nil }
-        return .enough(source, fillsDisplay: display > 0 && source >= display - 1)
+        return source.flatMap { $0 >= 24 ? enough($0) : nil }
     }
 }
 

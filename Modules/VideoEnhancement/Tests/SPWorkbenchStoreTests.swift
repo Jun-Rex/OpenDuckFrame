@@ -37,7 +37,7 @@ private func outcomes(_ stats: [String: Any], original: Double, synthetic: Doubl
   var counted = stats
   counted["epochPhysicalSource"] = Int(original * t); counted["epochPhysicalSynthetic"] = Int(synthetic * t)
   counted["epochScheduled"] = Int(planned * t); counted["epochDeadline"] = Int(late * t)
-  if let result = outcome.observe(counted, receipt: receipt, now: now, automatic: automatic) { results.append(result) }
+  if let result = outcome.observe(counted, receipt: receipt, automatic: automatic) { results.append(result) }
  }
  return results
 }
@@ -79,6 +79,14 @@ private func checkOutcomes() {
  precondition(outcomes(heavy, original: 24, synthetic: 0, planned: 36).first == .behind)
  precondition(outcomes(movie, original: 24, synthetic: 0, planned: 36, late: 30).first == .behind)
  precondition(outcomes(movie, original: 2, synthetic: 0, planned: 36, late: 36).first == .behind)
+ // Some frames were added without a net gain. That isn't "nothing".
+ if case let .added(count, to) = outcomes(game, original: 54, synthetic: 6, planned: 60, late: 54, automatic: false).first { precondition(abs(count - 6) <= 1 && abs(to - 60) <= 1) }
+ else { preconditionFailure("A few added frames") }
+ // Unknown original rate: never pass off the display's as the picture's.
+ var unknown: [String: Any] = ["nativeBudgetActive": true, "displayRefreshHz": 120.0]
+ precondition(outcomes(unknown, original: 60, synthetic: 0, automatic: false).isEmpty)
+ unknown["overlayInputEstimateFPS"] = 60.0
+ precondition(outcomes(unknown, original: 60, synthetic: 0, automatic: false).first == .enough(60, fillsDisplay: false))
  // Nothing is claimed without presentation times.
  var untimed = movie
  untimed["outputPresentationUntimed"] = true
@@ -87,16 +95,20 @@ private func checkOutcomes() {
  var outcome = LiveOutcome()
  func at(_ t: Double, _ shown: Int, fps: Int = 24, config: UInt64 = 1) -> LiveOutcome.Result? {
   outcome.observe(["automaticVideoCadence": true, "detectedVideoFPS": fps, "displayRefreshHz": 120.0, "configVersion": config,
-                   "epochPhysicalSource": 0, "epochPhysicalSynthetic": shown], receipt: t, now: t, automatic: true)
+                   "epochPhysicalSource": 0, "epochPhysicalSynthetic": shown], receipt: t, automatic: true)
  }
  precondition(at(1, 0) == nil && at(2, 30) == nil)
  outcome.pause()
- precondition(at(10, 30) == nil && at(11, 60) == nil && at(12.9, 117) == nil)
- precondition(at(13, 0, config: 2) == nil && at(14.9, 57, config: 2) == nil)
+ precondition(at(10, 30) == nil && at(11, 60) == nil && at(12, 90) == nil && at(12.9, 117) == nil)
+ precondition(at(13, 0, config: 2) == nil && at(14, 30, config: 2) == nil && at(14.9, 57, config: 2) == nil)
  precondition(at(15, 60, config: 2) == .raised(from: 24, to: 30))
+ // Nor does a stretch without news.
  outcome = LiveOutcome()
- precondition(at(1, 0, fps: 0) == nil && at(2, 80, fps: 0) == nil && at(3.8, 224, fps: 0) == nil && at(3.9, 232) == nil)
- precondition(at(4.4, 272) == nil && at(6.3, 500) == nil && at(6.4, 512) == .raised(from: 24, to: 120))
+ precondition(at(1, 0) == nil && at(2, 60) == nil && at(3, 120) == nil && at(4.5, 120) == nil && at(5.5, 180) == nil)
+ precondition(at(6.5, 240) == .raised(from: 24, to: 60))
+ outcome = LiveOutcome()
+ precondition(at(1, 0, fps: 0) == nil && at(2, 80, fps: 0) == nil && at(3, 160, fps: 0) == nil && at(3.8, 224, fps: 0) == nil && at(3.9, 232) == nil)
+ precondition(at(4.4, 272) == nil && at(5.4, 392) == nil && at(6.3, 500) == nil && at(6.4, 512) == .raised(from: 24, to: 120))
  for result in [LiveOutcome.Result.raised(from: 24, to: 60), .added(30, to: 60), .enough(60, fillsDisplay: true),
                 .enough(60, fillsDisplay: false), .still, .behind] {
   for window in [true, false] {
@@ -641,6 +653,7 @@ private func checkOutcomes() {
   unselectedWindow.quickReturnName = "Chrome"
   unselectedWindow.refreshActions()
   precondition(unselectedWindow.statusLabel.stringValue == "Continues when you return to Chrome")
+  precondition(unselectedWindow.stopButton?.isHidden == false && unselectedWindow.stopButton?.title == "Stop Enhancement")
   unselectedWindow.quickReturnName = nil
   unselectedWindow.quickWindowKey = nil
   unselectedWindow.refreshActions()
