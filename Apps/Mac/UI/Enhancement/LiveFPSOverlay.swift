@@ -270,8 +270,8 @@ struct LiveOutcome {
     enum Result: Equatable {
         case raised(from: Int, to: Int)
         case added(Int, to: Int)
-        /// The picture already moves as often as this display can show.
-        case native(Int)
+        /// Nothing to add: the picture already fills the display, or the chosen settings add no more.
+        case enough(Int, fillsDisplay: Bool)
         case still
         case behind
 
@@ -281,8 +281,10 @@ struct LiveOutcome {
                 return chinese ? "已从每秒 \(from) 帧补到 \(to) 帧" : "Raised from \(from) to \(to) FPS"
             case let .added(count, to):
                 return chinese ? "每秒补了 \(count) 帧，现在每秒 \(to) 帧" : "Adding \(count) frames per second, now \(to) FPS"
-            case let .native(fps):
-                return chinese ? "画面本来就有每秒 \(fps) 帧，在这块屏幕上不用再补" : "Already \(fps) FPS. Nothing to add on this display"
+            case .enough(let fps, true):
+                return chinese ? "画面本来就有每秒 \(fps) 帧，已到屏幕上限，不用补" : "Already \(fps) FPS, as much as this display shows"
+            case .enough(let fps, false):
+                return chinese ? "画面本来就有每秒 \(fps) 帧，按现在的设置不用再补" : "Already \(fps) FPS. These settings add no more"
             case .still:
                 return chinese ? "画面现在没在动，动起来就会补帧" : "Nothing is moving yet. Frames are added once it does"
             case .behind where window:
@@ -294,77 +296,82 @@ struct LiveOutcome {
         }
     }
 
-    private struct Sample { let time: TimeInterval, captured: Int, original: Int, synthetic: Int, planned: Int, late: Int }
+    private struct Sample { let time: TimeInterval, original: Int, synthetic: Int, planned: Int, late: Int }
     private var key = ""
+    /// Since the output appeared, or since the picture last stood still.
     private var began: TimeInterval?
     /// Measure only from here on, once the queue is full and the movie rate is known.
     private var ready: TimeInterval = 0
     private var source: Int?
     private var first: Sample?
-    private var short = 0
+    private var last: TimeInterval = 0
+    private var flat = 0
     private var reportedStill = false
 
     /// The output is hidden. Frames from before and after never share one measurement.
     mutating func pause() {
         began = nil
         first = nil
-        short = 0
+        flat = 0
     }
 
     /// Call while the output is visible. Returns each result once.
-    mutating func observe(_ stats: [String: Any], now: TimeInterval, automatic: Bool) -> Result? {
-        func count(_ key: String) -> Int { (stats[key] as? NSNumber)?.intValue ?? 0 }
-        let current = "\(count("sourceGeneration")):\(count("configVersion")):\(count("measurementEpoch"))"
-        let sample = Sample(time: now, captured: count("complete"), original: count("epochPhysicalSource"),
-                            synthetic: count("epochPhysicalSynthetic"),
-                            planned: count("epochScheduled") - count("epochStaticHoldPhases"),
-                            late: count("epochDeadline") + count("epochTurnedAway"))
+    mutating func observe(_ stats: [String: Any], receipt: TimeInterval, now: TimeInterval, automatic: Bool) -> Result? {
+        // The counters belong to the moment they arrived. None arrive while nothing is captured.
+        let time = now - receipt >= 1 ? now : receipt
+        guard time > last else { return nil }
+        last = time
         // Without presentation times nothing can be counted.
         guard stats["outputPresentationUntimed"] as? Bool != true else { pause(); return nil }
-        let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
+        func count(_ key: String) -> Int { (stats[key] as? NSNumber)?.intValue ?? 0 }
+        let sample = Sample(time: time, original: count("epochPhysicalSource"), synthetic: count("epochPhysicalSynthetic"),
+                            planned: count("epochScheduled") - count("epochStaticHoldPhases"),
+                            late: count("epochDeadline") + count("epochTurnedAway"))
+        let current = "\(count("sourceGeneration")):\(count("configVersion")):\(count("measurementEpoch"))"
         if current != key { key = current; first = nil }
-        if began == nil { began = now; ready = now + 1 }
+        if began == nil { began = time; ready = time + 1 }
         // Until a movie's rate is found, its frames are spaced more coarsely.
-        if automatic, source != self.source { first = nil; ready = max(ready, now + 0.5) }
+        let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
+        if automatic, source != self.source { first = nil; ready = max(ready, time + 0.5) }
         self.source = source
-        guard let start = first, sample.captured >= start.captured, sample.original >= start.original,
-              sample.synthetic >= start.synthetic else {
-            if now >= ready { first = sample }
+        guard let start = first, sample.original >= start.original, sample.synthetic >= start.synthetic else {
+            if time >= ready { first = sample }
             return nil
         }
-        let seconds = now - start.time
-        guard seconds >= 2 else { return nil }
+        let seconds = time - start.time
+        guard seconds >= 2, let began else { return nil }
         first = sample
         func rate(_ count: Int) -> Int { Int((Double(count) / seconds).rounded()) }
-        let captured = rate(sample.captured - start.captured), added = rate(sample.synthetic - start.synthetic)
-        var shown = rate(sample.original - start.original + sample.synthetic - start.synthetic)
-        let display = Int((stats["displayRefreshHz"] as? Double ?? 0).rounded())
-        // The period can begin and end between two frames.
-        if display > 0, abs(shown - display) <= 1 { shown = display }
+        let added = rate(sample.synthetic - start.synthetic)
+        let shown = rate(sample.original - start.original + sample.synthetic - start.synthetic)
+        let planned = sample.planned - start.planned
 
-        guard max(captured, shown) >= 5 else {
-            short = 0
+        guard shown >= 5 || rate(planned) >= 10 else {
+            flat = 0
+            self.began = time
             defer { reportedStill = true }
             return reportedStill ? nil : .still
         }
+        let display = Int((stats["displayRefreshHz"] as? Double ?? 0).rounded())
         if LiveFPSOverlay.native(stats) {
             let fps = source ?? display
-            return fps > 0 ? .native(fps) : nil
+            return fps > 0 ? .enough(fps, fillsDisplay: display > 0 && fps >= display - 1) : nil
         }
-        if let source, added > 0, shown >= source + max(2, source / 10) { return .raised(from: source, to: shown) }
-        if source == nil {
-            let detecting = automatic && !LiveFPSOverlay.usingCaptureTiming(stats)
-            if detecting, let began, now - began < 12 { return nil }
+        if let source {
+            if added > 0, shown > source { return .raised(from: source, to: shown) }
+        } else {
+            // Finding a movie's rate takes a few seconds. Some pictures never have one.
+            guard !automatic || time - began >= 6 else { return nil }
             if added >= 5 { return .added(added, to: shown) }
-            if detecting { return nil }
         }
-        // Small changes, such as a cursor, can add nothing on a Mac that keeps up well.
-        let planned = sample.planned - start.planned
-        guard stats["rateBudgetLimit"] as? String == "compute" || stats["rateBudgetPassthrough"] as? Bool == true ||
-            (planned >= 24 && (sample.late - start.late) * 2 >= planned) else { short = 0; return nil }
         // One slow stretch can be the engine warming up.
-        short += 1
-        return short >= 2 ? .behind : nil
+        flat += 1
+        guard flat >= 2 else { return nil }
+        if stats["rateBudgetLimit"] as? String == "compute" || stats["rateBudgetPassthrough"] as? Bool == true ||
+            (planned >= 24 && (sample.late - start.late) * 2 >= planned) { return .behind }
+        // Small changes, such as a cursor, add nothing on a Mac that keeps up well.
+        guard let source, source >= 24, added == 0 else { return nil }
+        return .enough(source, fillsDisplay: display > 0 && source >= display - 1)
     }
 }
 

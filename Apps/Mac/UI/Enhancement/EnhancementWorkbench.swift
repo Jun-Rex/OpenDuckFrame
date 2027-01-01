@@ -1974,10 +1974,14 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     private var quickWindow: QuickWindow?
     private var lastQuickGeneration: UInt64?
     /// The window the shortcut session left. Coming back to it continues the session.
-    private var quickReturn: (id: CGWindowID, owner: pid_t, outcome: LiveOutcome?)?
+    private var quickReturn: (session: QuickWindow, outcome: LiveOutcome?)?
     private var quickReturnCheck: TimeInterval = 0
     /// Set while a start still owes its result.
     private var outcome: LiveOutcome?
+    private var reportsPlan = false
+    /// A start made here whose picture has not been on screen yet, because this window is in front.
+    private var awaitingView = false
+    private weak var pictureNotice: NSPanel?
     private var quickNotice: NSPanel?
     private weak var viewerStopButton: NSButton?
     private var targetHUD: NSPanel?
@@ -4390,6 +4394,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func endPreviousSource() {
+        quickReturn = nil
 #if !SP_APP_STORE
         SPActivityPrivacy.shared?.resetPerformanceDraft()
 #endif
@@ -4413,8 +4418,6 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     }
 
     private func startSelectedCapture(filter: SCContentFilter, selection: CaptureSelection) {
-        // Choosing a source by hand replaces the window the shortcut session would return to.
-        if quickWindow == nil, autoPrevious == nil { quickReturn = nil }
         revokeGameInput()
         gameSourceChanging = true
         capture.start(filter: filter, selection: selection)
@@ -5115,11 +5118,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     WorkbenchRate.liveInput(lastStats, automatic: true) == nil))
                 let native = current && (lastStats["nativeBudgetActive"] as? Bool == true
                     || lastStats["rateEffectiveMultiplier"] as? Int == 1)
-                // The result is drawn over the source, which is behind this window for now.
-                let hidden = targetFrontmost ? nil : profile.sourceKind == "window"
-                    ? EnhancementText.t("On. Switch to \(selectedAppName) to see it", "已开启，切到 \(selectedAppName) 看效果")
-                    : EnhancementText.t("On. Switch to your video to see it", "已开启，切到要看的画面看效果")
-                if current && lastStats["gameScalePaused"] as? Bool == true {
+                if awaitingView {
+                    statusLabel.stringValue = profile.sourceKind == "window"
+                        ? EnhancementText.t("On. Switch to \(selectedAppName) to see it", "已开启，切到 \(selectedAppName) 看效果")
+                        : EnhancementText.t("On. Switch to your video to see it", "已开启，切到要看的画面看效果")
+                } else if current && lastStats["gameScalePaused"] as? Bool == true {
                     statusLabel.stringValue = EnhancementText.gameOriginalSize
                 } else if plan.sourceDetailPreserved {
                     statusLabel.stringValue = EnhancementText.originalSizeStatus(
@@ -5130,7 +5133,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                         : plan.interpolationActive && !native ? EnhancementText.t("Frame generation", "正在补帧") : ""
                     statusLabel.stringValue = [frames, scaler].filter { !$0.isEmpty }.joined(separator: " · ")
                 } else if current && detecting {
-                    statusLabel.stringValue = hidden ?? EnhancementText.t("Detecting frame rate…", "正在识别帧率…")
+                    statusLabel.stringValue = EnhancementText.t("Detecting frame rate…", "正在识别帧率…")
                 } else if current && plan.interpolationActive && !native,
                           lastStats["favorsLatency"] as? Bool == true,
                           let requested = lastStats["rateRequestedMultiplier"] as? Int, (3...4).contains(requested),
@@ -5153,7 +5156,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     statusLabel.stringValue = plan.scaleActive
                         ? ScalerSelection.status(EnhancementText.t("Generating frames and upscaling", "正在补帧和超分"),
                                                  running: plan.scaleEngineID, chosen: applied.selectedScaler)
-                        : hidden ?? EnhancementText.t("Frame generation on", "正在补帧")
+                        : EnhancementText.t("Frame generation on", "正在补帧")
                 } else if current && plan.scaleActive {
                     statusLabel.stringValue = ScalerSelection.status(EnhancementText.t("Upscaling", "正在超分"),
                                                                      running: plan.scaleEngineID, chosen: applied.selectedScaler)
@@ -5603,6 +5606,11 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 self.pendingSourceGeneration = nil
                 self.liveApplyFailure = ""
                 self.failure = nil
+                if self.reportsPlan {
+                    self.outcome = pending.interpolationEnabled ? LiveOutcome() : nil
+                    self.awaitingView = true
+                    self.reportsPlan = false
+                } else if self.autoPrevious != nil { self.outcome = nil }
                 if self.quickWindow == nil, !self.appRules.paused, let rule = self.appRules.rule(for: self.activeSourceBundle),
                    self.selectedAppIsMemorable, pending.hasEnhancement {
                     let updated = AppRule(bundle: rule.bundle, name: rule.name, profile: pending)
@@ -5643,6 +5651,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     self.showQuickNotice(message, duration: 6)
                     return
                 }
+                self.reportsPlan = false
                 self.liveApplyFailure = message
                 self.statusLabel.stringValue = self.liveApplyFailure
                 self.statusLabel.textColor = .systemRed
@@ -5677,6 +5686,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 }
             }
             panel.alphaValue = 1
+            self.awaitingView = false
             self.recordPlanEvent("reveal_alpha_1")
             self.outputPreview.refreshVisibilitySnapshot()
             self.outputWarmupStartedAt = 0
@@ -5739,6 +5749,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             let revision = capture?.selectionRevision
             DispatchQueue.main.async {
                 guard let self, self.capture.selectionRevision == revision, self.quickWindow?.restore == nil else { return }
+                // Another source chosen by hand replaces the window the shortcut session would return to.
+                if self.quickWindow == nil, self.autoPrevious == nil { self.quickReturn = nil }
                 if bundle == AppWindow.iina && self.capture.target == nil { return }
                 if self.profile.sourceKind == "file" { self.endPreviousSource() }
 #if !SP_APP_STORE
@@ -5787,7 +5799,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     if failed { self.stopQuickWindow(message) }
                     return
                 }
-                if failed { self.cancelCountdown() }
+                if failed { self.cancelCountdown(); self.outcome = nil }
                 // A stream-start acknowledgement can arrive after engine preparation or a warning.
                 let started = !failed && (text == "正在捕获" || text == "正在捕获（BGRA，将转换）")
                 if !started || (self.capture.running && !self.capture.paused && !self.isEnhancing
@@ -5827,7 +5839,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
     @objc private func applicationEnded(_ note: Notification) {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         appWatch.processEnded(app.processIdentifier)
-        if quickReturn?.owner == app.processIdentifier { forgetQuickReturn() }
+        if quickReturn?.session.owner == app.processIdentifier { forgetQuickReturn() }
     }
 
     @objc private func foregroundApplicationChanged(_ note: Notification) {
@@ -5836,7 +5848,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 leaveQuickWindow()
                 return
             }
-            if app.processIdentifier == quickReturn?.owner {
+            if app.processIdentifier == quickReturn?.session.owner {
                 quickReturnCheck = 0
                 resumeQuickWindow()
             }
@@ -7003,7 +7015,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         // picker/source callback may arrive on main after this action returns.
         processor.adoptSourceGeneration(capture.currentGeneration)
         placeOutput()
-        if reports { outcome = LiveOutcome() }
+        reportsPlan = reports
         pendingApply = snapshot
         liveApplyFailure = ""
         pendingSourceGeneration = capture.currentGeneration
@@ -7051,6 +7063,8 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         quickWindow = nil
         quickNotice?.orderOut(nil)
         outcome = nil
+        reportsPlan = false
+        awaitingView = false
         let previous = autoPrevious
         cancelAppWatch(stopping: suppressAuto ? selectedAppWindow : nil)
         autoPrevious = nil
@@ -8907,7 +8921,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             return
         }
         guard processor.resolvedPlan.unavailableReason.isEmpty,
-              statusLabel.textColor != .systemRed, statusLabel.textColor != .systemOrange else { return }
+              statusLabel.textColor != .systemRed, statusLabel.textColor != .systemOrange, !awaitingView else { return }
         let active = runtime["active"] as? Bool == true
         let reason = EnhancementText.runtime((runtime["reason"] as? String) ?? "")
         let message = reason.isEmpty
@@ -9846,7 +9860,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
         exitShortcut.setActive(capture.running && isEnhancing)
         let state = targetWindowState(target)
         if let session = quickWindow {
-            guard state.exists else { stopQuickWindow(); return }
+            guard state.exists || session.id != session.home else { stopQuickWindow(); return }
             guard state.front, state.onscreen else { leaveQuickWindow(); return }
             if !session.submitted, capture.running, capture.latestFrameGeometrySnapshot() != nil {
                 session.submitted = true
@@ -9892,6 +9906,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             let reason = !capture.running ? "capture_not_running" : (capture.paused ? "paused" : (!targetReady ? targetDecisionReason : "geometry_unavailable"))
             outputHiddenReason = reason; hudHiddenReason = reason
             if outputWindow?.isVisible == true { outputWarmupToken &+= 1 }
+            pictureNotice?.orderOut(nil)
             outputWindow?.orderOut(nil); targetHUD?.orderOut(nil); targetCountdownHUD?.orderOut(nil)
             outputPreview.refreshVisibilitySnapshot()
             return
@@ -10387,7 +10402,10 @@ extension EnhancementWorkbenchController: NSMenuDelegate {
     @objc private func stopFromStatusMenu() {
         if let quickWindow { endQuickWindow(quickWindow) } else { stop() }
     }
-    @objc private func forgetQuickReturnFromStatusMenu() { forgetQuickReturn() }
+    @objc private func forgetQuickReturnFromStatusMenu() {
+        if let session = quickReturn?.session { holdAutomaticStart(for: session) }
+        forgetQuickReturn()
+    }
 
     private var autoStatusText: String {
         let title = EnhancementText.t("Auto Enhance", "自动增强")
@@ -10539,6 +10557,9 @@ extension EnhancementWorkbenchController {
     @MainActor private final class QuickWindow {
         let owner: pid_t
         let id: CGWindowID
+        /// Where the shortcut was pressed. Safari shows a fullscreen video in a second window, made later than any other.
+        let home: CGWindowID
+        private let newest: CGWindowID
         var target: CaptureTarget { .window(id: id, owner: owner) }
         let start = ProcessInfo.processInfo.systemUptime
         /// The user came back to a window this shortcut was already on for.
@@ -10546,11 +10567,28 @@ extension EnhancementWorkbenchController {
         var restore: (() -> Void)?
         var submitted = false
         var visible = false
+        var reassured = false
 
-        init(_ window: TargetOverlayPolicy.WindowMetadata, resuming: Bool) {
-            owner = window.owner
-            id = window.id
-            self.resuming = resuming
+        init(_ window: TargetOverlayPolicy.WindowMetadata) {
+            (owner, id, home, resuming) = (window.owner, window.id, window.id, false)
+            let all = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+            newest = all.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }.max() ?? .max
+        }
+
+        init(continuing session: QuickWindow, in window: CGWindowID) {
+            (owner, id, home, newest, resuming) = (session.owner, window, session.home, session.newest, true)
+        }
+
+        func fullscreenVideo() -> CGWindowID? {
+            guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+                  let front = TargetOverlayPolicy.focusedWindow(list, frontPID: owner, ownPID: ProcessInfo.processInfo.processIdentifier,
+                                                                minimumSize: CGSize(width: 100, height: 80), displays: TargetOverlayPolicy.displayBounds),
+                  front.id > newest, TargetOverlayPolicy.displayBounds.contains(where: {
+                      // Beside a notch the picture starts below it.
+                      abs(front.bounds.minX - $0.minX) <= 1 && abs(front.bounds.width - $0.width) <= 1 &&
+                          abs(front.bounds.maxY - $0.maxY) <= 1 && front.bounds.minY - $0.minY <= 50
+                  }) else { return nil }
+            return front.id
         }
 
         static func focused() -> TargetOverlayPolicy.WindowMetadata? {
@@ -10579,8 +10617,9 @@ extension EnhancementWorkbenchController {
 
     private func toggleQuickWindow() {
         if let session = quickWindow {
-            // Pressing again out of habit right after coming back asks for it on, which it already is.
-            if session.resuming && (!session.visible || ProcessInfo.processInfo.systemUptime - session.start < 1.5) {
+            // Pressing out of habit right after coming back asks for it on, which it already is. Once more stops it.
+            if session.resuming, !session.reassured, !session.visible || ProcessInfo.processInfo.systemUptime - session.start < 1.5 {
+                session.reassured = true
                 showQuickNotice(resumedNotice)
             } else { endQuickWindow(session) }
             return
@@ -10600,18 +10639,16 @@ extension EnhancementWorkbenchController {
         quickReturn = nil
         recordPlanEvent("quick_window_pressed")
         showQuickNotice(EnhancementText.t("Starting frame generation…", "正在开启窗口补帧…"))
-        startQuickWindow(front)
+        outcome = LiveOutcome()
+        startQuickWindow(QuickWindow(front))
     }
 
     private var quickWindowUnavailable: String {
         EnhancementText.t("Select a window and try again.", "请切到要补帧的窗口再试")
     }
 
-    private func startQuickWindow(_ front: TargetOverlayPolicy.WindowMetadata) {
-        let session = QuickWindow(front, resuming: quickReturn != nil)
+    private func startQuickWindow(_ session: QuickWindow) {
         let revision = capture.selectionRevision
-        // Continuing a session only reports what the first part still owed.
-        if let quickReturn { outcome = quickReturn.outcome } else { outcome = LiveOutcome() }
         quickReturn = nil
         quickWindow = session
         appWatch.cancel()
@@ -10621,8 +10658,9 @@ extension EnhancementWorkbenchController {
                   case let .success(content) = result,
                   let window = content.windows.first(where: {
                       $0.windowID == session.id && $0.owningApplication?.processID == session.owner && $0.isOnScreen
-                  }), session.matchesForeground(), let restoreSelection = self.capture.preserveIdleSelection() else {
-                if session.resuming, !session.matchesForeground() { self.leaveQuickWindow() }
+                  }), session.resuming ? self.targetWindowState(session.target).front : session.matchesForeground(),
+                  let restoreSelection = self.capture.preserveIdleSelection() else {
+                if session.resuming, !self.targetWindowState(session.target).front { self.leaveQuickWindow() }
                 else { self.stopQuickWindow(self.quickWindowUnavailable) }
                 return
             }
@@ -10663,10 +10701,14 @@ extension EnhancementWorkbenchController {
             + (quickWindowKey.map { EnhancementText.t(" · \($0) to stop", " · 再按 \($0) 停止") } ?? "")
     }
 
+    /// A remembered app must not start by itself on a window whose session was just stopped or left.
+    private func holdAutomaticStart(for session: QuickWindow) {
+        guard let bundle = NSRunningApplication(processIdentifier: session.owner)?.bundleIdentifier else { return }
+        cancelAppWatch(stopping: AppWindow(id: session.home, pid: session.owner, bundle: bundle))
+    }
+
     private func endQuickWindow(_ session: QuickWindow) {
-        if session.restore == nil, let bundle = NSRunningApplication(processIdentifier: session.owner)?.bundleIdentifier {
-            cancelAppWatch(stopping: AppWindow(id: session.id, pid: session.owner, bundle: bundle))
-        }
+        if session.restore == nil { holdAutomaticStart(for: session) }
         stopQuickWindow(session.visible ? EnhancementText.t("Frame generation off", "窗口补帧已停止")
                                        : EnhancementText.t("Cancelled", "已取消补帧"))
     }
@@ -10674,15 +10716,17 @@ extension EnhancementWorkbenchController {
     /// Another window came to the front. Nothing keeps running behind it, and coming back continues.
     private func leaveQuickWindow() {
         guard let session = quickWindow else { return }
+        if session.restore == nil { holdAutomaticStart(for: session) }
         let owed = outcome
         stopQuickWindow()
-        quickReturn = (session.id, session.owner, owed)
-        quickReturnCheck = 0
+        session.restore = nil
+        quickReturn = (session, owed)
+        quickReturnCheck = ProcessInfo.processInfo.systemUptime + 0.6
         refreshActions()
     }
 
     private var quickReturnName: String? {
-        quickReturn.map { NSRunningApplication(processIdentifier: $0.owner)?.localizedName ?? EnhancementText.t("the window", "原来的窗口") }
+        quickReturn.map { NSRunningApplication(processIdentifier: $0.session.owner)?.localizedName ?? EnhancementText.t("the window", "原来的窗口") }
     }
 
     private func forgetQuickReturn() {
@@ -10694,19 +10738,25 @@ extension EnhancementWorkbenchController {
     }
 
     private func resumeQuickWindow() {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard let back = quickReturn, quickWindow == nil, now >= quickReturnCheck,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == back.owner else { return }
+        let now = ProcessInfo.processInfo.systemUptime, own = ProcessInfo.processInfo.processIdentifier
+        guard let (session, owed) = quickReturn, quickWindow == nil, now >= quickReturnCheck,
+              let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front == session.owner || front == own else { return }
         quickReturnCheck = now + 0.6
+        let home = CaptureTarget.window(id: session.home, owner: session.owner)
         // A remembered app can start by itself on the same window. From then on its own rules apply.
-        if capture.running, capture.target == .window(id: back.id, owner: back.owner) { quickReturn = nil; return }
+        if capture.running, capture.target == home { quickReturn = nil; return }
         guard canStartQuickWindow, ScreenCapturePermission.shared.hasAccess else { return }
-        if let front = QuickWindow.focused(), front.id == back.id {
-            startQuickWindow(front)
-        } else if let all = TargetOverlayPolicy.targetRecords(id: back.id, read: { CGWindowListCopyWindowInfo($0, $1) as? [[String: Any]] }),
-                  !all.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == back.id }) {
-            forgetQuickReturn()
+        // The same test that ends a session, so the two never disagree.
+        let state = targetWindowState(home)
+        guard state.exists else {
+            if targetDecisionReason != "window_list_unavailable" { forgetQuickReturn() }
+            return
         }
+        guard front == session.owner,
+              let window = state.onscreen ? (state.front ? session.home : nil) : session.fullscreenVideo() else { return }
+        // Continuing only reports what the first part still owed.
+        outcome = owed
+        startQuickWindow(QuickWindow(continuing: session, in: window))
     }
 
     /// Show what the start did, over the picture it did it to.
@@ -10717,7 +10767,7 @@ extension EnhancementWorkbenchController {
               targetFrontmost, fpsOutputObservable, outputWindow?.alphaValue == 1,
               lastStats["sourceGeneration"] as? UInt64 == capture.currentGeneration,
               lastStats["configVersion"] as? UInt64 == plan.configVersion else { outcome?.pause(); return }
-        guard let result = outcome?.observe(lastStats, now: ProcessInfo.processInfo.systemUptime,
+        guard let result = outcome?.observe(lastStats, receipt: lastStatsReceipt, now: ProcessInfo.processInfo.systemUptime,
                                             automatic: applied.usesAutomaticVideoCadence) else { return }
         // Once the picture moves, the start still owes its result.
         if result != .still { outcome = nil }
@@ -10746,7 +10796,7 @@ extension EnhancementWorkbenchController {
         label.alignment = .center
         label.lineBreakMode = .byTruncatingTail
         // Over the enhanced picture, where the user is looking. Without one, at the top of the screen.
-        let source = capture.running && targetFrontmost ? targetFrame : .zero
+        let source = capture.running && outputWindow?.isVisible == true ? outputWindow?.frame ?? .zero : .zero
         let area = source.isEmpty ? screen.visibleFrame
             : (NSScreen.screens.first { $0.frame.contains(NSPoint(x: source.midX, y: source.midY)) } ?? screen).visibleFrame
         let width = min(area.width - 32, ceil(label.fittingSize.width) + 32)
@@ -10767,6 +10817,7 @@ extension EnhancementWorkbenchController {
         panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: 36)), display: false)
         panel.orderFrontRegardless()
         quickNotice = panel
+        pictureNotice = source.isEmpty ? nil : panel
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak panel] in
             guard let self, self.quickNotice === panel else { return }
             panel?.orderOut(nil)
