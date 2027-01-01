@@ -75,7 +75,10 @@ Continuous caching is always on. Profiles saved with RIFE 4.25 use ODF-VFI.
    can be at most five times its source rate.
 3. While OpenDuckFrame runs in the background, press **⌃⇧A** in the video
    window to start frame generation without a countdown. Press again to cancel
-   or stop. Switching apps ends this shortcut session. A browser tab change may
+   or stop. After a few seconds a note over the picture tells you the measured
+   result, such as 24 to 60 FPS, or why nothing was added. Leaving the window
+   stops the work, and coming back to it continues by itself until you press the
+   shortcut again. A browser tab change may
    keep the same window, so stop first. **Workbench → Window → Window shortcut** lets you
    change or disable the key. The separate stop shortcut still works.
    The duck in the menu bar offers the same action for the front window.

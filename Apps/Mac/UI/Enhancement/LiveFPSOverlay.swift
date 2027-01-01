@@ -102,7 +102,7 @@ enum LiveFPSOverlay {
         return stats["rateRequestedMultiplier"] as? Int ?? stats["rateMultiplier"] as? Int ?? 0
     }
 
-    private static func native(_ stats: [String: Any]) -> Bool {
+    fileprivate static func native(_ stats: [String: Any]) -> Bool {
         stats["nativeBudgetActive"] as? Bool == true ||
             (stats["rateBudgetLimit"] as? String == "display" && stats["rateEffectiveMultiplier"] as? Int == 1)
     }
@@ -261,6 +261,121 @@ struct LiveHealth {
         case nil: break
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// What a start did to the picture, counted from frames that reached the screen.
+/// The requested rate is never reported as a result.
+struct LiveOutcome {
+    enum Result: Equatable {
+        case raised(from: Int, to: Int)
+        case added(Int, to: Int)
+        /// Nothing to add: the picture already fills the display, or the chosen settings add no more.
+        case enough(Int, fillsDisplay: Bool)
+        case still
+        case behind
+
+        func text(window: Bool, chinese: Bool) -> String {
+            switch self {
+            case let .raised(from, to):
+                return chinese ? "已从每秒 \(from) 帧补到 \(to) 帧" : "Raised from \(from) to \(to) FPS"
+            case let .added(count, to):
+                return chinese ? "每秒补了 \(count) 帧，现在每秒 \(to) 帧" : "Adding \(count) frames per second, now \(to) FPS"
+            case .enough(let fps, true):
+                return chinese ? "画面本来就有每秒 \(fps) 帧，已到屏幕上限，不用补" : "Already \(fps) FPS, as much as this display shows"
+            case .enough(let fps, false):
+                return chinese ? "画面本来就有每秒 \(fps) 帧，按现在的设置不用再补" : "Already \(fps) FPS. These settings add no more"
+            case .still:
+                return chinese ? "画面现在没在动，动起来就会补帧" : "Nothing is moving yet. Frames are added once it does"
+            case .behind where window:
+                return chinese ? "这台 Mac 忙不过来，没能补上，把窗口调小再试" : "This Mac can't keep up, so nothing was added. Try a smaller window"
+            case .behind:
+                return chinese ? "这台 Mac 忙不过来，没能补上，可在工作台用「框选区域」只补一部分"
+                    : "This Mac can't keep up, so nothing was added. Use Select Area in the workbench"
+            }
+        }
+    }
+
+    private struct Sample { let time: TimeInterval, original: Int, synthetic: Int, planned: Int, late: Int }
+    private var key = ""
+    /// Since the output appeared, or since the picture last stood still.
+    private var began: TimeInterval?
+    /// Measure only from here on, once the queue is full and the movie rate is known.
+    private var ready: TimeInterval = 0
+    private var source: Int?
+    private var first: Sample?
+    private var last: TimeInterval = 0
+    /// Measurements in a row without a net gain, and those of them without one added frame.
+    private var flat = (slow: 0, empty: 0)
+    private var reportedStill = false
+
+    /// The output is hidden. Frames from before and after never share one measurement.
+    mutating func pause() {
+        began = nil
+        first = nil
+        flat = (0, 0)
+    }
+
+    /// Call while the output is visible. Returns each result once.
+    mutating func observe(_ stats: [String: Any], receipt time: TimeInterval, automatic: Bool) -> Result? {
+        // The counters belong to the moment they arrived. Across a gap they describe neither side.
+        guard time > last else { return nil }
+        if time - last > 1 { first = nil; flat = (0, 0) }
+        last = time
+        // Without presentation times nothing can be counted.
+        guard stats["outputPresentationUntimed"] as? Bool != true else { pause(); return nil }
+        func count(_ key: String) -> Int { (stats[key] as? NSNumber)?.intValue ?? 0 }
+        let sample = Sample(time: time, original: count("epochPhysicalSource"), synthetic: count("epochPhysicalSynthetic"),
+                            planned: count("epochScheduled") - count("epochStaticHoldPhases"),
+                            late: count("epochDeadline") + count("epochTurnedAway"))
+        let current = "\(count("sourceGeneration")):\(count("configVersion")):\(count("measurementEpoch"))"
+        if current != key { key = current; first = nil; flat = (0, 0) }
+        if began == nil { began = time; ready = time + 1 }
+        // Until a movie's rate is found, its frames are spaced more coarsely.
+        let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
+        if automatic, source != self.source { first = nil; flat = (0, 0); ready = max(ready, time + 0.5) }
+        // A game's estimate wavers by a frame or two.
+        if let source, let old = self.source, abs(source - old) * 10 > old { flat = (0, 0) }
+        self.source = source
+        guard let start = first, sample.original >= start.original, sample.synthetic >= start.synthetic else {
+            if time >= ready { first = sample }
+            return nil
+        }
+        let seconds = time - start.time
+        guard seconds >= 2, let began else { return nil }
+        first = sample
+        func rate(_ count: Int) -> Int { Int((Double(count) / seconds).rounded()) }
+        let made = sample.synthetic - start.synthetic, added = rate(made)
+        let shown = rate(sample.original - start.original + made)
+        let planned = sample.planned - start.planned
+
+        guard shown >= 5 || rate(planned) >= 10 else {
+            flat = (0, 0)
+            self.began = time
+            defer { reportedStill = true }
+            return reportedStill ? nil : .still
+        }
+        let display = Int((stats["displayRefreshHz"] as? Double ?? 0).rounded())
+        func enough(_ fps: Int) -> Result { .enough(fps, fillsDisplay: display > 0 && fps >= display - 1) }
+        if LiveFPSOverlay.native(stats) { return source.map(enough) }
+        if let source {
+            if added > 0, shown > source { return .raised(from: source, to: shown) }
+        } else {
+            // Finding a movie's rate takes a few seconds. Some pictures never have one.
+            guard !automatic || time - began >= 6 else { return nil }
+            if added >= 5 { return .added(added, to: shown) }
+        }
+        // One slow stretch can be the engine warming up.
+        flat = (flat.slow + 1, made == 0 ? flat.empty + 1 : 0)
+        guard flat.slow >= 2 else { return nil }
+        let overloaded = stats["rateBudgetLimit"] as? String == "compute" || stats["rateBudgetPassthrough"] as? Bool == true ||
+            (planned >= 24 && (sample.late - start.late) * 2 >= planned)
+        if added > 0 { return overloaded || source != nil ? .added(added, to: shown) : nil }
+        // Even one added frame makes "nothing was added" untrue.
+        guard flat.empty >= 2 else { return nil }
+        if overloaded { return .behind }
+        // Small changes, such as a cursor, add nothing on a Mac that keeps up well.
+        return source.flatMap { $0 >= 24 ? enough($0) : nil }
     }
 }
 

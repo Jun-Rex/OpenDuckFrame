@@ -151,8 +151,8 @@ enum WorkbenchGuidePreference {
                                          "调整参数后点「应用更改」。想看原画时，点「停止增强」。")
             }
             if sourceKind == "window", let shortcut {
-                return EnhancementText.t("Switch to your video and press \(shortcut) to start. Press it again to stop. Or click Enhance Selected Window here.",
-                                         "切到视频窗口，按 \(shortcut) 就能开始，再按一次停止。也可以在这里点「增强所选窗口」。")
+                return EnhancementText.t("Switch to your video and press \(shortcut) to start. A note shows the result. Press it again to stop. Or click Enhance Selected Window here.",
+                                         "切到视频窗口，按 \(shortcut) 就能开始，画面上会显示补到了多少帧，再按一次停止。也可以在这里点「增强所选窗口」。")
             }
             if sourceKind == "window" {
                 return EnhancementText.t("Click Enhance Selected Window. Or click Delayed Enhancement, then switch to the video during the countdown.",

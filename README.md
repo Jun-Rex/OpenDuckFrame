@@ -72,8 +72,9 @@ the controls. Start and stop stay at the bottom.
   If access was denied, click **Open System Settings**, grant Screen Recording access
   and restart the app if prompted. While OpenDuckFrame is running, press **⌃⇧A**
   in your browser to start frame generation for the front window. Press again to
-  cancel or stop. Switching apps stops this session. Stop before switching tabs
-  in the same window. Change or disable the key in **Workbench → Window → Window shortcut**.
+  cancel or stop. A note over the picture shows the measured result after a few
+  seconds. Leaving the window stops the work, and coming back continues it. Stop
+  before switching tabs in the same window. Change or disable the key in **Workbench → Window → Window shortcut**.
   The duck in the menu bar offers the same action. Turn on **Settings → Open at login** to keep it ready after a restart. You can also hide the Dock icon while no window is open.
   To choose manually, press ⌘F in the workbench to find your browser window, select it
   and click **Enhance Selected Window**.

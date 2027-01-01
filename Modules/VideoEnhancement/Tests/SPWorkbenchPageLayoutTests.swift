@@ -55,6 +55,7 @@ enum SPArtCNNSR { static func isPackagedForThisSystem() -> Bool { true } }
  var pendingApply: EnhancementProfile?
  var unbundledMouseOwner: Int32 = 0
  var quickWindow: (restore: Bool?, active: Bool)?
+ var quickReturn: Int?, autoPrevious: EnhancementProfile?
  var activeSourceBundle = ""
  var gameSourceChanging = false
  func cancelCountdown() {}

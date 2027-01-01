@@ -26,6 +26,112 @@ private final class SourceSizeControls {
  }
 }
 
+// Feed the counters of a real session as they are published, read by a timer of its own, and collect what the start reports.
+private func outcomes(_ stats: [String: Any], original: Double, synthetic: Double, planned: Double = 0, late: Double = 0,
+                      seconds: Double = 20, automatic: Bool = true) -> [LiveOutcome.Result] {
+ var outcome = LiveOutcome(), results: [LiveOutcome.Result] = []
+ for step in 0...Int(seconds * 5) {
+  let now = 100 + Double(step) / 5
+  // A snapshot waits up to one timer period before it is read, and is sometimes read twice.
+  let receipt = 100 + Double(Int((now - 100) / 0.23)) * 0.23, t = receipt - 100
+  var counted = stats
+  counted["epochPhysicalSource"] = Int(original * t); counted["epochPhysicalSynthetic"] = Int(synthetic * t)
+  counted["epochScheduled"] = Int(planned * t); counted["epochDeadline"] = Int(late * t)
+  if let result = outcome.observe(counted, receipt: receipt, automatic: automatic) { results.append(result) }
+ }
+ return results
+}
+
+private func checkOutcomes() {
+ func near(_ result: LiveOutcome.Result?, _ from: Int, _ to: Int) -> Bool {
+  guard case let .raised(a, b) = result else { return false }
+  return a == from && abs(b - to) <= 1
+ }
+ let movie: [String: Any] = ["automaticVideoCadence": true, "detectedVideoFPS": 24, "displayRefreshHz": 60.0]
+ // A 24 FPS movie on a 60 Hz display rarely shows an original at its own moment.
+ precondition(near(outcomes(movie, original: 12, synthetic: 48).first, 24, 60))
+ // The measured rate is reported even when it misses the target.
+ precondition(near(outcomes(movie, original: 20, synthetic: 21, planned: 36, late: 15).first, 24, 41))
+ let fast: [String: Any] = ["automaticVideoCadence": true, "fastVideoFPS": 60, "fastVideoMultiplier": 2, "displayRefreshHz": 120.0]
+ precondition(near(outcomes(fast, original: 60, synthetic: 60).first, 60, 120))
+ // Nothing to add: the display is full, or the settings stop there.
+ var full = fast
+ full["fastVideoMultiplier"] = 1; full["nativeBudgetActive"] = true; full["displayRefreshHz"] = 60.0
+ precondition(outcomes(full, original: 60, synthetic: 0).first == .enough(60, fillsDisplay: true))
+ full["displayRefreshHz"] = 120.0
+ precondition(outcomes(full, original: 60, synthetic: 0).first == .enough(60, fillsDisplay: false))
+ let game: [String: Any] = ["overlayInputEstimateFPS": 60.2, "displayRefreshHz": 120.0]
+ precondition(near(outcomes(game, original: 60, synthetic: 58, planned: 60, automatic: false).first, 60, 118))
+ precondition(outcomes(game, original: 60, synthetic: 0, automatic: false).first == .enough(60, fillsDisplay: false))
+ // Without a movie rate there is no "from". Wait for one first.
+ let page: [String: Any] = ["automaticVideoCadence": true, "displayRefreshHz": 60.0]
+ precondition(outcomes(page, original: 30, synthetic: 30, seconds: 6).isEmpty)
+ if case let .added(count, to) = outcomes(page, original: 30, synthetic: 30).first { precondition(abs(count - 30) <= 1 && abs(to - 60) <= 1) }
+ else { preconditionFailure("Frames added to a picture without a movie rate") }
+ // A paused picture says so once, also while identical frames keep arriving. Cursor-sized changes blame nobody.
+ precondition(outcomes(movie, original: 0, synthetic: 0) == [.still])
+ precondition(outcomes(page, original: 3.8, synthetic: 0) == [.still])
+ precondition(outcomes(page, original: 10, synthetic: 0).isEmpty)
+ // Too much work, seen twice in a row. An output that stopped while work piles up isn't a still picture.
+ var heavy = movie
+ heavy["rateBudgetLimit"] = "compute"
+ precondition(outcomes(heavy, original: 24, synthetic: 0, planned: 36, seconds: 4.5).isEmpty)
+ precondition(outcomes(heavy, original: 24, synthetic: 0, planned: 36).first == .behind)
+ precondition(outcomes(movie, original: 24, synthetic: 0, planned: 36, late: 30).first == .behind)
+ precondition(outcomes(movie, original: 2, synthetic: 0, planned: 36, late: 36).first == .behind)
+ // Some frames were added without a net gain. That isn't "nothing".
+ if case let .added(count, to) = outcomes(game, original: 54, synthetic: 6, planned: 60, late: 54, automatic: false).first { precondition(abs(count - 6) <= 1 && abs(to - 60) <= 1) }
+ else { preconditionFailure("A few added frames") }
+ // Nor is a single frame in two seconds.
+ precondition(outcomes(movie, original: 24, synthetic: 0.48, planned: 36, late: 30).isEmpty)
+ // Blame needs two stretches in a row: a gap or another source rate starts over.
+ func slow(gap: Double = 0, then fps: Double = 60) -> LiveOutcome.Result? {
+  var outcome = LiveOutcome(), result: LiveOutcome.Result?
+  for step in 0...21 {
+   let late = step > 12, t = Double(step) * 0.25
+   result = result ?? outcome.observe(["overlayInputEstimateFPS": late ? fps : 60.0, "displayRefreshHz": 120.0, "rateBudgetLimit": "compute",
+                                       "epochPhysicalSource": step * 15, "epochPhysicalSynthetic": 0],
+                                      receipt: 1 + t + (late ? gap : 0), automatic: false)
+  }
+  return result
+ }
+ precondition(slow() == .behind && slow(then: 61) == .behind && slow(gap: 1) == nil && slow(then: 30) == nil)
+ // Unknown original rate: never pass off the display's as the picture's.
+ var unknown: [String: Any] = ["nativeBudgetActive": true, "displayRefreshHz": 120.0]
+ precondition(outcomes(unknown, original: 60, synthetic: 0, automatic: false).isEmpty)
+ unknown["overlayInputEstimateFPS"] = 60.0
+ precondition(outcomes(unknown, original: 60, synthetic: 0, automatic: false).first == .enough(60, fillsDisplay: false))
+ // Nothing is claimed without presentation times.
+ var untimed = movie
+ untimed["outputPresentationUntimed"] = true
+ precondition(outcomes(untimed, original: 0, synthetic: 0).isEmpty)
+ // Time spent hidden, before a new plan, or before the movie rate was known never counts.
+ var outcome = LiveOutcome()
+ func at(_ t: Double, _ shown: Int, fps: Int = 24, config: UInt64 = 1) -> LiveOutcome.Result? {
+  outcome.observe(["automaticVideoCadence": true, "detectedVideoFPS": fps, "displayRefreshHz": 120.0, "configVersion": config,
+                   "epochPhysicalSource": 0, "epochPhysicalSynthetic": shown], receipt: t, automatic: true)
+ }
+ precondition(at(1, 0) == nil && at(2, 30) == nil)
+ outcome.pause()
+ precondition(at(10, 30) == nil && at(11, 60) == nil && at(12, 90) == nil && at(12.9, 117) == nil)
+ precondition(at(13, 0, config: 2) == nil && at(14, 30, config: 2) == nil && at(14.9, 57, config: 2) == nil)
+ precondition(at(15, 60, config: 2) == .raised(from: 24, to: 30))
+ // Nor does a stretch without news.
+ outcome = LiveOutcome()
+ precondition(at(1, 0) == nil && at(2, 60) == nil && at(3, 120) == nil && at(4.5, 120) == nil && at(5.5, 180) == nil)
+ precondition(at(6.5, 240) == .raised(from: 24, to: 60))
+ outcome = LiveOutcome()
+ precondition(at(1, 0, fps: 0) == nil && at(2, 80, fps: 0) == nil && at(3, 160, fps: 0) == nil && at(3.8, 224, fps: 0) == nil && at(3.9, 232) == nil)
+ precondition(at(4.4, 272) == nil && at(5.4, 392) == nil && at(6.3, 500) == nil && at(6.4, 512) == .raised(from: 24, to: 120))
+ for result in [LiveOutcome.Result.raised(from: 24, to: 60), .added(30, to: 60), .enough(60, fillsDisplay: true),
+                .enough(60, fillsDisplay: false), .still, .behind] {
+  for window in [true, false] {
+   precondition(!result.text(window: window, chinese: true).contains("%") && !result.text(window: window, chinese: false).isEmpty)
+  }
+ }
+ precondition(LiveOutcome.Result.raised(from: 24, to: 60).text(window: true, chinese: true) == "已从每秒 24 帧补到 60 帧")
+}
+
 // Exercise the production action-state logic without creating an app window.
 @MainActor private final class WorkbenchActionControls {
  final class Button {
@@ -112,6 +218,9 @@ private final class SourceSizeControls {
  var stopButton: Button? = Button()
  var qualityReportButton: Button? = Button()
  var quickWindowKey: String?
+ var quickReturnName: String?
+ var awaitingView = false
+ var selectedAppName = "Chrome"
  var statusLabel = Label()
  let rateSummary = Label()
  let footerStack = NSStackView()
@@ -424,6 +533,7 @@ private final class SourceSizeControls {
   precondition(WorkbenchRate.fileAllows(.fixedFPS(numerator: 120, denominator: 1), input: 24))
   precondition(!WorkbenchRate.fileAllows(.fixedFPS(numerator: 144, denominator: 1), input: 24))
   precondition(WorkbenchRate.fileAllows(.fixedFPS(numerator: 120, denominator: 1), input: 24000.0 / 1001))
+  checkOutcomes()
   // Work the engine turns away counts as missed. Pictures passed through on purpose do not.
   var picture = LiveHealth()
   picture.observe(["epochScheduled": 0], now: 1)
@@ -554,6 +664,11 @@ private final class SourceSizeControls {
   unselectedWindow.quickWindowKey = "⌃⇧A"
   unselectedWindow.refreshActions()
   precondition(unselectedWindow.statusLabel.stringValue.contains("⌃⇧A"))
+  unselectedWindow.quickReturnName = "Chrome"
+  unselectedWindow.refreshActions()
+  precondition(unselectedWindow.statusLabel.stringValue == "Continues when you return to Chrome")
+  precondition(unselectedWindow.stopButton?.isHidden == false && unselectedWindow.stopButton?.title == "Stop Enhancement")
+  unselectedWindow.quickReturnName = nil
   unselectedWindow.quickWindowKey = nil
   unselectedWindow.refreshActions()
   precondition(!unselectedWindow.statusLabel.stringValue.contains("⌃⇧A"))
@@ -838,6 +953,11 @@ private final class SourceSizeControls {
   live.processor.resolvedPlan.scaleActive = false
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.awaitingView = true
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.hasPrefix("On. Switch to "))
+  live.awaitingView = false
+  live.refreshActions()
   live.processor.resolvedPlan.scaleActive = true
   live.applied.srInputPreset = 1080
   live.refreshActions()
