@@ -87,7 +87,7 @@ NSError *failure(NSInteger code, NSString *detail, NSError *cause = nil);
 /// Takes one kind of flaw out of each picture before anything else is done to it.
 @interface SPOfflineCleaner : NSObject
 + (BOOL)supports:(SPOfflineCleanup)cleanup;
-+ (instancetype)cleanerFor:(SPOfflineCleanup)cleanup size:(CGSize)size error:(NSError **)error;
++ (instancetype)cleanerFor:(SPOfflineCleanup)cleanup size:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error;
 /// How many earlier and later pictures of the same scene help.
 @property (nonatomic, readonly) int behind, ahead;
 - (sp::offline::Frame)clean:(sp::offline::Frame)picture after:(const std::vector<sp::offline::Frame> &)before

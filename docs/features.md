@@ -509,7 +509,7 @@ runs short, so a long export that would leave less than 4 GB there doesn't start
 **HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
 including the source's static mastering and light-level metadata when available.
 Dolby Vision 8.1 and HDR10+ export as HDR10. Dolby Vision 8.4 exports as HLG.
-These copies lose dynamic metadata. Both cleanup options are unavailable for HDR. See the [HDR checks](command-line.md#hdr).
+These copies lose dynamic metadata. Both cleanup options work on HDR too. See the [HDR checks](command-line.md#hdr).
 
 Dolby Vision profile 5, linear HDR, HDR that cannot be decoded at 10 bits,
 interlaced video and protected video cannot be exported. A file appears under

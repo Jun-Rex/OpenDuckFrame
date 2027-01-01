@@ -16,7 +16,7 @@ import UniformTypeIdentifiers
         case "hdr", "linear_hdr", "hdr_bit_depth", "hdr_metadata":
             return EnhancementText.t("This kind of HDR can't be exported without losing it.", "这种 HDR 视频导出后保不住 HDR 效果，所以没有导出。")
         case "dolby_vision": return EnhancementText.t("This Dolby Vision video can't be exported without losing its colors.", "这种杜比视界视频导出后颜色会不对，所以没有导出。")
-        case "hdr_cleanup": return EnhancementText.t("HDR videos can't be cleaned up. Turn Clean up off and try again.", "HDR 视频不能做画面清理，请关掉「画面清理」再试。")
+        case "cleanup": return EnhancementText.t("Clean up didn't work on this video. Turn it off and try again.", "这个视频的画面清理没有成功，请关掉「画面清理」再试。")
         case "interlaced": return EnhancementText.t("Interlaced videos can't be exported yet.", "暂时不能导出隔行扫描的视频。")
         case "unsupported_size": return EnhancementText.t("This picture size can't be upscaled. Keep the original size and try again.", "这个画面尺寸不能放大，请选「原尺寸」再试。")
         case "unsupported_rate": return EnhancementText.t("This video doesn't suit that frame rate. Choose another.", "这个视频不适合所选的帧率，请换一个。")
@@ -37,7 +37,7 @@ import UniformTypeIdentifiers
         let error = error as NSError
         let names = [1: "unsupported_system", 2: "unreadable", 3: "protected", 4: "hdr", 5: "interlaced", 6: "unsupported_size",
                      8: "unsupported_rate", 9: "disk_space", 11: "writing", 13: "source_changed", 14: "incomplete_source",
-                     15: "dolby_vision", 16: "linear_hdr", 17: "hdr_bit_depth", 18: "hdr_cleanup", 19: "hdr_metadata"]
+                     15: "dolby_vision", 16: "linear_hdr", 17: "hdr_bit_depth", 18: "cleanup", 19: "hdr_metadata"]
         return self.error(error.domain == SPOfflineErrorDomain ? names[error.code] : nil)
     }
 
@@ -472,7 +472,7 @@ import UniformTypeIdentifiers
                                                  "动画常常一张画停两三格，选它会把停住的地方也补顺。")
         fill(cleanPopup, [(EnhancementText.t("Off", "不处理"), 0), (EnhancementText.t("Remove noise", "去噪点"), 1),
                           (EnhancementText.t("Remove compression blocks", "去压缩痕迹"), 2)]
-            .filter { choice in movies.allSatisfy { $0.info.supportsCleanup(SPOfflineCleanup(rawValue: choice.1) ?? .none) } }, fallback: 0)
+            .filter { choice in SPOfflineRender.supportsCleanup(SPOfflineCleanup(rawValue: choice.1) ?? .none) }, fallback: 0)
         fill(codecPopup, [(EnhancementText.t("HEVC, smaller file", "HEVC，文件较小"), 0),
                           (EnhancementText.t("ProRes, for editing, very large", "ProRes，适合剪辑，文件很大"), 1)], fallback: 0)
         fill(loadPopup, [(EnhancementText.t("Low · 30%", "低 · 30%"), 30),

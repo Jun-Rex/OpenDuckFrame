@@ -6,7 +6,7 @@
 using namespace sp::offline;
 
 @interface SPOfflineCleaner ()
-- (instancetype)initWithSize:(CGSize)size error:(NSError **)error;
+- (instancetype)initWithSize:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error;
 @property (nonatomic) int behind, ahead;
 @end
 
@@ -23,12 +23,12 @@ using namespace sp::offline;
     return NO;
 }
 
-+ (instancetype)cleanerFor:(SPOfflineCleanup)cleanup size:(CGSize)size error:(NSError **)error {
++ (instancetype)cleanerFor:(SPOfflineCleanup)cleanup size:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error {
     Class kind = cleanup == SPOfflineCleanupNoise ? SPOfflineNoiseCleaner.class : SPOfflineCompressionCleaner.class;
-    return [[kind alloc] initWithSize:size error:error];
+    return [[kind alloc] initWithSize:size hdr:hdr error:error];
 }
 
-- (instancetype)initWithSize:(CGSize)size error:(NSError **)error { return [super init]; }
+- (instancetype)initWithSize:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error { return [super init]; }
 - (Frame)clean:(Frame)picture after:(const std::vector<Frame> &)before before:(const std::vector<Frame> &)after
        restart:(BOOL)restart error:(NSError **)error { return picture; }
 @end
@@ -61,8 +61,8 @@ static CVPixelBufferPoolRef pool(CGSize size, OSType format, NSDictionary *requi
     CVPixelBufferPoolRelease(_plain);
 }
 
-- (instancetype)initWithSize:(CGSize)size error:(NSError **)error {
-    if (!(self = [super initWithSize:size error:error])) return nil;
+- (instancetype)initWithSize:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error {
+    if (!(self = [super initWithSize:size hdr:hdr error:error])) return nil;
     NSError *cause = nil;
     if (@available(macOS 26.0, *)) {
         VTTemporalNoiseFilterConfiguration *config = nil;
@@ -146,6 +146,8 @@ static CVPixelBufferPoolRef pool(CGSize size, OSType format, NSDictionary *requi
     MLDictionaryFeatureProvider *_features;
     CVPixelBufferPoolRef _plain;
     int _width, _height;
+    // The model knows luma from black to white. HDR keeps what lies outside, as it was.
+    BOOL _hdr;
     // A picture above this size is cleaned in overlapping parts, so memory stays the same for any of them.
     // An output pixel depends on fewer than 40 around it. The model halves its input, so parts start at even places.
     int _partWidth, _partHeight;
@@ -157,11 +159,12 @@ static constexpr int kPartWidth = 2176, kPartHeight = 1216, kOverlap = 40;
 
 - (void)dealloc { CVPixelBufferPoolRelease(_plain); }
 
-- (instancetype)initWithSize:(CGSize)size error:(NSError **)error {
-    if (!(self = [super initWithSize:size error:error])) return nil;
+- (instancetype)initWithSize:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error {
+    if (!(self = [super initWithSize:size hdr:hdr error:error])) return nil;
     self.behind = self.ahead = 1;
     _width = size.width;
     _height = size.height;
+    _hdr = hdr;
     auto split = [](int length, int most, std::vector<int> &starts) {
         const int even = std::max(16, (length + 1) & ~1), part = std::min(even, most);  // The model takes 16 or more.
         for (int at = 0; ; at += part - 2 * kOverlap) {
@@ -199,7 +202,10 @@ static constexpr int kPartWidth = 2176, kPartHeight = 1216, kOverlap = 40;
             for (int y = 0; y < self->_partHeight; ++y) {
                 const auto from = (const uint16_t *)(base + std::min(top + y, self->_height - 1) * stride) + left;
                 auto to = (_Float16 *)bytes + i * strides[1].integerValue + y * strides[2].integerValue;
-                for (int x = 0; x < columns; ++x) to[x] = _Float16((float(from[x] >> 6) - 64) / 876);
+                for (int x = 0; x < columns; ++x) {
+                    const float luma = (float(from[x] >> 6) - 64) / 876;
+                    to[x] = _Float16(self->_hdr ? std::clamp(luma, 0.f, 1.f) : luma);
+                }
                 for (int x = columns; x < self->_partWidth; ++x) to[x] = to[columns - 1];
             }
             CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
@@ -211,16 +217,24 @@ static constexpr int kPartWidth = 2176, kPartHeight = 1216, kOverlap = 40;
     // Leave the overlap to the part that sees what is around it.
     const int firstX = left ? kOverlap : 0, firstY = top ? kOverlap : 0;
     const int lastX = std::min(_partWidth, _width - left), lastY = std::min(_partHeight, _height - top);
+    const float low = _hdr ? 4 : 64, high = _hdr ? 1019 : 940;
+    CVPixelBufferRef source = pictures[1]->buffer();
+    CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferLockBaseAddress(plain, 0);
     [output getBytesWithHandler:^(const void *bytes, NSInteger) {
-        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(plain, 0);
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(plain, 0), sourceStride = CVPixelBufferGetBytesPerRowOfPlane(source, 0);
         for (int y = firstY; y < lastY; ++y) {
             const auto from = (const _Float16 *)bytes + y * output.strides[2].integerValue;
             auto to = (uint16_t *)((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(plain, 0) + (top + y) * stride) + left;
-            for (int x = firstX; x < lastX; ++x) to[x] = uint16_t(std::clamp(float(from[x]) * 876 + 64.5f, 64.f, 940.f)) << 6;
+            const auto was = (const uint16_t *)((const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(source, 0) + (top + y) * sourceStride) + left;
+            for (int x = firstX; x < lastX; ++x) {
+                const int code = was[x] >> 6;
+                to[x] = self->_hdr && (code < 64 || code > 940) ? was[x] : uint16_t(std::clamp(float(from[x]) * 876 + 64.5f, low, high)) << 6;
+            }
         }
     }];
     CVPixelBufferUnlockBaseAddress(plain, 0);
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
     return nil;
 }
 

@@ -84,14 +84,17 @@ becomes HLG, and HDR10+ becomes HDR10. The copy loses dynamic scene adjustments.
 Both HEVC Main 10 MP4 and ProRes 422 HQ MOV retain the BT.2020 primaries,
 PQ or HLG transfer function and BT.2020 non-constant luminance matrix. The
 export copies mastering display metadata and MaxCLL/MaxFALL when present.
-HDR is enlarged by the same model as other movies. Check
-`supports_denoise` and `supports_decompress` before selecting `--clean noise`
-or `--clean compression`. Both are false for HDR.
+HDR is enlarged and cleaned up by the same models as other movies. Cleanup for
+HDR needs 0.31.0. Check `supports_denoise` before selecting `--clean noise`,
+which needs macOS 26.
+
+A 10-bit movie can describe its HDR10 mastering display (wide gamut, 400 nits or
+more) and still name no transfer function. It is exported as HDR10 since 0.31.0. Earlier versions
+exported it as SDR. Run such an export again with `--overwrite` or another name.
 
 The command refuses Dolby Vision without a supported base layer
 (`dolby_vision`), linear HDR (`linear_hdr`), or a decoder that cannot supply
-10-bit samples (`hdr_bit_depth`). `hdr_cleanup` means the selected cleanup
-is unavailable for HDR. `hdr_metadata` means color information is missing,
+10-bit samples (`hdr_bit_depth`). `hdr_metadata` means color information is missing,
 changes during decoding or could not be preserved in the finished movie.
 Inspection checks the stream and first decoded picture. Dynamic metadata that
 first appears later is also left out, and `done` then reports it as dropped.
@@ -360,7 +363,7 @@ room for checkpoints and swap. `source_sha256` in `done` identifies the input
 file, including the downloaded original for a URL.
 
 `error` is one of `not_found`, `name_taken`, `result_changed`, `unreadable`, `protected`, `hdr`, `interlaced`,
-`dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_cleanup`, `hdr_metadata`,
+`dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_metadata`, `cleanup`,
 `unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
 `source_changed`, `incomplete_source`, `processing`, `mac_restarted`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
 With `--keep-download`, `done` or `skipped` also gives the original's path in `download`.

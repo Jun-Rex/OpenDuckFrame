@@ -35,20 +35,20 @@ def run(*args, error=None):
     assert result.returncode == int(error is not None) and data.get("error") == error, data
     return data
 
-def fixture(name, transfer, depth=10):
+def fixture(name, transfer, depth=10, tags=None, nits=1000, display="G(13250,34500)B(7500,3000)R(34000,16000)"):
     # Six constant patches, a full-width ramp and a moving bar in the lower half.
     levels = [64, 152, 328, 509, 723, 940]
     y = str(levels[-1])
     for i in range(5, 0, -1):
         y = f"if(lt(X,{i}*W/6),{levels[i-1]},{y})"
     y = f"if(lt(Y,H/2),{y},if(lt(Y,3*H/4),64+876*X/W,if(lt(abs(X-100-N*24),48),810,180)))"
-    tags = f"setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
+    tags = tags or f"setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
     graph = ("nullsrc=s=1280x720:r=30,format=yuv420p10le,"
              f"geq=lum='{y}':cb='if(between(X,W/3,W/2),600,512)':cr='if(between(X,W/3,W/2),400,512)',"
              + ("format=yuv420p," if depth == 8 else "") + tags)
     options = "log-level=error:lossless=1"
-    if name in ("hdr10", "hlgstatic"):
-        options += ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+    if name not in ("hlg", "linear", "eight"):
+        options += f":master-display={display}WP(15635,16450)L({nits}0000,50):max-cll=1000,400"
     movie("-f", "lavfi", "-i", graph, "-frames:v", "12", "-c:v", "libx265", "-preset", "ultrafast",
           "-x265-params", options, "-tag:v", "hvc1", name+".mp4")
     movie("-i", name+".mp4", "-c", "copy", name+".mkv")
@@ -58,7 +58,7 @@ for name, transfer in [("hdr10", "smpte2084"), ("hlg", "arib-std-b67"), ("hlgsta
     for ext in [".mp4", ".mkv"]:
         data = run("--info", name+ext)
         assert data["dynamic_range"] == ("hdr10" if name == "hdr10" else "hlg") and not data["drops_dynamic_metadata"]
-        assert not data["supports_denoise"] and not data["supports_decompress"]
+        assert data["supports_decompress"] and not data["assumes_pq"]
         assert data["mastering_display"] == ("" if name == "hlg" else "33c286c41d4c0bb884d03e803d1340420098968000000032")
         assert data["content_light"] == ("" if name == "hlg" else "03e80190")
         pictures = run("--decode-hdr", name+ext)["pictures"]
@@ -66,8 +66,30 @@ for name, transfer in [("hdr10", "smpte2084"), ("hlg", "arib-std-b67"), ("hlgsta
         for i, picture in enumerate(pictures):
             assert picture["codes"] == [64, 152, 328, 509, 723, 940, 600, 400], picture
             assert abs(picture["pts"] - i/30) < 1e-6, picture
-        for flag in ["--decompress", "--denoise"]:
-            run("--in", name+ext, "--out", "bad.mp4", flag, error=18)
+# HDR10 metadata without a transfer function is HDR10. The same metadata proves nothing when the movie names
+# another transfer function, has eight bits or was graded on a dim or BT.709 display.
+bare = "setparams=range=tv"
+bt709 = "G(15000,30000)B(7500,3000)R(32000,16500)"
+for name, depth, tags, nits, pq in [("bare", 10, bare, 1000, True), ("bare2020", 10, bare+":color_primaries=bt2020:colorspace=bt2020nc", 1000, True),
+                                    ("named", 10, bare+":color_primaries=bt709:color_trc=bt709:colorspace=bt709", 1000, False),
+                                    ("bare8", 8, bare, 1000, False), ("dim", 10, bare, 300, False), ("narrow", 10, bare, 1000, False)]:
+    fixture(name, None, depth, tags, nits, **({"display": bt709} if name == "narrow" else {}))
+    for ext in [".mp4", ".mkv"]:
+        data = run("--info", name+ext)
+        assert data["assumes_pq"] == pq and data["dynamic_range"] == ("hdr10" if pq else "sdr"), data
+        if pq:
+            assert data["mastering_display"] == "33c286c41d4c0bb884d03e803d1340420098968000000032" and data["content_light"] == "03e80190"
+            assert [p["codes"] for p in run("--decode-hdr", name+ext)["pictures"]] == [[64, 152, 328, 509, 723, 940, 600, 400]] * 12
+# A joined movie is not taken for PQ when another part names colors of its own. The container tells, or else
+# the parameter sets, which only AVFoundation reads for every part.
+fixture("narrowed", None, 10, bare+":color_primaries=bt709:colorspace=bt709")
+for other in ["bare", "named", "narrowed"]:
+    Path("parts.mov").unlink(missing_ok=True)
+    subprocess.run(["./join", "bare.mp4", "parts.mov", "0", "0.2", f"+{other}.mp4", "0", "0.2"], check=True)
+    assert run("--info", "parts.mov")["assumes_pq"] == (other == "bare"), other
+    Path("untold.mov").write_bytes(Path("parts.mov").read_bytes().replace(b"colr", b"free"))
+    info = run("--info", "untold.mov", error=None if other == "bare" else 19)
+    assert other != "bare" or info["assumes_pq"], info
 for name, transfer, depth, code in [("linear", "linear", 10, 16), ("eight", "smpte2084", 8, 17)]:
     fixture(name, transfer, depth)
     for ext in [".mp4", ".mkv"]:
@@ -301,6 +323,12 @@ for name in ["hdr10", "hlg", "hlgstatic"]:
             if mode != "scale":
                 assert stats["generated_frames"] > 0 and stats["scene_cuts"] == 0, stats
             verify(src, path, fps, height, 2 if mode == "slow" else 1)
+# Both cleanups keep HDR levels, colors and metadata. An untagged movie comes out like its tagged twin.
+for src, base in [("hdr10.mp4", "hdr10.mp4"), ("hlg.mkv", "hlg.mkv"), ("bare.mp4", "hdr10.mp4"), ("bare.mkv", "hdr10.mkv")]:
+    for flag in ["--decompress"] + ["--denoise"] * run("--info", src)["supports_denoise"]:
+        path = "clean-"+src+flag+".mp4"
+        run("--in", src, "--out", path, flag, "--fps", "60", "--keep-progress")
+        verify(base, path, 60, 720)
 for src, base in [("dv81.mp4", "hdr10.mp4"), ("dv84.mkv", "hlg.mkv"), ("plus.mp4", "hdr10.mp4")]:
     path = "base-"+src+".mp4"
     run("--in", src, "--out", path, "--fps2x")
@@ -316,7 +344,7 @@ def positions(path):
         found.append(round((sum(bright)/len(bright) - 100) / 24))
     return found
 movie("-stream_loop", "2", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "whole.mp4")
-for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [(2, 7), (1, 10)]),
+for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [(2, 7), (1, 10)]), ("bare.mp4", [(2, 7), (1, 10)]),
                       ("plus.mp4", [(0, 7), (0, 10)])]:  # Both parts start with the picture that has HDR10+ data.
     Path("joined.mov").unlink(missing_ok=True)
     subprocess.run(["./join", source, "joined.mov"] + [f"{t/30}" for part in parts for t in part], check=True)
@@ -328,6 +356,10 @@ for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [
             assert positions("joined.mp4") == expected[skip:], (source, skip, keep, positions("joined.mp4"), expected[skip:])
     run("--in", "joined.mov", "--out", "joined-2x.mp4", "--fps2x")
     assert len(positions("joined-2x.mp4")) == 2 * len(expected)
+    if source == "bare.mp4":
+        assert inspect("joined-2x.mp4")[0]["color_transfer"] == "smpte2084"
+        for picture in patches("joined-2x.mp4", 1280, 720):
+            assert all(abs(median(a) - b) <= 2 for a, b in zip(picture[:6], [64, 152, 328, 509, 723, 940])), [median(v) for v in picture]
 run("--in", "sdr.mp4", "--out", "ordinary.mp4", "--fps2x")
 verify("sdr.mp4", "ordinary.mp4", 60, 720)
 movie("-stream_loop", "29", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "trial.mp4")

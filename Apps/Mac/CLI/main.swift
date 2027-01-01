@@ -220,7 +220,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
     case 15: return ("dolby_vision", "Dolby Vision needs an HDR10 (8.1) or HLG (8.4) base layer.")
     case 16: return ("linear_hdr", "Linear HDR cannot be exported. Use PQ or HLG.")
     case 17: return ("hdr_bit_depth", "The HDR source must decode to at least 10 bits per component.")
-    case 18: return ("hdr_cleanup", "Noise and compression cleanup are unavailable for HDR.")
+    case 18: return ("cleanup", "The cleanup did not produce usable pictures. Export without --clean.")
     case 19: return ("hdr_metadata", "The HDR color description or static metadata could not be preserved.")
     case nameTaken: return ("name_taken", "Another movie has this file name, so nothing was saved. Use --out or a different --out-dir.")
     case pausedTarget: return ("name_taken", "A paused job is using this output. Resume or cancel that job first, or choose a different output.")
@@ -376,7 +376,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         report("info", movie, ["tracks": tracks, "size": [width, height], "fps": decimal(rate, places: 3), "duration": decimal(info.duration, places: 3),
                                "estimated_output_bytes": estimates,
                                "dynamic_range": info.dynamicRange, "drops_dynamic_metadata": info.dropsDynamicMetadata,
-                               "supports_denoise": info.supportsCleanup(.noise), "supports_decompress": info.supportsCleanup(.compression),
+                               "supports_denoise": SPOfflineRender.supportsCleanup(.noise), "supports_decompress": SPOfflineRender.supportsCleanup(.compression),
                                "has_audio": info.hasAudio, "available_fps": available, "upscaled_sizes": sizes, "can_double_fps": SPOfflineRender.supportsFrameDoubling],
                text: """
                \(movie.lastPathComponent): \(width)×\(height), \(OfflineExportName.rate(rate)) fps, \(Int(info.duration.rounded())) seconds
@@ -423,7 +423,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let size = info.outputSize(for: request.upscale)
         guard size.width > 0 else { throw refuse(6) }
-        guard info.supportsCleanup(request.cleanup) else { throw refuse(info.dynamicRange == "sdr" ? 1 : 18) }
+        guard SPOfflineRender.supportsCleanup(request.cleanup) else { throw refuse(1) }
         if interpolate && !SPOfflineRender.supportsFrameDoubling { throw refuse(1) }
 
         let rate = info.outputFrameRate(for: request.rate, slowdown: request.slowdown)
@@ -436,7 +436,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         // Two movies of one command must not end up in one file.
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
-        let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)"
+        let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)" + (info.assumesPQ ? " pq" : "")
         let recipe = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
                                   duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation)
         let folder = target.deletingLastPathComponent()
