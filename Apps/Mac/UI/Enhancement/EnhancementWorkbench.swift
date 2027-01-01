@@ -5671,8 +5671,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                 if !session.visible {
                     session.visible = true
                     let note = self.processor.resolvedPlan.scaleNote
-                    self.showQuickNotice((session.resuming ? EnhancementText.t("Frame generation back on", "已接着补帧")
-                                                           : EnhancementText.t("Window active", "已接入当前窗口"))
+                    self.showQuickNotice(session.resuming ? self.resumedNotice : EnhancementText.t("Window active", "已接入当前窗口")
                         + (note.isEmpty ? "" : " · " + EnhancementText.runtime(note))
                         + (self.quickWindowKey.map { EnhancementText.t(" · \($0) to stop", " · \($0) 停止") } ?? ""))
                 }
@@ -10580,9 +10579,9 @@ extension EnhancementWorkbenchController {
 
     private func toggleQuickWindow() {
         if let session = quickWindow {
-            // Pressing again right after coming back asks for it on, which it already is.
-            if session.resuming && !session.visible {
-                showQuickNotice(EnhancementText.t("Turning frame generation back on…", "正在接着补帧…"))
+            // Pressing again out of habit right after coming back asks for it on, which it already is.
+            if session.resuming && (!session.visible || ProcessInfo.processInfo.systemUptime - session.start < 1.5) {
+                showQuickNotice(resumedNotice)
             } else { endQuickWindow(session) }
             return
         }
@@ -10657,6 +10656,11 @@ extension EnhancementWorkbenchController {
             self.startSelectedCapture(filter: SCContentFilter(desktopIndependentWindow: window), selection: selection)
             if self.capture.target != session.target { self.stopQuickWindow(self.quickWindowUnavailable) }
         }
+    }
+
+    private var resumedNotice: String {
+        EnhancementText.t("Frame generation back on", "已接着补帧")
+            + (quickWindowKey.map { EnhancementText.t(" · \($0) to stop", " · 再按 \($0) 停止") } ?? "")
     }
 
     private func endQuickWindow(_ session: QuickWindow) {

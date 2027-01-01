@@ -67,7 +67,7 @@ private func checkOutcomes() {
  // Too much work, seen twice in a row.
  var heavy = movie
  heavy["rateBudgetLimit"] = "compute"
- precondition(outcomes(heavy, captured: 24, original: 24, synthetic: 0, seconds: 5).isEmpty)
+ precondition(outcomes(heavy, captured: 24, original: 24, synthetic: 0, seconds: 4).isEmpty)
  precondition(outcomes(heavy, captured: 24, original: 24, synthetic: 0).first == .behind)
  precondition(outcomes(movie, captured: 24, original: 24, synthetic: 0, planned: 36, late: 30).first == .behind)
  // Nothing is claimed without presentation times.
@@ -83,9 +83,17 @@ private func checkOutcomes() {
  }
  precondition(at(0, 0) == nil && at(1, 30) == nil)
  outcome.pause()
- precondition(at(10, 30) == nil && at(11, 60) == nil && at(13.9, 147) == nil)
- precondition(at(14, 0, config: 2) == nil && at(16.9, 87, config: 2) == nil)
- precondition(at(17, 90, config: 2) == .raised(from: 24, to: 60))
+ precondition(at(10, 30) == nil && at(11, 60) == nil && at(12.9, 117) == nil)
+ precondition(at(13, 0, config: 2) == nil && at(14.9, 57, config: 2) == nil)
+ precondition(at(15, 60, config: 2) == .raised(from: 24, to: 60))
+ // Frames shown while the movie rate was still unknown stay out of the result.
+ var finding = LiveOutcome()
+ func find(_ t: Double, _ shown: Int, _ fps: Int) -> LiveOutcome.Result? {
+  finding.observe(["automaticVideoCadence": true, "detectedVideoFPS": fps, "displayRefreshHz": 120.0, "complete": Int(t * 24),
+                   "epochPhysicalSource": 0, "epochPhysicalSynthetic": shown], now: t, automatic: true)
+ }
+ precondition(find(0, 0, 0) == nil && find(1, 80, 0) == nil && find(2.8, 224, 0) == nil && find(2.9, 232, 24) == nil)
+ precondition(find(3.4, 272, 24) == nil && find(5.3, 500, 24) == nil && find(5.4, 512, 24) == .raised(from: 24, to: 120))
  for result in [LiveOutcome.Result.raised(from: 24, to: 60), .added(30, to: 60), .native(60), .still, .behind] {
   for window in [true, false] {
    precondition(!result.text(window: window, chinese: true).contains("%") && !result.text(window: window, chinese: false).isEmpty)

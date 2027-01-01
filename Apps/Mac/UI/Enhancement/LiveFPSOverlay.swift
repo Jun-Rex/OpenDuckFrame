@@ -297,6 +297,9 @@ struct LiveOutcome {
     private struct Sample { let time: TimeInterval, captured: Int, original: Int, synthetic: Int, planned: Int, late: Int }
     private var key = ""
     private var began: TimeInterval?
+    /// Measure only from here on, once the queue is full and the movie rate is known.
+    private var ready: TimeInterval = 0
+    private var source: Int?
     private var first: Sample?
     private var short = 0
     private var reportedStill = false
@@ -318,22 +321,25 @@ struct LiveOutcome {
                             late: count("epochDeadline") + count("epochTurnedAway"))
         // Without presentation times nothing can be counted.
         guard stats["outputPresentationUntimed"] as? Bool != true else { pause(); return nil }
+        let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
         if current != key { key = current; first = nil }
-        if began == nil { began = now }
+        if began == nil { began = now; ready = now + 1 }
+        // Until a movie's rate is found, its frames are spaced more coarsely.
+        if automatic, source != self.source { first = nil; ready = max(ready, now + 0.5) }
+        self.source = source
         guard let start = first, sample.captured >= start.captured, sample.original >= start.original,
               sample.synthetic >= start.synthetic else {
-            // The first moments still fill the queue.
-            if let began, now - began >= 1 { first = sample }
+            if now >= ready { first = sample }
             return nil
         }
         let seconds = now - start.time
-        guard seconds >= 3 else { return nil }
+        guard seconds >= 2 else { return nil }
         first = sample
         func rate(_ count: Int) -> Int { Int((Double(count) / seconds).rounded()) }
         let captured = rate(sample.captured - start.captured), added = rate(sample.synthetic - start.synthetic)
         var shown = rate(sample.original - start.original + sample.synthetic - start.synthetic)
         let display = Int((stats["displayRefreshHz"] as? Double ?? 0).rounded())
-        // Three seconds can begin and end between two frames.
+        // The period can begin and end between two frames.
         if display > 0, abs(shown - display) <= 1 { shown = display }
 
         guard max(captured, shown) >= 5 else {
@@ -341,7 +347,6 @@ struct LiveOutcome {
             defer { reportedStill = true }
             return reportedStill ? nil : .still
         }
-        let source = LiveFPSOverlay.input(stats, automatic: automatic).map { Int($0.rounded()) }
         if LiveFPSOverlay.native(stats) {
             let fps = source ?? display
             return fps > 0 ? .native(fps) : nil
