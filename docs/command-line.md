@@ -90,7 +90,7 @@ which needs macOS 26.
 
 A 10-bit movie can describe its HDR10 mastering display and still name no
 transfer function. It is exported as HDR10 since 0.31.0. Earlier versions
-exported it as SDR, so run such an export again.
+exported it as SDR. Run such an export again with `--overwrite` or another name.
 
 The command refuses Dolby Vision without a supported base layer
 (`dolby_vision`), linear HDR (`linear_hdr`), or a decoder that cannot supply
