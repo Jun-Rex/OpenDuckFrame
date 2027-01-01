@@ -10607,29 +10607,28 @@ extension EnhancementWorkbenchController {
             }
         }
 
-        /// Safari's fullscreen window takes over the moment it appears. Whatever covers the display later is another
-        /// picture, which nobody asked to enhance. Beside an original that already fills the display, a new window
-        /// can't be told apart, so it never counts.
+        /// Safari's fullscreen window takes over while the original is still on the desktop. It can only belong to this
+        /// video when the app shows no other window. Anything less certain is another picture, which nobody asked to enhance.
         func leave() {
             restore = nil
-            guard id == home, let front = frontWindow(), front.id > newest, Self.fillsDisplay(front.bounds),
-                  let record = (CGWindowListCopyWindowInfo(.optionIncludingWindow, home) as? [[String: Any]])?.first,
-                  let frame = record[kCGWindowBounds as String] as? NSDictionary,
-                  let original = CGRect(dictionaryRepresentation: frame), !Self.fillsDisplay(original) else { return }
+            let windows = Self.onscreen(owner)
+            guard id == home, let front = windows.first, front.id > newest, Self.fillsDisplay(front.bounds),
+                  windows.count == 2, windows[1].id == home, !Self.fillsDisplay(windows[1].bounds) else { return }
             video = front.id
         }
 
         /// The window this video went fullscreen in, while it is in front.
         func fullscreenVideo() -> CGWindowID? {
-            guard let video, let front = frontWindow(), front.id == video, Self.fillsDisplay(front.bounds) else { return nil }
+            guard let video, let front = Self.onscreen(owner).first, front.id == video, Self.fillsDisplay(front.bounds) else { return nil }
             return video
         }
 
-        private func frontWindow() -> TargetOverlayPolicy.WindowMetadata? {
-            guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-            else { return nil }
-            return TargetOverlayPolicy.focusedWindow(list, frontPID: owner, ownPID: ProcessInfo.processInfo.processIdentifier,
-                                                     minimumSize: CGSize(width: 100, height: 80), displays: TargetOverlayPolicy.displayBounds)
+        /// The app's windows from front to back, without the strips a browser keeps at the top of the display.
+        private static func onscreen(_ owner: pid_t) -> [TargetOverlayPolicy.WindowMetadata] {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            return list.compactMap(TargetOverlayPolicy.normalizeWindow).filter {
+                $0.owner == owner && $0.layer == 0 && ($0.alpha ?? 1) > 0 && $0.bounds.width >= 100 && $0.bounds.height >= 80
+            }
         }
 
         static func focused() -> TargetOverlayPolicy.WindowMetadata? {
@@ -10757,6 +10756,7 @@ extension EnhancementWorkbenchController {
     /// Another window came to the front. Nothing keeps running behind it, and coming back continues.
     private func leaveQuickWindow() {
         guard let session = quickWindow else { return }
+        guard !session.endedByUser else { stopQuickWindow(); return }
         if session.restore == nil { holdAutomaticStart(for: session) }
         let owed = outcome
         stopQuickWindow()
