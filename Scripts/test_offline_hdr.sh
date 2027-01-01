@@ -35,20 +35,20 @@ def run(*args, error=None):
     assert result.returncode == int(error is not None) and data.get("error") == error, data
     return data
 
-def fixture(name, transfer, depth=10):
+def fixture(name, transfer, depth=10, tags=None, nits=1000):
     # Six constant patches, a full-width ramp and a moving bar in the lower half.
     levels = [64, 152, 328, 509, 723, 940]
     y = str(levels[-1])
     for i in range(5, 0, -1):
         y = f"if(lt(X,{i}*W/6),{levels[i-1]},{y})"
     y = f"if(lt(Y,H/2),{y},if(lt(Y,3*H/4),64+876*X/W,if(lt(abs(X-100-N*24),48),810,180)))"
-    tags = f"setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
+    tags = tags or f"setparams=range=tv:color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc"
     graph = ("nullsrc=s=1280x720:r=30,format=yuv420p10le,"
              f"geq=lum='{y}':cb='if(between(X,W/3,W/2),600,512)':cr='if(between(X,W/3,W/2),400,512)',"
              + ("format=yuv420p," if depth == 8 else "") + tags)
     options = "log-level=error:lossless=1"
-    if name in ("hdr10", "hlgstatic"):
-        options += ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+    if name not in ("hlg", "linear", "eight"):
+        options += f":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L({nits}0000,50):max-cll=1000,400"
     movie("-f", "lavfi", "-i", graph, "-frames:v", "12", "-c:v", "libx265", "-preset", "ultrafast",
           "-x265-params", options, "-tag:v", "hvc1", name+".mp4")
     movie("-i", name+".mp4", "-c", "copy", name+".mkv")
@@ -58,7 +58,7 @@ for name, transfer in [("hdr10", "smpte2084"), ("hlg", "arib-std-b67"), ("hlgsta
     for ext in [".mp4", ".mkv"]:
         data = run("--info", name+ext)
         assert data["dynamic_range"] == ("hdr10" if name == "hdr10" else "hlg") and not data["drops_dynamic_metadata"]
-        assert not data["supports_denoise"] and not data["supports_decompress"]
+        assert data["supports_decompress"] and not data["assumes_pq"]
         assert data["mastering_display"] == ("" if name == "hlg" else "33c286c41d4c0bb884d03e803d1340420098968000000032")
         assert data["content_light"] == ("" if name == "hlg" else "03e80190")
         pictures = run("--decode-hdr", name+ext)["pictures"]
@@ -66,8 +66,19 @@ for name, transfer in [("hdr10", "smpte2084"), ("hlg", "arib-std-b67"), ("hlgsta
         for i, picture in enumerate(pictures):
             assert picture["codes"] == [64, 152, 328, 509, 723, 940, 600, 400], picture
             assert abs(picture["pts"] - i/30) < 1e-6, picture
-        for flag in ["--decompress", "--denoise"]:
-            run("--in", name+ext, "--out", "bad.mp4", flag, error=18)
+# HDR10 metadata without a transfer function is HDR10. The same metadata proves nothing when the movie names
+# another transfer function, has eight bits or was graded on an SDR display.
+bare = "setparams=range=tv"
+for name, depth, tags, nits, pq in [("bare", 10, bare, 1000, True), ("bare2020", 10, bare+":color_primaries=bt2020:colorspace=bt2020nc", 1000, True),
+                                    ("named", 10, bare+":color_primaries=bt709:color_trc=bt709:colorspace=bt709", 1000, False),
+                                    ("bare8", 8, bare, 1000, False), ("dim", 10, bare, 100, False)]:
+    fixture(name, None, depth, tags, nits)
+    for ext in [".mp4", ".mkv"]:
+        data = run("--info", name+ext)
+        assert data["assumes_pq"] == pq and data["dynamic_range"] == ("hdr10" if pq else "sdr"), data
+        if pq:
+            assert data["mastering_display"] == "33c286c41d4c0bb884d03e803d1340420098968000000032" and data["content_light"] == "03e80190"
+            assert [p["codes"] for p in run("--decode-hdr", name+ext)["pictures"]] == [[64, 152, 328, 509, 723, 940, 600, 400]] * 12
 for name, transfer, depth, code in [("linear", "linear", 10, 16), ("eight", "smpte2084", 8, 17)]:
     fixture(name, transfer, depth)
     for ext in [".mp4", ".mkv"]:
@@ -301,6 +312,12 @@ for name in ["hdr10", "hlg", "hlgstatic"]:
             if mode != "scale":
                 assert stats["generated_frames"] > 0 and stats["scene_cuts"] == 0, stats
             verify(src, path, fps, height, 2 if mode == "slow" else 1)
+# Both cleanups keep HDR levels, colors and metadata. An untagged movie comes out like its tagged twin.
+for src, base in [("hdr10.mp4", "hdr10.mp4"), ("hlg.mkv", "hlg.mkv"), ("bare.mp4", "hdr10.mp4"), ("bare.mkv", "hdr10.mkv")]:
+    for flag in ["--decompress"] + ["--denoise"] * run("--info", src)["supports_denoise"]:
+        path = "clean-"+src+flag+".mp4"
+        run("--in", src, "--out", path, flag, "--fps", "60", "--keep-progress")
+        verify(base, path, 60, 720)
 for src, base in [("dv81.mp4", "hdr10.mp4"), ("dv84.mkv", "hlg.mkv"), ("plus.mp4", "hdr10.mp4")]:
     path = "base-"+src+".mp4"
     run("--in", src, "--out", path, "--fps2x")

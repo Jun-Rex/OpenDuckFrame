@@ -62,6 +62,18 @@ static NSError *depthError() {
     return failure(SPOfflineErrorHDRBitDepth, @"Cannot decode a 10-bit HDR picture");
 }
 
+// HDR10 is PQ with the mastering display described. A movie can carry that description and name no
+// transfer function, and taken for SDR it would lose its HDR. Displays for SDR grading stop at 100 nits.
+static bool describesPQ(const AVCodecParameters *par, const AVFrame *frame, int primaries, int matrix) {
+    auto stream = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    auto picture = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    auto display = (const AVMasteringDisplayMetadata *)(stream ? stream->data : picture ? picture->data : nullptr);
+    auto desc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+    return display && mastering(*display) && av_q2d(display->max_luminance) > 100 && desc && desc->comp[0].depth >= 10 &&
+        (primaries == AVCOL_PRI_UNSPECIFIED || primaries == AVCOL_PRI_BT2020) &&
+        (matrix == AVCOL_SPC_UNSPECIFIED || matrix == AVCOL_SPC_BT2020_NCL);
+}
+
 NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, AVFrame *frame, bool inspecting) {
     auto dv = sp::doviConfig(par);
     if (!dv && (av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER) ||
@@ -75,6 +87,12 @@ NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, A
         int compatibility = dv->dv_bl_signal_compatibility_id;
         sp::doviFillBaseColor(dv->dv_profile, compatibility, primaries, transfer, matrix, range);
         if (transfer != (compatibility == 1 ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_ARIB_STD_B67)) return dolbyError();
+    }
+    if (inspecting && !dv && transfer == AVCOL_TRC_UNSPECIFIED) info.assumesPQ = describesPQ(par, frame, primaries, matrix);
+    if (info.assumesPQ && transfer == AVCOL_TRC_UNSPECIFIED) {
+        transfer = AVCOL_TRC_SMPTE2084;
+        if (primaries == AVCOL_PRI_UNSPECIFIED) primaries = AVCOL_PRI_BT2020;
+        if (matrix == AVCOL_SPC_UNSPECIFIED) matrix = AVCOL_SPC_BT2020_NCL;
     }
     if (transfer == AVCOL_TRC_LINEAR || frame->color_trc == AVCOL_TRC_LINEAR)
         return failure(SPOfflineErrorLinearHDR, @"Linear HDR cannot be exported");

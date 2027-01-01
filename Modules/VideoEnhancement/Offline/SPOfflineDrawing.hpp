@@ -1,10 +1,19 @@
 #pragma once
 #import <CoreVideo/CoreVideo.h>
+#include "../SPFileSceneCut.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
 namespace sp::offline {
+// Cleaning keeps a picture as bright as it was. A system filter can report success and hand back an empty
+// picture, which must not end up in the movie. Eight is the distance in 8-bit codes; real cleaning stays below one.
+inline bool changedBrightness(const sp::SPFileSceneSignature &a, const sp::SPFileSceneSignature &b) {
+    int sum = 0;
+    for (int i = 0; i < a.count; ++i) sum += a.cells[i].y - b.cells[i].y;
+    return !b.valid || std::abs(sum) > 8 * a.count;
+}
+
 template<int plane>
 inline bool sameDrawingPlane(CVPixelBufferRef a, CVPixelBufferRef b, CGRect area) {
     constexpr int block = 8, limit = 24 * 4; // per 10-bit sample

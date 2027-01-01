@@ -78,7 +78,7 @@ static bool sameColor(CVPixelBufferRef a, CVPixelBufferRef b) {
 int main() { @autoreleasepool {
     assert([SPOfflineCleaner supports:SPOfflineCleanupCompression]);
     NSError *cause = nil;
-    auto cleaner = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) error:&cause];
+    auto cleaner = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) hdr:NO error:&cause];
     assert(cleaner && cleaner.behind == 1 && cleaner.ahead == 1);
     for (bool alone : {false, true}) {
         const Frame damaged = picture(1, true);
@@ -102,7 +102,7 @@ int main() { @autoreleasepool {
     auto wide = [&](int across) {
         width = across;
         height = 64;
-        auto cleaner = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) error:&cause];
+        auto cleaner = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) hdr:NO error:&cause];
         return [cleaner clean:picture(1, true) after:{picture(0, true)} before:{picture(2, true)} restart:NO error:&cause];
     };
     const Frame whole = wide(2400), part = wide(1200);
@@ -119,7 +119,7 @@ int main() { @autoreleasepool {
     assert(worst <= 6);  // The model works in half precision and rounds each size differently.
     width = 325;
     height = 191;
-    auto odd = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) error:&cause];
+    auto odd = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) hdr:NO error:&cause];
     const Frame uneven = [odd clean:picture(1, true) after:{} before:{} restart:NO error:&cause];
     assert(uneven.pixels && CVPixelBufferGetWidth(uneven.buffer()) == 325 && error(uneven.buffer(), 1) < error(picture(1, true).buffer(), 1));
     puts("Compression cleanup tests passed");

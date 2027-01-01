@@ -102,10 +102,6 @@ static int64_t requiredBytes(SPOfflineMediaInfo *info, SPOfflineRequest *request
 }
 
 @implementation SPOfflineMediaInfo (Space)
-- (BOOL)supportsCleanup:(SPOfflineCleanup)cleanup {
-    return cleanup == SPOfflineCleanupNone || (!self.hdr && [SPOfflineRender supportsCleanup:cleanup]);
-}
-
 - (int64_t)estimatedBytesForRequest:(SPOfflineRequest *)request {
     CMTimeRange range = clipRange(self.movieEnd, request.startTime, request.duration);
     return CMTIMERANGE_IS_VALID(range) ? requiredBytes(self, request, CMTimeGetSeconds(range.duration)) : 0;
@@ -369,8 +365,6 @@ NSError *writingError(AVAssetWriter *writer) {
     if (code) return failure(code, @"Inapplicable output size or operation");
     if (![info supportsRate:_request.rate slowdown:_request.slowdown])
         return failure(SPOfflineErrorUnsupportedRate, @"Unsupported rate or slowdown");
-    if (info.hdr && ![info supportsCleanup:_request.cleanup])
-        return failure(SPOfflineErrorHDRCleanup, @"Noise and compression cleanup are unavailable for HDR");
     if (interpolate && !self.class.supportsFrameDoubling)
         return failure(SPOfflineErrorUnsupportedSystem, @"Requested VT processor unavailable");
 
@@ -397,6 +391,11 @@ NSError *writingError(AVAssetWriter *writer) {
             NSMutableDictionary *settings = [key mutableCopy];
             settings[@"firstPTS"] = timeRecord(info.firstPTS);
             settings[@"frameDuration"] = timeRecord(info.frameDuration);
+            key = settings;
+        }
+        if (info.assumesPQ) {
+            NSMutableDictionary *settings = [key mutableCopy];
+            settings[@"transfer"] = @"pq"; // Parts saved before 0.31 are SDR.
             key = settings;
         }
         if (!_saved.openFor(dest, key)) return failure(SPOfflineErrorWriting, @"Cannot open export progress");
@@ -435,7 +434,7 @@ NSError *writingError(AVAssetWriter *writer) {
         error = [_frames prepare:_request source:info.aperture.size crop:info.crop != nil
                           target:size colors:info.colors lanes:lanes on:_throttle->queue()
                            stats:&_stats cancelled:&_cancelled];
-        if (!error && _request.cleanup) _cleaner = [SPOfflineCleaner cleanerFor:_request.cleanup size:info.coded error:&error];
+        if (!error && _request.cleanup) _cleaner = [SPOfflineCleaner cleanerFor:_request.cleanup size:info.coded hdr:info.hdr error:&error];
         if (error || _cancelled.load()) return error;
     }
     _settings = videoSettings(_request.codec, size, info.colors, fps, outputRate(info, _request));
@@ -902,6 +901,10 @@ NSError *writingError(AVAssetWriter *writer) {
         auto start = Clock::now();
         Frame cleaned = [_cleaner clean:current.frame after:before before:after restart:restart error:error];
         _stats.clean.record(start);
+        if (cleaned.pixels && changedBrightness(signature(current.frame.buffer(), info.aperture), signature(cleaned.buffer(), info.aperture))) {
+            *error = failure(SPOfflineErrorCleanup, @"Cleanup changed the brightness of a picture");
+            return {};
+        }
         restart = false;
         before.push_back(current.frame);
         if (before.size() > size_t(_cleaner.behind)) before.erase(before.begin());

@@ -95,6 +95,25 @@ static void testGeneratedLevels() {
     assert(!took(striped(.2005, .2005, .2005, .1), {dark, dark}, {striped(.2005, .2005, .2005, .1), striped(.2005, .2005, .2005, .1)}));
 }
 
+static void testCleanedBrightness() {
+    sp::SPFileSceneSignature source, cleaned;
+    source.valid = cleaned.valid = true;
+    for (int i = 0; i < source.count; ++i) {
+        source.cells[i] = {uint8_t(30 + i % 100), 128, 128};
+        // Grain that is gone moves single samples far, and the average hardly at all.
+        cleaned.cells[i] = {uint8_t(30 + i % 100 + (i % 2 ? 20 : -20)), 128, 128};
+    }
+    assert(!changedBrightness(source, source) && !changedBrightness(source, cleaned));
+    for (uint8_t empty : {0, 16}) { // never written, or video black
+        for (auto &cell : cleaned.cells) cell = {empty, 128, 128};
+        assert(changedBrightness(source, cleaned));
+    }
+    assert(changedBrightness(source, {})); // not readable
+    for (auto &cell : source.cells) cell = {16, 128, 128};
+    for (auto &cell : cleaned.cells) cell = {17, 128, 128};
+    assert(!changedBrightness(source, cleaned)); // a black scene stays black
+}
+
 static void testHandoff() {
     Handoff<int> items;
     std::thread sender([&] { for (int i = 0; i < 1000; ++i) assert(items.send(i)); items.close(); });
@@ -546,6 +565,7 @@ int main(int argc, char **argv) {
     assert([numberedName(@"movie", 3) isEqual:@"movie 3"]);
 
     testGeneratedLevels();
+    testCleanedBrightness();
     testHandoff();
     assert(validAperture({1920,1088}, {{0,4},{1920,1080}}));
     assert(validAperture({1920,1080}, {{12,6},{1888,1060}}));
