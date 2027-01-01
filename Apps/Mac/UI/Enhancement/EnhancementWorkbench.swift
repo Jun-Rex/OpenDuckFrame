@@ -5783,6 +5783,13 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
             DispatchQueue.main.async { SPActivityPrivacy.shared?.note(issue) }
         }
 #endif
+        capture.onUserStop = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.quickWindow?.endedByUser = true
+                if self.quickReturn != nil { self.forgetQuickReturn() }
+            }
+        }
         capture.onStatus = { [weak self, weak capture] text, failed in
             // A failed picker has a new selection revision but may never commit a generation.
             let revision = capture?.selectionRevision
@@ -5800,7 +5807,7 @@ final class EnhancementWorkbenchController: NSWindowController, NSWindowDelegate
                     // A fullscreen video's own window closes with it, and the video goes on where it was.
                     // While that window is still in front, something else ended the capture. Don't start it again.
                     if failed {
-                        if session.id != session.home, !self.targetWindowState(session.target).front { self.leaveQuickWindow() }
+                        if session.id != session.home, !session.endedByUser, !self.targetWindowState(session.target).front { self.leaveQuickWindow() }
                         else { self.stopQuickWindow(message) }
                     }
                     return
@@ -10564,10 +10571,9 @@ extension EnhancementWorkbenchController {
         let id: CGWindowID
         /// Where the shortcut was pressed.
         let home: CGWindowID
-        private var newest: CGWindowID
+        private let newest: CGWindowID
         /// Safari moves a fullscreen video into a window of its own.
         private var video: CGWindowID?
-        private var left: TimeInterval = 0
         var target: CaptureTarget { .window(id: id, owner: owner) }
         let start = ProcessInfo.processInfo.systemUptime
         /// The user came back to a window this shortcut was already on for.
@@ -10576,6 +10582,8 @@ extension EnhancementWorkbenchController {
         var submitted = false
         var visible = false
         var reassured = false
+        /// Ended with the system's own screen recording control.
+        var endedByUser = false
 
         init(_ window: TargetOverlayPolicy.WindowMetadata) {
             (owner, id, home, newest, resuming) = (window.owner, window.id, window.id, Self.newestWindow(), false)
@@ -10599,10 +10607,22 @@ extension EnhancementWorkbenchController {
             }
         }
 
+        /// Safari's fullscreen window takes over the moment it appears. Whatever covers the display later is another
+        /// picture, which nobody asked to enhance. Beside an original that already fills the display, a new window
+        /// can't be told apart, so it never counts.
         func leave() {
             restore = nil
-            left = ProcessInfo.processInfo.systemUptime
-            ruleOutNewWindow()
+            guard id == home, let front = frontWindow(), front.id > newest, Self.fillsDisplay(front.bounds),
+                  let record = (CGWindowListCopyWindowInfo(.optionIncludingWindow, home) as? [[String: Any]])?.first,
+                  let frame = record[kCGWindowBounds as String] as? NSDictionary,
+                  let original = CGRect(dictionaryRepresentation: frame), !Self.fillsDisplay(original) else { return }
+            video = front.id
+        }
+
+        /// The window this video went fullscreen in, while it is in front.
+        func fullscreenVideo() -> CGWindowID? {
+            guard let video, let front = frontWindow(), front.id == video, Self.fillsDisplay(front.bounds) else { return nil }
+            return video
         }
 
         private func frontWindow() -> TargetOverlayPolicy.WindowMetadata? {
@@ -10610,25 +10630,6 @@ extension EnhancementWorkbenchController {
             else { return nil }
             return TargetOverlayPolicy.focusedWindow(list, frontPID: owner, ownPID: ProcessInfo.processInfo.processIdentifier,
                                                      minimumSize: CGSize(width: 100, height: 80), displays: TargetOverlayPolicy.displayBounds)
-        }
-
-        /// A new window that starts out smaller than the display is one the user opened, even if it goes fullscreen next.
-        func ruleOutNewWindow() {
-            if let front = frontWindow(), front.id > newest, !Self.fillsDisplay(front.bounds) { newest = front.id }
-        }
-
-        /// The window this video went fullscreen in. It is made while the original window is being enhanced and takes
-        /// over at once. Any other fullscreen window is another picture, which nobody asked to enhance. A new window
-        /// beside an original that already fills the display can't be told apart, so it never counts.
-        func fullscreenVideo() -> CGWindowID? {
-            guard let front = frontWindow(), Self.fillsDisplay(front.bounds) else { return nil }
-            if front.id == video { return video }
-            guard id == home, front.id > newest, ProcessInfo.processInfo.systemUptime - left < 3,
-                  let record = (CGWindowListCopyWindowInfo(.optionIncludingWindow, home) as? [[String: Any]])?.first,
-                  let frame = record[kCGWindowBounds as String] as? NSDictionary,
-                  let original = CGRect(dictionaryRepresentation: frame), !Self.fillsDisplay(original) else { return nil }
-            video = front.id
-            return video
         }
 
         static func focused() -> TargetOverlayPolicy.WindowMetadata? {
@@ -10795,7 +10796,7 @@ extension EnhancementWorkbenchController {
         guard front == session.owner else { return }
         var window = session.home
         if state.onscreen {
-            guard state.front else { session.ruleOutNewWindow(); return }
+            guard state.front else { return }
         } else {
             guard let video = session.fullscreenVideo(),
                   targetWindowState(.window(id: video, owner: session.owner)).front else { return }

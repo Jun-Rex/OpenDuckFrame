@@ -412,6 +412,8 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     var onGeometry: (@Sendable ([String: Any]?, UInt64) -> Void)?
     var onRawFrame: (@Sendable (Int64, Int64, Int64, Int32, Int32, UInt64) -> Void)?
     var onStatus: (@Sendable (String, Bool) -> Void)?
+    /// The system's own control ended the capture, perhaps of a stream that was just let go. Comes before its status.
+    var onUserStop: (@Sendable () -> Void)?
 #if !SP_APP_STORE
     var onStreamFailure: (@Sendable (_ display: Bool, _ streamCode: Int) -> Void)?
     private func reportStreamFailure(_ error: Error) {
@@ -1367,6 +1369,7 @@ final class WindowCaptureSource: NSObject, SCStreamOutput, SCStreamDelegate, SCC
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        if (error as? SCStreamError)?.code == .userStopped { onUserStop?() }
 #if ODF_AIR_BETA_DIAGNOSTIC
         recordAirBetaCaptureEvent("source-stream-error", error: error,
             details: ["productSourceGeneration": streamBinding.snapshot(stream) as Any? ?? NSNull()])
