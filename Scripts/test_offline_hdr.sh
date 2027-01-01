@@ -35,7 +35,7 @@ def run(*args, error=None):
     assert result.returncode == int(error is not None) and data.get("error") == error, data
     return data
 
-def fixture(name, transfer, depth=10, tags=None, nits=1000):
+def fixture(name, transfer, depth=10, tags=None, nits=1000, display="G(13250,34500)B(7500,3000)R(34000,16000)"):
     # Six constant patches, a full-width ramp and a moving bar in the lower half.
     levels = [64, 152, 328, 509, 723, 940]
     y = str(levels[-1])
@@ -48,7 +48,7 @@ def fixture(name, transfer, depth=10, tags=None, nits=1000):
              + ("format=yuv420p," if depth == 8 else "") + tags)
     options = "log-level=error:lossless=1"
     if name not in ("hlg", "linear", "eight"):
-        options += f":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L({nits}0000,50):max-cll=1000,400"
+        options += f":master-display={display}WP(15635,16450)L({nits}0000,50):max-cll=1000,400"
     movie("-f", "lavfi", "-i", graph, "-frames:v", "12", "-c:v", "libx265", "-preset", "ultrafast",
           "-x265-params", options, "-tag:v", "hvc1", name+".mp4")
     movie("-i", name+".mp4", "-c", "copy", name+".mkv")
@@ -67,12 +67,13 @@ for name, transfer in [("hdr10", "smpte2084"), ("hlg", "arib-std-b67"), ("hlgsta
             assert picture["codes"] == [64, 152, 328, 509, 723, 940, 600, 400], picture
             assert abs(picture["pts"] - i/30) < 1e-6, picture
 # HDR10 metadata without a transfer function is HDR10. The same metadata proves nothing when the movie names
-# another transfer function, has eight bits or was graded on an SDR display.
+# another transfer function, has eight bits or was graded on a dim or BT.709 display.
 bare = "setparams=range=tv"
+bt709 = "G(15000,30000)B(7500,3000)R(32000,16500)"
 for name, depth, tags, nits, pq in [("bare", 10, bare, 1000, True), ("bare2020", 10, bare+":color_primaries=bt2020:colorspace=bt2020nc", 1000, True),
                                     ("named", 10, bare+":color_primaries=bt709:color_trc=bt709:colorspace=bt709", 1000, False),
-                                    ("bare8", 8, bare, 1000, False), ("dim", 10, bare, 100, False)]:
-    fixture(name, None, depth, tags, nits)
+                                    ("bare8", 8, bare, 1000, False), ("dim", 10, bare, 300, False), ("narrow", 10, bare, 1000, False)]:
+    fixture(name, None, depth, tags, nits, **({"display": bt709} if name == "narrow" else {}))
     for ext in [".mp4", ".mkv"]:
         data = run("--info", name+ext)
         assert data["assumes_pq"] == pq and data["dynamic_range"] == ("hdr10" if pq else "sdr"), data
@@ -333,7 +334,7 @@ def positions(path):
         found.append(round((sum(bright)/len(bright) - 100) / 24))
     return found
 movie("-stream_loop", "2", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "whole.mp4")
-for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [(2, 7), (1, 10)]),
+for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [(2, 7), (1, 10)]), ("bare.mp4", [(2, 7), (1, 10)]),
                       ("plus.mp4", [(0, 7), (0, 10)])]:  # Both parts start with the picture that has HDR10+ data.
     Path("joined.mov").unlink(missing_ok=True)
     subprocess.run(["./join", source, "joined.mov"] + [f"{t/30}" for part in parts for t in part], check=True)
@@ -345,6 +346,10 @@ for source, parts in [("whole.mp4", [(3, 9), (14, 20), (25, 31)]), ("hlg.mp4", [
             assert positions("joined.mp4") == expected[skip:], (source, skip, keep, positions("joined.mp4"), expected[skip:])
     run("--in", "joined.mov", "--out", "joined-2x.mp4", "--fps2x")
     assert len(positions("joined-2x.mp4")) == 2 * len(expected)
+    if source == "bare.mp4":
+        assert inspect("joined-2x.mp4")[0]["color_transfer"] == "smpte2084"
+        for picture in patches("joined-2x.mp4", 1280, 720):
+            assert all(abs(median(a) - b) <= 2 for a, b in zip(picture[:6], [64, 152, 328, 509, 723, 940])), [median(v) for v in picture]
 run("--in", "sdr.mp4", "--out", "ordinary.mp4", "--fps2x")
 verify("sdr.mp4", "ordinary.mp4", 60, 720)
 movie("-stream_loop", "29", "-i", "hdr10.mp4", "-c", "copy", "-tag:v", "hvc1", "trial.mp4")

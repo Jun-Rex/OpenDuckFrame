@@ -494,7 +494,7 @@ NSError *writingError(AVAssetWriter *writer) {
         NSError *cause = nil;
         self.droppedDynamicMetadata = info.dropsDynamicMetadata || _saved.dynamicMetadata();
         auto output = [[SPOfflineMediaInfo alloc] initWithURL:_files.movie error:&cause];
-        if (!output || ![output.colors isEqual:info.colors] || output.dropsDynamicMetadata)
+        if (!output || output.assumesPQ || ![output.colors isEqual:info.colors] || output.dropsDynamicMetadata)
             return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve 10-bit HDR color and static metadata", cause);
     }
     int64_t length = [NSFileManager.defaultManager attributesOfItemAtPath:_files.movie.path error:nil].fileSize;
@@ -852,6 +852,8 @@ NSError *writingError(AVAssetWriter *writer) {
             raw = {(__bridge id)CMSampleBufferGetImageBuffer(sample), CMSampleBufferGetOutputPresentationTimeStamp(sample)};
             CFRelease(sample);
             if (!raw.pixels) *error = failure(SPOfflineErrorUnreadable, @"Decoded picture");
+            // The system decoder can't tag what the movie doesn't name.
+            else if (info.assumesPQ) CVBufferSetAttachments(raw.buffer(), (__bridge CFDictionaryRef)info.colors, kCVAttachmentMode_ShouldPropagate);
         }
         if (!raw.pixels) return {};
         if (!CMTIME_IS_NUMERIC(raw.pts) ||
@@ -901,7 +903,7 @@ NSError *writingError(AVAssetWriter *writer) {
         auto start = Clock::now();
         Frame cleaned = [_cleaner clean:current.frame after:before before:after restart:restart error:error];
         _stats.clean.record(start);
-        if (cleaned.pixels && changedBrightness(signature(current.frame.buffer(), info.aperture), signature(cleaned.buffer(), info.aperture))) {
+        if (cleaned.pixels && changedBrightness(current.frame.buffer(), cleaned.buffer())) {
             *error = failure(SPOfflineErrorCleanup, @"Cleanup changed the brightness of a picture");
             return {};
         }

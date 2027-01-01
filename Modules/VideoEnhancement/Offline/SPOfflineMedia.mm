@@ -186,7 +186,7 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         *error = failure(SPOfflineErrorUnreadable, @"Cannot read video track");
         return nil;
     }
-    bool hdr = false, dolby = false, probe = false;
+    bool hdr = false, dolby = false, probe = false, named = false;
     NSDictionary *previous = nil;
     for (id item in formats) {
         CMFormatDescriptionRef desc = (__bridge CMFormatDescriptionRef)item;
@@ -196,6 +196,7 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         NSString *tf = ext[(id)kCVImageBufferTransferFunctionKey];
         dolby |= codec == kCMVideoCodecType_DolbyVisionHEVC || codec == 'dvhe' || codec == 'dva1' || codec == 'dvav' ||
             atoms[@"dvcC"] || atoms[@"dvvC"] || atoms[@"dvwC"];
+        named |= tf != nil;
         hdr |= [tf isEqual:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ] ||
             [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_2100_HLG] ||
             [_video hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
@@ -262,6 +263,9 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
     _tracks = tracks;
     if (probe || hdr || dolby) {
         *error = inspectHDR(self, hdr, dolby);
+        // Only the first picture was looked at. Another part that names its own transfer function may not be PQ.
+        if (!*error && _assumesPQ && formats.count > 1 && named)
+            *error = failure(SPOfflineErrorHDRMetadata, @"Changing HDR color description");
         if (*error) return nil;
     }
     return self;

@@ -228,8 +228,8 @@ static constexpr int kPartWidth = 2176, kPartHeight = 1216, kOverlap = 40;
             auto to = (uint16_t *)((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(plain, 0) + (top + y) * stride) + left;
             const auto was = (const uint16_t *)((const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(source, 0) + (top + y) * sourceStride) + left;
             for (int x = firstX; x < lastX; ++x) {
-                const float code = was[x] >> 6, outside = self->_hdr ? code - std::clamp(code, 64.f, 940.f) : 0;
-                to[x] = uint16_t(std::clamp(float(from[x]) * 876 + 64.5f + outside, low, high)) << 6;
+                const int code = was[x] >> 6;
+                to[x] = self->_hdr && (code < 64 || code > 940) ? was[x] : uint16_t(std::clamp(float(from[x]) * 876 + 64.5f, low, high)) << 6;
             }
         }
     }];

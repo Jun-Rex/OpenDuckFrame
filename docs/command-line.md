@@ -88,8 +88,8 @@ HDR is enlarged and cleaned up by the same models as other movies. Cleanup for
 HDR needs 0.31.0. Check `supports_denoise` before selecting `--clean noise`,
 which needs macOS 26.
 
-A 10-bit movie can describe its HDR10 mastering display and still name no
-transfer function. It is exported as HDR10 since 0.31.0. Earlier versions
+A 10-bit movie can describe its HDR10 mastering display (wide gamut, 400 nits or
+more) and still name no transfer function. It is exported as HDR10 since 0.31.0. Earlier versions
 exported it as SDR. Run such an export again with `--overwrite` or another name.
 
 The command refuses Dolby Vision without a supported base layer

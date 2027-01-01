@@ -122,5 +122,26 @@ int main() { @autoreleasepool {
     auto odd = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) hdr:NO error:&cause];
     const Frame uneven = [odd clean:picture(1, true) after:{} before:{} restart:NO error:&cause];
     assert(uneven.pixels && CVPixelBufferGetWidth(uneven.buffer()) == 325 && error(uneven.buffer(), 1) < error(picture(1, true).buffer(), 1));
+    // HDR keeps codes outside black and white exactly, across the seam too. SDR ends at black and white.
+    width = 2400;
+    height = 64;
+    for (BOOL hdr : {NO, YES}) {
+        auto cleaner = [SPOfflineCleaner cleanerFor:SPOfflineCleanupCompression size:CGSizeMake(width, height) hdr:hdr error:&cause];
+        const Frame source = picture(1, true);
+        auto luma = [](const Frame &frame, int y) { return (uint16_t *)((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(frame.buffer(), 0) + y * CVPixelBufferGetBytesPerRowOfPlane(frame.buffer(), 0)); };
+        CVPixelBufferLockBaseAddress(source.buffer(), 0);
+        for (int y = 16; y < 48; ++y) for (int x = 0; x < width; ++x) if (x % 200 < 40) luma(source, y)[x] = uint16_t(x % 400 < 200 ? 20 : 1000) << 6;
+        CVPixelBufferUnlockBaseAddress(source.buffer(), 0);
+        const Frame result = [cleaner clean:source after:{} before:{} restart:NO error:&cause];
+        CVPixelBufferLockBaseAddress(source.buffer(), kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferLockBaseAddress(result.buffer(), kCVPixelBufferLock_ReadOnly);
+        for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+            const int was = luma(source, y)[x] >> 6, now = luma(result, y)[x] >> 6;
+            if (!hdr) assert(now >= 64 && now <= 940);
+            else if (was < 64 || was > 940) assert(now == was);
+        }
+        CVPixelBufferUnlockBaseAddress(result.buffer(), kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferUnlockBaseAddress(source.buffer(), kCVPixelBufferLock_ReadOnly);
+    }
     puts("Compression cleanup tests passed");
 } }

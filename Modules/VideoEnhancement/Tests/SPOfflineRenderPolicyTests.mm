@@ -96,22 +96,33 @@ static void testGeneratedLevels() {
 }
 
 static void testCleanedBrightness() {
-    sp::SPFileSceneSignature source, cleaned;
-    source.valid = cleaned.valid = true;
-    for (int i = 0; i < source.count; ++i) {
-        source.cells[i] = {uint8_t(30 + i % 100), 128, 128};
-        // Grain that is gone moves single samples far, and the average hardly at all.
-        cleaned.cells[i] = {uint8_t(30 + i % 100 + (i % 2 ? 20 : -20)), 128, 128};
-    }
-    assert(!changedBrightness(source, source) && !changedBrightness(source, cleaned));
-    for (uint8_t empty : {0, 16}) { // never written, or video black
-        for (auto &cell : cleaned.cells) cell = {empty, 128, 128};
-        assert(changedBrightness(source, cleaned));
-    }
-    assert(changedBrightness(source, {})); // not readable
-    for (auto &cell : source.cells) cell = {16, 128, 128};
-    for (auto &cell : cleaned.cells) cell = {17, 128, 128};
-    assert(!changedBrightness(source, cleaned)); // a black scene stays black
+    auto picture = [](auto luma) {
+        CVPixelBufferRef buffer = nullptr;
+        assert(!CVPixelBufferCreate(nullptr, 640, 360, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, nullptr, &buffer));
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        for (int y = 0; y < 360; ++y) {
+            auto row = (uint16_t *)((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer, 0) + y * CVPixelBufferGetBytesPerRowOfPlane(buffer, 0));
+            for (int x = 0; x < 640; ++x) row[x] = uint16_t(luma(x, y)) << 6;
+        }
+        for (int y = 0; y < 180; ++y) {
+            auto row = (uint16_t *)((uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buffer, 1) + y * CVPixelBufferGetBytesPerRowOfPlane(buffer, 1));
+            std::fill_n(row, 640, uint16_t(512 << 6));
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        return (__bridge_transfer id)buffer;
+    };
+    auto changed = [](id a, id b) { return changedBrightness((__bridge CVPixelBufferRef)a, (__bridge CVPixelBufferRef)b); };
+    auto flat = [&](int code) { return picture([=](int, int) { return code; }); };
+    auto scene = [](int x, int y) { return 120 + (x + y) % 400; };
+    const id source = picture(scene);
+    // Grain that is gone moves single pixels far, and the average hardly at all.
+    assert(!changed(source, source) && !changed(picture([&](int x, int y) { return scene(x, y) + (y % 4 < 2 ? 56 : -56); }), source));
+    assert(changed(source, flat(0)) && changed(source, flat(64)) && changed(source, flat(940))); // never written, black, white
+    // A black scene stays black, also when its codes below black come back as black.
+    assert(!changed(flat(64), flat(68)) && !changed(flat(0), flat(64)));
+    // Grain in black bars decides whether they count as bars. The same points are compared either way.
+    auto bars = [&](int grain) { return picture([=](int x, int y) { return y < 60 || y >= 300 ? 64 + grain : scene(x, y); }); };
+    assert(!changed(bars(24), bars(4)));
 }
 
 static void testHandoff() {

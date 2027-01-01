@@ -63,13 +63,17 @@ static NSError *depthError() {
 }
 
 // HDR10 is PQ with the mastering display described. A movie can carry that description and name no
-// transfer function, and taken for SDR it would lose its HDR. Displays for SDR grading stop at 100 nits.
+// transfer function, and taken for SDR it would lose its HDR. An SDR movie can describe its display too:
+// that one is dimmer, or has the BT.709 green, whose y is 0.60. P3 has 0.69 and BT.2020 0.80.
 static bool describesPQ(const AVCodecParameters *par, const AVFrame *frame, int primaries, int matrix) {
     auto stream = av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
     auto picture = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
-    auto display = (const AVMasteringDisplayMetadata *)(stream ? stream->data : picture ? picture->data : nullptr);
+    auto bright = [](const uint8_t *data) {
+        auto &display = *(const AVMasteringDisplayMetadata *)data;
+        return mastering(display) && av_q2d(display.max_luminance) >= 400 && av_q2d(display.display_primaries[1][1]) > 0.65;
+    };
     auto desc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
-    return display && mastering(*display) && av_q2d(display->max_luminance) > 100 && desc && desc->comp[0].depth >= 10 &&
+    return ((stream && bright(stream->data)) || (picture && bright(picture->data))) && desc && desc->comp[0].depth >= 10 &&
         (primaries == AVCOL_PRI_UNSPECIFIED || primaries == AVCOL_PRI_BT2020) &&
         (matrix == AVCOL_SPC_UNSPECIFIED || matrix == AVCOL_SPC_BT2020_NCL);
 }
@@ -89,8 +93,8 @@ NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, A
         if (transfer != (compatibility == 1 ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_ARIB_STD_B67)) return dolbyError();
     }
     if (inspecting && !dv && transfer == AVCOL_TRC_UNSPECIFIED) info.assumesPQ = describesPQ(par, frame, primaries, matrix);
-    if (info.assumesPQ && transfer == AVCOL_TRC_UNSPECIFIED) {
-        transfer = AVCOL_TRC_SMPTE2084;
+    if (info.assumesPQ) {
+        if (transfer == AVCOL_TRC_UNSPECIFIED) transfer = AVCOL_TRC_SMPTE2084;
         if (primaries == AVCOL_PRI_UNSPECIFIED) primaries = AVCOL_PRI_BT2020;
         if (matrix == AVCOL_SPC_UNSPECIFIED) matrix = AVCOL_SPC_BT2020_NCL;
     }
