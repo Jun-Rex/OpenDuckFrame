@@ -26,6 +26,74 @@ private final class SourceSizeControls {
  }
 }
 
+// Feed the counters of a real session at 5 Hz and collect what the start reports.
+private func outcomes(_ stats: [String: Any], captured: Double, original: Double, synthetic: Double,
+                      planned: Double = 0, late: Double = 0, seconds: Double = 20,
+                      automatic: Bool = true) -> [LiveOutcome.Result] {
+ var outcome = LiveOutcome(), results: [LiveOutcome.Result] = []
+ for step in 0...Int(seconds * 5) {
+  let t = Double(step) / 5
+  var now = stats
+  now["complete"] = Int(captured * t); now["epochPhysicalSource"] = Int(original * t)
+  now["epochPhysicalSynthetic"] = Int(synthetic * t); now["epochScheduled"] = Int(planned * t)
+  now["epochDeadline"] = Int(late * t)
+  if let result = outcome.observe(now, now: 100 + t, automatic: automatic) { results.append(result) }
+ }
+ return results
+}
+
+private func checkOutcomes() {
+ let movie: [String: Any] = ["automaticVideoCadence": true, "detectedVideoFPS": 24, "displayRefreshHz": 60.0]
+ // A 24 FPS movie on a 60 Hz display rarely shows an original at its own moment.
+ precondition(outcomes(movie, captured: 24, original: 12, synthetic: 47.7).first == .raised(from: 24, to: 60))
+ // The measured rate is reported even when it misses the target.
+ precondition(outcomes(movie, captured: 24, original: 20, synthetic: 21, planned: 36, late: 15).first == .raised(from: 24, to: 41))
+ let fast: [String: Any] = ["automaticVideoCadence": true, "fastVideoFPS": 60, "fastVideoMultiplier": 2, "displayRefreshHz": 120.0]
+ precondition(outcomes(fast, captured: 60, original: 60, synthetic: 59.9).first == .raised(from: 60, to: 120))
+ var full = fast
+ full["fastVideoMultiplier"] = 1; full["nativeBudgetActive"] = true; full["displayRefreshHz"] = 60.0
+ precondition(outcomes(full, captured: 60, original: 60, synthetic: 0).first == .native(60))
+ let game: [String: Any] = ["overlayInputEstimateFPS": 60.2, "displayRefreshHz": 120.0]
+ precondition(outcomes(game, captured: 60, original: 60, synthetic: 58, automatic: false).first == .raised(from: 60, to: 118))
+ // Without a movie rate there is no "from".
+ let page: [String: Any] = ["automaticVideoCadence": true, "displayRefreshHz": 60.0]
+ var timing = page
+ timing["videoUsingCaptureTiming"] = true
+ precondition(outcomes(timing, captured: 30, original: 30, synthetic: 29.9).first == .added(30, to: 60))
+ precondition(outcomes(page, captured: 30, original: 30, synthetic: 30, seconds: 10).isEmpty, "Still looking for the movie rate")
+ // A paused picture says so once. Cursor-sized changes blame nobody.
+ precondition(outcomes(movie, captured: 0, original: 0, synthetic: 0) == [.still])
+ precondition(outcomes(page, captured: 10, original: 10, synthetic: 0).isEmpty)
+ // Too much work, seen twice in a row.
+ var heavy = movie
+ heavy["rateBudgetLimit"] = "compute"
+ precondition(outcomes(heavy, captured: 24, original: 24, synthetic: 0, seconds: 5).isEmpty)
+ precondition(outcomes(heavy, captured: 24, original: 24, synthetic: 0).first == .behind)
+ precondition(outcomes(movie, captured: 24, original: 24, synthetic: 0, planned: 36, late: 30).first == .behind)
+ // Nothing is claimed without presentation times.
+ var untimed = movie
+ untimed["outputPresentationUntimed"] = true
+ precondition(outcomes(untimed, captured: 24, original: 0, synthetic: 0).isEmpty)
+ // Time spent hidden, or before a new plan, never counts.
+ var outcome = LiveOutcome()
+ func at(_ t: Double, _ frames: Int, config: UInt64 = 1) -> LiveOutcome.Result? {
+  var now = movie
+  now["configVersion"] = config; now["complete"] = frames; now["epochPhysicalSource"] = frames; now["epochPhysicalSynthetic"] = frames
+  return outcome.observe(now, now: t, automatic: true)
+ }
+ precondition(at(0, 0) == nil && at(1, 30) == nil)
+ outcome.pause()
+ precondition(at(10, 30) == nil && at(11, 60) == nil && at(13.9, 147) == nil)
+ precondition(at(14, 0, config: 2) == nil && at(16.9, 87, config: 2) == nil)
+ precondition(at(17, 90, config: 2) == .raised(from: 24, to: 60))
+ for result in [LiveOutcome.Result.raised(from: 24, to: 60), .added(30, to: 60), .native(60), .still, .behind] {
+  for window in [true, false] {
+   precondition(!result.text(window: window, chinese: true).contains("%") && !result.text(window: window, chinese: false).isEmpty)
+  }
+ }
+ precondition(LiveOutcome.Result.raised(from: 24, to: 60).text(window: true, chinese: true) == "已从每秒 24 帧补到 60 帧")
+}
+
 // Exercise the production action-state logic without creating an app window.
 @MainActor private final class WorkbenchActionControls {
  final class Button {
@@ -112,6 +180,9 @@ private final class SourceSizeControls {
  var stopButton: Button? = Button()
  var qualityReportButton: Button? = Button()
  var quickWindowKey: String?
+ var quickReturnName: String?
+ var targetFrontmost = true
+ var selectedAppName = "Chrome"
  var statusLabel = Label()
  let rateSummary = Label()
  let footerStack = NSStackView()
@@ -424,6 +495,7 @@ private final class SourceSizeControls {
   precondition(WorkbenchRate.fileAllows(.fixedFPS(numerator: 120, denominator: 1), input: 24))
   precondition(!WorkbenchRate.fileAllows(.fixedFPS(numerator: 144, denominator: 1), input: 24))
   precondition(WorkbenchRate.fileAllows(.fixedFPS(numerator: 120, denominator: 1), input: 24000.0 / 1001))
+  checkOutcomes()
   // Work the engine turns away counts as missed. Pictures passed through on purpose do not.
   var picture = LiveHealth()
   picture.observe(["epochScheduled": 0], now: 1)
@@ -554,6 +626,10 @@ private final class SourceSizeControls {
   unselectedWindow.quickWindowKey = "⌃⇧A"
   unselectedWindow.refreshActions()
   precondition(unselectedWindow.statusLabel.stringValue.contains("⌃⇧A"))
+  unselectedWindow.quickReturnName = "Chrome"
+  unselectedWindow.refreshActions()
+  precondition(unselectedWindow.statusLabel.stringValue == "Continues when you return to Chrome")
+  unselectedWindow.quickReturnName = nil
   unselectedWindow.quickWindowKey = nil
   unselectedWindow.refreshActions()
   precondition(!unselectedWindow.statusLabel.stringValue.contains("⌃⇧A"))
@@ -838,6 +914,11 @@ private final class SourceSizeControls {
   live.processor.resolvedPlan.scaleActive = false
   live.refreshActions()
   precondition(live.statusLabel.stringValue == "Frame generation on")
+  live.targetFrontmost = false
+  live.refreshActions()
+  precondition(live.statusLabel.stringValue.hasPrefix("On. Switch to "))
+  live.targetFrontmost = true
+  live.refreshActions()
   live.processor.resolvedPlan.scaleActive = true
   live.applied.srInputPreset = 1080
   live.refreshActions()
