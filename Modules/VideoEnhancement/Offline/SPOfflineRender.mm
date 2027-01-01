@@ -534,8 +534,8 @@ NSError *writingError(AVAssetWriter *writer) {
         decoded[(id)kCVPixelBufferMetalCompatibilityKey] = @YES;
     }
     _video = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:info.video outputSettings:decoded];
-    // Cropped decodes need a private buffer to attach the track's exact clean aperture.
-    _video.alwaysCopiesSampleData = info.crop != nil;
+    // Attaching the track's exact clean aperture or the colors it leaves out needs a private buffer.
+    _video.alwaysCopiesSampleData = info.crop || info.assumesPQ;
     if (![_videoReader canAddOutput:_video]) return failure(SPOfflineErrorUnreadable, @"Cannot decode video");
     [_videoReader addOutput:_video];
     return nil;
@@ -880,6 +880,9 @@ NSError *writingError(AVAssetWriter *writer) {
         return {raw, cut};
     };
     // Cleaning looks at pictures on both sides, never across a cut.
+    auto sample = [&](const Frame &picture) {
+        return info.crop ? signature(picture.buffer(), info.aperture) : fixedSignature(picture.buffer());
+    };
     std::vector<Frame> before;
     std::deque<SourcePicture> coming;
     bool ended = false, restart = true;
@@ -903,7 +906,7 @@ NSError *writingError(AVAssetWriter *writer) {
         auto start = Clock::now();
         Frame cleaned = [_cleaner clean:current.frame after:before before:after restart:restart error:error];
         _stats.clean.record(start);
-        if (cleaned.pixels && changedBrightness(current.frame.buffer(), cleaned.buffer())) {
+        if (cleaned.pixels && changedBrightness(sample(current.frame), sample(cleaned))) {
             *error = failure(SPOfflineErrorCleanup, @"Cleanup changed the brightness of a picture");
             return {};
         }

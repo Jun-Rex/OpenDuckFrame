@@ -80,6 +80,16 @@ for name, depth, tags, nits, pq in [("bare", 10, bare, 1000, True), ("bare2020",
         if pq:
             assert data["mastering_display"] == "33c286c41d4c0bb884d03e803d1340420098968000000032" and data["content_light"] == "03e80190"
             assert [p["codes"] for p in run("--decode-hdr", name+ext)["pictures"]] == [[64, 152, 328, 509, 723, 940, 600, 400]] * 12
+# A joined movie is not taken for PQ when another part names colors of its own. The container tells, or else
+# the parameter sets, which only AVFoundation reads for every part.
+fixture("narrowed", None, 10, bare+":color_primaries=bt709:colorspace=bt709")
+for other in ["bare", "named", "narrowed"]:
+    Path("parts.mov").unlink(missing_ok=True)
+    subprocess.run(["./join", "bare.mp4", "parts.mov", "0", "0.2", f"+{other}.mp4", "0", "0.2"], check=True)
+    assert run("--info", "parts.mov")["assumes_pq"] == (other == "bare"), other
+    Path("untold.mov").write_bytes(Path("parts.mov").read_bytes().replace(b"colr", b"free"))
+    info = run("--info", "untold.mov", error=None if other == "bare" else 19)
+    assert other != "bare" or info["assumes_pq"], info
 for name, transfer, depth, code in [("linear", "linear", 10, 16), ("eight", "smpte2084", 8, 17)]:
     fixture(name, transfer, depth)
     for ext in [".mp4", ".mkv"]:

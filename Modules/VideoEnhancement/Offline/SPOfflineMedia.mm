@@ -196,7 +196,9 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         NSString *tf = ext[(id)kCVImageBufferTransferFunctionKey];
         dolby |= codec == kCMVideoCodecType_DolbyVisionHEVC || codec == 'dvhe' || codec == 'dva1' || codec == 'dvav' ||
             atoms[@"dvcC"] || atoms[@"dvvC"] || atoms[@"dvwC"];
-        named |= tf != nil;
+        id primaries = ext[(id)kCVImageBufferColorPrimariesKey], matrix = ext[(id)kCVImageBufferYCbCrMatrixKey];
+        named |= tf || (primaries && ![primaries isEqual:(id)kCVImageBufferColorPrimaries_ITU_R_2020]) ||
+            (matrix && ![matrix isEqual:(id)kCVImageBufferYCbCrMatrix_ITU_R_2020]);
         hdr |= [tf isEqual:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ] ||
             [tf isEqual:(id)kCVImageBufferTransferFunction_ITU_R_2100_HLG] ||
             [_video hasMediaCharacteristic:AVMediaCharacteristicContainsHDRVideo];
@@ -263,7 +265,7 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
     _tracks = tracks;
     if (probe || hdr || dolby) {
         *error = inspectHDR(self, hdr, dolby);
-        // Only the first picture was looked at. Another part that names its own transfer function may not be PQ.
+        // Only the first picture was looked at. Another part that names other colors may not be PQ.
         if (!*error && _assumesPQ && formats.count > 1 && named)
             *error = failure(SPOfflineErrorHDRMetadata, @"Changing HDR color description");
         if (*error) return nil;

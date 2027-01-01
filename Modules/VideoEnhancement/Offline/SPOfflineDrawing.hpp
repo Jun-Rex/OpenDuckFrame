@@ -6,18 +6,19 @@
 #include <cstring>
 
 namespace sp::offline {
+// The same points in every picture, without looking for black bars. An authored crop has its own fixed region.
+inline sp::SPFileSceneSignature fixedSignature(CVPixelBufferRef picture) {
+    sp::SPFileSceneSignature s;
+    if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly)) return s;
+    s = sp::spSceneSignatureLocked(picture, 0);
+    CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
+    return s;
+}
+
 // Cleaning keeps a picture as bright as it was. A system filter can report success and hand back an empty
-// picture, which must not end up in the movie. Both are sampled at the same points, without looking for black
-// bars. Eight is the distance in 8-bit codes; real cleaning stays below one. Codes outside video range don't count.
-inline bool changedBrightness(CVPixelBufferRef a, CVPixelBufferRef b) {
-    auto sample = [](CVPixelBufferRef picture) {
-        sp::SPFileSceneSignature s;
-        if (CVPixelBufferLockBaseAddress(picture, kCVPixelBufferLock_ReadOnly)) return s;
-        s = sp::spSceneSignatureLocked(picture, 0);
-        CVPixelBufferUnlockBaseAddress(picture, kCVPixelBufferLock_ReadOnly);
-        return s;
-    };
-    const auto before = sample(a), after = sample(b);
+// picture, which must not end up in the movie. Eight is the distance in 8-bit codes; real cleaning stays
+// below one. Codes outside video range don't count.
+inline bool changedBrightness(const sp::SPFileSceneSignature &before, const sp::SPFileSceneSignature &after) {
     auto luma = [](const sp::SPFileSceneSignature::Cell &cell) { return std::clamp<int>(cell.y, 16, 235); };
     int sum = 0;
     for (int i = 0; i < before.count; ++i) sum += luma(before.cells[i]) - luma(after.cells[i]);

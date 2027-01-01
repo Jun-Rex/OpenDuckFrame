@@ -111,7 +111,7 @@ static void testCleanedBrightness() {
         CVPixelBufferUnlockBaseAddress(buffer, 0);
         return (__bridge_transfer id)buffer;
     };
-    auto changed = [](id a, id b) { return changedBrightness((__bridge CVPixelBufferRef)a, (__bridge CVPixelBufferRef)b); };
+    auto changed = [](id a, id b) { return changedBrightness(fixedSignature((__bridge CVPixelBufferRef)a), fixedSignature((__bridge CVPixelBufferRef)b)); };
     auto flat = [&](int code) { return picture([=](int, int) { return code; }); };
     auto scene = [](int x, int y) { return 120 + (x + y) % 400; };
     const id source = picture(scene);
