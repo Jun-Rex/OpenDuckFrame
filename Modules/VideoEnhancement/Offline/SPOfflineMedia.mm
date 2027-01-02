@@ -52,6 +52,8 @@ NSDictionary *sp::offline::knownColors(NSDictionary *tags) {
     copy.cleanup = _cleanup;
     copy.animation = _animation;
     copy.codec = _codec;
+    copy.bitrate = _bitrate;
+    copy.sharpness = _sharpness;
     copy.replaceableFile = _replaceableFile;
     copy.reservedSibling = _reservedSibling;
     copy.loadPercent = _loadPercent;

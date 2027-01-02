@@ -102,6 +102,7 @@ int main(int argc, const char *argv[]) {
             NSString *key = args[i];
             if ([key isEqual:@"--fps2x"]) { request.rate = SPOfflineRateTwice; continue; }
             if ([key isEqual:@"--denoise"]) { request.cleanup = SPOfflineCleanupNoise; continue; }
+            if ([key isEqual:@"--denoise-light"]) { request.cleanup = SPOfflineCleanupLightNoise; continue; }
             if ([key isEqual:@"--animation"]) { request.animation = YES; continue; }
             if ([key isEqual:@"--decompress"]) { request.cleanup = SPOfflineCleanupCompression; continue; }
             if ([key isEqual:@"--keep-progress"]) { request.keepsProgress = YES; continue; }
@@ -117,6 +118,9 @@ int main(int argc, const char *argv[]) {
                 request.upscale = (SPOfflineUpscale)value.integerValue;
             else if ([key isEqual:@"--codec"] && [@[@"hevc",@"prores"] containsObject:value])
                 request.codec = [value isEqual:@"prores"] ? SPOfflineCodecProRes422HQ : SPOfflineCodecHEVC10;
+            else if ([key isEqual:@"--bitrate"] && [@[@"0",@"1",@"2"] containsObject:value])
+                request.bitrate = (SPOfflineBitrate)value.integerValue;
+            else if ([key isEqual:@"--sharpen"]) request.sharpness = value.doubleValue;
             else if ([key isEqual:@"--suspend-at"]) suspendAt = value.doubleValue;
             else if ([key isEqual:@"--start"] || [key isEqual:@"--seconds"] || [key isEqual:@"--cancel-after"]) {
                 char *end = nullptr;

@@ -4,7 +4,8 @@
 can interpolate frames, slow playback or save a short clip without opening the
 app window. Scripts and AI assistants can use it. It comes with the app from the
 website, starting with 0.19.0. Download links, network folders, load limits and
-background jobs need 0.20.0. HDR movies and `--content` need 0.22.0:
+background jobs need 0.20.0. HDR movies and `--content` need 0.22.0. `--bitrate`, `--sharpen`
+and `--clean light-noise` need 0.32.0:
 
 ```bash
 /Applications/OpenDuckFrame.app/Contents/MacOS/odf --help
@@ -25,10 +26,12 @@ saves it in a folder of your choice, which is created when missing:
 | `--fps` | `60`, `120`, `2x`, `original` | `2x` up to 30.5 fps, otherwise `original` |
 | `--slow` | `2` or `4`, without sound or subtitles | Normal speed |
 | `--content` | `animation` spreads the motion of cartoons and anime evenly when one drawing stays for two or three pictures | `video` |
-| `--clean` | `noise`, to remove noise and film grain first, or `compression`, to remove the blocks and smears of strong compression | Off |
+| `--clean` | `noise`, to remove noise and film grain first, `light-noise`, to leave about half of the grain, or `compression`, to remove the blocks and smears of strong compression | Off |
+| `--sharpen` | `0` to `100`, applied to the finished picture without adding outlines | `0` |
 | `--start` | Nonnegative source seconds, including fractions | 0 |
 | `--duration` | Nonnegative source seconds, including fractions | 0, through the end |
 | `--format` | `hevc` (MP4), `prores` (MOV) | `hevc` |
+| `--bitrate` | For `hevc`: `high`, `medium` (about half the size) or `low` (about a third) | `high` |
 | `--out FILE` | Path for one movie, ending in `.mp4` or `.mov` to match the format | |
 | `--out-dir DIR` | Folder for any number of movies | Next to a local movie, in the work folder for a URL |
 | `--overwrite` | Allow replacement of the movie. Existing subtitle files are kept | Skip only a verified result of the same movie and settings |
@@ -40,6 +43,12 @@ saves it in a folder of your choice, which is created when missing:
 | `--wait-for-destination MINUTES` | Whole minutes to wait for an unavailable volume, 0 to fail immediately | 30 |
 | `--keep-download` | Save the downloaded original alongside the result | Delete the download when the movie is done or failed |
 | `--json` | One JSON object per line | Plain text |
+
+The data rate follows the size and frame rate of the result, not the size of the source file. At 4K and 59.94
+fps, `high` takes about 120 Mb/s, `medium` 60 and `low` 40, and the encoder labels them HEVC level 6.1, 5.2 and
+5.1. Many TVs stop at 5.1. In our tests on short live action
+clips, `medium` scored up to 1.3 VMAF points below `high`, and about 3 with added grain. `low` lost 2 to 5
+points, most of it in fast scenes.
 
 An export needs about 2 GB of memory, up to 4 GB for a 4K movie. Rendering always pauses while
 the Mac has run out of it (`reason` is `memory`), so close other apps if that lasts.
@@ -77,9 +86,16 @@ under the same name during the export, both are kept and `done` reports the new 
 ## HDR
 
 Run `odf info MOVIE --json` before exporting. `dynamic_range` describes the
-output as `sdr`, `hdr10` (PQ) or `hlg`. When `drops_dynamic_metadata` is true,
-Dolby Vision 8.1 becomes HDR10, Dolby Vision 8.4 (including iPhone footage)
-becomes HLG, and HDR10+ becomes HDR10. The copy loses dynamic scene adjustments.
+output as `sdr`, `hdr10` (PQ) or `hlg`. `dolby_vision` is `5`, `8.1`, `8.4` or empty, and
+`hdr10_plus` tells whether the movie has HDR10+ data.
+
+Since 0.32.0 HEVC exports keep this dynamic metadata, also in Dolby Vision 8.4 from an iPhone.
+Every picture carries the data of its source picture, and a generated one that of the
+nearest. Dolby Vision 5 is converted to 8.1, whose base layer plays as HDR10 elsewhere.
+`drops_dynamic_metadata` is true when an HEVC export can't keep it, which is so for movies joined
+from several parts. `--format prores` never keeps it. Dolby Vision 8.1 and HDR10+ then become
+HDR10, and 8.4 becomes HLG. Earlier versions always dropped it and refused Dolby Vision 5.
+Export such a movie again with `--overwrite` or another name.
 
 Both HEVC Main 10 MP4 and ProRes 422 HQ MOV retain the BT.2020 primaries,
 PQ or HLG transfer function and BT.2020 non-constant luminance matrix. The
@@ -97,12 +113,10 @@ pictures up to 576 lines high. The colors a movie does name are kept, except for
 name for, such as the gamma of 2.8 in PAL recordings, which becomes BT.709. `unsupported_output` means that macOS
 can't write the picture, sound or subtitles of this movie to a new file. Another folder won't change that.
 
-The command refuses Dolby Vision without a supported base layer
+The command refuses Dolby Vision with two video layers, such as profile 7
 (`dolby_vision`), linear HDR (`linear_hdr`), or a decoder that cannot supply
 10-bit samples (`hdr_bit_depth`). `hdr_metadata` means color information is missing,
 changes during decoding or could not be preserved in the finished movie.
-Inspection checks the stream and first decoded picture. Dynamic metadata that
-first appears later is also left out, and `done` then reports it as dropped.
 
 ## Frame rate, slow motion and previews
 
@@ -359,7 +373,7 @@ With `--json`, every line has `event` and `input`:
 | `done` | `output`, `source_sha256`, `size`, `fps`, `seconds`, `subtitles`, `dropped_tracks`, `dynamic_range`, `drops_dynamic_metadata` |
 | `skipped` | `reason`: `exists` (with `output`) or `nothing_to_do` |
 | `failed` | `error`, `message`, `kept` if a local result is available, and `output` if the movie was saved before a later step failed |
-| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `estimated_output_bytes`, `can_double_fps`, `available_fps`, `tracks`, `dynamic_range`, `drops_dynamic_metadata`, `supports_denoise`, `supports_decompress` |
+| `info` | `size`, `fps`, `duration`, `has_audio`, `upscaled_sizes`, `estimated_output_bytes`, `can_double_fps`, `available_fps`, `tracks`, `dynamic_range`, `dolby_vision`, `hdr10_plus`, `drops_dynamic_metadata`, `supports_denoise`, `supports_decompress` |
 
 Two fields in this source build may be absent in older downloads. The
 `estimated_output_bytes` object estimates a single finished HEVC movie for

@@ -59,6 +59,7 @@ enum EnhancementText {
     private var upscale = Size.fourK
     private var slowdown = 1
     private var cleanup = Cleanup.none
+    private var sharpness = 0
     private var interpolates: Bool { slowdown > 1 }
 """ + part("    var statusTitle:", "    /// The command is always") +
       part("    private func exportEnded(", "    /// Each state").replace("NSApp.requestUserAttention(.informationalRequest)", "") +
@@ -87,6 +88,9 @@ enum EnhancementText {
         precondition(trialMovie?.info.height == 2160)
         precondition(notes.count == 2 && notes[1].contains(audio) && notes[1].contains(subtitle))
         cleanup = .none
+        sharpness = 25
+        precondition(trialMovie?.info.height == 2160)
+        sharpness = 0
         slowdown = 2
         let candidate = trialMovie
         precondition(candidate?.info.height == 2160)

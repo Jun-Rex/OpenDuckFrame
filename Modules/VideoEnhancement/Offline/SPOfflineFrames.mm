@@ -58,6 +58,7 @@ struct Lane {
     Pool _source, _target, _middle, _encoder;
     VTPixelTransferSessionRef _toRGB, _toYUV;
     BOOL _upscale;
+    float _sharpness;
     NSDictionary *_colors;
     OSType _writerFormat;
     Stats *_stats;
@@ -78,6 +79,7 @@ struct Lane {
     _cancelled = cancelled;
     _colors = colors;
     _upscale = request.upscale != SPOfflineUpscaleNone;
+    _sharpness = request.sharpness;
     const bool resize = _upscale || !CGSizeEqualToSize(source, target);
     NSMutableArray *sourceAttrs = [NSMutableArray array];
     OSType half = kCVPixelFormatType_64RGBAHalf;
@@ -86,6 +88,7 @@ struct Lane {
         _detail = _upscale ? [[SPOfflineDetail alloc] initWithSource:source target:target colors:colors error:&cause]
                            : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
         if (!_detail) return failure(SPOfflineErrorProcessing, @"Frame scaling", cause);
+        _detail.sharpness = _sharpness;
     }
     if (request.rate != SPOfflineRateOriginal || request.slowdown > 1) {
         if (@available(macOS 15.4, *)) {
@@ -109,7 +112,7 @@ struct Lane {
     }
     const bool hevc = request.codec == SPOfflineCodecHEVC10;
     _writerFormat = hevc ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_422YpCbCr10;
-    if (!_source.create(source, half, sourceAttrs, resize) || (resize && !hevc && !_target.create(target, half, @[], true)) ||
+    if (!_source.create(source, half, sourceAttrs, resize || _sharpness > 0) || (resize && !hevc && !_target.create(target, half, @[], true)) ||
         !_encoder.create(target, _writerFormat, @[], hevc) || (crop && VTPixelTransferSessionCreate(nullptr, &_toRGB)) ||
         (!hevc && VTPixelTransferSessionCreate(nullptr, &_toYUV)))
         return failure(SPOfflineErrorProcessing, @"Pixel conversion setup");
@@ -292,7 +295,7 @@ static BOOL serviceStopped(NSError *error) {
                 if (!encoded.pixels) return {};
             }
             NSError *cause = nil;
-            if (!sharp.pixels || !SPOfflineSharpenGenerated(output.buffer(), sharp.buffer(), encoded.buffer(), _colors, &cause)) {
+            if (!sharp.pixels || !SPOfflineSharpenGenerated(output.buffer(), sharp.buffer(), encoded.buffer(), _colors, &cause, _sharpness)) {
                 *error = failure(SPOfflineErrorProcessing, @"Generated frame detail", cause);
                 return {};
             }
@@ -307,7 +310,12 @@ static BOOL serviceStopped(NSError *error) {
     if (CVPixelBufferGetPixelFormatType(frame.buffer()) == _writerFormat) return frame;
     Frame output = _encoder.take(frame.pts, _colors, 24);
     if (!output.pixels) return {};
-    if (!_toYUV) return SPOfflineConvertColor(frame.buffer(), output.buffer()) ? output : Frame{};
+    if (!_toYUV) return SPOfflineConvertColor(frame.buffer(), output.buffer(), _sharpness) ? output : Frame{};
+    if (_sharpness > 0) {
+        Frame sharp = (_detail ? _target : _source).take(frame.pts, _colors, 24);
+        if (!sharp.pixels || !SPOfflineSharpenPicture(frame.buffer(), sharp.buffer(), _sharpness, _colors, nullptr)) return {};
+        frame = sharp;
+    }
     if (!SPConfigureFileColorTransfer(_toYUV, output.buffer(), YES) ||
         VTPixelTransferSessionTransferImage(_toYUV, frame.buffer(), output.buffer())) return {};
     CVBufferSetAttachments(output.buffer(), (__bridge CFDictionaryRef)_colors, kCVAttachmentMode_ShouldPropagate);

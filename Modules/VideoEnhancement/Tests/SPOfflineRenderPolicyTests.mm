@@ -614,6 +614,13 @@ int main(int argc, char **argv) {
     assert(videoRate(uhd, 30, SPOfflineCodecHEVC10, hd, 6e6) == rate / 2);
     assert(videoRate(uhd, 30, SPOfflineCodecHEVC10, hd, 40e6) == rate);
     assert(videoRate(uhd, 30, SPOfflineCodecProRes422HQ, hd, 6e6) > rate);
+    // The smaller choices stay within the main tier of HEVC levels 5.2 and 5.1 at 4K and 59.94 pictures a second.
+    const double film = 60000 / 1001.0;
+    assert(videoRate(uhd, film, SPOfflineCodecHEVC10, uhd, 30e6, SPOfflineBitrateHigh) > 60e6);
+    const double medium = videoRate(uhd, film, SPOfflineCodecHEVC10, uhd, 30e6, SPOfflineBitrateMedium);
+    const double low = videoRate(uhd, film, SPOfflineCodecHEVC10, uhd, 30e6, SPOfflineBitrateLow);
+    assert(medium > 55e6 && medium <= 60e6 && low > 38e6 && low <= 40e6);
+    assert(videoRate(uhd, 30, SPOfflineCodecProRes422HQ, uhd, 6e6, SPOfflineBitrateLow) == videoRate(uhd, 30, SPOfflineCodecProRes422HQ, uhd, 6e6));
     int64_t bytes = estimateBytes(rate, 256000, 60);
     assert(bytes > (rate + 256000) * 60 / 8);
     assert(bytes > estimateBytes(rate, 128000, 60));

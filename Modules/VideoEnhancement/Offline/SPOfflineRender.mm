@@ -89,7 +89,7 @@ static double dataRate(AVAssetTrack *track, double duration) {
 static double outputRate(SPOfflineMediaInfo *info, SPOfflineRequest *request) {
     double fps = outputFPS(info.nominalFrameRate, request.rate);
     return videoRate([info outputSizeForUpscale:request.upscale], fps, request.codec, info.displaySize,
-                     info.matroskaURL ? info.videoRate : dataRate(info.video, info.duration));
+                     info.matroskaURL ? info.videoRate : dataRate(info.video, info.duration), request.bitrate);
 }
 
 static int64_t requiredBytes(SPOfflineMediaInfo *info, SPOfflineRequest *request, double seconds) {
@@ -354,7 +354,7 @@ NSError *writingError(AVAssetWriter *writer) {
     NSURL *dest = _request.destinationURL;
     bool interpolate = _request.rate != SPOfflineRateOriginal || _request.slowdown > 1;
     NSInteger code = planError(info.aperture.size, info.displaySize, _request.upscale,
-                               interpolate || _request.cleanup || _request.startTime || _request.duration);
+                               interpolate || _request.cleanup || _request.sharpness > 0 || _request.startTime || _request.duration);
     if (code) return failure(code, @"Inapplicable output size or operation");
     if (![info supportsRate:_request.rate slowdown:_request.slowdown])
         return failure(SPOfflineErrorUnsupportedRate, @"Unsupported rate or slowdown");
@@ -385,6 +385,12 @@ NSError *writingError(AVAssetWriter *writer) {
                                    _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate,
                                    _request.sourceFingerprint);
         if (NSError *changed = [info checkSource]) return changed;
+        if (_request.bitrate || _request.sharpness > 0) {
+            NSMutableDictionary *settings = [key mutableCopy];
+            settings[@"bitrate"] = @(_request.bitrate);
+            settings[@"sharpness"] = @(_request.sharpness);
+            key = settings;
+        }
         if (info.matroskaURL) {
             NSMutableDictionary *settings = [key mutableCopy];
             settings[@"firstPTS"] = timeRecord(info.firstPTS);
@@ -803,7 +809,7 @@ NSError *writingError(AVAssetWriter *writer) {
     // A resumed export reads these again, so scene detection and cleaning see what they saw before.
     std::deque<CMTime> recent;
     sp::SPFileSceneTracker scenes;
-    const bool direct = !info.crop && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
+    const bool direct = !info.crop && !_request.upscale && !(_request.sharpness > 0) && CGSizeEqualToSize(info.coded, info.rotated ?
         CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output);
     const bool interpolate = _request.rate != SPOfflineRateOriginal || _grid.slow > 1;
     // Animation only: the later pictures showing the same drawing as `previous`, and the last of them.

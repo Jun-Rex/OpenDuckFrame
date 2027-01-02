@@ -150,7 +150,7 @@ NSError *SourceTracks::open(SPOfflineMediaInfo *info, AVAssetReader *reader, AVA
         if (info.matroskaURL) group(type, nil);
         for (AVAssetTrackGroup *source in info.asset.trackGroups) group(type, source.trackIDs);
     }
-    return nil;
+    return info.matroskaURL ? openChapters(*this, info, writer, range) : nil;
 }
 
 // Publish companions before the movie, so a failed companion cannot replace an approved destination.

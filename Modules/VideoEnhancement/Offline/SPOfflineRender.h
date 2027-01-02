@@ -23,11 +23,19 @@ typedef NS_ENUM(NSInteger, SPOfflineCleanup) {
     SPOfflineCleanupNone = 0,
     SPOfflineCleanupNoise = 1,
     SPOfflineCleanupCompression = 2,
+    SPOfflineCleanupLightNoise = 3, // leaves most film grain and skin texture
 };
 
 typedef NS_ENUM(NSInteger, SPOfflineCodec) {
     SPOfflineCodecHEVC10 = 0,      // .mp4, 10-bit
     SPOfflineCodecProRes422HQ = 1, // .mov
+};
+
+/// How much data an HEVC picture gets. ProRes has a rate of its own.
+typedef NS_ENUM(NSInteger, SPOfflineBitrate) {
+    SPOfflineBitrateHigh = 0,
+    SPOfflineBitrateMedium = 1, // half of it; 4K at 60 FPS fits HEVC level 5.2
+    SPOfflineBitrateLow = 2,    // a third; 4K at 60 FPS fits level 5.1, the one most TVs play
 };
 
 typedef NS_ENUM(NSInteger, SPOfflinePhase) {
@@ -127,6 +135,9 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 /// Hand-drawn animation: new pictures go between drawings, also when each is held for a few pictures.
 @property (nonatomic) BOOL animation;
 @property (nonatomic) SPOfflineCodec codec;
+@property (nonatomic) SPOfflineBitrate bitrate;
+/// 0...1, at the output size. The same sharpening as the Sharpness control for windows and displays.
+@property (nonatomic) double sharpness;
 /// Nil by default. When set, only the file with this file number may be replaced at the destination.
 /// Any other file there stays and the result gets a numbered sibling name. Zero replaces nothing.
 @property (nonatomic, copy, nullable) NSNumber *replaceableFile;

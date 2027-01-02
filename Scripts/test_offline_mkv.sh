@@ -119,8 +119,10 @@ if [[ "${1:-}" == --native ]]; then
     -c:v libx264 -c:a aac -shortest priming.mp4
   movie -i priming.mp4 -map 0 -c copy priming.mkv
   ./probe --in "$WORK/priming.mkv" --out "$WORK/grid.mp4" --fps2x
-  ./probe --in "$WORK/tracks.mkv" --out "$WORK/export.mp4" --fps2x --start 0.5 --seconds 1
-  ./probe --in "$WORK/tracks.mkv" --out "$WORK/export.mov" --fps2x --codec prores
+  printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=700\ntitle=Opening\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=700\nEND=2000\ntitle=第二章\n' > chapters.txt
+  movie -i tracks.mkv -i chapters.txt -map 0 -map_chapters 1 -c copy -avoid_negative_ts disabled chapters.mkv
+  ./probe --in "$WORK/chapters.mkv" --out "$WORK/export.mp4" --fps2x --start 0.5 --seconds 1
+  ./probe --in "$WORK/chapters.mkv" --out "$WORK/export.mov" --fps2x --codec prores
   test -s export.zh.ass
   test -s 'export 2.zh.ass'
 fi
@@ -163,6 +165,9 @@ if "--native" in sys.argv:
     ticks = sorted(float(p["pts_time"]) for p in frames)
     assert len(ticks) == 96 and max(abs(t - i / 48) for i, t in enumerate(ticks)) < 0.00001, ticks[-3:]
     assert [p["data_hash"] for p in packets("priming.mkv", "a")] == [p["data_hash"] for p in packets("grid.mp4", "a")] != []
+    for path, second in [("export.mp4", 0.2), ("export 2.mov", 0.7)]:
+        chapters = [(c["tags"]["title"], round(float(c["start_time"]), 2)) for c in probe(path, "-show_chapters")["chapters"]]
+        assert chapters == [("Opening", 0), ("第二章", second)], (path, chapters)
 for path in files:
     streams = probe(path, "-show_streams")["streams"]
     audio = [s for s in streams if s["codec_type"] == "audio"]
