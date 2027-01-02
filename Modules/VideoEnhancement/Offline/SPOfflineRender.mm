@@ -402,6 +402,11 @@ NSError *writingError(AVAssetWriter *writer) {
             settings[@"sharpness"] = @(_request.sharpness);
             key = settings;
         }
+        if (_request.upscale && _stats.output.height > _stats.output.width) {
+            NSMutableDictionary *settings = [key mutableCopy];
+            settings[@"portrait"] = @YES; // Parts saved through 0.32 are smaller, and sizes can't mix in one movie.
+            key = settings;
+        }
         if (info.matroskaURL) {
             NSMutableDictionary *settings = [key mutableCopy];
             settings[@"firstPTS"] = timeRecord(info.firstPTS);

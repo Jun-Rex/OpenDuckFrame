@@ -136,14 +136,15 @@ struct Scale {
         return x && y;
     }
 
-    void encode(Encoder encoder, Texture src, Texture dst, Pipeline finish) const {
+    void encode(Encoder encoder, Texture src, Texture dst, Pipeline finish, bool turned = false) const {
         const auto &k = kernels();
         for (unsigned first = 0; first < dst.width; first += horizontal.x) {
             size_t count = std::min<size_t>(horizontal.x, dst.width - first);
             [encoder setTexture:src atIndex:0];
             [encoder setBuffer:x offset:first * horizontal.y * sizeof(Tap) atIndex:1];
             [encoder setBytes:&horizontal length:sizeof(horizontal) atIndex:2];
-            dispatch(encoder, finish == k.compose ? k.luma : k.color, count, src.height);
+            if (finish == k.compose) [encoder setBytes:&turned length:sizeof(turned) atIndex:4];
+            dispatch(encoder, finish == k.compose ? k.luma : k.color, count, turned ? src.width : src.height);
             [encoder setTexture:dst atIndex:0];
             [encoder setBuffer:y offset:0 atIndex:1];
             [encoder setBytes:&vertical length:sizeof(vertical) atIndex:2];
@@ -347,6 +348,7 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
     id<MTLCommandQueue> _before, _after;
     std::vector<Pass> _passes;
     Slot _slots[2];
+    bool _turned; // The model takes 1920 across and 1080 down, so a portrait picture goes through on its side.
     unsigned _next;
     Scale _color, _luma, _down, _up;
     Texture _small, _scaled;
@@ -382,7 +384,10 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
         _before = [k.device newCommandQueue];
         ok = ok && _before && [self prepareModel:source target:target colors:colors error:&cause];
         bytes = std::max(bytes, size_t(source.width * target.height) * sizeof(simd_float4));
-        bytes = std::max(bytes, _slots[0].output.texture.height * size_t(target.width) * sizeof(float));
+        if (ok) {
+            Texture luma = _slots[0].output.texture;
+            bytes = std::max(bytes, (_turned ? luma.width : luma.height) * size_t(target.width) * sizeof(float));
+        }
     }
     if (ok) _rows = [k.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
     if (_rows) return self;
@@ -397,7 +402,9 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
         *error = detailError(@"The bundled detail model is missing");
         return NO;
     }
-    CGSize size = source;
+    _turned = source.height > source.width;
+    auto turn = [&](CGSize s) { return _turned ? CGSizeMake(s.height, s.width) : s; };
+    CGSize size = turn(source);
     _passes.resize(detailPasses(source, target));
     for (auto &pass : _passes) {
         if (!pass.prepare(url, size, error)) return NO;
@@ -407,7 +414,7 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
         if (!slot.output.prepare(size.width, size.height, _passes.back().model.modelDescription.outputDescriptionsByName[@"output"], error))
             return NO;
     _small = privateRGBA(source.width, source.height);
-    return _small && _luma.prepare(size, target, Filter::lanczos5) && _down.prepare(target, source, Filter::cubic) &&
+    return _small && _luma.prepare(turn(size), target, Filter::lanczos5) && _down.prepare(target, source, Filter::cubic) &&
         _up.prepare(source, target, Filter::cubic);
 }
 
@@ -426,8 +433,10 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
         if (!i) {
             [e setTexture:pass.input.texture atIndex:1];
             [e setBytes:&_rgb length:sizeof(_rgb) atIndex:3];
+            [e setBytes:&_turned length:sizeof(_turned) atIndex:4];
         }
-        dispatch(e, i ? k.clamp : k.extract, pass.input.texture.width, pass.input.texture.height);
+        Texture grid = i ? pass.input.texture : src;
+        dispatch(e, i ? k.clamp : k.extract, grid.width, grid.height);
         [e endEncoding];
         pass.input.blit(pre, true);
         [pre commit];
@@ -450,7 +459,7 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
     _color.encode(e, src, dst, k.resize);
     if (!_passes.empty()) {
         [e setBytes:&_rgb length:sizeof(_rgb) atIndex:3];
-        _luma.encode(e, slot.output.texture, dst, k.compose);
+        _luma.encode(e, slot.output.texture, dst, k.compose, _turned);
         [e setTexture:src atIndex:1];
         for (int i = 0; i < 3; ++i) {
             _down.encode(e, dst, _small, k.residual);

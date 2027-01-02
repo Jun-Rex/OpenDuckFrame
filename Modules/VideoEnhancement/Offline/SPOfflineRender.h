@@ -8,8 +8,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, SPOfflineUpscale) {
     SPOfflineUpscaleNone = 0,
-    SPOfflineUpscale1440 = 1440,   // fits inside 2560 x 1440
-    SPOfflineUpscale2160 = 2160,   // fits inside 3840 x 2160
+    SPOfflineUpscale1440 = 1440,   // fits inside 2560 x 1440, or 1440 x 2560 for portrait
+    SPOfflineUpscale2160 = 2160,   // fits inside 3840 x 2160, or 2160 x 3840 for portrait
 };
 
 typedef NS_ENUM(NSInteger, SPOfflineRate) {

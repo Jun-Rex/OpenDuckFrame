@@ -22,7 +22,7 @@ saves it in a folder of your choice, which is created when missing:
 
 | Option | Values | Default |
 | --- | --- | --- |
-| `--size` | `4k`, `1440p`, `original` | `4k`; a movie already that large keeps its size |
+| `--size` | `4k`, `1440p`, `original`. Portrait movies get the same size upright, such as 2160×3840 | `4k`; a movie already that large keeps its size |
 | `--fps` | `60`, `120`, `2x`, `original` | `2x` up to 30.5 fps, otherwise `original` |
 | `--slow` | `2` or `4`, without sound or subtitles | Normal speed |
 | `--content` | `animation` spreads the motion of cartoons and anime evenly when one drawing stays for two or three pictures | `video` |
@@ -395,7 +395,7 @@ Movies not reached yet get no line.
 ## What it can read
 
 The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, HDR10 or HLG, up to 1920×1080 when
-upscaling. A larger movie that is still below the requested size fails with
+upscaling, or 1080×1920 in portrait. A larger movie that is still below the requested size fails with
 `unsupported_size`; use `--size original` to change its frame rate only. Frame interpolation,
 including slow motion, needs macOS 15.4 on a real Apple silicon Mac, and `--clean noise` and
 `--clean light-noise` need macOS 26; `--clean compression` has no such limit. Virtual machines do not offer that system video processing; there, add

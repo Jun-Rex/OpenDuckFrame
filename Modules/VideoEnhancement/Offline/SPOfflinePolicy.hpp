@@ -34,23 +34,29 @@ inline bool validAperture(CGSize coded, CGRect rect) {
         CGRectGetMaxX(rect) <= coded.width && CGRectGetMaxY(rect) <= coded.height;
 }
 
+// A portrait picture fits the same box stood on its side.
 inline CGSize target(CGSize display, SPOfflineUpscale height) {
     if (display.width <= 0 || display.height <= 0) return CGSizeZero;
     double scale = 1;
     if (height != SPOfflineUpscaleNone) {
         if (height != SPOfflineUpscale1440 && height != SPOfflineUpscale2160) return CGSizeZero;
-        scale = std::min(double(height) * 16.0 / (9 * display.width), double(height) / display.height);
+        const double across = std::max(display.width, display.height), down = std::min(display.width, display.height);
+        scale = std::min(double(height) * 16.0 / (9 * across), double(height) / down);
         if (scale <= 1) return CGSizeZero;
     }
     auto even = [scale](double v) { return 2 * std::round(v * scale / 2); };
     return CGSizeMake(even(display.width), even(display.height));
 }
 
-// The bundled detail model doubles sizes up to 1920 x 1080. Repeat it while the target needs more.
+// The bundled detail model doubles sizes up to 1920 x 1080. Portrait pictures go through it on their side.
+inline bool fitsDetail(CGSize size) {
+    return std::max(size.width, size.height) <= 1920 && std::min(size.width, size.height) <= 1080;
+}
+
+// Repeat the model while the target needs more.
 inline int detailPasses(CGSize source, CGSize target) {
     int passes = 0;
-    for (; !passes || ((source.width < target.width || source.height < target.height) &&
-                       source.width <= 1920 && source.height <= 1080); ++passes)
+    for (; !passes || ((source.width < target.width || source.height < target.height) && fitsDetail(source)); ++passes)
         source = {source.width * 2, source.height * 2};
     return passes;
 }
@@ -69,7 +75,7 @@ inline NSInteger mediaError(bool protectedContent, bool hdr, bool interlaced) {
 
 inline NSInteger planError(CGSize coded, CGSize display, SPOfflineUpscale height, bool twice) {
     if (!height && !twice) return SPOfflineErrorNothingToDo;
-    if (coded.width > (height ? 1920 : 8192) || coded.height > (height ? 1080 : 4320))
+    if (height ? !fitsDetail(coded) : coded.width > 8192 || coded.height > 4320)
         return SPOfflineErrorUnsupportedSize;
     const CGSize size = target(display, height);
     if (CGSizeEqualToSize(size, CGSizeZero)) return SPOfflineErrorNothingToDo;

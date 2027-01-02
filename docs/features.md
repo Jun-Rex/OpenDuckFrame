@@ -442,9 +442,10 @@ playback leaves the exported file unchanged. When you enable both effects,
 the app adds frames at the source size, then enlarges the pictures.
 
 - **Size.** Keep the original size or fit the picture inside 2560×1440 or
-  3840×2160. The bundled ArtCNN C4F32 model enlarges each frame. The result is checked
+  3840×2160. Portrait movies fit the same box upright: 1080×1920 becomes 2160×3840 at 4K.
+  The bundled ArtCNN C4F32 model enlarges each frame. The result is checked
   against the original, so texture and tone stay true to it. The source can be at
-  most 1920×1080.
+  most 1920×1080, or 1080×1920 in portrait.
 - **Frame rate.** Keep it, double it, or choose 60 or 120 FPS. Apple frame-rate
   conversion (Normal) generates the intermediate pictures. The app sharpens
   those pictures slightly. In regular video, two identical inputs keep the
