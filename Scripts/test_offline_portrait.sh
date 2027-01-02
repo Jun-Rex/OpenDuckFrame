@@ -62,14 +62,15 @@ for w, h, size, big in ((1920, 1080, "4k", (3840, 2160)), (1440, 1080, "4k", (28
 def levels(movie):
     return [float(x) for x in re.findall(r"YAVG=(\S+)", ff("-i", movie, "-vf", "signalstats,metadata=print", "-an", "-f", "null", "-"))]
 
-still = "color=s={}:r=24:d=0.5,format=yuv420p,geq=lum='16+219*(X+Y)/(W+H)':cb=128:cr=128"
+# A white square moves across a ramp, which keeps the average the same. A picture that repeats gets no new ones.
+ramp = "color=s={}:r=24:d=0.5,format=yuv420p,geq=lum='if(lt(abs(X-200-8*N),40)*lt(abs(Y-H/2),40),235,16+219*Y/H)':cb=128:cr=128"
 pq = ["-c:v", "libx265", "-crf", "8", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params",
       "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited"]
 for size in ("1280x720", "720x1280"):
     for kind, codec in (("sdr", x264), ("pq", pq)):
-        ff("-f", "lavfi", "-i", still.format(size), *codec, "still.mp4")
-        call("export", "still.mp4", "--size", "original", "--fps", "60", "--out", "still-60.mp4", "--overwrite")
-        seen = levels("still-60.mp4")
+        ff("-f", "lavfi", "-i", ramp.format(size), *codec, "ramp.mp4")
+        call("export", "ramp.mp4", "--size", "original", "--fps", "60", "--out", "ramp-60.mp4", "--overwrite")
+        seen = levels("ramp-60.mp4")
         # In steps of a ten-bit picture.
         print(f"{size} {kind}: brightness of {len(seen)} pictures within {max(seen) - min(seen):.2f}")
         assert len(seen) == 30 and max(seen) - min(seen) < 2, (size, kind, seen)
