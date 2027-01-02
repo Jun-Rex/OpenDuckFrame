@@ -182,7 +182,7 @@ See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 | Apple low-latency interpolation | macOS 26+ and runtime support. Manual multipliers are 2× for files, 2× or 4× for live video, and 2×, 3× or 4× for games. |
 | Apple FRC | macOS 15.4+ and runtime support; quality-oriented, added delay and speed vary |
 | Apple super resolution | macOS 26+ and a supported Mac; sizes and factors depend on the processor; video SR may download an Apple model |
-| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; MP4, MOV, M4V, MKV or WebM, SDR, HDR10, HDR10+, HLG or Dolby Vision 5 and 8, up to 1920×1080 when upscaling |
+| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; MP4, MOV, M4V, MKV or WebM, SDR, HDR10, HDR10+, HLG or Dolby Vision 5 and 8, up to 1920×1080, or 1080×1920 in portrait, when upscaling |
 | ODF-VFI frame generation | Apple silicon; throughput depends on resolution, quality and display rate |
 | Subtitle generation and translation | macOS 26+ and an available system language model |
 | Experimental animation backends | Additional models / runtimes; see [features](docs/features.md) |

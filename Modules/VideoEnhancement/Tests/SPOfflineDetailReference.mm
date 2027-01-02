@@ -97,6 +97,7 @@ struct Pass {
     std::vector<std::unique_ptr<Pass>> _passes;
     std::vector<std::unique_ptr<Image>> _luma; // the original, then the output of each pass
     Image _fitted, _small, _back;
+    Image _side, _upright; // what the model takes and gives for a portrait picture
     Resampler _down, _up;
     float _red, _green, _blue;
 }
@@ -122,11 +123,16 @@ struct Pass {
     _luma.push_back(std::make_unique<Image>());
     bool ok = _luma[0]->create(w, h, 16) && _small.create(w, h, 64) && _fitted.create(width, height, 16) &&
         _back.create(width, height, 64);
+    if (h > w) { // x and y swapped, so the model sees no more than 1080 rows
+        std::swap(w, h);
+        ok = ok && _side.create(w, h, 16);
+    }
     for (int pass = detailPasses(source, target); ok && pass > 0; --pass) {
         _passes.push_back(std::make_unique<Pass>());
         _luma.push_back(std::make_unique<Image>());
         ok = _passes.back()->prepare(url, w, h, &cause) && _luma.back()->create(w *= 2, h *= 2, 16);
     }
+    if (ok && _side.b.data) ok = _upright.create(h, w, 16);
     _down.prepare(width, height, source.width, source.height);
     _up.prepare(source.width, source.height, width, height);
     if (ok) return self;
@@ -150,9 +156,16 @@ struct Pass {
         Half *t = row(luma, y);
         for (size_t x = 0; x < source.width; ++x) t[x] = r * s[4*x] + g * s[4*x+1] + b * s[4*x+2];
     });
+    auto turn = [](const vImage_Buffer &from, const vImage_Buffer &to) {
+        for (size_t y = 0; y < to.height; ++y) for (size_t x = 0; x < to.width; ++x) row(to, y)[x] = row(from, x)[y];
+    };
+    const bool turned = _side.b.data;
+    if (turned) turn(luma, _side.b);
     for (size_t i = 0; i < _passes.size(); ++i)
-        if (!_passes[i]->run(_luma[i]->b, _luma[i+1]->b, error)) return NO;
-    if (vImageScale_Planar16F(&_luma.back()->b, &fitted, nullptr, kvImageHighQualityResampling) ||
+        if (!_passes[i]->run(i || !turned ? _luma[i]->b : _side.b, _luma[i+1]->b, error)) return NO;
+    if (turned) turn(_luma.back()->b, _upright.b);
+    const vImage_Buffer &modeled = turned ? _upright.b : _luma.back()->b;
+    if (vImageScale_Planar16F(&modeled, &fitted, nullptr, kvImageHighQualityResampling) ||
         vImageScale_ARGB16F(&source, &target, nullptr, kvImageHighQualityResampling)) return NO;
     // The model only knows brightness, so color comes from plain scaling.
     parallel(target.height, ^(size_t y) {

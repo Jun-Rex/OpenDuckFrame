@@ -550,6 +550,9 @@ static void testResume(NSURL *root) {
     assert(![initial isEqual:signedKey(@"red")]);
     assert([signedKey(@"red") isEqual:signedKey(@"red")]);
     assert(![signedKey(@"red") isEqual:signedKey(@"blue")]); // Same file metadata, different content.
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
+                                   SPOfflineCleanupNone, false, nil, false, true)]);
+    assert(!initial[@"portrait"]); // landscape checkpoints of earlier versions still match
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate120, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 2, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 1, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
@@ -651,7 +654,26 @@ int main(int argc, char **argv) {
 
     assert(CGSizeEqualToSize(target({1920,1080}, SPOfflineUpscale1440), {2560,1440}));
     assert(CGSizeEqualToSize(target({1440,1080}, SPOfflineUpscale2160), {2880,2160}));
-    assert(CGSizeEqualToSize(target({1080,1920}, SPOfflineUpscale2160), {1216,2160}));
+    // Portrait gets the same size as the movie lying down.
+    assert(CGSizeEqualToSize(target({1080,1920}, SPOfflineUpscale2160), {2160,3840}));
+    assert(CGSizeEqualToSize(target({1080,1440}, SPOfflineUpscale2160), {2160,2880}));
+    assert(CGSizeEqualToSize(target({1080,1440}, SPOfflineUpscale1440), {1440,1920}));
+    for (CGSize s : {CGSize{1920,1080}, {1440,1080}, {1080,1080}, {1280,720}, {1920,800}, {854,480}, {640,360}})
+        for (SPOfflineUpscale to : {SPOfflineUpscale1440, SPOfflineUpscale2160}) {
+            const CGSize across = target(s, to), upright = target({s.height, s.width}, to);
+            assert(across.width > 0 && across.width == upright.height && across.height == upright.width);
+            assert(planError(s, s, to, false) == 0 && planError({s.height, s.width}, {s.height, s.width}, to, false) == 0);
+            assert(detailPasses(s, across) == detailPasses({s.height, s.width}, upright));
+        }
+    assert(CGSizeEqualToSize(target({1440,2560}, SPOfflineUpscale1440), CGSizeZero));
+    assert(CGSizeEqualToSize(target({2160,3840}, SPOfflineUpscale2160), CGSizeZero));
+    assert(planError({1440,2560}, {1440,2560}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
+    assert(planError({1080,1922}, {1080,1922}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
+    assert(planError({1082,1920}, {1082,1920}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
+    assert(planError({2160,3840}, {2160,3840}, SPOfflineUpscaleNone, true) == 0);
+    assert(portrait({1080,1440}) && !portrait({1440,1080}) && !portrait({1080,1080}));
+    // A phone clip stored lying down with a rotation.
+    assert(planError({1920,1080}, {1080,1920}, SPOfflineUpscale2160, true) == 0);
     assert(CGSizeEqualToSize(target({853.33,480}, SPOfflineUpscaleNone), {854,480}));
     assert(CGSizeEqualToSize(target({2560,1440}, SPOfflineUpscale1440), CGSizeZero));
     assert(CGSizeEqualToSize(target({4096,2160}, SPOfflineUpscale2160), CGSizeZero));

@@ -65,11 +65,13 @@ kernel void encode420(texture2d<half, access::read> src [[texture(0)]],
     uv.write(float4(codes * (64.0f / 65535), 0, 0), p);
 }
 
+// A turned picture has x and y swapped in the model's textures, and is upright everywhere else.
 kernel void extractLuma(texture2d<half, access::read> src [[texture(0)]],
                         texture2d<half, access::write> dst [[texture(1)]],
-                        constant float3 &rgb [[buffer(3)]], uint2 p [[thread_position_in_grid]]) {
+                        constant float3 &rgb [[buffer(3)]], constant bool &turned [[buffer(4)]],
+                        uint2 p [[thread_position_in_grid]]) {
     half y = half(dot(float3(src.read(p).rgb), rgb));
-    dst.write(half4(saturate(y)), p);
+    dst.write(half4(saturate(y)), turned ? p.yx : p);
 }
 
 // The picture plus a quarter of what a 1-2-1 blur of its luma removes.
@@ -109,10 +111,12 @@ kernel void clampLuma(texture2d<half, access::read_write> y [[texture(0)]],
 
 kernel void lumaRows(texture2d<half, access::read> src [[texture(0)]],
                      device float *rows [[buffer(0)]], const device Tap *axis [[buffer(1)]],
-                     constant uint2 &shape [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
+                     constant uint2 &shape [[buffer(2)]], constant bool &turned [[buffer(4)]],
+                     uint2 p [[thread_position_in_grid]]) {
     const device Tap *t = axis + p.x * shape.y;
     float sum = 0;
-    for (uint k = 0; k < shape.y; ++k) sum += t[k].weight * float(src.read(uint2(t[k].index, p.y)).r);
+    for (uint k = 0; k < shape.y; ++k)
+        sum += t[k].weight * float(src.read(turned ? uint2(p.y, t[k].index) : uint2(t[k].index, p.y)).r);
     rows[p.y * shape.x + p.x] = sum;
 }
 
