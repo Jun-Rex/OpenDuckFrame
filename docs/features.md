@@ -444,7 +444,9 @@ the app adds frames at the source size, then enlarges the pictures.
   conversion (Normal) generates the intermediate pictures. The app sharpens
   those pictures slightly. In regular video, two identical inputs keep the
   original picture at the requested times, without interpolation or sharpening
-  for that pair. At a cut it repeats a neighbouring picture.
+  for that pair. At a cut it repeats a neighbouring picture. Black bars that are part of the
+  movie stay out of the calculation: only the picture between them gets new frames, and the
+  bars, with any subtitles in them, come from the nearest original.
   For 60 or 120 FPS exports, the app fills long gaps between source frames
   by repeating the last picture at the selected rate.
 - **Speed.** 2× or 4× slow motion with new pictures in between. It is saved without sound
@@ -455,18 +457,29 @@ the app adds frames at the source size, then enlarges the pictures.
   brightness and color. A drawing that rests longer stays still.
 - **Clean up.** On macOS 26 or later, **Remove noise** compares each picture with its
   neighbours in the same scene before anything else. It suits night footage and heavy
-  film grain; a clean movie doesn't need it. **Remove compression blocks** suits small
+  film grain; a clean movie doesn't need it. **Remove some noise, keep grain** works the same
+  way but leaves about half of the grain, along with more of the texture of skin and cloth.
+  **Remove compression blocks** suits small
   or old downloads with visible squares and smeared edges. A model trained for this app
   looks at three pictures at a time and corrects the middle one. It takes a little
   fine detail out of a movie that already looks clean, so leave it off there.
-- **Format.** HEVC writes a 10-bit MP4. An enlarged web movie at 4K and 48 fps takes
-  about 20 GB an hour. ProRes 422 HQ writes a large MOV for editing.
+- **Sharpness.** Adds contrast to fine detail after everything else, in the same way as the
+  Sharpness control for windows and displays. Each pixel stays within the range of its
+  neighbours, so edges get no bright or dark outline.
+- **Format.** HEVC writes a 10-bit MP4, in three sizes. An export is often larger than the
+  original because it has more pictures, and because **best quality** leaves room so that
+  saving again costs next to nothing. At 4K and 59.94 fps that is about 120 Mb/s, or 50 GB an
+  hour. **About half the size** is hard to tell apart on most movies; heavy film grain gets
+  a little softer. **Smallest** takes about 40 Mb/s there, within HEVC level 5.1, which most
+  TVs play. Fast scenes can show a loss. An enlarged web movie takes about half of these rates.
+  ProRes 422 HQ writes a large MOV for editing.
   At normal speed, the app keeps compatible sound tracks and can convert others,
   such as MP3, to AAC. Check the warning for tracks the chosen format can't keep.
   Supported text subtitles go into the movie. Styled ASS subtitles are also saved next to it,
   and picture subtitles only there. If a player could pick up the wrong subtitles,
   the movie and its new subtitles get a shared number,
   such as `Trip 2.mp4` and `Trip 2.en.ass`. Existing subtitles stay in place.
+  Chapters are kept as well.
 
 In builds with **Export load**, the default is **High · 100%**. Choose **Medium · 60%**
 or **Low · 30%** to leave more time for other apps. The setting carries over when
@@ -508,10 +521,13 @@ runs short, so a long export that would leave less than 4 GB there doesn't start
 
 **HDR exports** keep HDR10 (PQ) or HLG in 10-bit HEVC and ProRes 422 HQ,
 including the source's static mastering and light-level metadata when available.
-Dolby Vision 8.1 and HDR10+ export as HDR10. Dolby Vision 8.4 exports as HLG.
-These copies lose dynamic metadata. Both cleanup options work on HDR too. See the [HDR checks](command-line.md#hdr).
+HEVC exports also keep the scene by scene data of Dolby Vision 8.1, Dolby Vision 8.4 and
+HDR10+. A new picture takes it from the nearest original. Dolby Vision profile 5 has
+no HDR10 picture of its own, so its colors are converted and the copy becomes Dolby Vision 8.1.
+ProRes and movies joined from several parts lose this data and stay HDR10 or HLG; the
+window says so before the export. All cleanup options work on HDR too. See the [HDR checks](command-line.md#hdr).
 
-Dolby Vision profile 5, linear HDR, HDR that cannot be decoded at 10 bits,
+Dolby Vision with two video layers (profile 7), Dolby Vision 5 joined from several parts, linear HDR, HDR that cannot be decoded at 10 bits,
 interlaced video and protected video cannot be exported. A file appears under
 its name only when it is complete.
 

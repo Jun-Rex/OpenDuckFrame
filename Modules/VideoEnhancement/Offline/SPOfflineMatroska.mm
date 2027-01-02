@@ -1,4 +1,5 @@
 #import "SPOfflinePackets.hpp"
+#import "SPOfflineDynamic.hpp"
 extern "C" {
 #include <libswscale/swscale.h>
 }
@@ -207,6 +208,9 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     AVCodecContext *_decoder;
     AVFrame *_frame, *_preceding;
     Frame _pending;
+    NSData *_lastRPU;
+    std::shared_ptr<const DynamicMetadata> _precedingMetadata;
+    SPOfflineP5 *_p5;
     CMTime _lastEnd, _nextGridPTS;
     BOOL _regularTail;
     SwsContext *_scale;
@@ -235,18 +239,24 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     auto par = stream->codecpar;
     _decoder = videoDecoder(stream, 0);
     if (!_decoder) return failure(info.hdr ? SPOfflineErrorHDRBitDepth : SPOfflineErrorUnreadable, @"Cannot open video decoder");
+    _lastRPU = info.firstRPU;
+    if ([info.dolbyVision isEqual:@"5"]) {
+        _p5 = [SPOfflineP5 new];
+        if (!_p5) return failure(SPOfflineErrorProcessing, @"Cannot prepare Dolby Vision conversion");
+    }
     _frame = av_frame_alloc();
     _preceding = av_frame_alloc();
     NSMutableDictionary *pixel = [attributes mutableCopy];
     pixel[(id)kCVPixelBufferWidthKey] = @(par->width);
     pixel[(id)kCVPixelBufferHeightKey] = @(par->height);
     pixel[(id)kCVPixelBufferPixelFormatTypeKey] = @(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    if (_p5) pixel[(id)kCVPixelBufferIOSurfacePropertiesKey] = @{};
     if (CVPixelBufferPoolCreate(nullptr, nullptr, (__bridge CFDictionaryRef)pixel, &_pool))
         return failure(SPOfflineErrorProcessing, @"Cannot create video buffer pool");
     return nil;
 }
 
-- (id)convert:(AVFrame *)frame {
+- (id)convert:(AVFrame *)frame rpu:(NSData *)rpu {
     int w = frame->width, h = frame->height;
     _scale = sws_getCachedContext(_scale, w, h, (AVPixelFormat)frame->format, w, h, AV_PIX_FMT_P010LE,
                                   SWS_BILINEAR, nullptr, nullptr, nullptr);
@@ -256,6 +266,7 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     const int *matrix = sws_getCoefficients(_info.hdr ? SWS_CS_BT2020 : SWS_CS_DEFAULT);
     // The planar 10-bit to P010 fast path ignores a range change. Request a
     // same-range conversion and map full-range HDR explicitly after packing.
+    if (_p5) full = true;
     bool mapRange = full && _info.hdr;
     if (sws_setColorspaceDetails(_scale, matrix, full, matrix, mapRange, 0, 1 << 16, 1 << 16) < 0) return nil;
     CVPixelBufferRef buffer = nullptr;
@@ -269,7 +280,7 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
         stride[i] = (int)CVPixelBufferGetBytesPerRowOfPlane(buffer, i);
     }
     int lines = sws_scale(_scale, frame->data, frame->linesize, 0, h, planes, stride);
-    if (mapRange && lines == h) {
+    if (mapRange && !_p5 && lines == h) {
         for (int i = 0; i < 2; ++i) {
             int center = i ? 512 : 0, span = i ? 896 : 876;
             for (int y = 0; y < (h >> i); ++y) {
@@ -283,8 +294,16 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     }
     CVPixelBufferUnlockBaseAddress(buffer, 0);
     if (lines != h) return nil;
+    if (_p5) {
+        CVPixelBufferRef converted = nullptr;
+        if (CVPixelBufferPoolCreatePixelBuffer(nullptr, _pool, &converted)) return nil;
+        id output = CFBridgingRelease(converted);
+        if (![_p5 convert:buffer into:converted rpu:rpu]) return nil;
+        result = output;
+        buffer = converted;
+    }
     CVBufferSetAttachments(buffer, (__bridge CFDictionaryRef)_info.colors, kCVAttachmentMode_ShouldPropagate);
-    auto location = chromaLocation(par->chroma_location == AVCHROMA_LOC_UNSPECIFIED ?
+    auto location = _p5 ? kCVImageBufferChromaLocation_Center : chromaLocation(par->chroma_location == AVCHROMA_LOC_UNSPECIFIED ?
                                    frame->chroma_location : par->chroma_location);
     if (location) {
         CVBufferSetAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, location, kCVAttachmentMode_ShouldPropagate);
@@ -297,10 +316,11 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
     if (_pending.pixels) return std::exchange(_pending, Frame{});
     auto leading = [&]() -> Frame {
         if (!_preceding->data[0]) return {};
-        id pixels = [self convert:_preceding];
+        auto metadata = std::move(_precedingMetadata);
+        id pixels = [self convert:_preceding rpu:metadata ? metadata->rpu : nil];
         av_frame_unref(_preceding);
         if (!pixels) *error = failure(SPOfflineErrorProcessing, @"Cannot convert video range");
-        return {pixels, _range.start};
+        return {pixels, _range.start, metadata};
     };
     while (!_video.cancelled->load()) {
         int status = avcodec_receive_frame(_decoder, _frame);
@@ -345,6 +365,7 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
             *error = failure(SPOfflineErrorInterlaced, @"Interlaced video");
             return {};
         }
+        if (_lastRPU) _lastRPU = frameRPU(_frame) ?: _lastRPU;
         CMTime pts = timestamp(_frame->best_effort_timestamp, _video.stream->time_base);
         CMTime period = _info.frameDuration;
         CMTime duration = _frame->duration > 0 ? timestamp(_frame->duration, _video.stream->time_base) : period;
@@ -363,24 +384,35 @@ static CFStringRef chromaLocation(AVChromaLocation location) {
                 _nextGridPTS = kCMTimeInvalid;
             }
         }
+        NSData *sei = hdr10PlusSEI(_frame);
+        if (!sei && av_frame_get_side_data(_frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)) {
+            *error = failure(SPOfflineErrorHDRMetadata, @"Cannot serialize HDR10+ metadata");
+            return {};
+        }
+        std::shared_ptr<const DynamicMetadata> metadata;
+        if (_lastRPU || sei) metadata = std::make_shared<DynamicMetadata>(_lastRPU, sei);
         int order = CMTimeCompare(pts, _range.start);
         if (order < 0) {
             av_frame_unref(_preceding);
             av_frame_move_ref(_preceding, _frame);
+            _precedingMetadata = metadata;
+            [_p5 skip:_lastRPU];
             continue;
         }
         if (order == 0) av_frame_unref(_preceding);
         if (CMTimeCompare(pts, CMTimeRangeGetEnd(_range)) >= 0) return leading();
-        id converted = [self convert:_frame];
+        Frame first = leading();
+        if (*error) return {};
+        id converted = [self convert:_frame rpu:_lastRPU];
         if (!converted) {
             *error = failure(SPOfflineErrorProcessing, @"Cannot convert video range");
             return {};
         }
-        if (_preceding->data[0]) {
-            _pending = {converted, pts};
-            return leading();
+        if (first.pixels) {
+            _pending = {converted, pts, metadata};
+            return first;
         }
-        return {converted, pts};
+        return {converted, pts, metadata};
     }
     return {};
 }

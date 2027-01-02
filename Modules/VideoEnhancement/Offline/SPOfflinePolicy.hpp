@@ -216,7 +216,8 @@ struct Grid {
 };
 
 /// `source` is the size being enlarged and `sourceRate` its video data rate in bits per second.
-inline double videoRate(CGSize size, double fps, SPOfflineCodec codec, CGSize source, double sourceRate) {
+inline double videoRate(CGSize size, double fps, SPOfflineCodec codec, CGSize source, double sourceRate,
+                        SPOfflineBitrate bitrate = SPOfflineBitrateHigh) {
     const double pixels = size.width * size.height * fps;
     // ProRes 422 HQ nominal rate is about 220 Mb/s at 1080p29.97.
     if (codec != SPOfflineCodecHEVC10) return pixels * 220e6 / (1920 * 1080 * 29.97);
@@ -226,7 +227,10 @@ inline double videoRate(CGSize size, double fps, SPOfflineCodec codec, CGSize so
     // with grain, which shows in its own data rate.
     const double full = pixels * 0.24;
     const double scale = std::sqrt(size.width * size.height / (source.width * source.height));
-    return std::clamp(4 * sourceRate, full / std::max(1.0, scale), full);
+    // The encoder picks the lowest HEVC level whose main tier holds the rate. At 4K and 59.94 pictures a second
+    // these three ask for 119, 60 and 40 Mb/s, which are levels 6.1, 5.2 and 5.1.
+    const double share = bitrate == SPOfflineBitrateLow ? 1 / 3.0 : bitrate == SPOfflineBitrateMedium ? 0.5 : 1;
+    return share * std::clamp(4 * sourceRate, full / std::max(1.0, scale), full);
 }
 
 inline int64_t estimateBytes(double videoBits, double audioBits, double seconds) {

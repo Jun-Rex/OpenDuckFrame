@@ -77,6 +77,7 @@ NSError *openAudio(AuxiliaryTrack &track, SPOfflineTrack *meta, NSURL *url, AVAs
                    CMTimeRange range, std::atomic_bool *cancelled);
 NSError *openSubtitles(SourceTracks &tracks, SPOfflineMediaInfo *info, NSURL *directory,
                        CMTimeRange range, std::atomic_bool *cancelled);
+NSError *openChapters(SourceTracks &tracks, SPOfflineMediaInfo *info, AVAssetWriter *writer, CMTimeRange range);
 CMSampleBufferRef makeSample(const void *data, size_t size, CMFormatDescriptionRef format,
                              CMTime pts, CMTime duration, CMItemCount count = 1) CF_RETURNS_RETAINED;
 }

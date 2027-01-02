@@ -10,6 +10,8 @@ extension Options {
         if slowdown > 1 { args += ["--slow", String(slowdown)] }
         if let name = cleanups.first(where: { $0.1 == cleanup })?.0 { args += ["--clean", name] }
         if animation { args += ["--content", "animation"] }
+        if sharpness > 0 { args += ["--sharpen", String(sharpness)] }
+        if bitrate != .high, let name = bitrates.first(where: { $0.1 == bitrate })?.0 { args += ["--bitrate", name] }
         if start > 0 { args += ["--start", String(start)] }
         if duration > 0 { args += ["--duration", String(duration)] }
         if let out { args += ["--out", out.path] }

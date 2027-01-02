@@ -5,10 +5,30 @@
 
 using namespace sp::offline;
 
+std::optional<BarDetection> sp::offline::pictureArea(CVPixelBufferRef buffer, CGRect aperture) {
+    int w = aperture.size.width, h = aperture.size.height;
+    if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly)) return BarDetection{{0,0,w,h}, false};
+    auto plane = [&](int i) { return static_cast<const uint16_t *>(CVPixelBufferGetBaseAddressOfPlane(buffer, i)); };
+    auto area = detectBars(plane(0), CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)/2,
+                           plane(1), CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)/2,
+                           aperture.origin.x, aperture.origin.y, w, h);
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return area;
+}
+
 namespace {
+API_AVAILABLE(macos(15.4))
+VTFrameRateConversionConfiguration *configuration(BarRect r) {
+    return [[VTFrameRateConversionConfiguration alloc]
+        initWithFrameWidth:r.right-r.left frameHeight:r.bottom-r.top usePrecomputedFlow:NO
+        qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
+        revision:VTFrameRateConversionConfigurationRevision1];
+}
+
 struct Pool {
     CVPixelBufferPoolRef pool = nullptr;
-    ~Pool() { CVPixelBufferPoolRelease(pool); }
+    ~Pool() { reset(); }
+    void reset() { CVPixelBufferPoolRelease(pool); pool = nullptr; }
 
     bool create(CGSize size, OSType format, NSArray *requirements, bool metal = false) {
         NSMutableDictionary *attrs = [@{(id)kCVPixelBufferWidthKey:@(int(size.width)),
@@ -51,13 +71,17 @@ struct Lane {
 }
 
 @implementation SPOfflineFrames {
-    id _frcConfig;
+    id _fullConfig, _frcConfig;
+    BarRect _full, _requested, _active;
+    id _lastOriginal;
+    Frame _lastCrop;
     std::vector<std::unique_ptr<Lane>> _lanes;
     size_t _turn;
     SPOfflineDetail *_detail;
-    Pool _source, _target, _middle, _encoder;
+    Pool _source, _target, _cropped, _middle, _encoder;
     VTPixelTransferSessionRef _toRGB, _toYUV;
     BOOL _upscale;
+    float _sharpness;
     NSDictionary *_colors;
     OSType _writerFormat;
     Stats *_stats;
@@ -78,6 +102,7 @@ struct Lane {
     _cancelled = cancelled;
     _colors = colors;
     _upscale = request.upscale != SPOfflineUpscaleNone;
+    _sharpness = request.sharpness;
     const bool resize = _upscale || !CGSizeEqualToSize(source, target);
     NSMutableArray *sourceAttrs = [NSMutableArray array];
     OSType half = kCVPixelFormatType_64RGBAHalf;
@@ -86,30 +111,25 @@ struct Lane {
         _detail = _upscale ? [[SPOfflineDetail alloc] initWithSource:source target:target colors:colors error:&cause]
                            : [[SPOfflineDetail alloc] initForResize:source target:target error:&cause];
         if (!_detail) return failure(SPOfflineErrorProcessing, @"Frame scaling", cause);
+        _detail.sharpness = _sharpness;
     }
     if (request.rate != SPOfflineRateOriginal || request.slowdown > 1) {
         if (@available(macOS 15.4, *)) {
-            VTFrameRateConversionConfiguration *config = [[VTFrameRateConversionConfiguration alloc]
-                initWithFrameWidth:source.width frameHeight:source.height usePrecomputedFlow:NO
-                qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
-                revision:VTFrameRateConversionConfigurationRevision1];
+            _full = {0, 0, int(source.width), int(source.height)};
+            auto config = configuration(_full);
             if (!config) return failure(SPOfflineErrorUnsupportedSize, @"Unsupported FRC dimensions");
             [sourceAttrs addObject:config.sourcePixelBufferAttributes];
-            if (!_middle.create(source, half, @[config.destinationPixelBufferAttributes]))
-                return failure(SPOfflineErrorProcessing, @"FRC output pool");
-            _frcConfig = config;
+            _fullConfig = config;
             for (int i = 0; i < lanes; ++i) {
                 _lanes.push_back(std::make_unique<Lane>());
                 _lanes[i]->queue = dispatch_queue_create_with_target("app.openduckframe.offline-interpolation",
                                                                      DISPATCH_QUEUE_SERIAL, queue);
             }
-            if (!(_lanes[0]->session = [self start:config error:&cause]))
-                return failure(SPOfflineErrorProcessing, @"FRC session", cause);
         } else return failure(SPOfflineErrorUnsupportedSystem, @"FRC requires macOS 15.4");
     }
     const bool hevc = request.codec == SPOfflineCodecHEVC10;
     _writerFormat = hevc ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_422YpCbCr10;
-    if (!_source.create(source, half, sourceAttrs, resize) || (resize && !hevc && !_target.create(target, half, @[], true)) ||
+    if (!_source.create(source, half, sourceAttrs, resize || _sharpness > 0) || (resize && !hevc && !_target.create(target, half, @[], true)) ||
         !_encoder.create(target, _writerFormat, @[], hevc) || (crop && VTPixelTransferSessionCreate(nullptr, &_toRGB)) ||
         (!hevc && VTPixelTransferSessionCreate(nullptr, &_toYUV)))
         return failure(SPOfflineErrorProcessing, @"Pixel conversion setup");
@@ -217,14 +237,88 @@ static BOOL serviceStopped(NSError *error) {
     [_detail cancelAndWait];
 }
 
-- (std::shared_ptr<Middle>)interpolate:(Frame)a next:(Frame)b steps:(std::vector<Step>)steps {
+// Only the reader changes geometry. Drain both serial queues before retiring
+// their sessions, references and shared pools. The full-frame pools live on.
+- (NSError *)configure:(BarRect)area API_AVAILABLE(macos(15.4)) {
+    if (_frcConfig) {
+        for (auto &lane : _lanes) dispatch_sync(lane->queue, ^{});
+        for (auto &lane : _lanes) {
+            [(VTFrameProcessor *)lane->session endSession];
+            lane->session = lane->lastNext = nil;
+            lane->levels = {};
+        }
+        _lastOriginal = nil;
+        _lastCrop = {};
+        _cropped.reset();
+        _middle.reset();
+        _turn = 0;
+    }
+    // An even strip narrower than the 3x3 sharpening footprint is not a usable picture.
+    bool crop = area != _full && area.right-area.left >= 4 && area.bottom-area.top >= 4;
+    VTFrameRateConversionConfiguration *config = crop ? configuration(area) : nil;
+    NSError *cause = nil;
+    if (config) {
+        _lanes[0]->session = [self start:config error:&cause];
+        if (!_lanes[0]->session && [cause.domain isEqual:VTFrameProcessorErrorDomain] &&
+            cause.code == VTFrameProcessorUnsupportedResolution) config = nil;
+    }
+    _active = config ? area : _full;
+    if (!config) {
+        config = _fullConfig;
+        _lanes[0]->session = [self start:config error:&cause];
+    }
+    if (!_lanes[0]->session) return failure(SPOfflineErrorProcessing, @"FRC session", cause);
+    CGSize size = CGSizeMake(config.frameWidth, config.frameHeight);
+    OSType half = kCVPixelFormatType_64RGBAHalf;
+    if (_active != _full && !_cropped.create(size, half, @[config.sourcePixelBufferAttributes]))
+        return failure(SPOfflineErrorProcessing, @"FRC input pool");
+    if (!_middle.create(size, half, @[config.destinationPixelBufferAttributes]))
+        return failure(SPOfflineErrorProcessing, @"FRC output pool");
+    _requested = area;
+    _frcConfig = config;
+    ++_stats->interpolationAreas;
+    return nil;
+}
+
+- (Frame)crop:(Frame)frame {
+    if (frame.pixels == _lastOriginal) return _lastCrop;
+    Frame input = _cropped.take(frame.pts, _colors);
+    if (!input.pixels || !SPOfflineCrop(frame.buffer(), input.buffer(), CGPointMake(_active.left, _active.top))) return {};
+    return input;
+}
+
+- (std::shared_ptr<Middle>)interpolate:(Frame)originalA next:(Frame)originalB steps:(std::vector<Step>)steps
+                                 area:(std::optional<BarRect>)area {
     auto middle = std::make_shared<Middle>();
+    if (self.stopped) return middle;
+    BarRect requested = area.value_or(_full);
+    if (@available(macOS 15.4, *)) {
+        if (!_frcConfig || _requested != requested) {
+            middle->error = [self configure:requested];
+            if (middle->error) {
+                [self stop];
+                return middle;
+            }
+        }
+    }
+    Frame a = originalA, b = originalB;
+    if (_active != _full) {
+        a = [self crop:originalA];
+        b = [self crop:originalB];
+        if (!a.pixels || !b.pixels) {
+            middle->error = failure(SPOfflineErrorProcessing, @"FRC input crop");
+            return middle;
+        }
+        _lastOriginal = originalB.pixels;
+        _lastCrop = b;
+    }
     Lane *lane = _lanes[_turn++ % _lanes.size()].get();
     dispatch_group_async(middle->done, lane->queue, ^{
         @autoreleasepool {
             auto start = Clock::now();
             NSError *error = nil;
-            middle->frames = [self interpolate:a next:b steps:steps lane:*lane remade:&middle->remade error:&error];
+            middle->frames = [self interpolate:a next:b steps:steps originals:originalA and:originalB
+                                          lane:*lane remade:&middle->remade error:&error];
             middle->error = error;
             middle->seconds = elapsed(start);
         }
@@ -233,6 +327,7 @@ static BOOL serviceStopped(NSError *error) {
 }
 
 - (std::vector<Frame>)interpolate:(Frame)a next:(Frame)b steps:(const std::vector<Step> &)steps
+                       originals:(Frame)originalA and:(Frame)originalB
                             lane:(Lane &)lane remade:(bool *)remade error:(NSError **)error {
     if (@available(macOS 15.4, *)) {
         if (!lane.session) {
@@ -284,7 +379,8 @@ static BOOL serviceStopped(NSError *error) {
                 return {};
             }
         }
-        for (Frame &output : outputs) {
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            Frame &output = outputs[i];
             Frame sharp = _source.take(output.pts, _colors, 24);
             Frame encoded;
             if (!_detail && !_toYUV) {
@@ -292,7 +388,10 @@ static BOOL serviceStopped(NSError *error) {
                 if (!encoded.pixels) return {};
             }
             NSError *cause = nil;
-            if (!sharp.pixels || !SPOfflineSharpenGenerated(output.buffer(), sharp.buffer(), encoded.buffer(), _colors, &cause)) {
+            auto bars = _active == _full ? nullptr : (steps[i].phase <= .5f ? originalA : originalB).buffer();
+            CGPoint origin = CGPointMake(_active.left, _active.top);
+            if (!sharp.pixels || !SPOfflineSharpenGenerated(output.buffer(), sharp.buffer(), encoded.buffer(),
+                                                            bars, origin, _colors, &cause, _sharpness)) {
                 *error = failure(SPOfflineErrorProcessing, @"Generated frame detail", cause);
                 return {};
             }
@@ -307,7 +406,12 @@ static BOOL serviceStopped(NSError *error) {
     if (CVPixelBufferGetPixelFormatType(frame.buffer()) == _writerFormat) return frame;
     Frame output = _encoder.take(frame.pts, _colors, 24);
     if (!output.pixels) return {};
-    if (!_toYUV) return SPOfflineConvertColor(frame.buffer(), output.buffer()) ? output : Frame{};
+    if (!_toYUV) return SPOfflineConvertColor(frame.buffer(), output.buffer(), _sharpness) ? output : Frame{};
+    if (_sharpness > 0) {
+        Frame sharp = (_detail ? _target : _source).take(frame.pts, _colors, 24);
+        if (!sharp.pixels || !SPOfflineSharpenPicture(frame.buffer(), sharp.buffer(), _sharpness, _colors, nullptr)) return {};
+        frame = sharp;
+    }
     if (!SPConfigureFileColorTransfer(_toYUV, output.buffer(), YES) ||
         VTPixelTransferSessionTransferImage(_toYUV, frame.buffer(), output.buffer())) return {};
     CVBufferSetAttachments(output.buffer(), (__bridge CFDictionaryRef)_colors, kCVAttachmentMode_ShouldPropagate);

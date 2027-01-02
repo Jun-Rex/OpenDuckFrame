@@ -8,6 +8,7 @@ using namespace sp::offline;
 @interface SPOfflineCleaner ()
 - (instancetype)initWithSize:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error;
 @property (nonatomic) int behind, ahead;
+@property (nonatomic) float strength;
 @end
 
 @interface SPOfflineNoiseCleaner : SPOfflineCleaner
@@ -19,13 +20,18 @@ using namespace sp::offline;
 @implementation SPOfflineCleaner
 + (BOOL)supports:(SPOfflineCleanup)cleanup {
     if (cleanup == SPOfflineCleanupCompression) return SPOfflineCompressionCleaner.model != nil;
-    if (@available(macOS 26.0, *)) return cleanup == SPOfflineCleanupNoise && VTTemporalNoiseFilterConfiguration.isSupported;
+    if (cleanup != SPOfflineCleanupNoise && cleanup != SPOfflineCleanupLightNoise) return NO;
+    if (@available(macOS 26.0, *)) return VTTemporalNoiseFilterConfiguration.isSupported;
     return NO;
 }
 
 + (instancetype)cleanerFor:(SPOfflineCleanup)cleanup size:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error {
-    Class kind = cleanup == SPOfflineCleanupNoise ? SPOfflineNoiseCleaner.class : SPOfflineCompressionCleaner.class;
-    return [[kind alloc] initWithSize:size hdr:hdr error:error];
+    Class kind = cleanup == SPOfflineCleanupCompression ? SPOfflineCompressionCleaner.class : SPOfflineNoiseCleaner.class;
+    SPOfflineCleaner *cleaner = [[kind alloc] initWithSize:size hdr:hdr error:error];
+    // Measured on film with added grain: the middle strength removes most of it and keeps skin and cloth.
+    // A tenth leaves about half of it. The filter does nothing at 0.02 and almost everything from 0.3 on.
+    cleaner.strength = cleanup == SPOfflineCleanupLightNoise ? 0.1 : 0.6;
+    return cleaner;
 }
 
 - (instancetype)initWithSize:(CGSize)size hdr:(BOOL)hdr error:(NSError **)error { return [super init]; }
@@ -117,11 +123,10 @@ static CVPixelBufferPoolRef pool(CGSize size, OSType format, NSDictionary *requi
         for (auto &frame : after) if (id item = [self reference:frame]) [next addObject:item];
         if (source && previous.count + next.count && !CVPixelBufferPoolCreatePixelBuffer(nullptr, _results, &output) &&
             !CVPixelBufferPoolCreatePixelBuffer(nullptr, _plain, &plain)) {
-            // Measured on film with added grain: the middle strength removes most of it and keeps skin and cloth.
             VTTemporalNoiseFilterParameters *parameters = [[VTTemporalNoiseFilterParameters alloc] initWithSourceFrame:source
                 nextFrames:next previousFrames:previous
                 destinationFrame:[[VTFrameProcessorFrame alloc] initWithBuffer:output presentationTimeStamp:picture.pts]
-                filterStrength:0.6 hasDiscontinuity:restart];
+                filterStrength:self.strength hasDiscontinuity:restart];
             if (parameters && [_processor processWithParameters:parameters error:&cause] &&
                 !VTPixelTransferSessionTransferImage(_transfer, output, plain)) {
                 CVBufferRemoveAllAttachments(plain);

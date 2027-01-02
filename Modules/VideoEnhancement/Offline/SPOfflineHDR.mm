@@ -1,4 +1,5 @@
 #import "SPOfflinePackets.hpp"
+#import "SPOfflineDynamic.hpp"
 #import "../../MediaCore/Bridge/SPVideoColorMetadata.hpp"
 #import "../../MediaCore/Core/SPDoviConfig.hpp"
 extern "C" {
@@ -55,7 +56,7 @@ static NSError *metadataError() {
 }
 
 static NSError *dolbyError() {
-    return failure(SPOfflineErrorDolbyVision, @"Dolby Vision requires an HDR10 (8.1) or HLG (8.4) base layer");
+    return failure(SPOfflineErrorDolbyVision, @"Unsupported Dolby Vision profile or missing Profile 5 metadata");
 }
 
 static NSError *depthError() {
@@ -78,10 +79,69 @@ static bool describesPQ(const AVCodecParameters *par, const AVFrame *frame, int 
         (matrix == AVCOL_SPC_UNSPECIFIED || matrix == AVCOL_SPC_BT2020_NCL);
 }
 
+static NSMutableDictionary *hdrColors(id transfer) {
+    return [@{(id)kCVImageBufferColorPrimariesKey:(id)kCVImageBufferColorPrimaries_ITU_R_2020,
+              (id)kCVImageBufferTransferFunctionKey:transfer,
+              (id)kCVImageBufferYCbCrMatrixKey:(id)kCVImageBufferYCbCrMatrix_ITU_R_2020} mutableCopy];
+}
+
+static NSError *profile5Colors(SPOfflineMediaInfo *info, const AVFrame *frame) {
+    auto side = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
+    if (!side) return dolbyError();
+    auto dm = (const AVDOVIMetadata *)side->data;
+    NSMutableDictionary *colors = hdrColors((id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ);
+    if (auto block = av_dovi_find_level(dm, 6)) {
+        const auto &l6 = block->l6;
+        auto l9 = av_dovi_find_level(dm, 9);
+        const AVColorPrimariesDesc *primaries = nullptr;
+        switch (l9 ? l9->l9.source_primary_index : 0) {
+            case 0: primaries = av_csp_primaries_desc_from_id(AVCOL_PRI_SMPTE432); break;
+            case 1: primaries = av_csp_primaries_desc_from_id(AVCOL_PRI_BT709); break;
+            case 2: primaries = av_csp_primaries_desc_from_id(AVCOL_PRI_BT2020); break;
+            case 3: primaries = av_csp_primaries_desc_from_id(AVCOL_PRI_SMPTE170M); break;
+            case 4: primaries = av_csp_primaries_desc_from_id(AVCOL_PRI_BT470BG); break;
+            case 5: primaries = av_csp_primaries_desc_from_id(AVCOL_PRI_SMPTE431); break;
+            case 255: primaries = &l9->l9.source_display_primaries; break;
+        }
+        if (primaries) {
+            auto &p = *primaries;
+            AVMasteringDisplayMetadata m = {};
+            int i = 0;
+            for (auto point : {p.prim.r, p.prim.g, p.prim.b}) {
+                m.display_primaries[i][0] = point.x;
+                m.display_primaries[i++][1] = point.y;
+            }
+            m.white_point[0] = p.wp.x;
+            m.white_point[1] = p.wp.y;
+            m.max_luminance = {l6.max_luminance, 1};
+            m.min_luminance = {l6.min_luminance, 10000};
+            m.has_primaries = m.has_luminance = 1;
+            colors[(id)kCVImageBufferMasteringDisplayColorVolumeKey] = mastering(m);
+        }
+        colors[(id)kCVImageBufferContentLightLevelInfoKey] = light({l6.max_cll, l6.max_fall});
+    }
+    info.dynamicRange = @"hdr10";
+    info.colors = colors;
+    return nil;
+}
+
 NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, AVFrame *frame, bool inspecting) {
     auto dv = sp::doviConfig(par);
     if (!dv && (av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER) ||
                 av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA))) return dolbyError();
+    if (inspecting && (av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS) ||
+        av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS)))
+        info.hdr10Plus = YES;
+    auto checkDepth = [&]() -> NSError * {
+        auto desc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
+        if (!desc || desc->nb_components < 3 || (desc->flags & AV_PIX_FMT_FLAG_RGB)) return depthError();
+        for (int i = 0; i < 3; ++i) if (desc->comp[i].depth < 10) return depthError();
+        return nil;
+    };
+    if (dv && dv->dv_profile == 5) {
+        if (NSError *error = checkDepth()) return error;
+        return inspecting ? profile5Colors(info, frame) : nil;
+    }
     auto resolve = [](int stream, int decoded, int unspecified) { return stream == unspecified ? decoded : stream; };
     int transfer = resolve(par->color_trc, frame->color_trc, AVCOL_TRC_UNSPECIFIED);
     int primaries = resolve(par->color_primaries, frame->color_primaries, AVCOL_PRI_UNSPECIFIED);
@@ -108,24 +168,15 @@ NSError *checkHDRFrame(SPOfflineMediaInfo *info, const AVCodecParameters *par, A
         (frame->color_trc != AVCOL_TRC_UNSPECIFIED && transfer != frame->color_trc) ||
         (frame->color_primaries != AVCOL_PRI_UNSPECIFIED && primaries != frame->color_primaries) ||
         (frame->colorspace != AVCOL_SPC_UNSPECIFIED && matrix != frame->colorspace)) return metadataError();
-    auto desc = av_pix_fmt_desc_get((AVPixelFormat)frame->format);
-    if (!desc || desc->nb_components < 3 || (desc->flags & AV_PIX_FMT_FLAG_RGB)) return depthError();
-    for (int i = 0; i < 3; ++i) if (desc->comp[i].depth < 10) return depthError();
+    if (NSError *error = checkDepth()) return error;
 
-    bool dynamic = dv || av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS) ||
-        av_packet_side_data_get(par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DYNAMIC_HDR10_PLUS);
     id tf = (__bridge id)sp::spCVTransferFunction(transfer);
     NSMutableDictionary *colors = nil;
     if (inspecting) {
         info.dynamicRange = transfer == AVCOL_TRC_SMPTE2084 ? @"hdr10" : @"hlg";
-        info.dropsDynamicMetadata = dynamic;
-        colors = [@{(id)kCVImageBufferColorPrimariesKey:(id)kCVImageBufferColorPrimaries_ITU_R_2020,
-                    (id)kCVImageBufferTransferFunctionKey:tf,
-                    (id)kCVImageBufferYCbCrMatrixKey:(id)kCVImageBufferYCbCrMatrix_ITU_R_2020} mutableCopy];
+        colors = hdrColors(tf);
     } else {
         if (!info.hdr || ![info.colors[(id)kCVImageBufferTransferFunctionKey] isEqual:tf]) return metadataError();
-        // Some movies start their dynamic metadata late. Keep exporting the base layer and report the loss.
-        if (dynamic) info.dropsDynamicMetadata = YES;
         return nil;
     }
 
@@ -162,21 +213,36 @@ NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby) {
     auto par = packets.stream->codecpar;
     auto dv = sp::doviConfig(par);
     if (dv || dolby) {
-        if (!dv || dv->dv_profile != 8 || !dv->bl_present_flag || par->codec_id != AV_CODEC_ID_HEVC ||
-            (dv->dv_bl_signal_compatibility_id != 1 && dv->dv_bl_signal_compatibility_id != 4)) return dolbyError();
+        if (!dv || !dv->bl_present_flag || dv->el_present_flag || par->codec_id != AV_CODEC_ID_HEVC) return dolbyError();
+        int base = dv->dv_bl_signal_compatibility_id;
+        if (dv->dv_profile == 5 && !info.joined) info.dolbyVision = @"5";
+        else if (dv->dv_profile == 8 && (base == 1 || base == 4)) info.dolbyVision = base == 1 ? @"8.1" : @"8.4";
+        else return dolbyError();
     }
     auto decoder = videoDecoder(packets.stream, 1);
     if (!decoder) return unread(depthError());
     auto frame = av_frame_alloc();
     NSError *error = nil;
-    int status = AVERROR(EAGAIN);
-    while (status == AVERROR(EAGAIN)) {
-        auto packet = packets.next(error);
-        if (error || avcodec_send_packet(decoder, packet) < 0) break;
-        status = avcodec_receive_frame(decoder, frame);
-        if (!packet) break;
+    bool inspected = false;
+    for (int pictures = 0; !error && pictures < 48;) {
+        int status = avcodec_receive_frame(decoder, frame);
+        if (status == AVERROR(EAGAIN)) {
+            auto packet = packets.next(error);
+            if (error || avcodec_send_packet(decoder, packet) < 0) break;
+            continue;
+        }
+        if (status < 0) break;
+        ++pictures;
+        if (dv) info.firstRPU = frameRPU(frame);
+        // A leading gap uses the first available RPU, including its P5 color description.
+        if (!inspected && (!dv || info.firstRPU || dv->dv_profile != 5)) {
+            error = checkHDRFrame(info, par, frame, true);
+            inspected = true;
+        }
+        if (!dv || info.firstRPU) break;
     }
-    error = error || status < 0 ? unread(error ?: depthError()) : checkHDRFrame(info, par, frame, true);
+    if (!inspected && !error) error = dv ? dolbyError() : unread(depthError());
+    if (dv && !info.firstRPU) info.dolbyVision = @"";
     av_frame_free(&frame);
     avcodec_free_context(&decoder);
     if (!error && hdr && !info.hdr) return metadataError();

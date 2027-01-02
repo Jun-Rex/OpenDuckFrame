@@ -30,7 +30,8 @@ your Mac, without an account or uploading your picture.
   with subtitles, HDR playback on compatible displays, playback resume, speed
   control, and Finder Quick Look previews.
 - **Export an enhanced copy.** Save an MP4, MOV, M4V, MKV or WebM at 1440p or 4K, at 60 or 120 FPS,
-  in slow motion or with noise or compression blocks removed. HDR10 and HLG movies stay HDR.
+  in slow motion, sharpened, or with noise or compression blocks removed. HDR10, HLG, Dolby Vision 5, 8.1
+  and 8.4, and HDR10+ movies keep their HDR. Pick a smaller file when it should play on a TV.
   Try ten seconds first. [Export](docs/features.md#exporting-an-enhanced-copy) uses Apple frame-rate conversion and ArtCNN independently of playback settings. Jobs queue in the background. The original stays as it is.
 - **On-device subtitles.** Generate, translate and export text subtitles on
   supported macOS versions. macOS may download its language models first.
@@ -181,7 +182,7 @@ See [Quick start](docs/quick-start.md) for permissions and troubleshooting.
 | Apple low-latency interpolation | macOS 26+ and runtime support. Manual multipliers are 2× for files, 2× or 4× for live video, and 2×, 3× or 4× for games. |
 | Apple FRC | macOS 15.4+ and runtime support; quality-oriented, added delay and speed vary |
 | Apple super resolution | macOS 26+ and a supported Mac; sizes and factors depend on the processor; video SR may download an Apple model |
-| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; MP4, MOV, M4V, MKV or WebM, SDR, HDR10 or HLG, up to 1920×1080 when upscaling |
+| Exporting an enhanced copy | macOS 15.4+ to double the frame rate; MP4, MOV, M4V, MKV or WebM, SDR, HDR10, HDR10+, HLG or Dolby Vision 5 and 8, up to 1920×1080 when upscaling |
 | ODF-VFI frame generation | Apple silicon; throughput depends on resolution, quality and display rate |
 | Subtitle generation and translation | macOS 26+ and an available system language model |
 | Experimental animation backends | Additional models / runtimes; see [features](docs/features.md) |

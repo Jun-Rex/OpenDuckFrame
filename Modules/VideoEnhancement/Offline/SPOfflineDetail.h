@@ -8,18 +8,29 @@
 @property(nonatomic, readonly) double seconds;
 @end
 
+/// Copy the active picture into an interpolation surface without resampling.
+BOOL SPOfflineCrop(CVPixelBufferRef source, CVPixelBufferRef result, CGPoint origin);
+
 /// Interpolation softens moving detail. Writes `generated` to `result` with that detail back,
 /// so doubled movies do not alternate between sharp and soft pictures.
-/// With no scaling pass, the same commands can also write a P010 encoder frame.
+/// Outside the generated rectangle, copy the nearer original.
+/// With no scaling pass, the same commands can also write a P010 encoder frame, sharpened as requested.
 BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef result, CVPixelBufferRef encoded,
-                               NSDictionary *colors, NSError **error);
+                               CVPixelBufferRef original, CGPoint origin, NSDictionary *colors, NSError **error,
+                               float sharpness = 0);
+
+/// The requested sharpness on a finished RGBA half picture, for encoders that take no P010.
+BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, float sharpness, NSDictionary *colors, NSError **error);
 
 /// Convert between P010 video range and RGBA half with the matrix the P010 side is tagged with.
-BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result);
+/// Writing P010 can sharpen the finished picture on the way.
+BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result, float sharpness = 0);
 
 /// Upscales RGBA half-float frames with the bundled ArtCNN model, then puts back the
 /// texture and tone the result lost against the original.
 @interface SPOfflineDetail : NSObject
+/// Applied to P010 results, after scaling.
+@property(nonatomic) float sharpness;
 - (instancetype)initWithSource:(CGSize)source target:(CGSize)target colors:(NSDictionary *)colors error:(NSError **)error;
 - (instancetype)initForResize:(CGSize)source target:(CGSize)target error:(NSError **)error;
 /// Submit on one thread. A third submission waits for the oldest slot.

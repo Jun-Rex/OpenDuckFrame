@@ -48,9 +48,11 @@ enum EnhancementText {
     }
     private struct SPOfflineMediaInfo {
         let height: Int
-        let dropsDynamicMetadata: Bool
+        let hdr10Plus: Bool
+        let joined: Bool
         let tracks: [Track]
-        let dynamicRange = "hdr10"
+        let dynamicRange = "hdr10", dolbyVision = ""
+        func dropsDynamicMetadata(in codec: SPOfflineCodec) -> Bool { hdr10Plus && (joined || codec != .HEVC10) }
         func reaches(_ size: Size) -> Bool { height >= size.rawValue }
     }
 """ + part("    private struct Movie {", "    private struct Trial {") + """
@@ -59,6 +61,7 @@ enum EnhancementText {
     private var upscale = Size.fourK
     private var slowdown = 1
     private var cleanup = Cleanup.none
+    private var sharpness = 0
     private var interpolates: Bool { slowdown > 1 }
 """ + part("    var statusTitle:", "    /// The command is always") +
       part("    private func exportEnded(", "    /// Each state").replace("NSApp.requestUserAttention(.informationalRequest)", "") +
@@ -67,10 +70,10 @@ enum EnhancementText {
       """
     private func checkTrial() {
         let large = Movie(url: URL(fileURLWithPath: "/fixture/large.mkv"),
-            info: SPOfflineMediaInfo(height: 2160, dropsDynamicMetadata: true, tracks: [
+            info: SPOfflineMediaInfo(height: 2160, hdr10Plus: true, joined: true, tracks: [
                 Track(type: "audio", keep: [])]))
         let small = Movie(url: URL(fileURLWithPath: "/fixture/small.mov"),
-            info: SPOfflineMediaInfo(height: 720, dropsDynamicMetadata: false, tracks: [
+            info: SPOfflineMediaInfo(height: 720, hdr10Plus: false, joined: false, tracks: [
                 Track(type: "video", keep: []), Track(type: "subtitle", keep: [.HEVC10, .proRes422HQ]),
                 Track(type: "subtitle", keep: [.proRes422HQ])]))
         movies = [large, small]
@@ -86,7 +89,17 @@ enum EnhancementText {
         cleanup = .noise
         precondition(trialMovie?.info.height == 2160)
         precondition(notes.count == 2 && notes[1].contains(audio) && notes[1].contains(subtitle))
+        // HDR10+ stays in an HEVC copy of an ordinary movie, and is lost in ProRes.
+        movies = [Movie(url: large.url, info: SPOfflineMediaInfo(height: 2160, hdr10Plus: true, joined: false, tracks: []))]
+        precondition(notes.isEmpty)
+        codec = .proRes422HQ
+        precondition(notes.count == 1 && notes[0].contains("HDR10+"))
+        codec = .HEVC10
+        movies = [large, small]
         cleanup = .none
+        sharpness = 25
+        precondition(trialMovie?.info.height == 2160)
+        sharpness = 0
         slowdown = 2
         let candidate = trialMovie
         precondition(candidate?.info.height == 2160)

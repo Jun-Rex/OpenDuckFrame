@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
         case "protected": return EnhancementText.t("Protected videos can't be exported.", "受版权保护的视频不能导出。")
         case "hdr", "linear_hdr", "hdr_bit_depth", "hdr_metadata":
             return EnhancementText.t("This kind of HDR can't be exported without losing it.", "这种 HDR 视频导出后保不住 HDR 效果，所以没有导出。")
-        case "dolby_vision": return EnhancementText.t("This Dolby Vision video can't be exported without losing its colors.", "这种杜比视界视频导出后颜色会不对，所以没有导出。")
+        case "dolby_vision": return EnhancementText.t("This kind of Dolby Vision can't be exported yet.", "这种杜比视界视频暂时不能导出。")
         case "cleanup": return EnhancementText.t("Clean up didn't work on this video. Turn it off and try again.", "这个视频的画面清理没有成功，请关掉「画面清理」再试。")
         case "interlaced": return EnhancementText.t("Interlaced videos can't be exported yet.", "暂时不能导出隔行扫描的视频。")
         case "unsupported_size": return EnhancementText.t("This picture size can't be upscaled. Keep the original size and try again.", "这个画面尺寸不能放大，请选「原尺寸」再试。")
@@ -148,8 +148,9 @@ import UniformTypeIdentifiers
     private let contentPopup = NSPopUpButton()
     private let codecPopup = NSPopUpButton()
     private let cleanPopup = NSPopUpButton()
+    private let sharpPopup = NSPopUpButton()
     private let loadPopup = NSPopUpButton()
-    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, contentPopup, cleanPopup, codecPopup, loadPopup] }
+    private var popups: [NSPopUpButton] { [sizePopup, ratePopup, speedPopup, contentPopup, cleanPopup, sharpPopup, codecPopup, loadPopup] }
     private let options = NSGridView()
     private let trialButton = NSButton(title: "", target: nil, action: nil)
     private lazy var trialRange = ExportTrialRange(button: trialButton)
@@ -471,11 +472,15 @@ import UniformTypeIdentifiers
         fill(contentPopup, [(EnhancementText.t("Video", "视频"), 0), (EnhancementText.t("Animation", "动画"), 1)], fallback: 0)
         contentPopup.toolTip = EnhancementText.t("Animation often holds each drawing for two or three frames. Choose it to smooth those holds too.",
                                                  "动画常常一张画停两三格，选它会把停住的地方也补顺。")
-        fill(cleanPopup, [(EnhancementText.t("Off", "不处理"), 0), (EnhancementText.t("Remove noise", "去噪点"), 1),
+        fill(cleanPopup, [(EnhancementText.t("Off", "不处理"), 0), (EnhancementText.t("Remove some noise, keep grain", "轻度去噪，保留颗粒"), 3),
+                          (EnhancementText.t("Remove noise", "去噪点"), 1),
                           (EnhancementText.t("Remove compression blocks", "去压缩痕迹"), 2)]
             .filter { choice in SPOfflineRender.supportsCleanup(SPOfflineCleanup(rawValue: choice.1) ?? .none) }, fallback: 0)
-        fill(codecPopup, [(EnhancementText.t("HEVC, smaller file", "HEVC，文件较小"), 0),
-                          (EnhancementText.t("ProRes, for editing, very large", "ProRes，适合剪辑，文件很大"), 1)], fallback: 0)
+        fill(sharpPopup, [(EnhancementText.t("Off", "不处理"), 0)] + [25, 50, 75, 100].map { ("\($0)%", $0) }, fallback: 0)
+        fill(codecPopup, [(EnhancementText.t("HEVC, best quality", "HEVC，画质最好"), 0),
+                          (EnhancementText.t("HEVC, about half the size", "HEVC，文件约小一半"), 1),
+                          (EnhancementText.t("HEVC, smallest, for most TVs", "HEVC，文件最小，适合电视"), 2),
+                          (EnhancementText.t("ProRes, for editing, very large", "ProRes，适合剪辑，文件很大"), Self.proRes)], fallback: 0)
         fill(loadPopup, [(EnhancementText.t("Low · 30%", "低 · 30%"), 30),
                          (EnhancementText.t("Medium · 60%", "中 · 60%"), 60),
                          (EnhancementText.t("High · 100%", "高 · 100%"), 100)],
@@ -517,12 +522,16 @@ import UniformTypeIdentifiers
     private var cleanup: SPOfflineCleanup { SPOfflineCleanup(rawValue: cleanPopup.selectedItem?.tag ?? 0) ?? .none }
     private var interpolates: Bool { rate != .rateOriginal || slowdown > 1 }
     private var animation: Bool { contentPopup.selectedItem?.tag == 1 && interpolates }
-    private var codec: SPOfflineCodec { SPOfflineCodec(rawValue: codecPopup.selectedItem?.tag ?? 0) ?? .HEVC10 }
+    /// The other formats are HEVC at the bitrate of their tag.
+    private static let proRes = 10
+    private var codec: SPOfflineCodec { codecPopup.selectedItem?.tag == Self.proRes ? .proRes422HQ : .HEVC10 }
+    private var bitrate: SPOfflineBitrate { SPOfflineBitrate(rawValue: codecPopup.selectedItem?.tag ?? 0) ?? .high }
+    private var sharpness: Int { sharpPopup.selectedItem?.tag ?? 0 }
     private var load: String { [30: "low", 60: "medium"][loadPopup.selectedItem?.tag ?? 100] ?? "high" }
     /// The export command skips a movie that already meets the size target
     /// when no other change is requested. Preview the first movie it will process.
     private func needsExport(_ movie: Movie) -> Bool {
-        interpolates || cleanup != .none || (upscale != .upscaleNone && !movie.info.reaches(upscale))
+        interpolates || cleanup != .none || sharpness > 0 || (upscale != .upscaleNone && !movie.info.reaches(upscale))
     }
 
     private var trialMovie: Movie? { movies.first { needsExport($0) } }
@@ -544,14 +553,18 @@ import UniformTypeIdentifiers
             detailLabel.toolTip = names.joined(separator: "\n")
         } else if let info {
             detailLabel.stringValue = "\(Int(info.displaySize.width))×\(Int(info.displaySize.height))  ·  \(OfflineExportName.rate(info.nominalFrameRate)) FPS  ·  \(OfflineExportText.clock(info.duration))"
-            if let range = Self.ranges[info.dynamicRange] { detailLabel.stringValue += "  ·  \(range)" }
+            var ranges = info.dolbyVision.isEmpty ? [] : [EnhancementText.t("Dolby Vision", "杜比视界") + " \(info.dolbyVision)"]
+            if info.hdr10Plus { ranges.append("HDR10+") }
+            if ranges.isEmpty, let range = Self.ranges[info.dynamicRange] { ranges = [range] }
+            for range in ranges { detailLabel.stringValue += "  ·  \(range)" }
         }
         let enlarged = compactFrame != nil && trial?.comparable == true
         nameLabel.isHidden = enlarged
         detailLabel.isHidden = movies.isEmpty || enlarged
         let titles = [EnhancementText.t("Size", "画面大小"), EnhancementText.t("Frame rate", "帧率"),
                       EnhancementText.t("Speed", "速度"), EnhancementText.t("Content", "内容"),
-                      EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Format", "格式"),
+                      EnhancementText.t("Clean up", "画面清理"), EnhancementText.t("Sharpness", "锐度"),
+                      EnhancementText.t("Format", "格式"),
                       EnhancementText.t("Export load", "导出负载")]
         for (index, control) in popups.enumerated() {
             (options.cell(atColumnIndex: 0, rowIndex: index).contentView as? NSTextField)?.stringValue = titles[index]
@@ -604,7 +617,7 @@ import UniformTypeIdentifiers
     /// What the copy will not have, said before the export.
     private var notes: [String] {
         var notes: [String] = []
-        if let info = movies.first(where: { $0.info.dropsDynamicMetadata && needsExport($0) })?.info, let range = Self.ranges[info.dynamicRange] {
+        if let info = movies.first(where: { $0.info.dropsDynamicMetadata(in: codec) && needsExport($0) })?.info, let range = Self.ranges[info.dynamicRange] {
             notes.append(movies.count == 1
                 ? EnhancementText.t("The copy stays HDR (\(range)), without the Dolby Vision or HDR10+ scene adjustments.",
                                     "导出后仍是 HDR（\(range)），但不带杜比视界或 HDR10+ 的逐场景调节。")
@@ -838,6 +851,9 @@ import UniformTypeIdentifiers
         request.startTime = begin
         request.duration = ExportTrialRange.length
         request.codec = codec
+        request.bitrate = bitrate
+        request.sharpness = Double(sharpness) / 100
+        request.keepsProgress = carriesDynamicMetadata(movie)
         request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial = Trial(job: job, folder: folder)
@@ -879,6 +895,11 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// Only an export in parts can carry it. The clip may be saved, and both sides should look alike.
+    private func carriesDynamicMetadata(_ movie: Movie) -> Bool {
+        !movie.info.dolbyVision.isEmpty || movie.info.hdr10Plus
+    }
+
     private func copyOriginal(_ movie: Movie, from begin: Double, against clip: URL, slowdown: Int) {
         guard let folder = trial?.folder else { return }
         let request = SPOfflineRequest()
@@ -886,6 +907,7 @@ import UniformTypeIdentifiers
         request.destinationURL = folder.appendingPathComponent("original.mp4")
         request.startTime = begin
         request.duration = ExportTrialRange.length
+        request.keepsProgress = carriesDynamicMetadata(movie)
         request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial?.original = job
@@ -925,8 +947,10 @@ import UniformTypeIdentifiers
                          "--fps", [0: "original", 2: "2x"][rate.rawValue] ?? "\(rate.rawValue)",
                          "--format", codec == .HEVC10 ? "hevc" : "prores"]
         if slowdown > 1 { arguments += ["--slow", "\(slowdown)"] }
-        if let clean = [SPOfflineCleanup.noise: "noise", .compression: "compression"][cleanup] { arguments += ["--clean", clean] }
+        if let clean = [SPOfflineCleanup.noise: "noise", .lightNoise: "light-noise", .compression: "compression"][cleanup] { arguments += ["--clean", clean] }
         if animation { arguments += ["--content", "animation"] }
+        if sharpness > 0 { arguments += ["--sharpen", "\(sharpness)"] }
+        if let rate = [SPOfflineBitrate.medium: "medium", .low: "low"][bitrate] { arguments += ["--bitrate", rate] }
         func add(_ extra: [String]) {
             queue.add(chosen, arguments + extra, load: selectedLoad) { [weak self] added in
                 guard let self else { return }
@@ -955,7 +979,8 @@ import UniformTypeIdentifiers
         panel.directoryURL = first.url.deletingLastPathComponent()
         let changed = interpolates
         panel.nameFieldStringValue = OfflineExportName.copy(of: first.url, upscale: upscale,
-            rate: changed ? first.info.outputFrameRate(for: rate, slowdown: slowdown) : nil, slowdown: slowdown, cleanup: cleanup, animation: animation)
+            rate: changed ? first.info.outputFrameRate(for: rate, slowdown: slowdown) : nil, slowdown: slowdown, cleanup: cleanup, animation: animation,
+            sharpened: sharpness > 0, bitrate: bitrate)
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let self, let url = panel.url else { return }
             guard url.standardizedFileURL != first.url.standardizedFileURL else {

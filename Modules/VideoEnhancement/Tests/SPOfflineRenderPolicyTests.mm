@@ -5,6 +5,7 @@
 #import "../SPFileSceneCut.hpp"
 #import "../Offline/SPOfflineColor.hpp"
 #import "../Offline/SPOfflineDrawing.hpp"
+#include "../Offline/SPOfflineBars.hpp"
 #import "../SPFRCLevels.hpp"
 #include <cassert>
 #include <chrono>
@@ -13,6 +14,139 @@
 #include <thread>
 
 using namespace sp::offline;
+
+static void testBars() {
+    // P010 with different row pitches, bright coded padding outside the authored crop.
+    constexpr int w = 960, h = 540, pitch = 1024, uvPitch = 1000;
+    std::vector<uint16_t> y(pitch*(h+12), 940<<6), uv(uvPitch*(h+12)/2, 960<<6);
+    const BarRect full{0,0,w,h}, wide{0,70,w,470}, tall{120,0,820,h}, both{32,64,912,460};
+    auto paint = [&](BarRect r, int code, int cb = 512, int cr = 512) {
+        for (int j = r.top; j < r.bottom; ++j) {
+            auto line = y.data() + (j+6)*pitch + 8;
+            std::fill(line+r.left, line+r.right, code<<6);
+            for (int i = r.left; i+1 < r.right; i += 2) {
+                auto chroma = uv.data() + (j/2+3)*uvPitch + 8;
+                chroma[i] = cb<<6;
+                chroma[i+1] = cr<<6;
+            }
+        }
+    };
+    auto detection = [&] { return detectBars(y.data(), pitch, uv.data(), uvPitch, 8, 6, w, h); };
+    auto detect = [&]() -> std::optional<BarRect> {
+        auto result = detection();
+        if (result) return result->rect;
+        return std::nullopt;
+    };
+    for (auto r : {wide, tall, both, full, BarRect{330,0,630,h}, BarRect{0,12,w,432}, BarRect{0,0,790,h}}) {
+        paint(full, 67, 509, 515);
+        paint(r, 500);
+        assert(detect() == r);
+        assert(detection()->trusted == (r == wide || r == full || r.left == 330));
+    }
+    // Compression smears up to 16 lines into a bar. The nearest two can pass for picture, and
+    // those farther away stay faint or cover less than half the line.
+    paint(full, 64);
+    paint(wide, 500);
+    paint({0,54,w,70}, 80);
+    paint({0,470,400,486}, 120);
+    assert(detect() == wide && detection()->trusted);
+    paint({0,68,w,70}, 120);
+    assert((detect() == BarRect{0,68,w,470}) && detection()->trusted);
+    // A faint or sparse picture beyond a sharp line in it. It can't establish a crop.
+    paint(wide, 76);
+    paint({0,170,w,370}, 500);
+    assert((detect() == BarRect{0,68,w,370}) && !detection()->trusted);
+    paint(full, 64);
+    paint({0,10,240,42}, 200);
+    paint(wide, 500);
+    assert((detect() == BarRect{0,10,w,470}) && !detection()->trusted);
+    for (int delta : {8,10}) {
+        paint(full, 64);
+        paint({0,70,w,470-delta}, 200);
+        assert(detection()->trusted == (delta == 8));
+    }
+    // SDR, PQ and HLG have the same limited-range black. A dark colored scene still counts.
+    paint(full, 64);
+    assert(!detect());
+    paint(wide, 64, 512, 540);
+    assert(detect() == wide);
+    paint({0,17,w,18}, 940);
+    assert((detect() == BarRect{0,16,w,470}));
+    // Captions and a logo in a bar leave the crop alone.
+    paint(full, 64);
+    paint(wide, 200);
+    for (int x = 320; x < 640; x += 16) paint({x,490,x+6,512}, 880);
+    paint({30,16,90,38}, 780);
+    assert(detect() == wide);
+    paint(full, 64);
+    for (int i = 0; i < h; i += 6) paint({i,i,i+12,i+4}, 100);
+    assert(!detect()); // scattered lights at night, no clear edge
+    paint(full, 64);
+    paint({300,6,600,500}, 400); // a planet fills neither half of a line nor half of a column
+    paint({300,120,600,420}, 64);
+    assert(detect()->top == 6 && !detection()->trusted);
+
+    // The reported UHD geometry, including the brightest measured black and an odd thin line.
+    std::vector<uint16_t> film(3840*2160, 67<<6), chroma(3840*1080, 512<<6);
+    std::fill_n(film.begin()+3840*280, 3840*1600, 400<<6);
+    auto uhd = [&] { return detectBars(film.data(), 3840, chroma.data(), 3840, 0, 0, 3840, 2160)->rect; };
+    assert((uhd() == BarRect{0,280,3840,1880}));
+    std::fill_n(film.begin()+3840*237, 3840, 896<<6);
+    assert((uhd() == BarRect{0,236,3840,1880}));
+
+    BarTracker fade(full);
+    paint(full, 64);
+    auto last = detection();
+    for (int code = 65; code <= 80; ++code) {
+        paint(wide, code);
+        auto next = detection();
+        assert(fade.pair(last, next, (code-64)/24.) == full);
+        last = next;
+    }
+
+    const BarDetection filmArea{wide,true}, screen{full,true}, dim{wide,false};
+    const BarDetection inset{{0,72,w,468},true}, smaller{{0,100,w,440},true};
+    BarTracker track(full);
+    assert(track.pair(filmArea, filmArea, 0) == wide);
+    // Seven scene cuts with slightly different first pictures must not reset the crop.
+    for (int i = 1; i <= 7; ++i) {
+        assert(track.pair(filmArea, inset, i) == wide);
+        assert(track.pair(inset, inset, i+.04) == wide);
+        assert(track.pair(inset, filmArea, i+.08) == wide);
+    }
+    assert(track.pair(filmArea, {}, 7.2) == wide);
+    assert(track.pair({}, {}, 8) == wide);
+    assert(track.pair(filmArea, screen, 8.04) == full);
+    assert(track.pair(screen, filmArea, 8.08) == full);
+    assert(track.pair(dim, dim, 8.12) == full);
+    assert(track.pair(dim, dim, 10) == full);
+    // Stable means four lines of jitter for a second, keeping the lines that were never smeared.
+    assert(track.pair(inset, inset, 10.04) == full);
+    assert(track.pair(filmArea, inset, 10.52) == full);
+    assert(track.pair(inset, inset, 11) == full);
+    assert(track.pair(inset, inset, 11.08) == inset.rect);
+    assert(track.pair(smaller, smaller, 12) == inset.rect);
+    assert(track.pair(smaller, smaller, 13) == smaller.rect);
+    // A smear past the edge is no reason to grow. A real one grows to a picture seen before.
+    const BarDetection smear{{0,92,w,448},false}, edge{{0,90,w,450},false};
+    assert(track.pair(smaller, smear, 13.04) == smaller.rect);
+    assert(track.pair(smaller, edge, 13.08) == inset.rect);
+    const BarDetection outside{{0,60,w,480},true};
+    assert(track.pair(edge, outside, 13.12) == full);
+    BarTracker resumed(full);
+    assert(resumed.pair(filmArea, filmArea, 9) == wide);
+    BarTracker blackStart(full);
+    assert(blackStart.pair({}, {}, 0) == full);
+    assert(blackStart.pair({}, filmArea, .04) == full);
+    assert(blackStart.pair(filmArea, filmArea, .08) == full);
+    assert(blackStart.pair(filmArea, filmArea, 1.1) == wide);
+    BarTracker darkStart(full);
+    assert(darkStart.pair(dim, filmArea, 0) == full);
+    for (int i = 1; i <= 60; ++i) {
+        BarDetection dark{{0,i*2,w,h-i*2},true};
+        assert(darkStart.pair(dark, dark, i/24.) == full);
+    }
+}
 
 static void testHDRColor() {
     auto m = conversion((id)kCVImageBufferYCbCrMatrix_ITU_R_2020, true).value();
@@ -406,6 +540,8 @@ static void testResume(NSURL *root) {
     auto key = [&] { return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10); };
     NSDictionary *initial = key();
     assert([initial isEqual:key()]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
+                                     SPOfflineCleanupNone, false, nil, true)]);
     auto signedKey = [&](NSString *digest) {
         return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
                       SPOfflineCleanupNone, false, digest);
@@ -494,6 +630,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     @autoreleasepool {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
+        testBars();
         testHDRColor();
     testWritingErrors();
         testStillPairs();
@@ -614,6 +751,13 @@ int main(int argc, char **argv) {
     assert(videoRate(uhd, 30, SPOfflineCodecHEVC10, hd, 6e6) == rate / 2);
     assert(videoRate(uhd, 30, SPOfflineCodecHEVC10, hd, 40e6) == rate);
     assert(videoRate(uhd, 30, SPOfflineCodecProRes422HQ, hd, 6e6) > rate);
+    // The smaller choices stay within the main tier of HEVC levels 5.2 and 5.1 at 4K and 59.94 pictures a second.
+    const double film = 60000 / 1001.0;
+    assert(videoRate(uhd, film, SPOfflineCodecHEVC10, uhd, 30e6, SPOfflineBitrateHigh) > 60e6);
+    const double medium = videoRate(uhd, film, SPOfflineCodecHEVC10, uhd, 30e6, SPOfflineBitrateMedium);
+    const double low = videoRate(uhd, film, SPOfflineCodecHEVC10, uhd, 30e6, SPOfflineBitrateLow);
+    assert(medium > 55e6 && medium <= 60e6 && low > 38e6 && low <= 40e6);
+    assert(videoRate(uhd, 30, SPOfflineCodecProRes422HQ, uhd, 6e6, SPOfflineBitrateLow) == videoRate(uhd, 30, SPOfflineCodecProRes422HQ, uhd, 6e6));
     int64_t bytes = estimateBytes(rate, 256000, 60);
     assert(bytes > (rate + 256000) * 60 / 8);
     assert(bytes > estimateBytes(rate, 128000, 60));

@@ -480,7 +480,9 @@ enum Origin {
         throw TransferError.writing
     }
 
-    static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int, animation: Bool = false) -> String {
+    static func movie(_ base: String, rate: Int, slow: Int, start: Double, duration: Double, cleanup: Int, animation: Bool = false,
+                      sharpness: Int = 0, bitrate: Int = 0) -> String {
+        let base = base + (sharpness > 0 ? " sharpen\(sharpness)" : "") + (bitrate > 0 ? " bitrate\(bitrate)" : "")
         if (rate == 0 || rate == 2) && slow == 1 && start == 0 && duration == 0 && cleanup == 0 && !animation { return base }
         return base + " \(rate) \(slow) \(start) \(duration) \(cleanup)" + (animation ? " animation" : "")
     }

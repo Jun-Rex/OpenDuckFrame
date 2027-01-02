@@ -51,8 +51,13 @@ static void decodeHDR(SPOfflineMediaInfo *info, double start) {
         NSMutableArray *codes = [NSMutableArray array];
         for (int i = 0; i < 6; ++i) [codes addObject:@(row(0)[(2*i+1)*w/12] >> 6)];
         for (int i = 0; i < 2; ++i) [codes addObject:@(row(1)[2*(5*w/24)+i] >> 6)];
+        NSMutableArray *patches = [NSMutableArray array];
+        if ([info.dolbyVision isEqual:@"5"]) for (int i = 0; i < 6; ++i) {
+            size_t x = (2*i+1)*w/12;
+            [patches addObject:@[codes[i], @(row(1)[x & ~size_t(1)] >> 6), @(row(1)[x | 1] >> 6)]];
+        }
         CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
-        [pictures addObject:@{@"codes":codes, @"pts":@(CMTimeGetSeconds(frame.pts))}];
+        [pictures addObject:@{@"codes":codes, @"pts":@(CMTimeGetSeconds(frame.pts)), @"patches":patches}];
     }
     finish(@{@"pictures":pictures}, error);
 }
@@ -82,6 +87,8 @@ int main(int argc, const char *argv[]) {
                         @"sidecar":track.sidecarExtension ?: NSNull.null}];
                 }
                 finish(@{@"input_size":@[@(info.displaySize.width), @(info.displaySize.height)],
+                         @"dolby_vision":info.dolbyVision, @"hdr10_plus":@(info.hdr10Plus),
+                         @"drops_prores":@([info dropsDynamicMetadataInCodec:SPOfflineCodecProRes422HQ]),
                          @"dynamic_range":info.dynamicRange, @"drops_dynamic_metadata":@(info.dropsDynamicMetadata),
                          @"hev1_video":@(info.hasHEV1Video), @"assumes_pq":@(info.assumesPQ),
                          @"colors":@[info.colors[(id)kCVImageBufferColorPrimariesKey], info.colors[(id)kCVImageBufferTransferFunctionKey],
@@ -102,6 +109,7 @@ int main(int argc, const char *argv[]) {
             NSString *key = args[i];
             if ([key isEqual:@"--fps2x"]) { request.rate = SPOfflineRateTwice; continue; }
             if ([key isEqual:@"--denoise"]) { request.cleanup = SPOfflineCleanupNoise; continue; }
+            if ([key isEqual:@"--denoise-light"]) { request.cleanup = SPOfflineCleanupLightNoise; continue; }
             if ([key isEqual:@"--animation"]) { request.animation = YES; continue; }
             if ([key isEqual:@"--decompress"]) { request.cleanup = SPOfflineCleanupCompression; continue; }
             if ([key isEqual:@"--keep-progress"]) { request.keepsProgress = YES; continue; }
@@ -117,6 +125,9 @@ int main(int argc, const char *argv[]) {
                 request.upscale = (SPOfflineUpscale)value.integerValue;
             else if ([key isEqual:@"--codec"] && [@[@"hevc",@"prores"] containsObject:value])
                 request.codec = [value isEqual:@"prores"] ? SPOfflineCodecProRes422HQ : SPOfflineCodecHEVC10;
+            else if ([key isEqual:@"--bitrate"] && [@[@"0",@"1",@"2"] containsObject:value])
+                request.bitrate = (SPOfflineBitrate)value.integerValue;
+            else if ([key isEqual:@"--sharpen"]) request.sharpness = value.doubleValue;
             else if ([key isEqual:@"--suspend-at"]) suspendAt = value.doubleValue;
             else if ([key isEqual:@"--start"] || [key isEqual:@"--seconds"] || [key isEqual:@"--cancel-after"]) {
                 char *end = nullptr;
@@ -140,6 +151,7 @@ int main(int argc, const char *argv[]) {
         } completion:^(NSError *error) {
             dispatch_source_cancel(interrupt);
             NSMutableDictionary *stats = [render.probeStatistics mutableCopy];
+            stats[@"dropped_dynamic_metadata"] = @(render.droppedDynamicMetadata);
             stats[@"processing_rate"] = @(render.processingRate);
             stats[@"estimated_bytes"] = @(render.estimatedBytesForWholeMovie);
             if (render.outputURL) stats[@"output_path"] = render.outputURL.path;

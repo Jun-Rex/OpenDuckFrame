@@ -18,7 +18,9 @@
 @property(nonatomic) double nominalFrameRate, duration, videoRate, audioRate;
 @property(nonatomic) BOOL hasAudio;
 @property(nonatomic, copy) NSString *dynamicRange;
-@property(nonatomic) BOOL dropsDynamicMetadata, assumesPQ;
+@property(nonatomic, copy) NSString *dolbyVision;
+@property(nonatomic) BOOL hdr10Plus, assumesPQ;
+@property(nonatomic) NSData *firstRPU;
 /// The system may read the pictures with other colors than `colors`. The track describes them in part, with a
 /// number the system has no name for, or, in SD, not at all.
 @property(nonatomic) BOOL overridesColors;

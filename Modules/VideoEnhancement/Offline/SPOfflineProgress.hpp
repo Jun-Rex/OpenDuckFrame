@@ -16,10 +16,11 @@ inline NSDictionary *sourceRecord(NSURL *source) {
 inline NSDictionary *recipe(NSURL *source, NSURL *destination, SPOfflineRate rate, NSInteger slow,
                             double start, double duration, SPOfflineUpscale upscale, SPOfflineCodec codec,
                             SPOfflineCleanup cleanup = SPOfflineCleanupNone, bool animation = false,
-                            NSString *fingerprint = nil) {
+                            NSString *fingerprint = nil, bool dynamic = false) {
     NSMutableDictionary *key = [sourceRecord(source) mutableCopy];
     [key addEntriesFromDictionary:@{@"target":destination.path, @"rate":@(rate),
              @"slow":@(slow), @"start":@(start), @"duration":@(duration), @"upscale":@(upscale), @"codec":@(codec), @"cleanup":@(cleanup)}];
+    if (dynamic) key[@"dynamicMetadata"] = @YES;
     if (animation) key[@"animation"] = @YES; // Absent otherwise, so earlier checkpoints still match.
     if (fingerprint.length) key[@"sourceSHA256"] = fingerprint;
     return key;
@@ -46,6 +47,15 @@ struct Checkpoints {
         return [directory URLByAppendingPathComponent:[NSString stringWithFormat:@"%lu.mov", (unsigned long)index]];
     }
 
+    NSURL *metadata(NSUInteger index) const {
+        return [segment(index).URLByDeletingPathExtension URLByAppendingPathExtension:@"dynamic"];
+    }
+
+    void removeSegment(NSUInteger index) const {
+        [NSFileManager.defaultManager removeItemAtURL:segment(index) error:nil];
+        [NSFileManager.defaultManager removeItemAtURL:metadata(index) error:nil];
+    }
+
     CMTime next(CMTime start) const { return parts.count ? recordedTime(parts.lastObject[@"end"]) : start; }
     CMTime rewind(CMTime start) const { return parts.count ? recordedTime(parts.lastObject[@"rewind"]) : start; }
     bool complete() const { return [parts.lastObject[@"complete"] boolValue]; }
@@ -66,7 +76,7 @@ struct Checkpoints {
     static void discard(NSURL *folder) {
         NSFileManager *fm = NSFileManager.defaultManager;
         for (NSURL *url in [fm contentsOfDirectoryAtURL:folder includingPropertiesForKeys:nil options:0 error:nil])
-            if ([url.lastPathComponent rangeOfString:@"^(\\d+\\.(mov|ass|mks)|export\\.(mov|mp4)|progress\\.plist)$"
+            if ([url.lastPathComponent rangeOfString:@"^(\\d+\\.(mov|dynamic|ass|mks)|export\\.(mov|mp4)|progress\\.plist)$"
                                              options:NSRegularExpressionSearch].location != NSNotFound)
                 [fm removeItemAtURL:url error:nil];
         rmdir(folder.fileSystemRepresentation);
@@ -98,14 +108,17 @@ struct Checkpoints {
             lease = owner;
             parts = [state[@"parts"] mutableCopy];
             // Include a possible uncommitted segment after the recorded tail.
-            [fm removeItemAtURL:segment(parts.count) error:nil];
+            removeSegment(parts.count);
             for (NSUInteger i = 0; i < parts.count; ++i) {
                 int64_t length = [fm attributesOfItemAtPath:segment(i).path error:nil].fileSize;
-                if (!length || length != [parts[i][@"bytes"] longLongValue]) {
+                uint64_t side = [parts[i][@"metadataBytes"] unsignedLongLongValue];
+                if (!length || length != [parts[i][@"bytes"] longLongValue] ||
+                    (side && side != [fm attributesOfItemAtPath:metadata(i).path error:nil].fileSize) ||
+                    ([parts[i][@"dynamic"] boolValue] && !parts[i][@"metadataBytes"])) {
                     if (!discardFrom(i)) return false;
                     break;
                 }
-                bytes += length;
+                bytes += length + side;
             }
         }
         if (directory) return true;
@@ -121,10 +134,10 @@ struct Checkpoints {
 
     bool discardFrom(NSUInteger index) {
         for (NSUInteger i = index; i < parts.count; ++i)
-            [NSFileManager.defaultManager removeItemAtURL:segment(i) error:nil];
+            removeSegment(i);
         [parts removeObjectsInRange:NSMakeRange(index, parts.count-index)];
         bytes = 0;
-        for (NSDictionary *part in parts) bytes += [part[@"bytes"] longLongValue];
+        for (NSDictionary *part in parts) bytes += [part[@"bytes"] longLongValue] + [part[@"metadataBytes"] longLongValue];
         return save();
     }
 
@@ -139,17 +152,22 @@ struct Checkpoints {
         return flushed;
     }
 
-    bool commit(CMTime start, CMTime end, CMTime rewind, bool complete, bool dynamic = false) {
-        NSURL *url = segment(parts.count);
+    static int64_t flush(NSURL *url) {
         int fd = open(url.fileSystemRepresentation, O_RDWR | O_CLOEXEC);
-        if (fd < 0) return false;
+        if (fd < 0) return 0;
         struct stat st;
-        bool flushed = !fsync(fd) && !fstat(fd, &st) && st.st_size > 0;
+        bool flushed = !fsync(fd) && !fstat(fd, &st);
         close(fd);
-        if (!flushed) return false;
+        return flushed ? st.st_size : 0;
+    }
+
+    bool commit(CMTime start, CMTime end, CMTime rewind, bool complete, bool dropped = false, bool hasMetadata = false) {
+        int64_t length = flush(segment(parts.count));
+        int64_t side = hasMetadata ? flush(metadata(parts.count)) : 0;
+        if (!length || (hasMetadata && !side)) return false;
         [parts addObject:@{@"start":timeRecord(start), @"end":timeRecord(end), @"rewind":timeRecord(rewind),
-                           @"complete":@(complete), @"bytes":@(st.st_size), @"dynamic":@(dynamic)}];
-        bytes += st.st_size;
+                           @"complete":@(complete), @"bytes":@(length), @"dynamic":@(dropped), @"metadataBytes":@(side)}];
+        bytes += length + side;
         return save();
     }
 };

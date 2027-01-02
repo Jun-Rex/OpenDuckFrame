@@ -3,6 +3,7 @@
 #import "SPOfflineColor.hpp"
 #import "SPOfflineDetail.h"
 #include "SPOfflineHandoff.hpp"
+#include "SPOfflineBars.hpp"
 #import <AVFoundation/AVFoundation.h>
 #include <array>
 #include <atomic>
@@ -42,12 +43,14 @@ struct Timing {
 
 struct Stats {
     CGSize input{}, output{};
-    int64_t read = 0, written = 0, generated = 0, remade = 0, cuts = 0;
+    int64_t read = 0, written = 0, generated = 0, remade = 0, cuts = 0, interpolationAreas = 0;
     Timing decode, clean, resize, frc, write, audio, subtitles;
 };
+struct DynamicMetadata;
 struct Frame {
     id pixels = nil;
     CMTime pts = kCMTimeInvalid;
+    std::shared_ptr<const DynamicMetadata> dynamic = nullptr;
     CVPixelBufferRef buffer() const { return (__bridge CVPixelBufferRef)pixels; }
 };
 /// One batch of generated pictures. Wait for `done` before using the rest.
@@ -58,6 +61,7 @@ struct Middle {
     double seconds = 0;
     bool remade = false; // invalid RGB or brightness left over from the previous pair
 };
+std::optional<BarDetection> pictureArea(CVPixelBufferRef buffer, CGRect aperture);
 NSError *failure(NSInteger code, NSString *detail, NSError *cause = nil);
 }
 
@@ -74,7 +78,7 @@ NSError *failure(NSInteger code, NSString *detail, NSError *cause = nil);
 /// the interpolator finds motion more easily there and works on fewer pixels.
 - (sp::offline::Frame)original:(sp::offline::Frame)source;
 - (std::shared_ptr<sp::offline::Middle>)interpolate:(sp::offline::Frame)a next:(sp::offline::Frame)b
-                                           steps:(std::vector<sp::offline::Step>)steps;
+                                           steps:(std::vector<sp::offline::Step>)steps area:(std::optional<sp::offline::BarRect>)area;
 /// The writer waits on pending before using the frame.
 - (sp::offline::Frame)resized:(sp::offline::Frame)frame pending:(SPOfflineDetailTask **)pending error:(NSError **)error;
 /// Interpolation gives up at its next chance. The rest of the queue fails at once.

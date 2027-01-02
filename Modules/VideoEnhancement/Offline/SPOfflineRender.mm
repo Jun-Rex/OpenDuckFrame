@@ -1,4 +1,5 @@
 #import "SPOfflineInternal.hpp"
+#import "SPOfflineDynamic.hpp"
 #import "SPOfflineDrawing.hpp"
 #import "SPOfflineProgress.hpp"
 #import "SPOfflineSource.hpp"
@@ -89,7 +90,7 @@ static double dataRate(AVAssetTrack *track, double duration) {
 static double outputRate(SPOfflineMediaInfo *info, SPOfflineRequest *request) {
     double fps = outputFPS(info.nominalFrameRate, request.rate);
     return videoRate([info outputSizeForUpscale:request.upscale], fps, request.codec, info.displaySize,
-                     info.matroskaURL ? info.videoRate : dataRate(info.video, info.duration));
+                     info.matroskaURL ? info.videoRate : dataRate(info.video, info.duration), request.bitrate);
 }
 
 static int64_t requiredBytes(SPOfflineMediaInfo *info, SPOfflineRequest *request, double seconds) {
@@ -117,11 +118,13 @@ dispatch_group_t pendingCleanup() {
 struct SourcePicture {
     Frame frame;
     bool cut = false;
+    std::optional<BarDetection> area;
 };
 
 struct Decoded {
     Frame original;
     std::shared_ptr<Middle> middle;
+    std::array<std::shared_ptr<const DynamicMetadata>, 3> metadata;
     CMTime rewind;
     int64_t copies = 1;
 };
@@ -225,6 +228,9 @@ NSError *writingError(AVAssetWriter *writer) {
     Grid _grid;
     CMTime _resume, _rewind, _videoEnd;
     Checkpoints _saved;
+    DynamicSegment _metadata;
+    BOOL _preserve, _dropped;
+    int _compatibility;
     AVAssetReader *_videoReader;
     AVAssetWriter *_segmentWriter;
     AVAssetWriterInput *_segmentInput;
@@ -275,6 +281,7 @@ NSError *writingError(AVAssetWriter *writer) {
              @"output_size":@[@(_stats.output.width), @(_stats.output.height)],
              @"input_frames":@(_stats.read), @"output_frames":@(_stats.written),
              @"generated_frames":@(_stats.generated), @"remade_pairs":@(_stats.remade), @"scene_cuts":@(_stats.cuts),
+             @"interpolation_areas":@(_stats.interpolationAreas),
              @"stages":@{@"decode":_stats.decode.summary(), @"clean":_stats.clean.summary(),
                 @"resize":_stats.resize.summary(), @"frc":_stats.frc.summary(),
                 @"write":_stats.write.summary(), @"audio":_stats.audio.summary(),
@@ -354,7 +361,7 @@ NSError *writingError(AVAssetWriter *writer) {
     NSURL *dest = _request.destinationURL;
     bool interpolate = _request.rate != SPOfflineRateOriginal || _request.slowdown > 1;
     NSInteger code = planError(info.aperture.size, info.displaySize, _request.upscale,
-                               interpolate || _request.cleanup || _request.startTime || _request.duration);
+                               interpolate || _request.cleanup || _request.sharpness > 0 || _request.startTime || _request.duration);
     if (code) return failure(code, @"Inapplicable output size or operation");
     if (![info supportsRate:_request.rate slowdown:_request.slowdown])
         return failure(SPOfflineErrorUnsupportedRate, @"Unsupported rate or slowdown");
@@ -380,11 +387,21 @@ NSError *writingError(AVAssetWriter *writer) {
     double fps = outputFPS(info.nominalFrameRate, _request.rate);
     CMTimeScale scale = info.timeScale;
     _timeScale = _request.rate >= 60 ? 600000 : scale <= INT32_MAX/2 ? scale * 2 : scale;
+    _preserve = _request.keepsProgress && _request.codec == SPOfflineCodecHEVC10 && info.hdr && !info.joined;
+    if (_preserve && info.dolbyVision.length) _compatibility = [info.dolbyVision isEqual:@"8.4"] ? 4 : 1;
+    _dropped = [info dropsDynamicMetadataInCodec:_request.codec] ||
+        (!_request.keepsProgress && (info.dolbyVision.length || info.hdr10Plus));
     if (_request.keepsProgress) {
         NSDictionary *key = recipe(_request.sourceURL, dest, _request.rate, _request.slowdown, _request.startTime,
                                    _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate,
-                                   _request.sourceFingerprint);
+                                   _request.sourceFingerprint, info.dolbyVision.length || info.hdr10Plus);
         if (NSError *changed = [info checkSource]) return changed;
+        if (_request.bitrate || _request.sharpness > 0) {
+            NSMutableDictionary *settings = [key mutableCopy];
+            settings[@"bitrate"] = @(_request.bitrate);
+            settings[@"sharpness"] = @(_request.sharpness);
+            key = settings;
+        }
         if (info.matroskaURL) {
             NSMutableDictionary *settings = [key mutableCopy];
             settings[@"firstPTS"] = timeRecord(info.firstPTS);
@@ -494,10 +511,11 @@ NSError *writingError(AVAssetWriter *writer) {
     // Check the finished container after any segment remux, before publication.
     if (info.hdr) {
         NSError *cause = nil;
-        self.droppedDynamicMetadata = info.dropsDynamicMetadata || _saved.dynamicMetadata();
+        self.droppedDynamicMetadata = _dropped || _saved.dynamicMetadata();
         auto output = [[SPOfflineMediaInfo alloc] initWithURL:_files.movie error:&cause];
-        if (!output || output.assumesPQ || ![output.colors isEqual:info.colors] || output.dropsDynamicMetadata)
-            return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve 10-bit HDR color and static metadata", cause);
+        NSString *expected = !_compatibility ? @"" : _compatibility == 4 ? @"8.4" : @"8.1";
+        if (!output || output.assumesPQ || ![output.colors isEqual:info.colors] || ![output.dolbyVision isEqual:expected])
+            return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve HDR color and metadata", cause);
     }
     int64_t length = [NSFileManager.defaultManager attributesOfItemAtPath:_files.movie.path error:nil].fileSize;
     self.estimatedBytesForWholeMovie = std::llround(length * info.duration / CMTimeGetSeconds(_range.duration));
@@ -608,8 +626,11 @@ NSError *writingError(AVAssetWriter *writer) {
     [_segmentWriter finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     if (_segmentWriter.status != AVAssetWriterStatusCompleted) return writingError(_segmentWriter);
-    if (!_saved.commit(_segmentStart, end, rewind, complete, info.dropsDynamicMetadata))
+    bool hasMetadata = !_metadata.pictures.empty();
+    if ((hasMetadata && !_metadata.write(_saved.metadata(_saved.parts.count))) ||
+        !_saved.commit(_segmentStart, end, rewind, complete, _dropped, hasMetadata))
         return failure(SPOfflineErrorWriting, @"Cannot save video progress");
+    _metadata.pictures.clear();
     if (_cancelled.load()) return nil;
     [self enqueueSegment:_saved.parts.count-1 info:info size:size];
     return complete ? nil : [self beginSegment:end];
@@ -619,10 +640,11 @@ NSError *writingError(AVAssetWriter *writer) {
 - (void)enqueueSegment:(NSUInteger)index info:(SPOfflineMediaInfo *)info size:(CGSize)size {
     NSURL *url = _saved.segment(index);
     CMTime offset = recordedTime(_saved.parts[index][@"start"]);
+    NSURL *metadata = [_saved.parts[index][@"metadataBytes"] longLongValue] ? _saved.metadata(index) : nil;
     dispatch_async(_join, ^{
         @autoreleasepool {
             if (self->_cancelled.load()) return;
-            NSError *error = [self join:url offset:offset info:info size:size index:index];
+            NSError *error = [self join:url metadata:metadata offset:offset info:info size:size index:index];
             if (error && !self->_cancelled.load()) {
                 self->_joinError = error;
                 self->_cancelled.store(true);
@@ -633,7 +655,7 @@ NSError *writingError(AVAssetWriter *writer) {
     });
 }
 
-- (NSError *)join:(NSURL *)url offset:(CMTime)offset info:(SPOfflineMediaInfo *)info size:(CGSize)size
+- (NSError *)join:(NSURL *)url metadata:(NSURL *)side offset:(CMTime)offset info:(SPOfflineMediaInfo *)info size:(CGSize)size
             index:(NSUInteger)index {
     auto unreadable = [&](NSString *message, NSError *cause) {
         _badSegment = index;
@@ -648,8 +670,17 @@ NSError *writingError(AVAssetWriter *writer) {
     video.alwaysCopiesSampleData = NO;
     [reader addOutput:video];
     if (![reader startReading]) return unreadable(@"Cannot read segment", reader.error);
+    DynamicSegment metadata;
+    if (side && !metadata.read(side)) return unreadable(@"Cannot read segment metadata", nil);
+    __attribute__((objc_precise_lifetime)) id description = track.formatDescriptions.firstObject;
+    CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)description;
+    if (_compatibility) {
+        NSData *config = doviConfiguration(_compatibility, size, outputFPS(info.nominalFrameRate, _request.rate));
+        description = CFBridgingRelease(doviFormat(format, config));
+        format = (__bridge CMFormatDescriptionRef)description;
+        if (!format) return failure(SPOfflineErrorHDRMetadata, @"Cannot describe Dolby Vision output");
+    }
     if (!_writer) {
-        CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
         NSError *error = [self openOutput:info size:size hint:format];
         if (error) return error;
     }
@@ -664,14 +695,26 @@ NSError *writingError(AVAssetWriter *writer) {
             CMSampleBufferGetOutputDecodeTimeStamp(sample)};
         if (CMTIME_IS_NUMERIC(timing.decodeTimeStamp)) timing.decodeTimeStamp = CMTimeAdd(timing.decodeTimeStamp, offset);
         CMSampleBufferRef shifted = nullptr;
-        OSStatus status = CMSampleBufferCreateCopyWithNewTiming(nullptr, sample, 1, &timing, &shifted);
+        CMTime local = CMSampleBufferGetOutputPresentationTimeStamp(sample);
+        auto row = metadata.pictures.find(CMTimeConvertScale(local, _timeScale, kCMTimeRoundingMethod_Default).value);
+        if (row != metadata.pictures.end()) {
+            auto picture = row->second;
+            if (picture.rpu)
+                picture.rpu = outputRPU(picture.rpu, [info.dolbyVision isEqual:@"5"], info.coded, info.aperture, size);
+            if (!_compatibility || picture.rpu) shifted = injectMetadata(sample, format, timing, picture);
+            metadata.pictures.erase(row);
+        } else if (!_compatibility) {
+            CMSampleBufferCreateCopyWithNewTiming(nullptr, sample, 1, &timing, &shifted);
+        }
         CFRelease(sample);
-        if (status) return failure(SPOfflineErrorProcessing, @"Segment timing");
+        if (!shifted) return failure(side || _compatibility ? SPOfflineErrorHDRMetadata : SPOfflineErrorProcessing,
+                                     @"Cannot restore video sample timing or metadata");
         NSError *error = [self pumpTracks:NO];
         if (!error && !_cancelled.load() && ![_out appendSampleBuffer:shifted]) error = writingError(_writer);
         CFRelease(shifted);
         if (error) return error;
     }
+    if (!_cancelled.load() && !metadata.pictures.empty()) return unreadable(@"Unmatched segment metadata", nil);
     return _cancelled.load() || reader.status == AVAssetReaderStatusCompleted ? nil : unreadable(@"Incomplete segment", reader.error);
 }
 
@@ -693,12 +736,12 @@ NSError *writingError(AVAssetWriter *writer) {
 
 - (void)removeTemporaryDirectory {
     if (_badSegment != NSNotFound) {
-        [NSFileManager.defaultManager removeItemAtURL:_saved.segment(_saved.parts.count) error:nil];
+        _saved.removeSegment(_saved.parts.count);
         _saved.discardFrom(_badSegment);
     }
     if (_join && _saved.parts.count && !_outputURL && (!_cancelled.load() || _suspended || _joinError)) {
         [NSFileManager.defaultManager removeItemAtURL:_files.movie error:nil];
-        [NSFileManager.defaultManager removeItemAtURL:_saved.segment(_saved.parts.count) error:nil];
+        _saved.removeSegment(_saved.parts.count);
     } else if (_files.directory) [NSFileManager.defaultManager removeItemAtURL:_files.directory error:nil];
     [_saved.lease closeFile];
 }
@@ -757,6 +800,10 @@ NSError *writingError(AVAssetWriter *writer) {
     BOOL ok = [(_segmentInput ?: _out) appendSampleBuffer:sample];
     CFRelease(sample);
     if (!ok) return writingError(_segmentWriter ?: _writer);
+    if (_preserve && frame.dynamic) {
+        CMTime local = CMTimeSubtract(frame.pts, _segmentStart);
+        _metadata.pictures[CMTimeConvertScale(local, _timeScale, kCMTimeRoundingMethod_Default).value] = *frame.dynamic;
+    } else if (frame.dynamic) _dropped = YES;
     _writtenEnd = end;
     _writtenRewind = rewind;
     ++_stats.written;
@@ -803,13 +850,16 @@ NSError *writingError(AVAssetWriter *writer) {
     // A resumed export reads these again, so scene detection and cleaning see what they saw before.
     std::deque<CMTime> recent;
     sp::SPFileSceneTracker scenes;
-    const bool direct = !info.crop && !_request.upscale && CGSizeEqualToSize(info.coded, info.rotated ?
+    const bool direct = !info.crop && !_request.upscale && !(_request.sharpness > 0) && CGSizeEqualToSize(info.coded, info.rotated ?
         CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output);
     const bool interpolate = _request.rate != SPOfflineRateOriginal || _grid.slow > 1;
     // Animation only: the later pictures showing the same drawing as `previous`, and the last of them.
     const bool animation = _request.animation && interpolate;
     std::vector<CMTime> repeats;
     Frame drawing, repeat;
+    BarTracker bars({0, 0, int(info.aperture.size.width), int(info.aperture.size.height)});
+    std::optional<BarDetection> previousArea, repeatArea;
+    std::optional<BarRect> pairArea;
     bool resting = false;
     auto sendPair = [&](Frame next, Frame raw, bool cut, bool tail) {
         // Compare converted inputs from this movie's RGBA-half pool. Leave held drawings
@@ -833,7 +883,9 @@ NSError *writingError(AVAssetWriter *writer) {
                 a.pts = _grid.output(a.pts);
                 b.pts = _grid.output(b.pts);
                 if (!_throttle->begin()) return false;
-                picture.middle = [_frames interpolate:a next:b steps:batch];
+                for (size_t j = 0; j < batch.size(); ++j)
+                    picture.metadata[j] = batch[j].phase > 0.5f ? b.dynamic : a.dynamic;
+                picture.middle = [_frames interpolate:a next:b steps:batch area:pairArea];
                 if (_throttle->limited()) dispatch_group_wait(picture.middle->done, DISPATCH_TIME_FOREVER);
                 _throttle->end();
             } else {
@@ -886,7 +938,7 @@ NSError *writingError(AVAssetWriter *writer) {
         }
         const bool cut = scenes.push(current);
         _stats.cuts += cut;
-        return {raw, cut};
+        return {raw, cut, interpolate ? pictureArea(raw.buffer(), info.aperture) : std::nullopt};
     };
     // Cleaning looks at pictures on both sides, never across a cut.
     auto sample = [&](const Frame &picture) {
@@ -914,6 +966,7 @@ NSError *writingError(AVAssetWriter *writer) {
         }
         auto start = Clock::now();
         Frame cleaned = [_cleaner clean:current.frame after:before before:after restart:restart error:error];
+        cleaned.dynamic = current.frame.dynamic;
         _stats.clean.record(start);
         if (cleaned.pixels && changedBrightness(sample(current.frame), sample(cleaned))) {
             *error = failure(SPOfflineErrorCleanup, @"Cleanup changed the brightness of a picture");
@@ -922,9 +975,13 @@ NSError *writingError(AVAssetWriter *writer) {
         restart = false;
         before.push_back(current.frame);
         if (before.size() > size_t(_cleaner.behind)) before.erase(before.begin());
-        return {cleaned, current.cut};
+        return {cleaned, current.cut, current.area};
     };
-    auto advance = [&](Frame raw, Frame frame, bool cut) {
+    auto advance = [&](Frame raw, Frame frame, bool cut, std::optional<BarDetection> area) {
+        // Rewind pictures supply the left endpoint, but do not delay the first crop after resume.
+        if (interpolate && previous.pixels && CMTimeCompare(_grid.output(frame.pts), _resume) > 0)
+            pairArea = bars.pair(previousArea, area, CMTimeGetSeconds(frame.pts));
+        previousArea = area;
         Frame shown = direct ? raw : frame;
         if (previous.pixels && !sendPair(frame, shown, cut, false)) return false;
         // A resumed export starts over from the drawing a rest began with, so it finds the same movements.
@@ -940,26 +997,29 @@ NSError *writingError(AVAssetWriter *writer) {
     while (!_cancelled.load()) @autoreleasepool {
         if (!_throttle->begin()) break;
         NSError *error = nil;
-        auto [raw, cut] = nextPicture(&error);
+        auto [raw, cut, area] = nextPicture(&error);
         const bool repeated = animation && raw.pixels && !cut && drawing.pixels &&
             sameDrawing(drawing.buffer(), raw.buffer(), info.aperture);
         if (repeated && !resting && withinHold(previous.pts, raw.pts)) {
             _throttle->end();
             repeats.push_back(raw.pts);
             repeat = raw;
+            repeatArea = area;
             continue;
         }
         // A drawing held up to a cut, a gap or the end of the movie doesn't move on to the next one.
         const bool ends = !repeats.empty() && (cut || !raw.pixels || !withinHold(repeat.pts, raw.pts));
         Frame last = ends ? [_frames original:repeat] : Frame{};
         Frame frame = !raw.pixels ? Frame{} : direct && !interpolate ? raw : [_frames original:raw];
+        frame.dynamic = raw.dynamic;
+        if (ends) last.dynamic = repeat.dynamic;
         _throttle->end();
         if (error) return error;
         if ((raw.pixels && !frame.pixels) || (ends && !last.pixels))
             return failure(SPOfflineErrorProcessing, @"Original frame processing");
         if (ends) {
             repeats.pop_back();
-            if (!advance(repeat, last, false)) break;
+            if (!advance(repeat, last, false, repeatArea)) break;
         }
         if (!raw.pixels) {
             // Do not spread audio padding over the final pair. The full
@@ -970,7 +1030,7 @@ NSError *writingError(AVAssetWriter *writer) {
             if (previous.pixels) sendPair({nil, _videoEnd}, {}, false, true);
             break;
         }
-        if (!advance(raw, frame, cut)) break;
+        if (!advance(raw, frame, cut, area)) break;
         resting = repeated;
         if (animation && !repeated) drawing = raw;
     }
@@ -988,6 +1048,7 @@ NSError *writingError(AVAssetWriter *writer) {
                 return source.middle->error ?: failure(SPOfflineErrorProcessing, @"Frame interpolation");
             _stats.frc.record(source.middle->seconds);
             frames = std::move(source.middle->frames);
+            for (size_t j = 0; j < frames.size(); ++j) frames[j].dynamic = source.metadata[j];
             _stats.generated += frames.size();
             _stats.remade += source.middle->remade;
         } else frames.push_back(source.original);
@@ -996,6 +1057,7 @@ NSError *writingError(AVAssetWriter *writer) {
             NSError *error = nil;
             SPOfflineDetailTask *task = nil;
             Frame result = [_frames resized:frame pending:&task error:&error];
+            result.dynamic = frame.dynamic;
             if (!result.pixels) return error ?: failure(SPOfflineErrorProcessing, @"Frame scaling");
             if (_throttle->limited() && task) {
                 dispatch_async(_throttle->queue(), ^{

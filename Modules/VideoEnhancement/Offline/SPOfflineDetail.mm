@@ -26,7 +26,7 @@ NSError *detailError(NSString *text, NSError *cause = nil) {
 
 struct Kernels {
     id<MTLDevice> device;
-    Pipeline extract, clamp, luma, compose, color, resize, residual, restore, sharpen, decode420, encode420;
+    Pipeline extract, clamp, luma, compose, color, resize, residual, restore, sharpen, sharpenInset, sharpenPicture, decode420, encode420;
     id<MTLCommandQueue> queue;
     NSError *error;
 
@@ -42,7 +42,8 @@ struct Kernels {
         if (!library || !build(@"extractLuma", extract) || !build(@"clampLuma", clamp) ||
             !build(@"lumaRows", luma) || !build(@"compose", compose) || !build(@"colorRows", color) ||
             !build(@"resizeColor", resize) || !build(@"residual", residual) || !build(@"restore", restore) ||
-            !build(@"sharpen", sharpen) || !build(@"decode420", decode420) || !build(@"encode420", encode420) ||
+            !build(@"sharpen", sharpen) || !build(@"sharpenInset", sharpenInset) || !build(@"sharpenPicture", sharpenPicture) ||
+            !build(@"decode420", decode420) || !build(@"encode420", encode420) ||
             !(queue = [device newCommandQueue]))
             error = detailError(@"Cannot prepare Metal scaling", cause);
     }
@@ -100,7 +101,7 @@ simd_float3 lumaWeights(NSDictionary *colors) {
     return {r, 1 - r - b, b};
 }
 
-bool convert(Encoder e, Texture rgba, CVPixelBufferRef result, CVPixelBufferRef input420 = nullptr) {
+bool convert(Encoder e, Texture rgba, CVPixelBufferRef result, CVPixelBufferRef input420 = nullptr, float sharpness = 0) {
     CVPixelBufferRef yuv = input420 ?: result;
     Texture y = surface(yuv, MTLPixelFormatR16Unorm), uv = surface(yuv, MTLPixelFormatRG16Unorm, 1);
     if (!y || !uv) return false;
@@ -114,6 +115,7 @@ bool convert(Encoder e, Texture rgba, CVPixelBufferRef result, CVPixelBufferRef 
     [e setTexture:y atIndex:1];
     [e setTexture:uv atIndex:2];
     [e setBytes:&*m length:sizeof(*m) atIndex:0];
+    if (!input420) [e setBytes:&sharpness length:sizeof(sharpness) atIndex:1];
     const auto &k = kernels();
     dispatch(e, input420 ? k.decode420 : k.encode420, uv.width, uv.height);
     return true;
@@ -230,7 +232,7 @@ struct Slot {
 };
 }
 
-BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result) {
+BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result, float sharpness) {
     const auto &k = kernels();
     bool encode = CVPixelBufferIsPlanar(result);
     CVPixelBufferRef rgb = encode ? source : result;
@@ -239,7 +241,7 @@ BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result) {
     Commands commands = rgba ? [k.queue commandBuffer] : nil;
     Encoder e = [commands computeCommandEncoder];
     if (!e) return NO;
-    bool ok = convert(e, rgba, result, encode ? nullptr : source);
+    bool ok = convert(e, rgba, result, encode ? nullptr : source, sharpness);
     [e endEncoding];
     if (!ok) return NO;
     [commands commit];
@@ -247,23 +249,42 @@ BOOL SPOfflineConvertColor(CVPixelBufferRef source, CVPixelBufferRef result) {
     return commands.status == MTLCommandBufferStatusCompleted;
 }
 
-BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef result, CVPixelBufferRef encoded,
-                               NSDictionary *colors, NSError **error) {
+BOOL SPOfflineCrop(CVPixelBufferRef source, CVPixelBufferRef result, CGPoint origin) {
+    Texture src = surface(source, MTLPixelFormatRGBA16Float);
+    Texture dst = surface(result, MTLPixelFormatRGBA16Float);
+    Commands commands = src && dst ? [kernels().queue commandBuffer] : nil;
+    auto blit = [commands blitCommandEncoder];
+    if (!blit) return NO;
+    [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(origin.x, origin.y, 0)
+               sourceSize:MTLSizeMake(dst.width, dst.height, 1) toTexture:dst destinationSlice:0
+         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    return commands.status == MTLCommandBufferStatusCompleted;
+}
+
+static BOOL sharpen(Pipeline kernel, float amount, CVPixelBufferRef source, CVPixelBufferRef result, CVPixelBufferRef encoded,
+                    CVPixelBufferRef original, CGPoint origin, float sharpness, NSDictionary *colors, NSError **error) {
     const auto &k = kernels();
-    Texture src = k.error ? nil : surface(generated, MTLPixelFormatRGBA16Float);
+    Texture bars = original ? surface(original, MTLPixelFormatRGBA16Float) : nil;
+    Texture src = k.error ? nil : surface(source, MTLPixelFormatRGBA16Float);
     Texture dst = k.error ? nil : surface(result, MTLPixelFormatRGBA16Float);
-    Commands commands = src && dst && transferEndpoint(generated, src, true) ? [k.queue commandBuffer] : nil;
+    Commands commands = src && dst && (!original || bars) && transferEndpoint(source, src, true) ? [k.queue commandBuffer] : nil;
     Encoder e = [commands computeCommandEncoder];
     if (e) {
-        // Measured on film and animation: a quarter matches the detail of the neighbouring originals.
         const simd_float3 rgb = lumaWeights(colors);
-        const float amount = 0.25f;
         [e setTexture:src atIndex:0];
         [e setTexture:dst atIndex:1];
         [e setBytes:&rgb length:sizeof(rgb) atIndex:3];
         [e setBytes:&amount length:sizeof(amount) atIndex:4];
-        dispatch(e, k.sharpen, dst.width, dst.height);
-        bool ok = !encoded || convert(e, dst, encoded);
+        if (bars) {
+            simd_uint2 offset = {unsigned(origin.x), unsigned(origin.y)};
+            [e setTexture:bars atIndex:2];
+            [e setBytes:&offset length:sizeof(offset) atIndex:5];
+        }
+        dispatch(e, kernel, dst.width, dst.height);
+        bool ok = !encoded || convert(e, dst, encoded, nullptr, sharpness);
         [e endEncoding];
         if (ok) {
             [commands commit];
@@ -271,8 +292,20 @@ BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef resu
             if (commands.status == MTLCommandBufferStatusCompleted && transferEndpoint(result, dst, false)) return YES;
         }
     }
-    if (error) *error = k.error ?: detailError(@"Cannot sharpen the generated frame", commands.error);
+    if (error) *error = k.error ?: detailError(@"Cannot sharpen the frame", commands.error);
     return NO;
+}
+
+BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef result, CVPixelBufferRef encoded,
+                               CVPixelBufferRef original, CGPoint origin, NSDictionary *colors, NSError **error,
+                               float sharpness) {
+    // Measured on film and animation: a quarter matches the detail of the neighbouring originals.
+    const auto &k = kernels();
+    return sharpen(original ? k.sharpenInset : k.sharpen, 0.25f, generated, result, encoded, original, origin, sharpness, colors, error);
+}
+
+BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, float sharpness, NSDictionary *colors, NSError **error) {
+    return sharpen(kernels().sharpenPicture, sharpness, source, result, nullptr, nullptr, CGPointZero, 0, colors, error);
 }
 
 @implementation SPOfflineDetailTask {
@@ -424,7 +457,7 @@ BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef resu
             _up.encode(e, _small, dst, k.restore);
         }
     }
-    bool ok = !yuv || convert(e, dst, yuv);
+    bool ok = !yuv || convert(e, dst, yuv, nullptr, _sharpness);
     [e endEncoding];
     return ok ? post : nil;
 }

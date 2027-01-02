@@ -25,16 +25,36 @@ kernel void decode420(texture2d<half, access::write> dst [[texture(0)]],
     }
 }
 
+// What sharpening adds to the luma of one pixel. The result stays within the range of the pixel and its four
+// neighbours, so edges get no bright or dark outline.
+inline float sharper(texture2d<half, access::read> src, float3 rgb, float amount, uint2 p) {
+    const int2 last = int2(src.get_width(), src.get_height()) - 1;
+    auto luma = [&](int2 d) { return dot(float3(src.read(uint2(clamp(int2(p) + d, int2(0), last))).rgb), rgb); };
+    const float c = luma(int2(0)), n = luma(int2(0, -1)), s = luma(int2(0, 1)), w = luma(int2(-1, 0)), e = luma(int2(1, 0));
+    return clamp(c + amount * (c - 0.25f * (n + s + w + e)), min(c, min(min(n, s), min(w, e))), max(c, max(max(n, s), max(w, e)))) - c;
+}
+
+kernel void sharpenPicture(texture2d<half, access::read> src [[texture(0)]],
+                           texture2d<half, access::write> dst [[texture(1)]],
+                           constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
+                           uint2 p [[thread_position_in_grid]]) {
+    half4 color = src.read(p);
+    dst.write(half4(half3(float3(color.rgb) + sharper(src, rgb, amount, p)), color.a), p);
+}
+
 kernel void encode420(texture2d<half, access::read> src [[texture(0)]],
                       texture2d<float, access::write> y [[texture(1)]],
                       texture2d<float, access::write> uv [[texture(2)]],
-                      constant Conversion &m [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+                      constant Conversion &m [[buffer(0)]], constant float &amount [[buffer(1)]],
+                      uint2 p [[thread_position_in_grid]]) {
     float3 sum = 0;
     for (uint j = 0; j < 2; ++j) for (uint i = 0; i < 2; ++i) {
         uint2 q = p * 2 + uint2(i, j);
         float3 rgb = float3(src.read(q).rgb);
         sum += rgb;
-        float l = clamp(round(dot(rgb, m.weights * 876) + 64), m.limits.x, m.limits.y);
+        float luma = dot(rgb, m.weights * 876) + 64;
+        if (amount > 0) luma += 876 * sharper(src, m.weights, amount, q);
+        float l = clamp(round(luma), m.limits.x, m.limits.y);
         y.write(float4(l * (64.0f / 65535)), q);
     }
     // Average before quantization. Keep the multiply-add order at half-code ties.
@@ -53,17 +73,33 @@ kernel void extractLuma(texture2d<half, access::read> src [[texture(0)]],
 }
 
 // The picture plus a quarter of what a 1-2-1 blur of its luma removes.
-kernel void sharpen(texture2d<half, access::read> src [[texture(0)]],
-                    texture2d<half, access::write> dst [[texture(1)]],
-                    constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
-                    uint2 p [[thread_position_in_grid]]) {
+inline half4 sharpened(texture2d<half, access::read> src, float3 rgb, float amount, uint2 p) {
     int2 last = int2(src.get_width(), src.get_height()) - 1;
     float lost = 0;
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
         lost += (x == 0 && y == 0 ? 0.75f : x == 0 || y == 0 ? -0.125f : -0.0625f) *
             dot(float3(src.read(uint2(clamp(int2(p) + int2(x, y), int2(0), last))).rgb), rgb);
     half4 color = src.read(p);
-    dst.write(half4(half3(float3(color.rgb) + amount * lost), color.a), p);
+    return half4(half3(float3(color.rgb) + amount * lost), color.a);
+}
+
+kernel void sharpen(texture2d<half, access::read> src [[texture(0)]],
+                    texture2d<half, access::write> dst [[texture(1)]],
+                    constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
+                    uint2 p [[thread_position_in_grid]]) {
+    dst.write(sharpened(src, rgb, amount, p), p);
+}
+
+kernel void sharpenInset(texture2d<half, access::read> src [[texture(0)]],
+                         texture2d<half, access::write> dst [[texture(1)]],
+                         texture2d<half, access::read> original [[texture(2)]],
+                         constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
+                         constant uint2 &origin [[buffer(5)]], uint2 p [[thread_position_in_grid]]) {
+    uint2 q = p - origin;
+    if (q.x < src.get_width() && q.y < src.get_height())
+        dst.write(sharpened(src, rgb, amount, q), p);
+    else
+        dst.write(original.read(p), p);
 }
 
 kernel void clampLuma(texture2d<half, access::read_write> y [[texture(0)]],

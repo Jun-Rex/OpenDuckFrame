@@ -20,13 +20,17 @@ Export options:
   --size 4k|1440p|original        Picture size. Default: 4k. A movie already that large keeps its size
   --fps 60|120|2x|original        Frame rate. Default: 2x up to 30.5 fps, otherwise original
   --slow 2|4                      Stretch video without audio or subtitles
-  --clean noise|compression       First remove noise and film grain (needs macOS 26), or the blocks
-                                  and smears of strong compression
+  --clean noise|light-noise|compression
+                                  First remove noise and film grain, or only some of it (both need
+                                  macOS 26), or the blocks and smears of strong compression
+  --sharpen 0..100                Sharpen the finished picture without outlines. Default: 0
   --content video|animation       With animation, new frames go between drawings even when each one
                                   is held for a few frames. Default: video
   --start SECONDS                 First source time, default 0
   --duration SECONDS              Source length, default 0 (to the end)
   --format hevc|prores            hevc saves an MP4, prores a MOV. Default: hevc
+  --bitrate high|medium|low       For hevc. medium is about half the size of high. low is about a
+                                  third, and plays on most TVs at 4K and 60 fps. Default: high
   --out FILE                      Where to save one movie
   --out-dir DIR                   Destination folder. Default: next to local files, work folder for URLs
   --overwrite                     Replace an existing file. Without it, an earlier result of the same
@@ -54,7 +58,8 @@ func wrongUsage(_ text: String) -> Never { note("odf: \(text)\nRun odf --help fo
 let frameRates: [(String, SPOfflineRate)] = [
     ("original", .rateOriginal), ("2x", .rateTwice), ("60", .rate60), ("120", .rate120)
 ]
-let cleanups: [(String, SPOfflineCleanup)] = [("noise", .noise), ("compression", .compression)]
+let cleanups: [(String, SPOfflineCleanup)] = [("noise", .noise), ("light-noise", .lightNoise), ("compression", .compression)]
+let bitrates: [(String, SPOfflineBitrate)] = [("high", .high), ("medium", .medium), ("low", .low)]
 
 struct Options {
     var movies: [URL] = []
@@ -68,6 +73,9 @@ struct Options {
     var start = 0.0
     var duration = 0.0
     var codec = SPOfflineCodec.HEVC10
+    var bitrate = SPOfflineBitrate.high
+    /// Percent.
+    var sharpness = 0
     var out: URL?
     var folder: URL?
     var overwrite = false
@@ -129,8 +137,15 @@ func parse(_ command: String, _ arguments: [String]) -> Options {
             options.slowdown = n
         case "--clean":
             let name = value(argument).lowercased()
-            guard let cleanup = cleanups.first(where: { $0.0 == name }) else { wrongUsage("--clean takes noise or compression") }
+            guard let cleanup = cleanups.first(where: { $0.0 == name }) else { wrongUsage("--clean takes noise, light-noise or compression") }
             options.cleanup = cleanup.1
+        case "--sharpen":
+            guard let n = Int(value(argument)), (0...100).contains(n) else { wrongUsage("--sharpen takes 0 to 100") }
+            options.sharpness = n
+        case "--bitrate":
+            let name = value(argument).lowercased()
+            guard let bitrate = bitrates.first(where: { $0.0 == name }) else { wrongUsage("--bitrate takes high, medium or low") }
+            options.bitrate = bitrate.1
         case "--content":
             switch value(argument).lowercased() {
             case "video": options.animation = false
@@ -173,6 +188,7 @@ func parse(_ command: String, _ arguments: [String]) -> Options {
         }
     }
     if options.movies.isEmpty { wrongUsage("name at least one movie") }
+    if options.codec == .proRes422HQ, options.bitrate != .high { wrongUsage("--bitrate is for --format hevc") }
     if options.out != nil, named > 1 || options.folder != nil {
         wrongUsage("--out takes one movie and no --out-dir")
     }
@@ -217,7 +233,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
     case 12: return ("stopped", "Stopped.")
     case 13: return ("source_changed", "The source movie has changed.")
     case 14: return ("incomplete_source", "The source movie is incomplete.")
-    case 15: return ("dolby_vision", "Dolby Vision needs an HDR10 (8.1) or HLG (8.4) base layer.")
+    case 15: return ("dolby_vision", "Only Dolby Vision 5, 8.1 and 8.4 can be exported.")
     case 16: return ("linear_hdr", "Linear HDR cannot be exported. Use PQ or HLG.")
     case 17: return ("hdr_bit_depth", "The HDR source must decode to at least 10 bits per component.")
     case 18: return ("cleanup", "The cleanup did not produce usable pictures. Export without --clean.")
@@ -376,12 +392,13 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let tracks = info.tracks.filter { $0.type != "video" }.map(trackFields)
         report("info", movie, ["tracks": tracks, "size": [width, height], "fps": decimal(rate, places: 3), "duration": decimal(info.duration, places: 3),
                                "estimated_output_bytes": estimates,
-                               "dynamic_range": info.dynamicRange, "drops_dynamic_metadata": info.dropsDynamicMetadata,
+                               "dynamic_range": info.dynamicRange, "dolby_vision": info.dolbyVision,
+                               "hdr10_plus": info.hdr10Plus, "drops_dynamic_metadata": info.dropsDynamicMetadata,
                                "supports_denoise": SPOfflineRender.supportsCleanup(.noise), "supports_decompress": SPOfflineRender.supportsCleanup(.compression),
                                "has_audio": info.hasAudio, "available_fps": available, "upscaled_sizes": sizes, "can_double_fps": SPOfflineRender.supportsFrameDoubling],
                text: """
                \(movie.lastPathComponent): \(width)×\(height), \(OfflineExportName.rate(rate)) fps, \(Int(info.duration.rounded())) seconds
-               Dynamic range: \(info.dynamicRange)\(info.dropsDynamicMetadata ? " (dynamic metadata will be lost)" : "")
+               Dynamic range: \(([info.dynamicRange] + (info.dolbyVision.isEmpty ? [] : ["Dolby Vision \(info.dolbyVision)"]) + (info.hdr10Plus ? ["HDR10+"] : [])).joined(separator: ", "))\(info.dropsDynamicMetadata ? " (dynamic metadata will be lost)" : "")
                Upscales to: \(sizes.isEmpty ? "not available" : sizes.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value[0])×\($0.value[1])" }.joined(separator: ", "))
                """)
     }
@@ -407,6 +424,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
         request.rate = options.rate ?? (info.nominalFrameRate <= 30.5 ? .rateTwice : .rateOriginal)
         request.slowdown = options.slowdown
         request.cleanup = options.cleanup
+        request.bitrate = options.bitrate
+        request.sharpness = Double(options.sharpness) / 100
         request.animation = options.animation && (request.rate != .rateOriginal || request.slowdown > 1)
         request.startTime = options.start
         request.duration = options.duration
@@ -417,7 +436,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let clip = request.startTime > 0 || request.duration > 0
         // Already that large is fine. Too large for the upscaler, yet below the requested size, is a failure.
         request.upscale = options.size != .upscaleNone && info.reaches(options.size) ? .upscaleNone : options.size
-        guard request.upscale != .upscaleNone || interpolate || clip || request.cleanup != .none else {
+        guard request.upscale != .upscaleNone || interpolate || clip || request.cleanup != .none || request.sharpness > 0 else {
             try await keepDownload(movie, in: options.out?.deletingLastPathComponent() ?? options.folder ?? defaultFolder(movie))
             report("skipped", movie, ["reason": "nothing_to_do"], text: "Skipped: \(movie.lastPathComponent) already has this size and frame rate.")
             return
@@ -429,7 +448,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
 
         let rate = info.outputFrameRate(for: request.rate, slowdown: request.slowdown)
         var name = OfflineExportName.copy(of: movie, upscale: request.upscale, rate: interpolate ? rate : nil,
-                                          slowdown: request.slowdown, cleanup: request.cleanup, animation: request.animation)
+                                          slowdown: request.slowdown, cleanup: request.cleanup, animation: request.animation,
+                                          sharpened: request.sharpness > 0, bitrate: request.bitrate)
         if clip { name += " clip" }
         let target = options.out ?? (options.folder ?? defaultFolder(movie))
             .appendingPathComponent(name)
@@ -437,9 +457,13 @@ func describe(_ error: Error) -> (code: String, message: String) {
         guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         // Two movies of one command must not end up in one file.
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
+        // Copies made before 0.32 lack this metadata, so they don't count as the same export.
+        let drops = info.dropsDynamicMetadata(in: options.codec)
         let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)" + (info.assumesPQ ? " pq" : "")
+            + (!drops && !info.dolbyVision.isEmpty ? " dv" : "") + (!drops && info.hdr10Plus ? " hdr10+" : "")
         let recipe = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
-                                  duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation)
+                                  duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation,
+                                  sharpness: options.sharpness, bitrate: request.bitrate.rawValue)
         let folder = target.deletingLastPathComponent()
         let destination = try await atDestination(folder, movie) { $0 }
         let digest = try await sourceFingerprint(movie)
@@ -526,8 +550,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
         // Another job may have paused while we waited for the drive or read the source.
         guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         let shape: [String: Any] = ["output": target.path, "dynamic_range": info.dynamicRange,
-                                    "drops_dynamic_metadata": info.dropsDynamicMetadata, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
-        let warning = info.dropsDynamicMetadata ? " (\(info.dynamicRange), dynamic metadata will be lost)" : ""
+                                    "drops_dynamic_metadata": drops, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
+        let warning = drops ? " (\(info.dynamicRange), dynamic metadata will be lost)" : ""
         report("started", movie, shape, text: "Exporting \(movie.lastPathComponent) at \(Int(size.width))×\(Int(size.height)), \(OfflineExportName.rate(rate)) fps\(warning)")
         let started = Date.now
         let saved: URL, companions: [URL]
@@ -593,7 +617,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let dropped = info.tracks.filter { $0.type != "video" && (!$0.isKept(in: options.codec) || request.slowdown > 1) }
             .map { trackFields($0).merging(["export": "drop"]) { $1 } }
-        let lost = droppedDynamicMetadata ?? info.dropsDynamicMetadata
+        let lost = droppedDynamicMetadata ?? drops
         report("done", movie, shape.merging(["output": saved.path, "source_sha256": digest, "drops_dynamic_metadata": lost,
                                               "subtitles": companions.map(\.path), "dropped_tracks": dropped,
                                               "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },

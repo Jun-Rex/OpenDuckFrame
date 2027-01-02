@@ -229,16 +229,80 @@ static void testSharpen() {
         return value(x, y, c) + 0.25f*(luma(x, y) - blur);
     });
     NSError *error = nil;
-    if (!SPOfflineSharpenGenerated(input, output, nullptr, colors, &error)) { NSLog(@"%@", error); exit(1); }
+    if (!SPOfflineSharpenGenerated(input, output, nullptr, nullptr, CGPointZero, colors, &error)) { NSLog(@"%@", error); exit(1); }
     checkPixels(expected, output);
+
+    // The same sharpened picture inset in an original with colored marks in all four bars.
+    auto mark = [](size_t x, size_t y, int c) { return float((x+y+c)%7) / 16; };
+    CVPixelBufferRef original = frame(w+24, h+16, ^float(size_t x, size_t y, int c) { return mark(x,y,c); }, true);
+    CVPixelBufferRef composed = frame(w+24, h+16, ^float(size_t, size_t, int) { return 0; }, true);
+    CGPoint origin = CGPointMake(8, 10);
+    assert(SPOfflineSharpenGenerated(input, composed, nullptr, original, origin, colors, &error));
+    assert(SPOfflineCrop(composed, output, origin));
+    checkPixels(expected, output);
+    for (auto p : {original, composed}) assert(!CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly));
+    for (size_t y = 0; y < h+16; ++y) {
+        auto row = [&](CVPixelBufferRef p) {
+            return static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(p)) + y*CVPixelBufferGetBytesPerRow(p);
+        };
+        for (size_t x = 0; x < w+24; ++x)
+            if (x < 8 || x >= 8+w || y < 10 || y >= 10+h)
+                assert(!memcmp(row(original)+8*x, row(composed)+8*x, 8));
+    }
+    for (auto p : {original, composed}) {
+        CVPixelBufferUnlockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(p);
+    }
     CVPixelBufferRelease(input); CVPixelBufferRelease(output); CVPixelBufferRelease(expected);
 
     input = frame(130, 74, ^float(size_t x, size_t y, int c) { return value(x, y, c); }, true);
     output = colorFrame(130, 74, false, colors);
     CVPixelBufferRef encoded = colorFrame(130, 74, true, colors);
-    assert(SPOfflineSharpenGenerated(input, output, encoded, colors, &error));
+    assert(SPOfflineSharpenGenerated(input, output, encoded, nullptr, CGPointZero, colors, &error));
     assert(compareColor(output, encoded, colors));
-    CVPixelBufferRelease(input); CVPixelBufferRelease(output); CVPixelBufferRelease(encoded);
+    // The same commands can add the requested sharpness. The P010 picture is the sharpened one, the RGB one isn't.
+    CVPixelBufferRef sharp = colorFrame(130, 74, false, colors);
+    assert(SPOfflineSharpenGenerated(input, output, encoded, nullptr, CGPointZero, colors, &error, 0.8f));
+    assert(SPOfflineSharpenPicture(output, sharp, 0.8f, colors, &error));
+    assert(compareColor(sharp, encoded, colors));
+    CVPixelBufferRelease(input); CVPixelBufferRelease(output); CVPixelBufferRelease(encoded); CVPixelBufferRelease(sharp);
+}
+
+/// The requested sharpness changes luma only, never leaves the range of the neighbours, and is the same
+/// on the way to P010 as on a finished RGB picture.
+static void testSharpness() {
+    const size_t w = 130, h = 74;
+    for (NSDictionary *colors in @[@{(id)kCVImageBufferYCbCrMatrixKey:(id)kCVImageBufferYCbCrMatrix_ITU_R_709_2},
+            @{(id)kCVImageBufferYCbCrMatrixKey:(id)kCVImageBufferYCbCrMatrix_ITU_R_2020,
+              (id)kCVImageBufferTransferFunctionKey:(id)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ}]) {
+        const bool wide = colors.count > 1;
+        const float r = wide ? 0.2627f : 0.2126f, b = wide ? 0.0593f : 0.0722f;
+        // Black bars above and below, an edge and fine texture.
+        auto value = [](size_t x, size_t y, int c) {
+            return y < 10 || y >= 64 ? 0 : float(0.2f + 0.05f*c + 0.3f*(x > 60) + 0.1f*sinf(x*1.3f)*cosf(y*0.9f));
+        };
+        auto luma = [&](long x, long y) {
+            const size_t i = std::clamp(x, 0L, long(w) - 1), j = std::clamp(y, 0L, long(h) - 1);
+            return r*value(i, j, 0) + (1-r-b)*value(i, j, 1) + b*value(i, j, 2);
+        };
+        CVPixelBufferRef input = frame(w, h, ^float(size_t x, size_t y, int c) { return value(x, y, c); }, true);
+        CVPixelBufferRef output = frame(w, h, ^float(size_t, size_t, int) { return 0; }, true);
+        NSError *error = nil;
+        for (float amount : {0.25f, 1.0f}) {
+            CVPixelBufferRef expected = frame(w, h, ^float(size_t x, size_t y, int c) {
+                const float own = luma(x, y), near[] = {luma(x, long(y)-1), luma(x, y+1), luma(long(x)-1, y), luma(x+1, y)};
+                const float lo = std::min(own, *std::min_element(near, near+4)), hi = std::max(own, *std::max_element(near, near+4));
+                return value(x, y, c) + std::clamp(own + amount*(own - (near[0]+near[1]+near[2]+near[3])/4), lo, hi) - own;
+            });
+            assert(SPOfflineSharpenPicture(input, output, amount, colors, &error));
+            checkPixels(expected, output);
+            CVBufferSetAttachments(input, (__bridge CFDictionaryRef)colors, kCVAttachmentMode_ShouldPropagate);
+            CVPixelBufferRef encoded = colorFrame(w, h, true, colors);
+            assert(SPOfflineConvertColor(input, encoded, amount) && compareColor(output, encoded, colors));
+            CVPixelBufferRelease(expected); CVPixelBufferRelease(encoded);
+        }
+        CVPixelBufferRelease(input); CVPixelBufferRelease(output);
+    }
 }
 
 static CVPixelBufferRef colorFrame(size_t w, size_t h, bool yuv, NSDictionary *colors, bool surface) {
@@ -441,6 +505,7 @@ int main() {
         }
         bool colorOK = testColor();
         testSharpen();
+        testSharpness();
         bool cancelled = false;
         for (bool resizeOnly : {true, false}) {
             @autoreleasepool { cancelled |= testPair(130, 74, 195, 111, resizeOnly); }
