@@ -10,6 +10,7 @@ Read [project.yml](../project.yml) for their actual target membership.
 ## Preserve pipeline contracts
 
 Keep source generation, configuration epochs, frame ownership, timestamps and cancellation coherent across asynchronous work.
+For letterboxed video, prepare replacement Apple sessions off the submission path while the current session still runs. Preserve every ODF-VFI input and mask only the output, rounding scaled edges inward for fused presentation.
 Keep source identity separate from capture running state; Stop can retain a selectable source.
 Preserve verified source/content geometry, Retina/display mappings and stale-frame rejection when following windows.
 Keep a selected area on whole points: AppKit moves a window off a half point, and a picture is shown only where output window and area match exactly.

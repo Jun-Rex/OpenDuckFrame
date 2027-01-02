@@ -91,6 +91,11 @@ smooth motion with spare processing time. Heat, missed frames and still pictures
 interrupt the count. Repeated overloads extend the wait. Choosing 2×, 4× or a
 fixed rate turns off display matching.
 
+Black bars that are part of a movie stay black in generated pictures. The app finds the bars
+on its own. In files, windows and displays, generated pictures take the bars and any subtitles
+in them from the nearest original. Apple's engines also leave the bars out of their
+calculation, which gives a cleaner picture along the edge.
+
 For windows and displays, **Show FPS** also shows the delay from capture to display,
 the share of missed pictures and the likely reason: this Mac can't keep up, it is
 running hot, or Low Power Mode is on.

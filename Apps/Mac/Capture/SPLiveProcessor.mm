@@ -956,7 +956,9 @@ static SPAppleLowLatencySR *SPPrepareAppleSR(SPLivePlanRequest *request, int wid
 - (nullable NSError *)verifyPreparedSession:(double *)elapsed phaseCount:(int)count;
 - (BOOL)prepareIntegerRate:(int)multiplier followsDisplay:(BOOL)follows error:(NSError **)error;
 - (SPLowLatencyEngine *)engineForMultiplier:(int)multiplier;
+- (int64_t)inferencePixels;
 - (BOOL)useInferenceSizeForLiveSR;
+- (void)resetPictureTracking;
 - (BOOL)canUseLiveInputDirectly:(CVPixelBufferRef)source;
 - (CVPixelBufferRef)copyInputForLiveSR:(CVPixelBufferRef)source CF_RETURNS_RETAINED;
 @end
@@ -4525,6 +4527,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     SPLiveResolvedPlan *_resolved;
     SPFRCEngine *_engine;
     SPLowLatencyEngine *_lowLatency;
+    int _lowWidth; // inference width of the session that got the last pair
     SPRifeBridge *_rife;
 #if ODF_AIR_RESIDENT_KEEPALIVE_DIAGNOSTIC
     SPRifeBridge *_airResidentRetiredBridge;
@@ -7307,6 +7310,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 }
 
 - (void)discardQueuedStateOnQueue {
+    [_lowLatency resetPictureTracking];
     [self resetGameObservations];
     _forecastFrom = 0;
     [self cancelVideoDetailChange];
@@ -8216,8 +8220,8 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
 // Measured on film and animation: this brings the detail of an Apple midpoint
 // back to that of its neighbours. A smaller inference size loses more.
 - (float)lostDetailFor:(CVPixelBufferRef)generated {
-    if (!_lowLatency || _lowLatency.width <= 0) return 0;
-    const double reduction = (double)CVPixelBufferGetWidth(generated) / _lowLatency.width;
+    if (!_lowLatency || _lowWidth <= 0) return 0;
+    const double reduction = (double)CVPixelBufferGetWidth(generated) / _lowWidth;
     return (float)std::min(1.0, 0.4 * reduction * reduction);
 }
 
@@ -9281,6 +9285,7 @@ static NSDictionary *SPAirDelayAlignmentExport(const std::vector<SPAirDelayAlign
     [self cancelVideoDetailChange];
     _livePacing.reset();
     ++_clockEpoch;
+    [_lowLatency resetPictureTracking];
     _gameMixed.observeTail(false);
     [self.preview setPresentationClockEpoch:_clockEpoch];
     [self.outputPreview setPresentationClockEpoch:_clockEpoch];
@@ -11256,6 +11261,7 @@ presentationHost:(int64_t)presentationHost
                     submitted = [self submitPanFrom:a to:b phases:phases previousPTS:ta currentPTS:tb
                         job:job retry:full finish:finish];
                 if (!submitted) submitted = full();
+                _lowWidth = session.width;
             }
         }
     }
@@ -11726,7 +11732,7 @@ presentationHost:(int64_t)presentationHost
         // saved quality option and cumulative diagnostics intact.
         return;
     }
-    const int64_t pixels = (int64_t)_lowLatency.width * _lowLatency.height;
+    const int64_t pixels = _lowLatency.inferencePixels;
     const sp::SPRational target = [self displayTargetRate];
     const BOOL matched = target.num > 0;
     const BOOL game = _request.favorsLatency;
@@ -12227,7 +12233,13 @@ presentationHost:(int64_t)presentationHost
         SPFRCQuality quality = _request.quality == SPFRCQualityHigh ? SPFRCQualityHigh : SPFRCQualityNormal;
         const BOOL continuousFRC = [[[NSProcessInfo processInfo] environment][@"CHUANFLOW_FRC_CONTINUOUS"] isEqualToString:@"1"];
         int sessions = [self r8CanExperiment] ? SPR8Option(@"--odf-r8-sessions", continuousFRC ? 1 : 2, @[@1,@2,@3,@4]) : (continuousFRC ? 1 : 2);
-        _engine = _metal ? [[SPFRCEngine alloc] initWithMetal:_metal sessions:sessions outputCapacity:8 quality:quality error:&local] : nil;
+        CVPixelBufferRef sample = nullptr;
+        uint64_t latest = 0;
+        for (const auto &[identity, held] : _held) {
+            if (held.source && identity > latest) { latest = identity; sample = held.source; }
+        }
+        _engine = _metal ? [[SPFRCEngine alloc] initWithMetal:_metal sessions:sessions outputCapacity:8
+                                                     quality:quality sample:sample error:&local] : nil;
         if (!_engine) {
             if (error) *error = local ?: SPLiveError(32, @"插帧会话创建失败");
             _resolved.interpolationActive = NO;

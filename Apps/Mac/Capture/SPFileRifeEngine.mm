@@ -4,6 +4,33 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include <atomic>
 #include <initializer_list>
+#include "SPPlaybackBars.hpp"
+
+// The file adapter owns the final NV12 conversion and restores bars there.
+@interface SPRifeBridge (FileOutput)
+- (void)setLivePicture:(nullable SPRifePicture *)picture;
+@end
+
+@implementation SPRifePicture {
+    sp::picture::PlaybackBars _bars;
+    sp::picture::PicturePair _pair;
+    sp::picture::BarRect _full;
+    uint64_t _generation, _clock;
+}
+- (void)track:(CVPixelBufferRef)a current:(CVPixelBufferRef)b start:(CMTime)start end:(CMTime)end
+    generation:(uint64_t)generation clock:(uint64_t)clock {
+    if (_generation!=generation || _clock!=clock) _bars.resetPictureTracking();
+    _generation=generation; _clock=clock;
+    _full=sp::picture::extent(a);
+    _pair=_bars.pair(a,b,start,end);
+}
+- (BOOL)hasBars { return _pair.a!=_full || _pair.b!=_full; }
+- (BOOL)restore:(CVPixelBufferRef)output from:(CVPixelBufferRef)source phase:(double)phase {
+    auto size=sp::picture::extent(output);
+    auto visible=_pair.visible(phase).scaled(_full.right,_full.bottom,size.right,size.bottom);
+    return sp::picture::compose(output,source,visible);
+}
+@end
 
 static NSError *SPFileRifeError(NSInteger code,NSString *message){return [NSError errorWithDomain:@"OpenDuckFrame.FileRife" code:code userInfo:@{NSLocalizedDescriptionKey:message}];}
 static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
@@ -14,6 +41,7 @@ static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
     NSString *_modelID,*_quality;
     NSBundle *_resourceBundle;
     SPRifeBridge *_bridge;
+    sp::picture::PlaybackBars _bars;
     VTPixelTransferSessionRef _toRGB,_toNV12;
     dispatch_queue_t _queue;
     std::atomic<bool> _busy;
@@ -34,6 +62,12 @@ static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
     _cachedSource=NULL;_cachedRGB=NULL;_cachedIdentity=0;
 }
 - (void)dealloc {[_bridge invalidate];[self clearInputCache];if(_toRGB)CFRelease(_toRGB);if(_toNV12)CFRelease(_toNV12);}
+- (void)resetPictureTracking {
+    dispatch_async(_queue,^{
+        self->_bars.resetPictureTracking();
+        [self clearInputCache];
+    });
+}
 - (void)invalidate {@synchronized(self){_epoch++;_ready=NO;}[_bridge invalidate];dispatch_async(_queue,^{[self clearInputCache];});}
 - (void)prepareWithSample:(CVPixelBufferRef)sample completion:(void (^)(BOOL, NSString *))completion {
     if(!sample||!completion){if(completion)completion(NO,@"文件视频帧尚未就绪。");return;}
@@ -53,6 +87,8 @@ static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
         BOOL prepared=[bridge prepareModelID:self->_modelID quality:self->_quality width:w height:h error:&error];
         if(!prepared){CVPixelBufferRelease(sample);completion(NO,error.localizedDescription?:@"RIFE 模型准备失败。");return;}
         bridge.liveStreamEnabled=YES;
+        [bridge setLivePicture:nil];
+        self->_bars.sample(sample);
         [self clearInputCache];
         if(VTPixelTransferSessionCreate(NULL,&self->_toRGB)!=noErr||VTPixelTransferSessionCreate(NULL,&self->_toNV12)!=noErr){[bridge invalidate];CVPixelBufferRelease(sample);completion(NO,@"RIFE 色彩转换准备失败。");return;}
         @synchronized(self){if(seen!=self->_epoch){[bridge invalidate];CVPixelBufferRelease(sample);completion(NO,@"准备已取消，原设置保持不变。");return;}self->_bridge=bridge;self->_width=w;self->_height=h;self->_ready=YES;}
@@ -88,6 +124,7 @@ static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
         // Consecutive pairs share the same immutable original. Keep only that
         // original and its converted input so the bridge can reuse its features.
         // A seek, skipped source, or changed PTS starts a fresh stream pair.
+        auto picture=self->_bars.pair(previous,current,CMTimeMake(previousPTSUs,1000000),CMTimeMake(currentPTSUs,1000000));
         const BOOL cached=self->_cachedSource==previous && self->_cachedPTS==previousPTSUs;
         const uint64_t previousIdentity=cached?self->_cachedIdentity:++self->_nextIdentity;
         const uint64_t currentIdentity=++self->_nextIdentity;
@@ -110,6 +147,10 @@ static CVPixelBufferRef SPFileRifeCreate(int w,int h,OSType format){
                         CVBufferPropagateAttachments(previous,nv);CVBufferRemoveAttachment(nv,kCVImageBufferCleanApertureKey);CVBufferRemoveAttachment(nv,kCVImageBufferPreferredCleanApertureKey);CVBufferRemoveAttachment(nv,kCVImageBufferDisplayDimensionsKey);
                         OSStatus result=VTPixelTransferSessionTransferImage(self->_toNV12,box.buffer,nv);
                         if(result!=noErr){CVPixelBufferRelease(nv);failure=SPFileRifeError(5,@"RIFE 输出格式转换失败。");break;}
+                        auto phase=phases[converted.count].doubleValue;
+                        if (!sp::picture::compose(nv,phase<=.5 ? previous:current,picture.visible(phase))) {
+                            CVPixelBufferRelease(nv); failure=SPFileRifeError(5,@"RIFE 输出格式转换失败。"); break;
+                        }
                         [converted addObject:[[SPOwnedPixelBuffer alloc] initWithBufferNoCopy:nv]];
                     }
                 }

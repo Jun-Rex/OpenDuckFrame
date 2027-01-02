@@ -83,6 +83,20 @@ final class SPRifeBridge: NSObject {
     private var stream: RifeStream?
     private var streamEpoch: UInt64 = 0
     @objc var liveStreamEnabled = false
+    @objc var livePicture: SPRifePicture? = SPRifePicture()
+    private var previousPictureInput: CVPixelBuffer?
+
+    private func restorePicture(_ frames: [CVPixelBuffer], _ phases: [NSNumber],
+                                left: CVPixelBuffer?, right: CVPixelBuffer) throws {
+        guard let picture = livePicture, picture.hasBars else { return }
+        for (frame, time) in zip(frames, phases) {
+            let phase = time.doubleValue
+            guard let source = phase <= 0.5 ? left : right,
+                  picture.restore(frame, from: source, phase: phase) else {
+                throw Self.error(2, "RIFE 输出尺寸不正确。")
+            }
+        }
+    }
     /// Set by the live-window eligibility gate before preparing this instance.
     @objc var airPerformanceEnabled = false
     private var windowPreparation: [String: Any] = [:]
@@ -120,7 +134,9 @@ final class SPRifeBridge: NSObject {
     private var contractFailNext = false // exec queue only
     private var pressureResetQueued = false // protected by state
     private var streamPreviousFormat: OSType = 0
-    private var streamPrevious: CVPixelBuffer?
+    private var streamPrevious: CVPixelBuffer? {
+        didSet { if streamPrevious == nil { previousPictureInput = nil } }
+    }
     private var streamKey: SPRifeContinuityKey?
     private var outputPool: CVPixelBufferPool?
     private let diagnosticLock = NSLock()
@@ -564,6 +580,8 @@ final class SPRifeBridge: NSObject {
             if trace { os_signpost(.begin, log: log, name: "RIFE stateless", signpostID: signpost) }
             defer { if trace { os_signpost(.end, log: log, name: "RIFE stateless", signpostID: signpost) } }
             do {
+                self.livePicture?.track(previous, current: current, start: .zero, end: CMTime(value: 1, timescale: 30),
+                                        generation: seen, clock: 0)
                 let left = try self.ownedBGRA(previous)
                 let right = try self.ownedBGRA(current)
                 let frames = try engine.interpolate(previous: left, current: right, timesteps: phases)
@@ -571,6 +589,7 @@ final class SPRifeBridge: NSObject {
                     completion(token, nil, 0, Self.error(2, "RIFE 输出数量和相位不一致"))
                     return
                 }
+                try self.restorePicture(frames, timesteps, left: left, right: right)
                 let owned: [SPOwnedPixelBuffer] = frames.map { buffer in
                     CVBufferPropagateAttachments(left, buffer)
                     Self.attach709IfMissing(buffer)
@@ -826,6 +845,8 @@ final class SPRifeBridge: NSObject {
                     guard sourceWidth == CVPixelBufferGetWidth(current), sourceHeight == CVPixelBufferGetHeight(current) else {
                         throw Self.error(2, "RIFE 输入尺寸不一致")
                     }
+                    self.livePicture?.track(previous, current: current, start: previousPTS, end: currentPTS,
+                                            generation: generation, clock: clockEpoch)
                     let width = self.rifePrescaleEnabled ? processWidth : sourceWidth
                     let height = self.rifePrescaleEnabled ? processHeight : sourceHeight
 #if ODF_AIR_RIFE_PRESCALE_DIAGNOSTIC
@@ -872,6 +893,7 @@ final class SPRifeBridge: NSObject {
                         self.airServiceEvent(.cacheDecision, token: token, detail: keyMask, value: hit ? 1 : 0)
                     }
 #endif
+                    var pictureLeft = self.previousPictureInput
                     if hit { self.count("hits") } else {
                         self.count("misses")
 #if ODF_AIR_SERVICE_TRACE
@@ -885,6 +907,7 @@ final class SPRifeBridge: NSObject {
                         self.airServiceEvent(.streamResetEnd, token: token, detail: 1)
 #endif
                         let left = try measuredBGRA(self, previous, role: 1, scaler: prescaleDown)
+                        pictureLeft = left
                         guard try measuredPush(self, stage: 2, { try stream.push(left, timesteps: []) }).isEmpty else { throw Self.error(2, "RIFE 缓存初始化失败") }
                     }
                     let right = try measuredBGRA(self, current, role: 2, scaler: prescaleDown)
@@ -952,6 +975,23 @@ final class SPRifeBridge: NSObject {
                         }
                     }
 #endif
+                    // Fused presentation consumes the model-sized BGRA output.
+                    // Use the exact converted endpoints, including on a stream hit.
+                    if self.livePicture?.hasBars == true {
+                        if pictureLeft == nil {
+                            pictureLeft = try measuredBGRA(self, previous, role: 1, scaler: prescaleDown)
+                        }
+                        if CVPixelBufferGetWidth(finalFrames[0]) != CVPixelBufferGetWidth(right) ||
+                            CVPixelBufferGetHeight(finalFrames[0]) != CVPixelBufferGetHeight(right) {
+                            try self.restorePicture(finalFrames, timesteps, left: self.ownedBGRA(previous),
+                                                    right: self.ownedBGRA(current))
+                        } else {
+                            try self.restorePicture(finalFrames, timesteps, left: pictureLeft, right: right)
+                        }
+                        self.previousPictureInput = right
+                    } else {
+                        self.previousPictureInput = nil
+                    }
                     let owned = finalFrames.map { buffer in
                         CVBufferPropagateAttachments(previous, buffer); Self.attach709IfMissing(buffer)
                         return SPOwnedPixelBuffer(retaining: buffer)
@@ -1007,6 +1047,7 @@ final class SPRifeBridge: NSObject {
 #if ODF_AIR_SERVICE_TRACE
                         self.airServiceEvent(.wrapBegin, token: token, detail: 1)
 #endif
+                        try self.restorePicture(frames, timesteps, left: left, right: right)
                         let owned = frames.map { buffer in
                             CVBufferPropagateAttachments(left, buffer); Self.attach709IfMissing(buffer)
                             return SPOwnedPixelBuffer(retaining: buffer)

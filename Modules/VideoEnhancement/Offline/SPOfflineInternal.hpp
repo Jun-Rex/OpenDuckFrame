@@ -3,7 +3,7 @@
 #import "SPOfflineColor.hpp"
 #import "SPOfflineDetail.h"
 #include "SPOfflineHandoff.hpp"
-#include "SPOfflineBars.hpp"
+#include "../SPPictureBars.hpp"
 #import <AVFoundation/AVFoundation.h>
 #include <array>
 #include <atomic>
@@ -11,6 +11,11 @@
 #include <memory>
 
 namespace sp::offline {
+using picture::BarRect;
+using picture::BarDetection;
+using picture::BarTracker;
+using picture::detectBars;
+
 inline bool isHDR(NSDictionary *colors) {
     return isHDRTransfer(colors[(id)kCVImageBufferTransferFunctionKey]);
 }

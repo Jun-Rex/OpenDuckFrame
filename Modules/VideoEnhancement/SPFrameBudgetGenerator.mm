@@ -35,6 +35,12 @@ extern "C" {
 
 using namespace sp;
 
+// A seek may reuse the same provider. It must retire pending geometry even
+// when the next pair has the same timestamps as the last one.
+@interface NSObject (SPPictureTracking)
+- (void)resetPictureTracking;
+@end
+
 static bool SPDefaultFileDoubleRate(const SPRateRequest &rate, bool hasProvider) {
     return !hasProvider && rate.kind == SPRateKind::Multiplier && rate.multiplier == 2;
 }
@@ -975,6 +981,9 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 - (void)quiesceEmitterFlushingRingReturning:(BOOL)returning {
     std::unique_lock<std::mutex> lk(_mtx);
     _emitterPaused = true;
+    [_engine resetPictureTracking];
+    if ([_activeFileProvider respondsToSelector:@selector(resetPictureTracking)])
+        [(id)_activeFileProvider resetPictureTracking];
     _fileInputs={};
     _cv.notify_all();
     _cv.wait(lk, [&] { return !_emitterBusy; });
@@ -1079,7 +1088,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
 
 #pragma mark - Engine setup on the work queue
 
-- (void)ensureEngineForWidth:(uint32_t)width height:(uint32_t)height format:(OSType)format {
+- (void)ensureEngineForWidth:(uint32_t)width height:(uint32_t)height format:(OSType)format
+                      sample:(CVPixelBufferRef)sample {
     uint64_t epoch = 0, buildSeq = 0;
     BOOL reconstructDovi = NO;
     SPFRCEngine *old = nil;
@@ -1109,6 +1119,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     }
     [self publishStatus:NSLocalizedString(@"memc.status.budget.preparing", nil) active:NO
                    code:static_cast<int>(SPInterpolationPolicyCode::Preparing)];
+    auto source = [[SPOwnedPixelBuffer alloc] initRetainingBuffer:sample];
     dispatch_async(_work, ^{
         if (old) [old invalidate];
         const int64_t t0 = spNowUs();
@@ -1167,7 +1178,8 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
         if (metal) {
 
             engine = [[SPFRCEngine alloc] initWithMetal:metal sessions:sessions
-                                         outputCapacity:outputCapacity error:&error];
+                                         outputCapacity:outputCapacity quality:SPFRCQualityNormal
+                                                 sample:source.buffer error:&error];
         }
         {
             std::lock_guard<std::mutex> lock(self->_mtx);
@@ -1341,7 +1353,7 @@ static inline bool spBudgetEntryMatches(const SPBudgetEntry &e, uint32_t width, 
     }
     [self startObserversIfNeeded];
     [self ensureEmitterStarted];
-    if (eligible && !fileProviderSelected) [self ensureEngineForWidth:width height:height format:format];
+    if (eligible && !fileProviderSelected) [self ensureEngineForWidth:width height:height format:format sample:buffer];
     if (eligible && fileProviderSelected) {
         std::lock_guard<std::mutex> lock(_mtx);
         _engineWidth=width; _engineHeight=height; _engineFormat=format; _engineState=2;

@@ -10,6 +10,7 @@ Build inputs and target configuration live in [Apps/Mac/project.yml](../Apps/Mac
 - [check_repo.py](check_repo.py) includes tracked and non-ignored new files in path/credential scans.
 - [l10n.py](l10n.py) provides status, export/merge and `check --full` for localized strings.
 - `test_*.sh` wrappers cover specific policies or integrations. Read the selected script for prerequisites and side effects.
+- [test_playback_bars.sh](test_playback_bars.sh) checks detection, tracking and composition with `--cpu`. Run it without arguments against a built Debug app to check edge damage, startup and aspect-ratio changes on hardware.
 - [test_offline_hdr.sh](test_offline_hdr.sh) generates PQ, HLG and rejection fixtures with ffmpeg. Use `--cpu` for metadata, P010 samples and mux recovery. The full run needs a Mac with Metal, VT frame rate conversion and both encoders. It compares tagged and untagged half-float FRC samples, then checks decoded 10-bit patches, color metadata, frame counts, timestamps and resume.
 - [test_offline_dynamic.sh](test_offline_dynamic.sh) checks that exports keep Dolby Vision and HDR10+. It needs `dovi_tool`, `hdr10plus_tool` and `MP4Box`. `--cpu` covers the metadata itself, `--color` the profile 5 conversion on a real GPU, and `--export` whole exports, resumed and cropped ones included.
 - [test_offline_bars.sh](test_offline_bars.sh) exports movies with black bars on a real Mac and checks that nothing leaks into the bars, captions in them stay, and the picture next to them matches an export without bars.
