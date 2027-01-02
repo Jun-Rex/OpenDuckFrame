@@ -141,7 +141,7 @@ SPOfflineTrackHandling sp::offline::audioHandling(AVCodecParameters *par) {
     auto &layout = _frame->ch_layout;
     int channels = layout.nb_channels, rate = _frame->sample_rate;
     if (channels < 1 || channels > 8 || rate <= 0)
-        return failure(SPOfflineErrorWriting, @"Cannot preserve audio channel count");
+        return failure(SPOfflineErrorUnsupportedOutput, @"Cannot preserve audio channel count");
     if (layout.order == AV_CHANNEL_ORDER_UNSPEC) av_channel_layout_default(&layout, channels);
     AudioChannelLayout source = {};
     source.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelBitmap;
@@ -158,7 +158,7 @@ SPOfflineTrackHandling sp::offline::audioHandling(AVCodecParameters *par) {
     if (layout.order != AV_CHANNEL_ORDER_NATIVE ||
         CMAudioFormatDescriptionCreate(nullptr, &pcm, offsetof(AudioChannelLayout, mChannelDescriptions), &source,
                                        0, nullptr, nullptr, &format))
-        return failure(SPOfflineErrorWriting, @"Cannot describe audio layout");
+        return failure(SPOfflineErrorUnsupportedOutput, @"Cannot describe audio layout");
     _format = CFBridgingRelease(format);
     if (swr_alloc_set_opts2(&_convert, &layout, AV_SAMPLE_FMT_FLT, rate, &layout,
                             (AVSampleFormat)_frame->format, rate, 0, nullptr) < 0 || swr_init(_convert) < 0)

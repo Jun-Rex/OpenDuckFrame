@@ -160,7 +160,7 @@ struct Subtitle {
         sample = makeSample(packet.bytes, packet.length, (__bridge CMFormatDescriptionRef)_format,
                             cue.start, CMTimeSubtract(cue.end, cue.start));
     }
-    if (!sample) _error = failure(SPOfflineErrorWriting, @"Cannot encode timed text");
+    if (!sample) _error = failure(SPOfflineErrorUnsupportedOutput, @"Cannot encode timed text");
     return sample;
 }
 @end
@@ -220,7 +220,7 @@ NSError *sp::offline::openSubtitles(SourceTracks &tracks, SPOfflineMediaInfo *in
         if (sub.meta.handling == SPOfflineTrackHandlingSidecar) continue;
         auto text = [SPOfflineText new];
         auto input = [text input:sub.cues range:range];
-        if (!input) return failure(SPOfflineErrorWriting, @"Cannot create timed text track");
+        if (!input) return failure(SPOfflineErrorUnsupportedOutput, @"Cannot create timed text track");
         tracks.inputs.push_back({nil, input, text});
     }
     return nil;

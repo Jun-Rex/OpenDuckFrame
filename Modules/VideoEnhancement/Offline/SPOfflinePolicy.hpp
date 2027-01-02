@@ -1,5 +1,6 @@
 #pragma once
 #import "SPOfflineRender.h"
+#import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #include <algorithm>
 #include <cmath>
@@ -74,6 +75,18 @@ inline NSInteger planError(CGSize coded, CGSize display, SPOfflineUpscale height
     if (CGSizeEqualToSize(size, CGSizeZero)) return SPOfflineErrorNothingToDo;
     if (size.width < 2 || size.height < 2) return SPOfflineErrorUnsupportedSize;
     return 0;
+}
+
+// AVAssetWriter reports the disk, the folder and the encoder in one error. Only the first two are about saving.
+inline NSInteger writingCode(NSError *cause) {
+    for (NSError *e = cause; e; e = e.userInfo[NSUnderlyingErrorKey]) {
+        if (([e.domain isEqual:NSPOSIXErrorDomain] && e.code == ENOSPC) ||
+            ([e.domain isEqual:AVFoundationErrorDomain] && e.code == AVErrorDiskFull) ||
+            ([e.domain isEqual:NSCocoaErrorDomain] && e.code == NSFileWriteOutOfSpaceError)) return SPOfflineErrorDiskSpace;
+        // VideoToolbox, VTErrors.h
+        if ([e.domain isEqual:NSOSStatusErrorDomain] && e.code <= -12900 && e.code > -12920) return SPOfflineErrorProcessing;
+    }
+    return SPOfflineErrorWriting;
 }
 
 inline double remainingSeconds(double elapsedAfterWarmup, double warmupFraction, double fraction) {

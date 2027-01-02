@@ -57,6 +57,7 @@ typedef NS_ERROR_ENUM(SPOfflineErrorDomain, SPOfflineError) {
     SPOfflineErrorHDRBitDepth = 17,
     SPOfflineErrorCleanup = 18,        // the cleaned pictures were not usable
     SPOfflineErrorHDRMetadata = 19,
+    SPOfflineErrorUnsupportedOutput = 20, // the system refuses this picture, sound or subtitle format
 };
 
 typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {

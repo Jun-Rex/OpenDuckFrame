@@ -39,6 +39,25 @@ static void testHDRColor() {
     assert(sdr.limits.x == 64 && sdr.limits.y == 940 && sdr.limits.z == 960);
 }
 
+// Chains AVAssetWriter reported on macOS 27 when a folder, a disk or the encoder failed.
+static void testWritingErrors() {
+    auto chain = [](NSArray *links) {
+        NSError *error = nil;
+        for (NSArray *link in links.reverseObjectEnumerator)
+            error = [NSError errorWithDomain:link[0] code:[link[1] integerValue] userInfo:error ? @{NSUnderlyingErrorKey:error} : nil];
+        return error;
+    };
+    for (NSArray *links in @[@[@[NSCocoaErrorDomain, @513], @[NSOSStatusErrorDomain, @-12204]],             // read-only folder
+                             @[@[NSURLErrorDomain, @-3000], @[NSOSStatusErrorDomain, @-12143]],             // missing folder
+                             @[@[AVFoundationErrorDomain, @-11823], @[NSOSStatusErrorDomain, @-12412]],     // existing file
+                             @[@[AVFoundationErrorDomain, @-11800], @[NSPOSIXErrorDomain, @9]]])            // ejected disk
+        assert(writingCode(chain(links)) == SPOfflineErrorWriting);
+    assert(writingCode(chain(@[@[AVFoundationErrorDomain, @-11807], @[NSPOSIXErrorDomain, @28]])) == SPOfflineErrorDiskSpace);
+    for (NSArray *links in @[@[@[AVFoundationErrorDomain, @-11800], @[NSOSStatusErrorDomain, @-12902]],     // refused picture
+                             @[@[AVFoundationErrorDomain, @-11883], @[NSOSStatusErrorDomain, @-12912]]])    // encoder service gone
+        assert(writingCode(chain(links)) == SPOfflineErrorProcessing);
+}
+
 // Stripes around a color, as bright and as contrasty as asked.
 static SPFRCLevels striped(double red, double green, double blue, double spread) {
     const simd_double3 mean = {red, green, blue};
@@ -476,6 +495,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         NSURL *root = [NSURL fileURLWithPath:@(argv[1]) isDirectory:YES];
         testHDRColor();
+    testWritingErrors();
         testStillPairs();
         testGrid();
         testHeldDrawings();

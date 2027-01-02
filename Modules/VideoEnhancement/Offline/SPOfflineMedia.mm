@@ -1,4 +1,5 @@
 #import "SPOfflineSource.hpp"
+#import "../../MediaCore/Bridge/SPVideoColorMetadata.hpp"
 #include <vector>
 
 using namespace sp::offline;
@@ -9,6 +10,25 @@ NSError *sp::offline::failure(NSInteger code, NSString *detail, NSError *cause) 
     NSMutableDictionary *info = [@{NSLocalizedDescriptionKey:detail} mutableCopy];
     if (cause) info[NSUnderlyingErrorKey] = cause;
     return [NSError errorWithDomain:SPOfflineErrorDomain code:code userInfo:info];
+}
+
+// CoreMedia names a color code CoreVideo has no constant for by its number: "YCbCrMatrix#5" is BT.601 as PAL movies
+// give it. Encoders and conversions refuse such a name. Look the number up as for Matroska. Primaries and transfer
+// functions without an equivalent are left out. A matrix is kept, to be refused: any other one gives false colors.
+NSDictionary *sp::offline::knownColors(NSDictionary *tags) {
+    NSMutableDictionary *known = [NSMutableDictionary dictionary];
+    auto add = [&](CFStringRef key, auto number, auto name) {
+        if (id tag = tags[(__bridge id)key]) known[(__bridge id)key] = (__bridge id)name(number((__bridge CFStringRef)tag));
+    };
+    add(kCVImageBufferColorPrimariesKey, CVColorPrimariesGetIntegerCodePointForString, sp::spCVColorPrimaries);
+    add(kCVImageBufferTransferFunctionKey, CVTransferFunctionGetIntegerCodePointForString, sp::spCVTransferFunction);
+    add(kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString, [](int matrix) {
+        // BT.2020 with constant luminance has no constant of its own either.
+        return matrix == AVCOL_SPC_BT2020_CL ? nullptr : sp::spCVYCbCrMatrix(matrix);
+    });
+    id matrix = (id)kCVImageBufferYCbCrMatrixKey;
+    known[matrix] = known[matrix] ?: tags[matrix];
+    return known;
 }
 
 @implementation SPOfflineRequest
@@ -242,17 +262,26 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         _displaySize = _rotated ? CGSizeMake(square.height, square.width) : square;
         // Untagged SD uses 601, HD uses 709. Explicit source tags take precedence.
         BOOL sd = aperture.size.height <= 576;
+        NSDictionary *known = knownColors(ext);
         _colors = @{
-            (id)kCVImageBufferColorPrimariesKey:ext[(id)kCVImageBufferColorPrimariesKey] ?:
+            (id)kCVImageBufferColorPrimariesKey:known[(id)kCVImageBufferColorPrimariesKey] ?:
                 (sd ? AVVideoColorPrimaries_SMPTE_C : AVVideoColorPrimaries_ITU_R_709_2),
-            (id)kCVImageBufferTransferFunctionKey:tf ?: AVVideoTransferFunction_ITU_R_709_2,
-            (id)kCVImageBufferYCbCrMatrixKey:ext[(id)kCVImageBufferYCbCrMatrixKey] ?:
+            (id)kCVImageBufferTransferFunctionKey:known[(id)kCVImageBufferTransferFunctionKey] ?: AVVideoTransferFunction_ITU_R_709_2,
+            (id)kCVImageBufferYCbCrMatrixKey:known[(id)kCVImageBufferYCbCrMatrixKey] ?:
                 (sd ? AVVideoYCbCrMatrix_ITU_R_601_4 : AVVideoYCbCrMatrix_ITU_R_709_2)
         };
+        // The system takes an undescribed movie for HD above 640x480.
+        bool described = sd, completed = false;
+        for (id key in _colors) {
+            described |= ext[key] != nil;
+            completed |= ![ext[key] isEqual:_colors[key]];
+        }
+        _overridesColors |= described && completed;
         if ((hdr || dolby) && previous && ![previous isEqual:_colors]) {
             *error = failure(SPOfflineErrorHDRMetadata, @"Changing HDR color description");
             return nil;
         }
+        _mixesColors |= previous && ![previous isEqual:_colors];
         previous = _colors;
     }
     _transform = _video.preferredTransform;
