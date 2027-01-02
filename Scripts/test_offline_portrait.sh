@@ -31,7 +31,7 @@ def shape(movie):
 
 def psnr(movie, filters, reference):
     log = ff("-i", movie, "-i", reference, "-lavfi", f"[0:v]{filters},format=yuv420p10le[a];[1:v]format=yuv420p10le[b];[a][b]psnr", "-f", "null", "-")
-    return float(re.search(r"PSNR .*average:([\d.]+|inf)", log)[1])
+    return [float(x) for x in re.search(r"PSNR y:(\S+) u:(\S+) v:(\S+)", log).groups()]
 
 x264 = ["-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
 for w, h, size, big in ((1920, 1080, "4k", (3840, 2160)), (1440, 1080, "4k", (2880, 2160)), (960, 540, "4k", (3840, 2160)),
@@ -41,19 +41,22 @@ for w, h, size, big in ((1920, 1080, "4k", (3840, 2160)), (1440, 1080, "4k", (28
     # The same pixels turned upright, and the original with only a rotation written in the file.
     ff("-i", f"{name}.mp4", "-vf", "transpose=1", *x264, "-c:a", "copy", f"{name}-upright.mp4")
     ff("-display_rotation", "-90", "-i", f"{name}.mp4", "-c", "copy", f"{name}-phone.mp4")
-    ff("-i", f"{name}-upright.mp4", "-c", "copy", f"{name}-upright.mkv")
-    call("export", f"{name}.mp4", "--size", size, "--fps", "original", "--out", f"{name}-big.mp4")
-    assert shape(f"{name}-big.mp4")[0] == big
-    for kind, turn in (("upright.mp4", "transpose=2"), ("phone.mp4", "transpose=2"), ("upright.mkv", "transpose=2")):
+    for movie in (name, f"{name}-upright"):
+        ff("-i", f"{movie}.mp4", "-c", "copy", f"{movie}.mkv")
+    for kind in ("mp4", "mkv"):
+        call("export", f"{name}.{kind}", "--size", size, "--fps", "original", "--out", f"{name}-{kind}-big.mp4")
+        assert shape(f"{name}-{kind}-big.mp4")[0] == big
+    for kind in ("upright.mp4", "phone.mp4", "upright.mkv"):
         source, out = f"{name}-{kind}", f"{name}-{kind.replace('.', '-')}-big.mp4"
         assert call("info", source)["upscaled_sizes"][size] == list(big[::-1]), source
         call("export", source, "--size", size, "--fps", "original", "--out", out)
         seen = shape(out)
         assert seen[0] == big[::-1] and seen[1] == (90 if kind == "phone.mp4" else 0) and seen[2] == 12 and seen[4] == 1, (source, seen)
         # ffmpeg applies the rotation by itself, so both kinds reach the filter upright.
-        quality = psnr(out, turn, f"{name}-big.mp4")
-        print(f"{source} {size}: {seen[0][0]}x{seen[0][1]}, {quality:.1f} dB from the export lying down")
-        assert quality > 38, source
+        luma, *chroma = psnr(out, "transpose=2", f"{name}-{kind[-3:]}-big.mp4")
+        print(f"{source} {size}: {seen[0][0]}x{seen[0][1]}, luma {luma:.1f}, chroma {min(chroma):.1f} dB from the export lying down")
+        # The system reader smooths the chroma of an MP4 along its rows, so turning the movie changes its colors a little.
+        assert luma > 40 and min(chroma) > (40 if kind == "upright.mkv" else 30), source
 
 # New frames, sharpening and cleanup along with the size.
 call("export", "1440x1080-upright.mp4", "--size", "4k", "--fps", "60", "--sharpen", "30", "--clean", "compression", "--out", "all.mp4")
