@@ -395,7 +395,7 @@ NSError *writingError(AVAssetWriter *writer) {
         NSDictionary *key = recipe(_request.sourceURL, dest, _request.rate, _request.slowdown, _request.startTime,
                                    _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate,
                                    _request.sourceFingerprint, info.dolbyVision.length || info.hdr10Plus,
-                                   _request.upscale && (portrait(info.aperture.size) || portrait(info.displaySize)));
+                                   (_request.upscale || interpolate) && (portrait(info.aperture.size) || portrait(info.displaySize)));
         if (NSError *changed = [info checkSource]) return changed;
         if (_request.bitrate || _request.sharpness > 0) {
             NSMutableDictionary *settings = [key mutableCopy];

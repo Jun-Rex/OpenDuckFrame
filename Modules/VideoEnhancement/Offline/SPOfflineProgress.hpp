@@ -22,7 +22,7 @@ inline NSDictionary *recipe(NSURL *source, NSURL *destination, SPOfflineRate rat
              @"slow":@(slow), @"start":@(start), @"duration":@(duration), @"upscale":@(upscale), @"codec":@(codec), @"cleanup":@(cleanup)}];
     if (dynamic) key[@"dynamicMetadata"] = @YES;
     if (animation) key[@"animation"] = @YES; // Absent otherwise, so earlier checkpoints still match.
-    if (portrait) key[@"portrait"] = @YES; // Parts saved through 0.32 are smaller or were enlarged another way.
+    if (portrait) key[@"portrait"] = @YES; // Parts saved through 0.32 flicker, are smaller or were enlarged another way.
     if (fingerprint.length) key[@"sourceSHA256"] = fingerprint;
     return key;
 }
