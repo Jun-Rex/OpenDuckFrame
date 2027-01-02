@@ -19,6 +19,11 @@
 @property(nonatomic) BOOL hasAudio;
 @property(nonatomic, copy) NSString *dynamicRange;
 @property(nonatomic) BOOL dropsDynamicMetadata, assumesPQ;
+/// The system may read the pictures with other colors than `colors`. The track describes them in part, with a
+/// number the system has no name for, or, in SD, not at all.
+@property(nonatomic) BOOL overridesColors;
+/// The parts of a joined movie have different colors. `colors` are those of the last.
+@property(nonatomic) BOOL mixesColors;
 @property(nonatomic, readonly) BOOL hdr;
 /// The video track is put together from several parts of its file.
 @property(nonatomic, readonly) BOOL joined;
@@ -55,6 +60,7 @@ struct SourceTracks {
                   NSURL *directory, CMTimeRange range, std::atomic_bool *cancelled);
     NSURL *publish(OutputFiles &files, SPOfflineRequest *request, NSArray<NSURL *> **urls);
 };
+NSDictionary *knownColors(NSDictionary *tags);
 NSError *inspectHDR(SPOfflineMediaInfo *info, bool hdr, bool dolby);
 NSError *inspectMatroska(SPOfflineMediaInfo *info, NSURL *url);
 SPOfflineTrack *assetTrackInfo(AVAssetTrack *track);

@@ -92,6 +92,11 @@ A 10-bit movie can describe its HDR10 mastering display (wide gamut, 400 nits or
 more) and still name no transfer function. It is exported as HDR10 since 0.31.0. Earlier versions
 exported it as SDR. Run such an export again with `--overwrite` or another name.
 
+Many movies name only some of their colors. An SDR export fills in what is missing: BT.709, or BT.601 for
+pictures up to 576 lines high. The colors a movie does name are kept, except for a few old ones macOS has no
+name for, such as the gamma of 2.8 in PAL recordings, which becomes BT.709. `unsupported_output` means that macOS
+can't write the picture, sound or subtitles of this movie to a new file. Another folder won't change that.
+
 The command refuses Dolby Vision without a supported base layer
 (`dolby_vision`), linear HDR (`linear_hdr`), or a decoder that cannot supply
 10-bit samples (`hdr_bit_depth`). `hdr_metadata` means color information is missing,
@@ -364,7 +369,7 @@ file, including the downloaded original for a URL.
 
 `error` is one of `not_found`, `name_taken`, `result_changed`, `unreadable`, `protected`, `hdr`, `interlaced`,
 `dolby_vision`, `linear_hdr`, `hdr_bit_depth`, `hdr_metadata`, `cleanup`,
-`unsupported_size`, `unsupported_rate`, `unsupported_system`, `disk_space`, `writing`,
+`unsupported_size`, `unsupported_rate`, `unsupported_system`, `unsupported_output`, `disk_space`, `writing`,
 `source_changed`, `incomplete_source`, `processing`, `mac_restarted`, `stopped`, `not_a_movie`, `download` or `destination_unavailable`.
 With `--keep-download`, `done` or `skipped` also gives the original's path in `download`.
 

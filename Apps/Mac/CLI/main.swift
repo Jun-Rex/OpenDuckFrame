@@ -222,6 +222,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
     case 17: return ("hdr_bit_depth", "The HDR source must decode to at least 10 bits per component.")
     case 18: return ("cleanup", "The cleanup did not produce usable pictures. Export without --clean.")
     case 19: return ("hdr_metadata", "The HDR color description or static metadata could not be preserved.")
+    case 20: return ("unsupported_output", "macOS can't write this movie's picture, sound or subtitles to a new file.")
     case nameTaken: return ("name_taken", "Another movie has this file name, so nothing was saved. Use --out or a different --out-dir.")
     case pausedTarget: return ("name_taken", "A paused job is using this output. Resume or cancel that job first, or choose a different output.")
     default: return ("processing", "The export did not finish. Try again.")

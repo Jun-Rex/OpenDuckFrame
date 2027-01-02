@@ -22,6 +22,7 @@ import UniformTypeIdentifiers
         case "unsupported_rate": return EnhancementText.t("This video doesn't suit that frame rate. Choose another.", "这个视频不适合所选的帧率，请换一个。")
         case "disk_space": return EnhancementText.t("Not enough space. It needs over twice the new file's size, plus 4 GB.", "空间不够，要有新文件两倍多的空间，再加 4 GB。请腾出空间或换个磁盘。")
         case "writing": return EnhancementText.t("Couldn't save the video here. Choose another folder.", "没法存到这里，请换个文件夹。")
+        case "unsupported_output": return EnhancementText.t("macOS can't write this video's picture, sound or subtitles to a new file.", "系统没法把这个视频的画面、声音或字幕写进新文件，所以没有导出。")
         case "destination_unavailable": return EnhancementText.t("The folder to save in isn't connected.", "要存的文件夹没有连上。")
         case "download": return EnhancementText.t("The download didn't finish. Try again.", "下载没有完成，请再试一次。")
         case "name_taken": return EnhancementText.t("Name in use. Check paused exports or choose another name.", "文件名已占用，请检查暂停的任务或换个名字。")
@@ -37,7 +38,7 @@ import UniformTypeIdentifiers
         let error = error as NSError
         let names = [1: "unsupported_system", 2: "unreadable", 3: "protected", 4: "hdr", 5: "interlaced", 6: "unsupported_size",
                      8: "unsupported_rate", 9: "disk_space", 11: "writing", 13: "source_changed", 14: "incomplete_source",
-                     15: "dolby_vision", 16: "linear_hdr", 17: "hdr_bit_depth", 18: "cleanup", 19: "hdr_metadata"]
+                     15: "dolby_vision", 16: "linear_hdr", 17: "hdr_bit_depth", 18: "cleanup", 19: "hdr_metadata", 20: "unsupported_output"]
         return self.error(error.domain == SPOfflineErrorDomain ? names[error.code] : nil)
     }
 

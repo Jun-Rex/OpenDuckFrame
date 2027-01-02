@@ -81,7 +81,7 @@ static NSError *assetInput(AuxiliaryTrack &track, AVAssetReader *reader, AVAsset
     if (![writer canAddInput:track.writer] && [asset.mediaType isEqual:AVMediaTypeAudio]) {
         auto source = CMAudioFormatDescriptionGetStreamBasicDescription(format);
         if (!source || !source->mChannelsPerFrame || source->mChannelsPerFrame > 8)
-            return failure(SPOfflineErrorWriting, @"Cannot preserve audio channels");
+            return failure(SPOfflineErrorUnsupportedOutput, @"Cannot preserve audio channels");
         track.writer = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aacSettings(format)];
         decoded = @{AVFormatIDKey:@(kAudioFormatLinearPCM), AVLinearPCMIsFloatKey:@YES, AVLinearPCMBitDepthKey:@32,
                     AVLinearPCMIsBigEndianKey:@NO, AVLinearPCMIsNonInterleaved:@NO};
@@ -124,7 +124,7 @@ NSError *SourceTracks::open(SPOfflineMediaInfo *info, AVAssetReader *reader, AVA
             input.metadata = @[item];
         }
         if (![writer canAddInput:input])
-            return failure(SPOfflineErrorWriting, [@"Cannot write track: " stringByAppendingString:meta.codec]);
+            return failure(SPOfflineErrorUnsupportedOutput, [@"Cannot write track: " stringByAppendingString:meta.codec]);
         [writer addInput:input];
         if ([track.reader.track.mediaType isEqual:AVMediaTypeText] &&
             [[info.video associatedTracksOfType:AVTrackAssociationTypeChapterList] containsObject:meta.assetTrack]) {

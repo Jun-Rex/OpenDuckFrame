@@ -84,6 +84,8 @@ int main(int argc, const char *argv[]) {
                 finish(@{@"input_size":@[@(info.displaySize.width), @(info.displaySize.height)],
                          @"dynamic_range":info.dynamicRange, @"drops_dynamic_metadata":@(info.dropsDynamicMetadata),
                          @"hev1_video":@(info.hasHEV1Video), @"assumes_pq":@(info.assumesPQ),
+                         @"colors":@[info.colors[(id)kCVImageBufferColorPrimariesKey], info.colors[(id)kCVImageBufferTransferFunctionKey],
+                                     info.colors[(id)kCVImageBufferYCbCrMatrixKey]],
                          @"supports_denoise":@([SPOfflineRender supportsCleanup:SPOfflineCleanupNoise]),
                          @"supports_decompress":@([SPOfflineRender supportsCleanup:SPOfflineCleanupCompression]),
                          @"mastering_display":hex(info.colors[(id)kCVImageBufferMasteringDisplayColorVolumeKey]),

@@ -200,14 +200,7 @@ NSDictionary *videoSettings(SPOfflineCodec codec, CGSize size, NSDictionary *col
 
 NSError *writingError(AVAssetWriter *writer) {
     NSError *cause = writer.error;
-    NSInteger code = SPOfflineErrorWriting;
-    for (NSError *e = cause; e; e = e.userInfo[NSUnderlyingErrorKey]) {
-        if (([e.domain isEqual:NSPOSIXErrorDomain] && e.code == ENOSPC) ||
-            ([e.domain isEqual:AVFoundationErrorDomain] && e.code == AVErrorDiskFull) ||
-            ([e.domain isEqual:NSCocoaErrorDomain] && e.code == NSFileWriteOutOfSpaceError))
-            code = SPOfflineErrorDiskSpace;
-    }
-    return failure(code, @"Cannot write movie", cause);
+    return failure(writingCode(cause), @"Cannot write movie", cause);
 }
 }
 
@@ -371,6 +364,11 @@ NSError *writingError(AVAssetWriter *writer) {
     if (![self.class supportsCleanup:_request.cleanup])
         return failure(SPOfflineErrorUnsupportedSystem, @"Requested cleanup unavailable");
 
+    // ProRes goes through VideoToolbox, which converts nothing to 240M.
+    id matrix = info.colors[(id)kCVImageBufferYCbCrMatrixKey];
+    if (!weights(matrix) || (_request.codec == SPOfflineCodecProRes422HQ && [matrix isEqual:(id)kCVImageBufferYCbCrMatrix_SMPTE_240M_1995]))
+        return failure(SPOfflineErrorUnsupportedOutput, @"Unsupported color matrix");
+
     _stats.input = info.displaySize;
     _stats.output = [info outputSizeForUpscale:_request.upscale];
     CGSize size = info.rotated ? CGSizeMake(_stats.output.height, _stats.output.width) : _stats.output;
@@ -396,6 +394,10 @@ NSError *writingError(AVAssetWriter *writer) {
         if (info.assumesPQ) {
             NSMutableDictionary *settings = [key mutableCopy];
             settings[@"transfer"] = @"pq"; // Parts saved before 0.31 are SDR.
+            key = settings;
+        } else if (info.overridesColors) {
+            NSMutableDictionary *settings = [key mutableCopy];
+            settings[@"completedColors"] = @YES; // Parts saved before could have been read with another matrix.
             key = settings;
         }
         if (!_saved.openFor(dest, key)) return failure(SPOfflineErrorWriting, @"Cannot open export progress");
@@ -534,8 +536,8 @@ NSError *writingError(AVAssetWriter *writer) {
         decoded[(id)kCVPixelBufferMetalCompatibilityKey] = @YES;
     }
     _video = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:info.video outputSettings:decoded];
-    // Attaching the track's exact clean aperture or the colors it leaves out needs a private buffer.
-    _video.alwaysCopiesSampleData = info.crop || info.assumesPQ;
+    // Attaching the track's exact clean aperture or complete colors needs a private buffer.
+    _video.alwaysCopiesSampleData = info.crop || info.assumesPQ || info.overridesColors;
     if (![_videoReader canAddOutput:_video]) return failure(SPOfflineErrorUnreadable, @"Cannot decode video");
     [_videoReader addOutput:_video];
     return nil;
@@ -553,7 +555,7 @@ NSError *writingError(AVAssetWriter *writer) {
     _writer = [[AVAssetWriter alloc] initWithURL:_files.movie fileType:hevc ? AVFileTypeMPEG4 : AVFileTypeQuickTimeMovie error:&cause];
     if (!_writer) return failure(SPOfflineErrorWriting, @"Cannot create temporary movie", cause);
     if (!hint && ![_writer canApplyOutputSettings:_settings forMediaType:AVMediaTypeVideo])
-        return failure(SPOfflineErrorWriting, @"Unsupported encoder settings");
+        return failure(SPOfflineErrorUnsupportedOutput, @"Unsupported encoder settings");
     _out = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                               outputSettings:hint ? nil : _settings sourceFormatHint:hint];
     _out.mediaTimeScale = _timeScale;
@@ -565,7 +567,7 @@ NSError *writingError(AVAssetWriter *writer) {
     transform.ty = -rect.origin.y;
     _out.transform = transform;
     _out.extendedLanguageTag = info.video.extendedLanguageTag;
-    if (![_writer canAddInput:_out]) return writingError(_writer);
+    if (![_writer canAddInput:_out]) return failure(SPOfflineErrorUnsupportedOutput, @"Unsupported video track");
     [_writer addInput:_out];
     if (_grid.slow == 1) {
         NSError *error = _tracks.open(info, _reader, _writer, _files.directory, _range, &_cancelled);
@@ -584,12 +586,13 @@ NSError *writingError(AVAssetWriter *writer) {
     NSError *cause = nil;
     _segmentWriter = [[AVAssetWriter alloc] initWithURL:_saved.segment(_saved.parts.count)
                                               fileType:AVFileTypeQuickTimeMovie error:&cause];
-    if (!_segmentWriter || ![_segmentWriter canApplyOutputSettings:_settings forMediaType:AVMediaTypeVideo])
-        return failure(SPOfflineErrorWriting, @"Cannot create video segment", cause);
+    if (!_segmentWriter) return failure(SPOfflineErrorWriting, @"Cannot create video segment", cause);
+    if (![_segmentWriter canApplyOutputSettings:_settings forMediaType:AVMediaTypeVideo])
+        return failure(SPOfflineErrorUnsupportedOutput, @"Unsupported encoder settings");
     _segmentWriter.movieTimeScale = _timeScale;
     _segmentInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:_settings];
     _segmentInput.mediaTimeScale = _timeScale;
-    if (![_segmentWriter canAddInput:_segmentInput]) return writingError(_segmentWriter);
+    if (![_segmentWriter canAddInput:_segmentInput]) return failure(SPOfflineErrorUnsupportedOutput, @"Unsupported video track");
     [_segmentWriter addInput:_segmentInput];
     if (![_segmentWriter startWriting]) return writingError(_segmentWriter);
     [_segmentWriter startSessionAtSourceTime:start];
@@ -663,7 +666,7 @@ NSError *writingError(AVAssetWriter *writer) {
         CMSampleBufferRef shifted = nullptr;
         OSStatus status = CMSampleBufferCreateCopyWithNewTiming(nullptr, sample, 1, &timing, &shifted);
         CFRelease(sample);
-        if (status) return failure(SPOfflineErrorWriting, @"Segment timing");
+        if (status) return failure(SPOfflineErrorProcessing, @"Segment timing");
         NSError *error = [self pumpTracks:NO];
         if (!error && !_cancelled.load() && ![_out appendSampleBuffer:shifted]) error = writingError(_writer);
         CFRelease(shifted);
@@ -852,8 +855,14 @@ NSError *writingError(AVAssetWriter *writer) {
             raw = {(__bridge id)CMSampleBufferGetImageBuffer(sample), CMSampleBufferGetOutputPresentationTimeStamp(sample)};
             CFRelease(sample);
             if (!raw.pixels) *error = failure(SPOfflineErrorUnreadable, @"Decoded picture");
-            // The system decoder can't tag what the movie doesn't name.
-            else if (info.assumesPQ) CVBufferSetAttachments(raw.buffer(), (__bridge CFDictionaryRef)info.colors, kCVAttachmentMode_ShouldPropagate);
+            // The system decoder can't tag what the movie doesn't name, or completes it by rules of its own.
+            else if (info.assumesPQ || info.overridesColors) {
+                NSMutableDictionary *colors = [info.colors mutableCopy];
+                if (!info.assumesPQ && info.mixesColors)
+                    [colors addEntriesFromDictionary:knownColors(CFBridgingRelease(
+                        CVBufferCopyAttachments(raw.buffer(), kCVAttachmentMode_ShouldPropagate)))];
+                CVBufferSetAttachments(raw.buffer(), (__bridge CFDictionaryRef)colors, kCVAttachmentMode_ShouldPropagate);
+            }
         }
         if (!raw.pixels) return {};
         if (!CMTIME_IS_NUMERIC(raw.pts) ||
