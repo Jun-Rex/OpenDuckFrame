@@ -8,11 +8,16 @@
 @property(nonatomic, readonly) double seconds;
 @end
 
+/// Copy the active picture into an interpolation surface without resampling.
+BOOL SPOfflineCrop(CVPixelBufferRef source, CVPixelBufferRef result, CGPoint origin);
+
 /// Interpolation softens moving detail. Writes `generated` to `result` with that detail back,
 /// so doubled movies do not alternate between sharp and soft pictures.
+/// Outside the generated rectangle, copy the nearer original.
 /// With no scaling pass, the same commands can also write a P010 encoder frame, sharpened as requested.
 BOOL SPOfflineSharpenGenerated(CVPixelBufferRef generated, CVPixelBufferRef result, CVPixelBufferRef encoded,
-                               NSDictionary *colors, NSError **error, float sharpness = 0);
+                               CVPixelBufferRef original, CGPoint origin, NSDictionary *colors, NSError **error,
+                               float sharpness = 0);
 
 /// The requested sharpness on a finished RGBA half picture, for encoders that take no P010.
 BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, float sharpness, NSDictionary *colors, NSError **error);

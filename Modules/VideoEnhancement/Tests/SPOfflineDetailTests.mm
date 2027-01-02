@@ -229,18 +229,40 @@ static void testSharpen() {
         return value(x, y, c) + 0.25f*(luma(x, y) - blur);
     });
     NSError *error = nil;
-    if (!SPOfflineSharpenGenerated(input, output, nullptr, colors, &error)) { NSLog(@"%@", error); exit(1); }
+    if (!SPOfflineSharpenGenerated(input, output, nullptr, nullptr, CGPointZero, colors, &error)) { NSLog(@"%@", error); exit(1); }
     checkPixels(expected, output);
+
+    // The same sharpened picture inset in an original with colored marks in all four bars.
+    auto mark = [](size_t x, size_t y, int c) { return float((x+y+c)%7) / 16; };
+    CVPixelBufferRef original = frame(w+24, h+16, ^float(size_t x, size_t y, int c) { return mark(x,y,c); }, true);
+    CVPixelBufferRef composed = frame(w+24, h+16, ^float(size_t, size_t, int) { return 0; }, true);
+    CGPoint origin = CGPointMake(8, 10);
+    assert(SPOfflineSharpenGenerated(input, composed, nullptr, original, origin, colors, &error));
+    assert(SPOfflineCrop(composed, output, origin));
+    checkPixels(expected, output);
+    for (auto p : {original, composed}) assert(!CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly));
+    for (size_t y = 0; y < h+16; ++y) {
+        auto row = [&](CVPixelBufferRef p) {
+            return static_cast<uint8_t *>(CVPixelBufferGetBaseAddress(p)) + y*CVPixelBufferGetBytesPerRow(p);
+        };
+        for (size_t x = 0; x < w+24; ++x)
+            if (x < 8 || x >= 8+w || y < 10 || y >= 10+h)
+                assert(!memcmp(row(original)+8*x, row(composed)+8*x, 8));
+    }
+    for (auto p : {original, composed}) {
+        CVPixelBufferUnlockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(p);
+    }
     CVPixelBufferRelease(input); CVPixelBufferRelease(output); CVPixelBufferRelease(expected);
 
     input = frame(130, 74, ^float(size_t x, size_t y, int c) { return value(x, y, c); }, true);
     output = colorFrame(130, 74, false, colors);
     CVPixelBufferRef encoded = colorFrame(130, 74, true, colors);
-    assert(SPOfflineSharpenGenerated(input, output, encoded, colors, &error));
+    assert(SPOfflineSharpenGenerated(input, output, encoded, nullptr, CGPointZero, colors, &error));
     assert(compareColor(output, encoded, colors));
     // The same commands can add the requested sharpness. The P010 picture is the sharpened one, the RGB one isn't.
     CVPixelBufferRef sharp = colorFrame(130, 74, false, colors);
-    assert(SPOfflineSharpenGenerated(input, output, encoded, colors, &error, 0.8f));
+    assert(SPOfflineSharpenGenerated(input, output, encoded, nullptr, CGPointZero, colors, &error, 0.8f));
     assert(SPOfflineSharpenPicture(output, sharp, 0.8f, colors, &error));
     assert(compareColor(sharp, encoded, colors));
     CVPixelBufferRelease(input); CVPixelBufferRelease(output); CVPixelBufferRelease(encoded); CVPixelBufferRelease(sharp);

@@ -117,6 +117,7 @@ dispatch_group_t pendingCleanup() {
 struct SourcePicture {
     Frame frame;
     bool cut = false;
+    std::optional<BarDetection> area;
 };
 
 struct Decoded {
@@ -275,6 +276,7 @@ NSError *writingError(AVAssetWriter *writer) {
              @"output_size":@[@(_stats.output.width), @(_stats.output.height)],
              @"input_frames":@(_stats.read), @"output_frames":@(_stats.written),
              @"generated_frames":@(_stats.generated), @"remade_pairs":@(_stats.remade), @"scene_cuts":@(_stats.cuts),
+             @"interpolation_areas":@(_stats.interpolationAreas),
              @"stages":@{@"decode":_stats.decode.summary(), @"clean":_stats.clean.summary(),
                 @"resize":_stats.resize.summary(), @"frc":_stats.frc.summary(),
                 @"write":_stats.write.summary(), @"audio":_stats.audio.summary(),
@@ -816,6 +818,9 @@ NSError *writingError(AVAssetWriter *writer) {
     const bool animation = _request.animation && interpolate;
     std::vector<CMTime> repeats;
     Frame drawing, repeat;
+    BarTracker bars({0, 0, int(info.aperture.size.width), int(info.aperture.size.height)});
+    std::optional<BarDetection> previousArea, repeatArea;
+    std::optional<BarRect> pairArea;
     bool resting = false;
     auto sendPair = [&](Frame next, Frame raw, bool cut, bool tail) {
         // Compare converted inputs from this movie's RGBA-half pool. Leave held drawings
@@ -839,7 +844,7 @@ NSError *writingError(AVAssetWriter *writer) {
                 a.pts = _grid.output(a.pts);
                 b.pts = _grid.output(b.pts);
                 if (!_throttle->begin()) return false;
-                picture.middle = [_frames interpolate:a next:b steps:batch];
+                picture.middle = [_frames interpolate:a next:b steps:batch area:pairArea];
                 if (_throttle->limited()) dispatch_group_wait(picture.middle->done, DISPATCH_TIME_FOREVER);
                 _throttle->end();
             } else {
@@ -892,7 +897,7 @@ NSError *writingError(AVAssetWriter *writer) {
         }
         const bool cut = scenes.push(current);
         _stats.cuts += cut;
-        return {raw, cut};
+        return {raw, cut, interpolate ? pictureArea(raw.buffer(), info.aperture) : std::nullopt};
     };
     // Cleaning looks at pictures on both sides, never across a cut.
     auto sample = [&](const Frame &picture) {
@@ -928,9 +933,13 @@ NSError *writingError(AVAssetWriter *writer) {
         restart = false;
         before.push_back(current.frame);
         if (before.size() > size_t(_cleaner.behind)) before.erase(before.begin());
-        return {cleaned, current.cut};
+        return {cleaned, current.cut, current.area};
     };
-    auto advance = [&](Frame raw, Frame frame, bool cut) {
+    auto advance = [&](Frame raw, Frame frame, bool cut, std::optional<BarDetection> area) {
+        // Rewind pictures supply the left endpoint, but do not delay the first crop after resume.
+        if (interpolate && previous.pixels && CMTimeCompare(_grid.output(frame.pts), _resume) > 0)
+            pairArea = bars.pair(previousArea, area, CMTimeGetSeconds(frame.pts));
+        previousArea = area;
         Frame shown = direct ? raw : frame;
         if (previous.pixels && !sendPair(frame, shown, cut, false)) return false;
         // A resumed export starts over from the drawing a rest began with, so it finds the same movements.
@@ -946,13 +955,14 @@ NSError *writingError(AVAssetWriter *writer) {
     while (!_cancelled.load()) @autoreleasepool {
         if (!_throttle->begin()) break;
         NSError *error = nil;
-        auto [raw, cut] = nextPicture(&error);
+        auto [raw, cut, area] = nextPicture(&error);
         const bool repeated = animation && raw.pixels && !cut && drawing.pixels &&
             sameDrawing(drawing.buffer(), raw.buffer(), info.aperture);
         if (repeated && !resting && withinHold(previous.pts, raw.pts)) {
             _throttle->end();
             repeats.push_back(raw.pts);
             repeat = raw;
+            repeatArea = area;
             continue;
         }
         // A drawing held up to a cut, a gap or the end of the movie doesn't move on to the next one.
@@ -965,7 +975,7 @@ NSError *writingError(AVAssetWriter *writer) {
             return failure(SPOfflineErrorProcessing, @"Original frame processing");
         if (ends) {
             repeats.pop_back();
-            if (!advance(repeat, last, false)) break;
+            if (!advance(repeat, last, false, repeatArea)) break;
         }
         if (!raw.pixels) {
             // Do not spread audio padding over the final pair. The full
@@ -976,7 +986,7 @@ NSError *writingError(AVAssetWriter *writer) {
             if (previous.pixels) sendPair({nil, _videoEnd}, {}, false, true);
             break;
         }
-        if (!advance(raw, frame, cut)) break;
+        if (!advance(raw, frame, cut, area)) break;
         resting = repeated;
         if (animation && !repeated) drawing = raw;
     }

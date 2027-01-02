@@ -73,17 +73,33 @@ kernel void extractLuma(texture2d<half, access::read> src [[texture(0)]],
 }
 
 // The picture plus a quarter of what a 1-2-1 blur of its luma removes.
-kernel void sharpen(texture2d<half, access::read> src [[texture(0)]],
-                    texture2d<half, access::write> dst [[texture(1)]],
-                    constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
-                    uint2 p [[thread_position_in_grid]]) {
+inline half4 sharpened(texture2d<half, access::read> src, float3 rgb, float amount, uint2 p) {
     int2 last = int2(src.get_width(), src.get_height()) - 1;
     float lost = 0;
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
         lost += (x == 0 && y == 0 ? 0.75f : x == 0 || y == 0 ? -0.125f : -0.0625f) *
             dot(float3(src.read(uint2(clamp(int2(p) + int2(x, y), int2(0), last))).rgb), rgb);
     half4 color = src.read(p);
-    dst.write(half4(half3(float3(color.rgb) + amount * lost), color.a), p);
+    return half4(half3(float3(color.rgb) + amount * lost), color.a);
+}
+
+kernel void sharpen(texture2d<half, access::read> src [[texture(0)]],
+                    texture2d<half, access::write> dst [[texture(1)]],
+                    constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
+                    uint2 p [[thread_position_in_grid]]) {
+    dst.write(sharpened(src, rgb, amount, p), p);
+}
+
+kernel void sharpenInset(texture2d<half, access::read> src [[texture(0)]],
+                         texture2d<half, access::write> dst [[texture(1)]],
+                         texture2d<half, access::read> original [[texture(2)]],
+                         constant float3 &rgb [[buffer(3)]], constant float &amount [[buffer(4)]],
+                         constant uint2 &origin [[buffer(5)]], uint2 p [[thread_position_in_grid]]) {
+    uint2 q = p - origin;
+    if (q.x < src.get_width() && q.y < src.get_height())
+        dst.write(sharpened(src, rgb, amount, q), p);
+    else
+        dst.write(original.read(p), p);
 }
 
 kernel void clampLuma(texture2d<half, access::read_write> y [[texture(0)]],
