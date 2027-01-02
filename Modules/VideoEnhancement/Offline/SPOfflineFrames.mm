@@ -340,7 +340,8 @@ static BOOL serviceStopped(NSError *error) {
         NSMutableArray *phases = [NSMutableArray array], *destinations = [NSMutableArray array];
         std::vector<Frame> outputs;
         for (auto step : steps) {
-            Frame output = _middle.take(step.pts, _colors);
+            // No color tags: with them, the system changes the tones of every portrait picture it makes (macOS 27.2).
+            Frame output = _middle.take(step.pts, @{});
             VTFrameProcessorFrame *dst = wrap(output);
             if (!dst) return {};
             outputs.push_back(output);
