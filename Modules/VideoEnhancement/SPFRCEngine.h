@@ -44,12 +44,18 @@ typedef void (^SPFRCPhasesCompletion)(uint64_t token,
 + (void)resolveAvailabilityAsync;
 
 /// sessions is in [1,8]. Exceeding outputCapacity fails that pair.
-/// The quality initializer is designated. The original initializer uses Normal.
+/// An available sample sets the initial picture bounds for all sessions.
 - (nullable instancetype)initWithMetal:(SPFrameBudgetMetal *)metal
                               sessions:(unsigned)sessions
                         outputCapacity:(NSUInteger)outputCapacity
                                quality:(SPFRCQuality)quality
+                                sample:(nullable CVPixelBufferRef)sample
                                  error:(NSError **)error NS_DESIGNATED_INITIALIZER;
+- (nullable instancetype)initWithMetal:(SPFrameBudgetMetal *)metal
+                              sessions:(unsigned)sessions
+                        outputCapacity:(NSUInteger)outputCapacity
+                               quality:(SPFRCQuality)quality
+                                 error:(NSError **)error;
 - (nullable instancetype)initWithMetal:(SPFrameBudgetMetal *)metal
                               sessions:(unsigned)sessions
                         outputCapacity:(NSUInteger)outputCapacity

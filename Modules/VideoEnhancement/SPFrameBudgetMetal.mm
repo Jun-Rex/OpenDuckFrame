@@ -12,7 +12,7 @@ struct SPBudgetColorCPU {
     float yScale, yOffset, cScale, cOffset;
     float kr, kb;
     uint32_t tenBit;
-    uint32_t pad;
+    uint16_t left, top;
 };
 static_assert(sizeof(SPBudgetColorCPU) == 32, "SPBudgetColor layout");
 static_assert(sizeof(SPBudgetBlockResult) == 32, "SPBudgetBlockResult layout");
@@ -166,7 +166,7 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
     _doviReconstruction = YES;
     _outputPixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
     _colorOut = {65535.f/(64.f*876.f), -64.f/876.f,
-                 65535.f/(64.f*896.f), -512.f/896.f, .2627f, .0593f, 1, 0};
+                 65535.f/(64.f*896.f), -512.f/896.f, .2627f, .0593f, 1, 0, 0};
     return YES;
 }
 
@@ -304,6 +304,55 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
 
 #pragma mark - Color conversion
 
+// DV reconstruction samples the enhancement layer in full-frame coordinates.
+// Crop after reconstruction and restore from reconstructed PQ, never raw BL bytes.
+- (id<MTLTexture>)reconstructed:(CVPixelBufferRef)source commandBuffer:(id<MTLCommandBuffer>)cb
+                         owners:(NSMutableArray *)owners {
+    auto desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        width:_width height:_height mipmapped:NO];
+    desc.usage=MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    desc.storageMode=MTLStorageModePrivate;
+    auto full=[_device newTextureWithDescriptor:desc];
+    return full && [self encodeConvertFrame:source toRGBATexture:full commandBuffer:cb owners:owners] ? full : nil;
+}
+
+- (BOOL)encodePicture:(CVPixelBufferRef)frame toRGBA:(CVPixelBufferRef)rgba origin:(CGPoint)origin
+        commandBuffer:(id<MTLCommandBuffer>)cb owners:(NSMutableArray *)owners {
+    auto out = [self textureForPlane:0 ofFrame:rgba format:MTLPixelFormatRGBA16Float owners:owners];
+    if (!out) return NO;
+    if (_doviReconstruction && (out.width!=_width || out.height!=_height)) {
+        auto full=[self reconstructed:frame commandBuffer:cb owners:owners];
+        if (!full) return NO;
+        auto blit=[cb blitCommandEncoder];
+        [blit copyFromTexture:full sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(origin.x,origin.y,0)
+            sourceSize:MTLSizeMake(out.width,out.height,1) toTexture:out destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0,0,0)];
+        [blit endEncoding];
+        return blit!=nil;
+    }
+    return [self encodeConvertFrame:frame toRGBATexture:out origin:origin commandBuffer:cb owners:owners];
+}
+
+- (BOOL)encodePictureRGBA:(CVPixelBufferRef)rgba toFrame:(CVPixelBufferRef)frame origin:(CGPoint)origin
+                   source:(CVPixelBufferRef)source visible:(CGRect)visible
+            commandBuffer:(id<MTLCommandBuffer>)cb owners:(NSMutableArray *)owners {
+    auto in = [self textureForPlane:0 ofFrame:rgba format:MTLPixelFormatRGBA16Float owners:owners];
+    if (!in) return NO;
+    if ((_doviReconstruction || _planarInput) && !CGRectEqualToRect(visible,CGRectMake(0,0,_width,_height))) {
+        auto full=[self reconstructed:source commandBuffer:cb owners:owners];
+        if (!full) return NO;
+        auto blit=[cb blitCommandEncoder];
+        if (!blit) return NO;
+        [blit copyFromTexture:in sourceSlice:0 sourceLevel:0
+            sourceOrigin:MTLOriginMake(visible.origin.x-origin.x,visible.origin.y-origin.y,0)
+            sourceSize:MTLSizeMake(visible.size.width,visible.size.height,1) toTexture:full
+            destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(visible.origin.x,visible.origin.y,0)];
+        [blit endEncoding];
+        return [self encodeConvertRGBATexture:full toFrame:frame commandBuffer:cb owners:owners];
+    }
+    return [self encodeConvertRGBATexture:in toFrame:frame origin:origin commandBuffer:cb owners:owners];
+}
+
 - (BOOL)encodeConvertFrame:(CVPixelBufferRef)frame
                     toRGBA:(CVPixelBufferRef)rgba
              commandBuffer:(id<MTLCommandBuffer>)commandBuffer
@@ -314,6 +363,14 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
 
 - (BOOL)encodeConvertFrame:(CVPixelBufferRef)frame
              toRGBATexture:(id<MTLTexture>)out
+             commandBuffer:(id<MTLCommandBuffer>)commandBuffer
+                    owners:(NSMutableArray *)owners {
+    return [self encodeConvertFrame:frame toRGBATexture:out origin:CGPointZero commandBuffer:commandBuffer owners:owners];
+}
+
+- (BOOL)encodeConvertFrame:(CVPixelBufferRef)frame
+             toRGBATexture:(id<MTLTexture>)out
+                    origin:(CGPoint)origin
              commandBuffer:(id<MTLCommandBuffer>)commandBuffer
                     owners:(NSMutableArray *)owners {
     const MTLPixelFormat lumaFmt = _tenBit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
@@ -359,7 +416,9 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
     [enc setTexture:chroma atIndex:1];
     [enc setTexture:out atIndex:2];
     if (planar) [enc setTexture:chromaV atIndex:3];
-    [enc setBytes:&_color length:sizeof(_color) atIndex:0];
+    auto color = _color;
+    color.left = origin.x; color.top = origin.y;
+    [enc setBytes:&color length:sizeof(color) atIndex:0];
     [enc dispatchThreads:MTLSizeMake(out.width, out.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [enc endEncoding];
     return YES;
@@ -377,6 +436,14 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
                          toFrame:(CVPixelBufferRef)frame
                    commandBuffer:(id<MTLCommandBuffer>)commandBuffer
                           owners:(NSMutableArray *)owners {
+    return [self encodeConvertRGBATexture:in toFrame:frame origin:CGPointZero commandBuffer:commandBuffer owners:owners];
+}
+
+- (BOOL)encodeConvertRGBATexture:(id<MTLTexture>)in
+                         toFrame:(CVPixelBufferRef)frame
+                          origin:(CGPoint)origin
+                   commandBuffer:(id<MTLCommandBuffer>)commandBuffer
+                          owners:(NSMutableArray *)owners {
     id<MTLTexture> luma = [self textureForPlane:0 ofFrame:frame
                                          format:(_tenBit || _doviReconstruction) ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm
                                          owners:owners];
@@ -390,7 +457,9 @@ static NSError *SPBudgetMetalError(NSInteger code, NSString *message) {
     [enc setTexture:in atIndex:0];
     [enc setTexture:luma atIndex:1];
     [enc setTexture:chroma atIndex:2];
-    [enc setBytes:&_colorOut length:sizeof(_colorOut) atIndex:0];
+    auto color = _colorOut;
+    color.left = origin.x; color.top = origin.y;
+    [enc setBytes:&color length:sizeof(color) atIndex:0];
     [enc dispatchThreads:MTLSizeMake(chroma.width, chroma.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [enc endEncoding];
     return YES;

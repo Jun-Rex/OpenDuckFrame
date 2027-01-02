@@ -86,7 +86,7 @@ struct SPBudgetColor {
     float yScale, yOffset, cScale, cOffset;
     float kr, kb;
     uint tenBit;
-    uint pad;
+    ushort left, top;
 };
 
 static inline float3 spBudgetYuvToRgb(float y, float cb, float cr, constant SPBudgetColor &c) {
@@ -104,8 +104,8 @@ kernel void spBudgetToRGBA(texture2d<float, access::read> lumaTex [[texture(0)]]
                            uint2 gid [[thread_position_in_grid]]) {
     const uint2 size = uint2(out.get_width(), out.get_height());
     if (any(gid >= size)) return;
-    const uint2 lp = min(gid, uint2(lumaTex.get_width(), lumaTex.get_height()) - 1);
-    const uint2 cp = min(gid / 2, uint2(chromaTex.get_width(), chromaTex.get_height()) - 1);
+    const uint2 lp = min(gid + uint2(c.left, c.top), uint2(lumaTex.get_width(), lumaTex.get_height()) - 1);
+    const uint2 cp = min(lp / 2, uint2(chromaTex.get_width(), chromaTex.get_height()) - 1);
     float y = lumaTex.read(lp).r * c.yScale + c.yOffset;
     float2 cc = chromaTex.read(cp).rg * c.cScale + c.cOffset;
     float3 rgb = spBudgetYuvToRgb(y, cc.x, cc.y, c);
@@ -120,8 +120,8 @@ kernel void spBudgetToRGBAPlanar(texture2d<float, access::read> lumaTex [[textur
                                  uint2 gid [[thread_position_in_grid]]) {
     const uint2 size = uint2(out.get_width(), out.get_height());
     if (any(gid >= size)) return;
-    const uint2 lp = min(gid, uint2(lumaTex.get_width(), lumaTex.get_height()) - 1);
-    const uint2 cp = min(gid / 2, uint2(cbTex.get_width(), cbTex.get_height()) - 1);
+    const uint2 lp = min(gid + uint2(c.left, c.top), uint2(lumaTex.get_width(), lumaTex.get_height()) - 1);
+    const uint2 cp = min(lp / 2, uint2(cbTex.get_width(), cbTex.get_height()) - 1);
     float y = lumaTex.read(lp).r * c.yScale + c.yOffset;
     float2 cc = float2(cbTex.read(cp).r, crTex.read(cp).r) * c.cScale + c.cOffset;
     float3 rgb = spBudgetYuvToRgb(y, cc.x, cc.y, c);
@@ -144,6 +144,8 @@ kernel void spBudgetFromRGBA(texture2d<half, access::read> in [[texture(0)]],
     if (any(gid >= csize)) return;
     const uint2 isize = uint2(in.get_width(), in.get_height());
     const uint2 lsize = uint2(lumaTex.get_width(), lumaTex.get_height());
+    const uint2 origin = uint2(c.left, c.top);
+    if (any(gid * 2 >= isize)) return;
     float cbSum = 0.0, crSum = 0.0;
     for (uint dy = 0; dy < 2; ++dy) {
         for (uint dx = 0; dx < 2; ++dx) {
@@ -152,13 +154,13 @@ kernel void spBudgetFromRGBA(texture2d<half, access::read> in [[texture(0)]],
             float y = c.kr * rgb.r + (1.0 - c.kr - c.kb) * rgb.g + c.kb * rgb.b;
             cbSum += (rgb.b - y) / (2.0 * (1.0 - c.kb));
             crSum += (rgb.r - y) / (2.0 * (1.0 - c.kr));
-            if (all(p < lsize)) {
+            if (all(p + origin < lsize)) {
                 float v = (y - c.yOffset) / c.yScale;
-                lumaTex.write(float4(spBudgetQuantize(v, c.tenBit), 0, 0, 1), p);
+                lumaTex.write(float4(spBudgetQuantize(v, c.tenBit), 0, 0, 1), p + origin);
             }
         }
     }
     float2 cc = float2(cbSum, crSum) * 0.25;
     float2 v = (cc - c.cOffset) / c.cScale;
-    chromaTex.write(float4(spBudgetQuantize(v.x, c.tenBit), spBudgetQuantize(v.y, c.tenBit), 0, 1), gid);
+    chromaTex.write(float4(spBudgetQuantize(v.x, c.tenBit), spBudgetQuantize(v.y, c.tenBit), 0, 1), gid + origin / 2);
 }

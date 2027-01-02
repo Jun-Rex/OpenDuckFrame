@@ -7,11 +7,22 @@
 #include <utility>
 #include <vector>
 
-namespace sp::offline {
+namespace sp::picture {
 // Even, half-open coordinates relative to the clean aperture.
 struct BarRect {
     int left, top, right, bottom;
-    bool operator==(const BarRect &) const = default;
+    bool operator==(BarRect b) const {
+        return left==b.left && top==b.top && right==b.right && bottom==b.bottom;
+    }
+    bool operator!=(BarRect b) const { return !(*this==b); }
+    int width() const { return right-left; }
+    int height() const { return bottom-top; }
+    BarRect intersect(BarRect b) const {
+        return {std::max(left,b.left), std::max(top,b.top), std::min(right,b.right), std::min(bottom,b.bottom)};
+    }
+    BarRect scaled(int w, int h, int outW, int outH) const {
+        return {(left*outW+w-1)/w, (top*outH+h-1)/h, right*outW/w, bottom*outH/h};
+    }
     int area() const { return (right-left) * (bottom-top); }
     // Compression can smear a detected edge a few lines past the picture. The original fills those lines.
     bool holds(BarRect b, int smear = 8) const {
@@ -27,18 +38,8 @@ struct BarDetection {
     bool trusted;
 };
 
-// Pitches in 16-bit words. Look across every pair of rows and columns, checking
-// both luma lines of each sampled P010 block, including a one-pixel bright rule.
-inline std::optional<BarDetection> detectBars(const uint16_t *y, size_t pitch, const uint16_t *uv, size_t uvPitch,
-                                              int left, int top, int width, int height) {
-    y += top*pitch + left;
-    uv += top/2*uvPitch + left;
-    auto contrast = [&](int x, int row) {
-        const auto *p = y + row*pitch + x, *c = uv + row/2*uvPitch + x;
-        auto delta = [](uint16_t word, int code) { return std::abs((word >> 6) - code); };
-        return std::max({delta(p[0],64), delta(p[1],64), delta(p[pitch],64), delta(p[pitch+1],64),
-                         delta(c[0],512), delta(c[1],512)});
-    };
+template<class Contrast>
+inline std::optional<BarDetection> detectEdges(int width, int height, Contrast contrast) {
     // Measured on 2 Mb/s to 4K encodes: smears reach 16 lines into a bar, but past the nearest two
     // they stay under `edge` in most of the line. The picture's own first line is above it throughout.
     constexpr int noise = 4, edge = 24, smearPairs = 16 / 2;
@@ -92,6 +93,34 @@ inline std::optional<BarDetection> detectBars(const uint16_t *y, size_t pitch, c
     return BarDetection{{l.line, t.line, width - r.line, height - b.line}, trusted};
 }
 
+// Pitches are in samples. Keep the P010 comparisons in their original ten-bit domain.
+template<class Sample>
+inline std::optional<BarDetection> detectBars(const Sample *y, size_t pitch, const Sample *uv, size_t uvPitch,
+                                              int left, int top, int width, int height, bool fullRange=false,
+                                              const Sample *v=nullptr, size_t vPitch=0) {
+    y += top*pitch + left;
+    uv += top/2*uvPitch + (v ? left/2 : left);
+    if (v) v += top/2*vPitch + left/2;
+    const int black = fullRange ? 0 : 64;
+    return detectEdges(width,height,[&](int x, int row) {
+        const auto *p = y + row*pitch + x, *c = uv + row/2*uvPitch + (v ? x/2 : x);
+        auto delta = [v](Sample word, int code) {
+            // dav1d stores 10-bit planar values right-aligned, P010 left-aligned.
+            return std::abs((sizeof(Sample)==2 ? word >> (v ? 0 : 6) : word << 2) - code);
+        };
+        return std::max({delta(p[0],black), delta(p[1],black), delta(p[pitch],black), delta(p[pitch+1],black),
+                         delta(c[0],512), delta(v ? v[row/2*vPitch+x/2] : c[1],512)});
+    });
+}
+
+inline std::optional<BarDetection> detectBars(const uint8_t *bgra, size_t pitch, int width, int height) {
+    return detectEdges(width,height,[&](int x, int row) {
+        auto p=bgra+row*pitch+4*x;
+        auto peak=[](const uint8_t *q) { return std::max({q[0],q[1],q[2],q[4],q[5],q[6]}); };
+        return std::max(peak(p),peak(p+pitch))*4;
+    });
+}
+
 class BarTracker {
     BarRect full;
     std::optional<BarRect> current, candidate;
@@ -110,29 +139,35 @@ class BarTracker {
 public:
     explicit BarTracker(BarRect full) : full(full) {}
 
-    BarRect pair(std::optional<BarDetection> a, std::optional<BarDetection> b, double seconds) {
+    void cancelPending() { candidate.reset(); }
+
+    BarRect pair(std::optional<BarDetection> a, std::optional<BarDetection> b, double seconds,
+                 bool waitForExpansion=false) {
         bool trusted = a && b && a->trusted && b->trusted;
         BarRect required = a ? a->rect : current.value_or(full);
         if (b) required = a ? required.united(b->rect) : b->rect;
         if (!current) return confirm(trusted ? required : full);
-        if (!current->holds(required)) {
+        if (!current->holds(required) && !waitForExpansion) {
             BarRect next = full;
             for (auto rect : confirmed)
                 if (rect.holds(required) && rect.area() < next.area()) next = rect;
             candidate.reset();
             current = next;
-        } else if (!trusted || required.holds(*current, 4)) { // a few lines aren't worth a new session
+        } else if (!trusted || (waitForExpansion ? current->holds(a->rect) || current->holds(b->rect)
+                                               : required.holds(*current, 4))) {
             candidate.reset();
         } else {
+            // Both endpoints must show the same larger picture, even on a still frame.
+            BarRect inside = waitForExpansion ? a->rect.intersect(b->rect) : required;
             // Track the full range on each edge so repeated small steps cannot drift.
             if (candidate) {
                 candidate = candidate->united(required);
-                inner = {std::max(inner.left, required.left), std::max(inner.top, required.top),
-                         std::min(inner.right, required.right), std::min(inner.bottom, required.bottom)};
+                inner = inner.intersect(inside);
             }
             if (!candidate || inner.left - candidate->left > 4 || inner.top - candidate->top > 4 ||
                 candidate->right - inner.right > 4 || candidate->bottom - inner.bottom > 4) {
-                candidate = inner = required;
+                candidate = required;
+                inner = inside;
                 since = seconds;
             } else if (seconds - since >= 1) return confirm(inner);
         }

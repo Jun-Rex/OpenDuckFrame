@@ -1,5 +1,6 @@
 #import "SPFileLowLatencyEngine.h"
 #import "SPLowLatencyEngine.h"
+#include "SPPictureSession.hpp"
 #import "SPFileColorTransfer.h"
 #include "SPInterpolationDetail.hpp"
 #include "SPFileMotionGuide.hpp"
@@ -109,7 +110,14 @@ static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRe
     return accepted ? job : nil;
 }
 
-@implementation SPFileLowLatencyEngine {
+// All sizing, motion analysis, prefetch and detail work in this session
+// use picture-local coordinates, including the two preflight originals.
+@interface SPFileLLSession : NSObject <SPFileFrameProvider>
+@property (nonatomic) BOOL preserveDetail, rejectedSize;
+- (instancetype)initWithSourceFPS:(double)fps pictures:(double)pictures;
+@end
+
+@implementation SPFileLLSession {
     SPFileVTGroup *_upcoming;
     dispatch_queue_t _queue, _details;
     SPLowLatencyEngine *_engine, *_regionEngine;
@@ -263,7 +271,7 @@ static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRe
         void (^restore)(void) = ^{
             sp::restoreLumaDetail(result, inferenceWidth, _scratch);
             const int eighth = (int)lround(phases[i].doubleValue * 8);
-            [SPFileLowLatencyEngine restoreStillFrom:previous current:current output:result
+            [SPFileLLSession restoreStillFrom:previous current:current output:result
                                                eighth:eighth analysis:analysis];
         };
         if (overlap) dispatch_async(_details, restore);
@@ -297,7 +305,7 @@ static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRe
     for (NSUInteger i=0; i<result.count; ++i) {
         if (result[i]==middle) continue;
         const double position=phases[i].doubleValue*8;
-        [SPFileLowLatencyEngine restoreStillFrom:a current:b output:result[i].buffer
+        [SPFileLLSession restoreStillFrom:a current:b output:result[i].buffer
                                          eighth:(position==round(position) ? int(position) : 0) analysis:&pair];
     }
     return result;
@@ -432,6 +440,7 @@ static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRe
         self->_guidedPairs.store(0);
         NSError *error=nil; SPLowLatencyEngine *probe=[SPLowLatencyEngine new];
         if (![probe prepareFileWidth:w height:h error:&error]) {
+            self.rejectedSize=sp::picture::rejectedSize(error);
             CVPixelBufferRelease(sample); completion(NO,error.localizedDescription?:@"低延迟模型准备失败。"); return;
         }
         // File inputs are already validated as SDR BT.709 NV12. Let the
@@ -469,6 +478,7 @@ static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRe
                         self->_ready=YES;
                     }
                 }
+                self.rejectedSize=sp::picture::rejectedSize(failure ?: nextError);
                 if (checked) CVPixelBufferRelease(checked);
                 if (stale || !valid) [next invalidate];
                 CVPixelBufferRelease(sample);
@@ -823,5 +833,198 @@ static SPFileVTGroup *SPFileSubmitVT(SPLowLatencyEngine *engine, CVPixelBufferRe
         else process(nil);
     });
     return YES;
+}
+@end
+
+using namespace sp::picture;
+
+@implementation SPFileLowLatencyEngine {
+    SPFileLLSession *_session, *_preparing;
+    double _fps, _pictures;
+    BOOL _regionAllowed, _continuous;
+    BarRect _full, _active, _requested, _rejected;
+    OSType _format;
+    PlaybackBars _bars;
+    Inputs _inputs;
+    Outputs _outputs;
+    uint64_t _epoch, _priorGuided;
+    BOOL _busy, _resetInputs, _guideReleased;
+}
+
++ (void)restoreStillFrom:(Buffer)previous current:(Buffer)current midpoint:(Buffer)output {
+    [SPFileLLSession restoreStillFrom:previous current:current midpoint:output];
+}
+
+- (instancetype)init { return [self initWithSourceFPS:0 pictures:0]; }
+- (instancetype)initWithSourceFPS:(double)fps pictures:(double)pictures {
+    if (!(self=[super init])) return nil;
+    _fps=fps; _pictures=pictures; _preserveDetail=YES;
+    return self;
+}
+- (BOOL)usesFileEighthPhases { return YES; }
+- (BOOL)retainsFileMotionPhases { @synchronized(self) { return _continuous; } }
+- (uint64_t)guidedPairs { @synchronized(self) { return _priorGuided+_session.guidedPairs; } }
+- (CGSize)fileInferenceSize {
+    @synchronized(self) {
+        return _session ? fullInferenceSize(_full,_active,_session.fileInferenceSize) : CGSizeZero;
+    }
+}
+- (double)fileGroupSeconds { @synchronized(self) { return _session.fileGroupSeconds; } }
+- (BOOL)fileMotionGuideActive { @synchronized(self) { return _session.fileMotionGuideActive; } }
+- (uint64_t)fileMotionGuideBytes { @synchronized(self) { return _session.fileMotionGuideBytes; } }
+- (void)releaseFileMotionGuide {
+    @synchronized(self) { _guideReleased=YES; [_session releaseFileMotionGuide]; }
+}
+- (void)setFileRegionAllowed:(BOOL)allowed {
+    @synchronized(self) { _regionAllowed=allowed; [_session setFileRegionAllowed:allowed]; }
+}
+- (BOOL)fileRegionReady { @synchronized(self) { return _session.fileRegionReady; } }
+
+- (BOOL)inspect:(Buffer)a current:(Buffer)b region:(BOOL)region {
+    SPFileLLSession *session;
+    BarRect area;
+    @synchronized(self) { session=_session; area=_active; }
+    if (!session || !SPFileLLCompatible(a,_full.right,_full.bottom,_format) ||
+        !SPFileLLCompatible(b,_full.right,_full.bottom,_format)) return NO;
+    Inputs inputs;
+    auto x=inputs.crop(a,area,kCMTimeZero), y=inputs.crop(b,area,CMTimeMake(1,1));
+    return region ? [session canProbeFileRegion:x.buffer current:y.buffer]
+                  : [session canTranslateFileFrame:x.buffer current:y.buffer];
+}
+- (BOOL)canProbeFileRegion:(Buffer)a current:(Buffer)b { return [self inspect:a current:b region:YES]; }
+- (BOOL)canTranslateFileFrame:(Buffer)a current:(Buffer)b { return [self inspect:a current:b region:NO]; }
+
+- (void)resetPictureTracking {
+    @synchronized(self) {
+        _bars.resetPictureTracking();
+        _resetInputs=YES;
+        [_preparing invalidate]; _preparing=nil;
+    }
+}
+- (void)invalidate {
+    @synchronized(self) {
+        ++_epoch;
+        [self resetPictureTracking];
+        [_session invalidate]; _session=nil;
+    }
+}
+
+- (void)prepareArea:(BarRect)area sample:(Buffer)sample completion:(void (^)(BOOL,NSString *))done {
+    auto next=[[SPFileLLSession alloc] initWithSourceFPS:_fps pictures:_pictures];
+    next.preserveDetail=_preserveDetail;
+    _preparing=next;
+    auto source=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:sample];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        Inputs inputs;
+        @synchronized(self) {
+            if (self->_preparing!=next) {
+                if (done) done(NO,@"准备已取消，原设置保持不变。");
+                return;
+            }
+        }
+        auto image=inputs.crop(source.buffer,area,kCMTimeZero);
+        [next prepareWithSample:image.buffer completion:^(BOOL ok,NSString *message) {
+            @synchronized(self) {
+                if (next==self->_preparing && area==self->_requested && area!=self->_full && next.rejectedSize) {
+                    [next invalidate];
+                    self->_rejected=area;
+                    self->_requested=self->_full;
+                    self->_preparing=nil;
+                    if (!self->_session || self->_active!=self->_full)
+                        [self prepareArea:self->_full sample:source.buffer completion:done];
+                    return;
+                }
+                ok=ok && next==self->_preparing && area==self->_requested;
+                if (next==self->_preparing) self->_preparing=nil;
+                if (ok) {
+                    // Successful preparation calls back on next's own serial queue.
+                    if (self->_guideReleased) [next discardMotionGuide];
+                    [next setFileRegionAllowed:self->_regionAllowed];
+                    if (!self->_session) self->_continuous=next.retainsFileMotionPhases;
+                    self->_priorGuided+=self->_session.guidedPairs;
+                    // An outstanding group owns its original session through finish.
+                    if (!self->_busy) [self->_session invalidate];
+                    self->_session=next;
+                    self->_active=area;
+                    if (area==self->_full) {
+                        if (self->_busy) self->_resetInputs=YES;
+                        else self->_inputs.reset();
+                    }
+                } else [next invalidate];
+            }
+            if (done) done(ok,message);
+        }];
+    });
+}
+
+- (void)prepareWithSample:(Buffer)sample completion:(void (^)(BOOL,NSString *))completion {
+    if (!sample || !completion) { if (completion) completion(NO,@"文件视频帧尚未就绪。"); return; }
+    @synchronized(self) {
+        _full=extent(sample); _format=CVPixelBufferGetPixelFormatType(sample);
+        if (!SPFileLLCompatible(sample,_full.right,_full.bottom,_format)) {
+            completion(NO,@"文件低延迟插帧当前需要完整的 SDR 8 位 NV12 和 BT.709 色彩。");
+            return;
+        }
+        _guideReleased=NO;
+        _requested=lowLatencyArea(_bars.sample(sample),_full);
+        [self prepareArea:_requested sample:sample completion:completion];
+    }
+}
+
+- (BOOL)submitPrevious:(Buffer)a current:(Buffer)b previousPTSUs:(int64_t)start currentPTSUs:(int64_t)end
+                phases:(NSArray<NSNumber *> *)phases token:(uint64_t)token completion:(SPFRCPhasesCompletion)done {
+    return [self submitPrevious:a current:b previousPTSUs:start currentPTSUs:end phases:phases
+                         token:token following:nil nextToken:0 completion:done];
+}
+
+- (BOOL)submitPrevious:(Buffer)a current:(Buffer)b previousPTSUs:(int64_t)start currentPTSUs:(int64_t)end
+                phases:(NSArray<NSNumber *> *)positions token:(uint64_t)token following:(SPFileFollowingFrame)following
+             nextToken:(uint64_t)nextToken completion:(SPFRCPhasesCompletion)done {
+    if (!done || end<=start) return NO;
+    auto ta=CMTimeMake(start,1000000), tb=CMTimeMake(end,1000000);
+    SPFileLLSession *session;
+    BarRect area;
+    PicturePair picture;
+    uint64_t epoch;
+    @synchronized(self) {
+        if (!_session || _busy || !SPFileLLCompatible(a,_full.right,_full.bottom,_format) ||
+            !SPFileLLCompatible(b,_full.right,_full.bottom,_format)) return NO;
+        if (_resetInputs) { _inputs.reset(); _resetInputs=NO; }
+        picture=_bars.pair(a,b,ta,tb);
+        _requested=lowLatencyArea(picture.session,_full);
+        if (_requested==_rejected) _requested=_full;
+        if (_requested!=_active && !_preparing) [self prepareArea:_requested sample:b completion:nil];
+        area=_active; session=_session; epoch=_epoch;
+        _busy=YES;
+    }
+    auto x=_inputs.crop(a,area,ta), y=_inputs.crop(b,area,tb);
+    SPFileFollowingFrame next=following;
+    if (following && area!=_full) next=^SPOwnedPixelBuffer *(int64_t *pts) {
+        auto frame=following(pts);
+        if (!frame || !SPFileLLCompatible(frame.buffer,self->_full.right,self->_full.bottom,self->_format)) return nil;
+        return self->_inputs.crop(frame.buffer,area,CMTimeMake(*pts,1000000));
+    };
+    auto left=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:a];
+    auto right=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:b];
+    auto phases=session.retainsFileMotionPhases ? positions : SPFileMotionGuide::nativePhases(positions,_continuous);
+    BOOL accepted=[session submitPrevious:x.buffer current:y.buffer previousPTSUs:start currentPTSUs:end
+        phases:phases token:token following:next nextToken:nextToken
+        completion:^(uint64_t t, NSArray<SPOwnedPixelBuffer *> *frames,double seconds,NSError *error) {
+            if (!error) {
+                frames=self->_outputs.restore(frames,positions,left.buffer,right.buffer,picture,area,self->_format);
+                if (!frames) error=SPFileLLError(2,@"低延迟输出格式转换失败。");
+                if (area!=self->_full)
+                    for (SPOwnedPixelBuffer *box in frames) CVBufferPropagateAttachments(left.buffer,box.buffer);
+            }
+            @synchronized(self) {
+                if (session!=self->_session) [session invalidate];
+                if (epoch!=self->_epoch) error=SPFileLLError(1,@"低延迟结果属于旧会话。");
+                if (self->_resetInputs) { self->_inputs.reset(); self->_resetInputs=NO; }
+                self->_busy=NO;
+            }
+            done(t,error ? nil : frames,seconds,error);
+        }];
+    if (!accepted) @synchronized(self) { _busy=NO; }
+    return accepted;
 }
 @end

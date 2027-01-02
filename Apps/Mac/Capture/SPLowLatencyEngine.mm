@@ -10,10 +10,14 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <mutex>
 #include "SPLivePacing.hpp"
 #include "SPGameCadence.hpp"
 #include "SPFileMotionGuide.hpp"
 #include "SPGameMotionInput.hpp"
+#include "SPPictureSession.hpp"
+
+using namespace sp::picture;
 
 static NSSize SPLLFitLiveSize(int width, int height, NSInteger maxDimension, NSInteger maxPixels) {
     double scale = std::min({1.0, (double)maxDimension / width, (double)maxDimension / height,
@@ -35,7 +39,6 @@ static NSSize SPLLFitAlignedLiveSize(int width, int height, NSInteger maxDimensi
     return fit;
 }
 
-static NSString *const SPLLErrorDomain = @"app.openduckframe.lowlatency";
 static const NSInteger SPLLVerifyTimeoutCode = 16;
 
 static NSError *SPLLError(NSInteger code, NSString *text) {
@@ -277,7 +280,8 @@ struct SPLiveGuide {
     // The fitted game path uses the faster half-only VT configuration
     // at the already admitted inference size. It never owns a capture.
     SPLowLatencyEngine *midpoint=nil;
-    int captureWidth=0, captureHeight=0;
+    int captureWidth=0, captureHeight=0, phaseCount=0;
+    double directSeconds=0;
     std::unique_ptr<SPFileMotionGuide> motion;
     SPFileOutputPool outputs;
     std::atomic<bool> enabled{true};
@@ -324,6 +328,18 @@ struct SPLiveGuide {
 
 @implementation SPLowLatencyEngine {
     VTFrameProcessor *_processor;
+    // The caller owns submission and retirement. Only publish prepared sessions under @synchronized(self).
+    SPLowLatencyEngine *_activePicture, *_readyPicture;
+    BarRect _activeArea, _preparingArea, _rejectedArea;
+    PlaybackBars _bars;
+    Inputs _pictureInputs;
+    Outputs _pictureOutputs;
+    std::mutex _outputLock;
+    int _preset;
+    OSType _liveOutput;
+    BOOL _liveSRInput, _switchingPicture;
+    dispatch_group_t _jobs;
+    uint64_t _priorGuidePairs;
     SPLowLatencyEngine *_doubleRate, *_quadRate;
     std::shared_ptr<SPLiveGuide> _liveGuide;
     VTLowLatencyFrameInterpolationConfiguration *_config;
@@ -392,6 +408,7 @@ struct SPLiveGuide {
     _queue = dispatch_queue_create("app.openduckframe.lowlatency",
                                    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     dispatch_queue_set_specific(_queue, (__bridge const void *)self, (__bridge void *)self, NULL);
+    _jobs = dispatch_group_create();
     _modelID = @"vt.llfi.temporal.1";
     return self;
 }
@@ -402,8 +419,11 @@ struct SPLiveGuide {
 }
 
 - (NSInteger)frames { return _frames; }
-- (int)width { return _width; }
-- (int)height { return _height; }
+- (int)width { @synchronized(self) { return _width; } }
+- (int)height { @synchronized(self) { return _height; } }
+- (int64_t)inferencePixels {
+    @synchronized(self) { return _activePicture ? _activePicture.inferencePixels : (int64_t)_width*_height; }
+}
 - (NSString *)modelID { return _modelID; }
 - (NSString *)preparationFallbackReason { return _preparationFallbackReason ?: @""; }
 
@@ -423,7 +443,14 @@ struct SPLiveGuide {
 }
 
 - (BOOL)prepareLiveWidth:(int)width height:(int)height frames:(NSInteger)frames processingPreset:(int)preset error:(NSError **)error {
-    return [self prepareFittedWidth:width height:height frames:frames processingPreset:preset restoreBGRA:YES error:error];
+    if (![self prepareFittedWidth:width height:height frames:frames processingPreset:preset restoreBGRA:YES error:error]) return NO;
+    [self enableLivePictures:preset];
+    return YES;
+}
+
+- (void)enableLivePictures:(int)preset {
+    _preset=preset;
+    _liveOutput=_restorePool ? kCVPixelFormatType_32BGRA : _destFormat;
 }
 
 - (BOOL)prepareFittedWidth:(int)width height:(int)height frames:(NSInteger)frames processingPreset:(int)preset
@@ -621,7 +648,7 @@ struct SPLiveGuide {
         if (_processor) {
             _epoch += 1;
             VTFrameProcessor *previous = _processor;
-            dispatch_async(_queue, ^{ [previous endSession]; });
+            dispatch_group_notify(_jobs,_queue, ^{ [previous endSession]; });
         }
         [self clearFileInput];
         _liveGuide.reset();
@@ -657,12 +684,14 @@ struct SPLiveGuide {
         SPLowLatencyEngine *engine = [SPLowLatencyEngine new];
         if (![engine prepareWidth:_width height:_height frames:m / 2 error:error]) return NO;
         engine->_restorePool = _restorePool;
+        engine->_liveSRInput = _liveSRInput;
         NSError *failure = [engine verifyPreparedSession:nullptr];
         if (failure) {
             [engine invalidate];
             if (error) *error = failure;
             return NO;
         }
+        if (_liveOutput) [engine enableLivePictures:_preset];
         if (m == 2) _doubleRate = engine;
         else _quadRate = engine;
     }
@@ -674,7 +703,9 @@ struct SPLiveGuide {
 }
 
 - (uint64_t)liveInputReuseCount {
-    return _liveReuseCount + _doubleRate.liveInputReuseCount + _quadRate.liveInputReuseCount;
+    @synchronized(self) {
+        return _liveReuseCount + _activePicture.liveInputReuseCount + _doubleRate.liveInputReuseCount + _quadRate.liveInputReuseCount;
+    }
 }
 
 // A fitted live comparison must include both adaptation and restoration,
@@ -744,6 +775,8 @@ static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int
         plan->captureWidth=width; plan->captureHeight=height;
         if (count==2) positions=@[@(1./3),@(2./3)];
     }
+    plan->phaseCount=count;
+    plan->directSeconds=direct;
     plan->motion=std::move(guide);
     _liveGuide=plan;
     // The first quarter can be handed to the presenter before the
@@ -775,7 +808,7 @@ static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int
     return timings[1];
 }
 
-- (uint64_t)liveGuidePairs { return _liveGuide ? _liveGuide->pairs.load() : 0; }
+- (uint64_t)liveGuidePairs { return _priorGuidePairs + (_liveGuide ? _liveGuide->pairs.load() : 0); }
 - (BOOL)retainsLiveMotionPhases { return _liveGuide && _liveGuide->enabled; }
 
 - (void)enableAdjacentFileInputReuse { _reuseFileInput = YES; }
@@ -831,6 +864,8 @@ static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int
         _sourceFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
         _sourceFormat != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) return NO;
     _restorePool = nil;
+    _liveSRInput = YES;
+    _liveOutput = _destFormat;
     return YES;
 }
 
@@ -898,9 +933,110 @@ static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int
         }
         if (!known) return NO;
     }
-    return [self submitUncheckedPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
-                        previousIdentity:previousID currentIdentity:currentID phases:phases token:token
-                            firstQuarter:firstQuarter completion:completion];
+    // File sessions are already in picture coordinates.
+    if (!_liveOutput)
+        return [self submitUncheckedPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
+                            previousIdentity:previousID currentIdentity:currentID phases:phases token:token
+                                firstQuarter:firstQuarter completion:completion];
+    if (!previous || !current || !completion || !phases.count || phases.count>(_frames==3 ? 4u:3u)) return NO;
+    auto picture=_bars.pair(previous,current,previousPTS,currentPTS);
+    auto full=extent(previous);
+    // The fitted game guide needs the verified capture-to-midpoint ratio.
+    // Live SR also shares a fixed full-frame grid with the originals.
+    if (!_liveSRInput && !_fitGameMidpoint && !(_liveGuide && _liveGuide->enabled && _liveGuide->midpoint)) {
+        bool hadGuide=bool(_liveGuide);
+        [self selectPicture:lowLatencyArea(picture.session,full) full:full];
+        if (hadGuide && !_liveGuide) phases=SPFileMotionGuide::nativePhases(phases,true);
+    }
+    auto session=_activePicture ?: self;
+    auto area=_activePicture ? _activeArea : full;
+    if (area==full && picture.a==full && picture.b==full)
+        return [session submitUncheckedPrevious:previous current:current previousPTS:previousPTS currentPTS:currentPTS
+                              previousIdentity:previousID currentIdentity:currentID phases:phases token:token
+                                  firstQuarter:firstQuarter completion:completion];
+
+    auto a=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:previous];
+    auto b=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:current];
+    auto x=area==full ? a : _pictureInputs.crop(previous,area,previousPTS);
+    auto y=area==full ? b : _pictureInputs.crop(current,area,currentPTS);
+    if (!x || !y) return NO;
+    uint64_t epoch=_epoch;
+    OSType format=_liveOutput;
+    __block SPOwnedPixelBuffer *delivered=nil;
+    SPLiveFirstQuarter early=nil;
+    if (firstQuarter) early=^(SPOwnedPixelBuffer *quarter) {
+        // Fitted game quarters are rendered directly in the original NV12 format.
+        if (epoch==self->_epoch && compose(quarter.buffer,a.buffer,picture.a)) {
+            delivered=quarter;
+            firstQuarter(quarter);
+        }
+    };
+    return [session submitUncheckedPrevious:x.buffer current:y.buffer previousPTS:previousPTS currentPTS:currentPTS
+        previousIdentity:previousID currentIdentity:currentID phases:phases token:token firstQuarter:early
+        completion:^(uint64_t t,NSArray<SPOwnedPixelBuffer *> *images,double seconds,NSError *error) {
+            if (epoch!=self->_epoch) error=SPLLError(11,@"低延迟结果属于旧会话");
+            if (!error) {
+                // A fitted game can return native guided frames or a BGRA retry.
+                OSType out=area==full ? CVPixelBufferGetPixelFormatType(images.firstObject.buffer) : format;
+                std::lock_guard<std::mutex> lock(session->_outputLock);
+                images=session->_pictureOutputs.restore(images,phases,a.buffer,b.buffer,picture,area,out,delivered);
+                if (!images) error=SPLLError(13,@"低延迟插帧输出尺寸恢复失败");
+            }
+            completion(t,error ? nil : images,seconds,error);
+        }];
+}
+
+// Only the submitter installs a verified session. Preparation never touches the running one.
+- (void)selectPicture:(BarRect)wanted full:(BarRect)full {
+    SPLowLatencyEngine *next=nil;
+    @synchronized(self) {
+        if (wanted==_rejectedArea) wanted=full;
+        if (_switchingPicture) return;
+        next=_readyPicture;
+        _readyPicture=nil;
+    }
+    if (next && _preparingArea==wanted) {
+        auto old=_activePicture ?: self;
+        if (_activePicture) _liveReuseCount+=old.liveInputReuseCount;
+        _priorGuidePairs+=_liveGuide ? _liveGuide->pairs.load() : 0;
+        _liveGuide=next->_liveGuide;
+        auto size=fullInferenceSize(full,wanted,CGSizeMake(next.width,next.height));
+        @synchronized(self) {
+            _activePicture=next;
+            _activeArea=wanted;
+            _width=int(size.width); _height=int(size.height);
+        }
+        _pictureInputs.reset();
+        [old releaseProcessor];
+        return;
+    }
+    [next invalidate];
+    if (wanted==(_activePicture ? _activeArea : full)) return;
+    @synchronized(self) {
+        _preparingArea=wanted;
+        _switchingPicture=YES;
+    }
+    uint64_t epoch=_epoch;
+    NSInteger frames=_frames;
+    int preset=_preset, count=self.retainsLiveMotionPhases ? _liveGuide->phaseCount : 0;
+    double direct=count ? _liveGuide->directSeconds : 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+        auto candidate=[SPLowLatencyEngine new];
+        NSError *failure=nil;
+        BOOL ok=epoch==self->_epoch && [candidate prepareFittedWidth:wanted.width() height:wanted.height()
+            frames:frames processingPreset:preset restoreBGRA:YES error:&failure];
+        if (ok && count) [candidate prepareLiveGuideForPhases:count direct:direct];
+        @synchronized(self) {
+            if (epoch==self->_epoch) {
+                self->_switchingPicture=NO;
+                if (wanted==self->_preparingArea) {
+                    if (ok) { self->_readyPicture=candidate; return; }
+                    if (rejectedSize(failure)) self->_rejectedArea=wanted;
+                }
+            }
+        }
+        [candidate invalidate];
+    });
 }
 
 - (BOOL)submitUncheckedPrevious:(CVPixelBufferRef)previous
@@ -976,9 +1112,12 @@ static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int
         left=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:previous];
         right=[[SPOwnedPixelBuffer alloc] initRetainingBuffer:current];
     }
+    auto jobs=_jobs;
+    dispatch_group_enter(jobs);
     dispatch_async(_queue, ^{
         const auto started = CFAbsoluteTimeGetCurrent();
         void (^finish)(NSArray<SPOwnedPixelBuffer *> *, NSError *) = ^(NSArray<SPOwnedPixelBuffer *> *owned, NSError *error) {
+            dispatch_group_leave(jobs);
             CVPixelBufferRelease(adaptedA);
             CVPixelBufferRelease(adaptedB);
             double seconds = MAX(0, CFAbsoluteTimeGetCurrent() - started);
@@ -1116,23 +1255,52 @@ static SPOwnedPixelBuffer *SPLLGameSample(int width,int height,OSType format,int
     return YES;
 }
 
+- (void)resetPictureTracking {
+    [_doubleRate resetPictureTracking];
+    [_quadRate resetPictureTracking];
+    _bars.resetPictureTracking();
+    _pictureInputs.reset();
+    auto session=_activePicture ?: self;
+    session->_liveInput=nil;
+    @synchronized(self) {
+        _preparingArea={};
+        [_readyPicture invalidate]; _readyPicture=nil;
+    }
+}
+
 - (void)invalidate {
     _liveGuide.reset();
     _fitGameMidpoint = NO;
     [_doubleRate invalidate]; _doubleRate = nil;
     [_quadRate invalidate]; _quadRate = nil;
-    _epoch += 1;
+    @synchronized(self) {
+        ++_epoch;
+        _switchingPicture=NO;
+        [_readyPicture invalidate]; _readyPicture=nil;
+        [_activePicture invalidate]; _activePicture=nil;
+    }
     [self clearFileInput];
-    _liveInput = nil;
-    _liveReuseCount = 0;
+    _liveReuseCount=0;
+    _priorGuidePairs=0;
+    _liveSRInput=NO;
+    _liveOutput=0;
+    _bars={};
+    _pictureInputs.reset();
+    [self releaseProcessor];
+}
+
+- (void)releaseProcessor {
     VTFrameProcessor *processor = _processor;
     _processor = nil;
+    _liveInput = nil;
     _config = nil;
     _inputPool = nil;
     _phasePool = nil;
     _restorePool = nil;
     if (!processor) return;
-    dispatch_async(_queue, ^{ [processor endSession]; });
+    // VT can crash when a session ends before its frames come back, also after a check timed out.
+    // A guided pair may still need its direct retry on the old processor.
+    dispatch_group_notify(_jobs,_queue, ^{ [processor endSession]; });
 }
 
 + (NSDictionary<NSString *, id> *)measureEngine:(SPLowLatencyEngine *)engine

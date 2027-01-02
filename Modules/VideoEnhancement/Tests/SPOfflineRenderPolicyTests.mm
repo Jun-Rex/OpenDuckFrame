@@ -5,7 +5,7 @@
 #import "../SPFileSceneCut.hpp"
 #import "../Offline/SPOfflineColor.hpp"
 #import "../Offline/SPOfflineDrawing.hpp"
-#include "../Offline/SPOfflineBars.hpp"
+#include "../SPPictureBars.hpp"
 #import "../SPFRCLevels.hpp"
 #include <cassert>
 #include <chrono>
@@ -14,6 +14,7 @@
 #include <thread>
 
 using namespace sp::offline;
+using namespace sp::picture;
 
 static void testBars() {
     // P010 with different row pitches, bright coded padding outside the authored crop.
