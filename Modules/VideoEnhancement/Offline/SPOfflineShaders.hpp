@@ -65,7 +65,7 @@ kernel void encode420(texture2d<half, access::read> src [[texture(0)]],
     uv.write(float4(codes * (64.0f / 65535), 0, 0), p);
 }
 
-// A turned picture lies on its side in the model's textures, and upright everywhere else.
+// A turned picture has x and y swapped in the model's textures, and is upright everywhere else.
 kernel void extractLuma(texture2d<half, access::read> src [[texture(0)]],
                         texture2d<half, access::write> dst [[texture(1)]],
                         constant float3 &rgb [[buffer(3)]], constant bool &turned [[buffer(4)]],

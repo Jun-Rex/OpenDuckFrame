@@ -16,12 +16,13 @@ inline NSDictionary *sourceRecord(NSURL *source) {
 inline NSDictionary *recipe(NSURL *source, NSURL *destination, SPOfflineRate rate, NSInteger slow,
                             double start, double duration, SPOfflineUpscale upscale, SPOfflineCodec codec,
                             SPOfflineCleanup cleanup = SPOfflineCleanupNone, bool animation = false,
-                            NSString *fingerprint = nil, bool dynamic = false) {
+                            NSString *fingerprint = nil, bool dynamic = false, bool portrait = false) {
     NSMutableDictionary *key = [sourceRecord(source) mutableCopy];
     [key addEntriesFromDictionary:@{@"target":destination.path, @"rate":@(rate),
              @"slow":@(slow), @"start":@(start), @"duration":@(duration), @"upscale":@(upscale), @"codec":@(codec), @"cleanup":@(cleanup)}];
     if (dynamic) key[@"dynamicMetadata"] = @YES;
     if (animation) key[@"animation"] = @YES; // Absent otherwise, so earlier checkpoints still match.
+    if (portrait) key[@"portrait"] = @YES; // Parts saved through 0.32 are smaller or were enlarged another way.
     if (fingerprint.length) key[@"sourceSHA256"] = fingerprint;
     return key;
 }

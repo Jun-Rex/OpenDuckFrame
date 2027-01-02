@@ -550,6 +550,9 @@ static void testResume(NSURL *root) {
     assert(![initial isEqual:signedKey(@"red")]);
     assert([signedKey(@"red") isEqual:signedKey(@"red")]);
     assert(![signedKey(@"red") isEqual:signedKey(@"blue")]); // Same file metadata, different content.
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
+                                   SPOfflineCleanupNone, false, nil, false, true)]);
+    assert(!initial[@"portrait"]); // landscape checkpoints of earlier versions still match
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate120, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 2, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
     assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 1, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10)]);
@@ -668,6 +671,7 @@ int main(int argc, char **argv) {
     assert(planError({1080,1922}, {1080,1922}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
     assert(planError({1082,1920}, {1082,1920}, SPOfflineUpscale2160, true) == SPOfflineErrorUnsupportedSize);
     assert(planError({2160,3840}, {2160,3840}, SPOfflineUpscaleNone, true) == 0);
+    assert(portrait({1080,1440}) && !portrait({1440,1080}) && !portrait({1080,1080}));
     // A phone clip stored lying down with a rotation.
     assert(planError({1920,1080}, {1080,1920}, SPOfflineUpscale2160, true) == 0);
     assert(CGSizeEqualToSize(target({853.33,480}, SPOfflineUpscaleNone), {854,480}));

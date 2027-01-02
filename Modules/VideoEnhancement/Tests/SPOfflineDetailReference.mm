@@ -123,7 +123,7 @@ struct Pass {
     _luma.push_back(std::make_unique<Image>());
     bool ok = _luma[0]->create(w, h, 16) && _small.create(w, h, 64) && _fitted.create(width, height, 16) &&
         _back.create(width, height, 64);
-    if (h > w) { // on its side, so the model sees no more than 1080 rows
+    if (h > w) { // x and y swapped, so the model sees no more than 1080 rows
         std::swap(w, h);
         ok = ok && _side.create(w, h, 16);
     }

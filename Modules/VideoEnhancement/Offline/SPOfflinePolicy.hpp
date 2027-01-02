@@ -34,7 +34,9 @@ inline bool validAperture(CGSize coded, CGRect rect) {
         CGRectGetMaxX(rect) <= coded.width && CGRectGetMaxY(rect) <= coded.height;
 }
 
-// A portrait picture fits the same box stood on its side.
+inline bool portrait(CGSize size) { return size.height > size.width; }
+
+// A portrait picture fits the same box stood upright.
 inline CGSize target(CGSize display, SPOfflineUpscale height) {
     if (display.width <= 0 || display.height <= 0) return CGSizeZero;
     double scale = 1;
@@ -48,7 +50,7 @@ inline CGSize target(CGSize display, SPOfflineUpscale height) {
     return CGSizeMake(even(display.width), even(display.height));
 }
 
-// The bundled detail model doubles sizes up to 1920 x 1080. Portrait pictures go through it on their side.
+// The bundled detail model doubles sizes up to 1920 x 1080. Portrait pictures go through it with x and y swapped.
 inline bool fitsDetail(CGSize size) {
     return std::max(size.width, size.height) <= 1920 && std::min(size.width, size.height) <= 1080;
 }

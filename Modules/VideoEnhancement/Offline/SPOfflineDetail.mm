@@ -348,7 +348,7 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
     id<MTLCommandQueue> _before, _after;
     std::vector<Pass> _passes;
     Slot _slots[2];
-    bool _turned; // The model takes 1920 across and 1080 down, so a portrait picture goes through on its side.
+    bool _turned; // The model takes 1920 across and 1080 down, so x and y swap places in a portrait picture.
     unsigned _next;
     Scale _color, _luma, _down, _up;
     Texture _small, _scaled;
@@ -402,7 +402,7 @@ BOOL SPOfflineSharpenPicture(CVPixelBufferRef source, CVPixelBufferRef result, f
         *error = detailError(@"The bundled detail model is missing");
         return NO;
     }
-    _turned = source.height > source.width;
+    _turned = portrait(source);
     auto turn = [&](CGSize s) { return _turned ? CGSizeMake(s.height, s.width) : s; };
     CGSize size = turn(source);
     _passes.resize(detailPasses(source, target));

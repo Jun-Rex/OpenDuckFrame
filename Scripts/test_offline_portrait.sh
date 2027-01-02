@@ -2,6 +2,7 @@
 # Real Mac: portrait and rotated movies get the size and the picture of the same movie lying down.
 set -euo pipefail
 ODF="${1:?usage: test_offline_portrait.sh ODF}"
+ODF="$(cd "$(dirname "$ODF")" && pwd -P)/$(basename "$ODF")"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export HOME="$WORK" CFFIXED_USER_HOME="$WORK"

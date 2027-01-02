@@ -213,7 +213,7 @@ static bool testPair(size_t w, size_t h, size_t width, size_t height, bool resiz
 }
 
 /// A portrait picture must come out as the same picture lying down does, up to the largest size.
-static void testPortrait(size_t across, size_t down) {
+static void testPortrait(size_t across, size_t down, size_t scale = 2) {
     NSDictionary *colors = @{(id)kCVImageBufferYCbCrMatrixKey:(id)kCVImageBufferYCbCrMatrix_ITU_R_709_2};
     auto value = [](size_t x, size_t y, int c) {
         return 0.25f + 0.1f*c + 0.2f*((x/37 + y/23) % 2) + 0.12f*sinf(x*0.9f)*cosf(y*0.37f);
@@ -222,17 +222,17 @@ static void testPortrait(size_t across, size_t down) {
     for (bool portrait : {false, true}) {
         const size_t w = portrait ? down : across, h = portrait ? across : down;
         NSError *error = nil;
-        SPOfflineDetail *detail = [[SPOfflineDetail alloc] initWithSource:CGSizeMake(w, h) target:CGSizeMake(2*w, 2*h) colors:colors error:&error];
+        SPOfflineDetail *detail = [[SPOfflineDetail alloc] initWithSource:CGSizeMake(w, h) target:CGSizeMake(scale*w, scale*h) colors:colors error:&error];
         if (!detail) { NSLog(@"%@", error); exit(1); }
         CVPixelBufferRef input = frame(w, h, ^float(size_t x, size_t y, int c) { return portrait ? value(y, x, c) : value(x, y, c); }, true);
-        results[portrait] = frame(2*w, 2*h, ^float(size_t, size_t, int) { return 0; }, true);
+        results[portrait] = frame(scale*w, scale*h, ^float(size_t, size_t, int) { return 0; }, true);
         assert([detail upscale:input into:results[portrait] error:&error]);
         CVPixelBufferRelease(input);
     }
     assert(!CVPixelBufferLockBaseAddress(results[1], kCVPixelBufferLock_ReadOnly));
     const auto base = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddress(results[1]));
     const size_t stride = CVPixelBufferGetBytesPerRow(results[1]);
-    CVPixelBufferRef turned = frame(2*across, 2*down, ^float(size_t x, size_t y, int c) {
+    CVPixelBufferRef turned = frame(scale*across, scale*down, ^float(size_t x, size_t y, int c) {
         return reinterpret_cast<const _Float16 *>(base + x*stride)[4*y + c];
     });
     CVPixelBufferUnlockBaseAddress(results[1], kCVPixelBufferLock_ReadOnly);
@@ -551,6 +551,8 @@ int main() {
         testPair(193, 111, 127, 79, true);
         @autoreleasepool { testPortrait(1920, 1080); }
         @autoreleasepool { testPortrait(1440, 1080); }
+        // Three runs of the model. Its rows then need more room than any other step.
+        @autoreleasepool { testPortrait(480, 270, 8); }
         const size_t w = 256, h = 144;
         // At 4x the model runs twice.
         for (size_t scale : {2, 4}) for (id matrix in @[(id)kCVImageBufferYCbCrMatrix_ITU_R_709_2,
