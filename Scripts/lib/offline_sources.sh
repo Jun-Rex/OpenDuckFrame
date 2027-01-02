@@ -1,6 +1,7 @@
 # Shared by the standalone render probe and the CPU source tests.
 DEPS="$ROOT/ThirdParty"
 OFFLINE_SOURCES=(
+  "$SRC/Offline/SPOfflineDynamic.mm" "$SRC/../MediaCore/Bridge/SPDoviRPU.cpp" -framework Metal
   "$SRC/Offline/SPOfflineSubtitles.mm"
   "$SRC/Offline/SPOfflineAudio.mm" "$SRC/Offline/SPOfflineTracks.mm"
   "$SRC/Offline/SPOfflineMedia.mm" "$SRC/Offline/SPOfflineHDR.mm" "$SRC/Offline/SPOfflineMatroska.mm"

@@ -527,7 +527,7 @@ no HDR10 picture of its own, so its colors are converted and the copy becomes Do
 ProRes and movies joined from several parts lose this data and stay HDR10 or HLG; the
 window says so before the export. All cleanup options work on HDR too. See the [HDR checks](command-line.md#hdr).
 
-Dolby Vision with two video layers (profile 7), linear HDR, HDR that cannot be decoded at 10 bits,
+Dolby Vision with two video layers (profile 7), Dolby Vision 5 joined from several parts, linear HDR, HDR that cannot be decoded at 10 bits,
 interlaced video and protected video cannot be exported. A file appears under
 its name only when it is complete.
 

@@ -168,6 +168,9 @@ if "--native" in sys.argv:
     for path, second in [("export.mp4", 0.2), ("export 2.mov", 0.7)]:
         chapters = [(c["tags"]["title"], round(float(c["start_time"]), 2)) for c in probe(path, "-show_chapters")["chapters"]]
         assert chapters == [("Opening", 0), ("第二章", second)], (path, chapters)
+        tracks = json.loads(subprocess.check_output(["./probe", "--info", path]))["tracks"]
+        kinds = [track["type"] for track in tracks]
+        assert kinds.count("chapters") == 1 and kinds.count("subtitle") == 2, (path, kinds)
 for path in files:
     streams = probe(path, "-show_streams")["streams"]
     audio = [s for s in streams if s["codec_type"] == "audio"]

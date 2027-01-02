@@ -1,4 +1,5 @@
 #import "SPOfflineInternal.hpp"
+#import "SPOfflineDynamic.hpp"
 #import "SPOfflineDrawing.hpp"
 #import "SPOfflineProgress.hpp"
 #import "SPOfflineSource.hpp"
@@ -123,6 +124,7 @@ struct SourcePicture {
 struct Decoded {
     Frame original;
     std::shared_ptr<Middle> middle;
+    std::array<std::shared_ptr<const DynamicMetadata>, 3> metadata;
     CMTime rewind;
     int64_t copies = 1;
 };
@@ -226,6 +228,9 @@ NSError *writingError(AVAssetWriter *writer) {
     Grid _grid;
     CMTime _resume, _rewind, _videoEnd;
     Checkpoints _saved;
+    DynamicSegment _metadata;
+    BOOL _preserve, _dropped;
+    int _compatibility;
     AVAssetReader *_videoReader;
     AVAssetWriter *_segmentWriter;
     AVAssetWriterInput *_segmentInput;
@@ -382,10 +387,14 @@ NSError *writingError(AVAssetWriter *writer) {
     double fps = outputFPS(info.nominalFrameRate, _request.rate);
     CMTimeScale scale = info.timeScale;
     _timeScale = _request.rate >= 60 ? 600000 : scale <= INT32_MAX/2 ? scale * 2 : scale;
+    _preserve = _request.keepsProgress && _request.codec == SPOfflineCodecHEVC10 && info.hdr && !info.joined;
+    if (_preserve && info.dolbyVision.length) _compatibility = [info.dolbyVision isEqual:@"8.4"] ? 4 : 1;
+    _dropped = [info dropsDynamicMetadataInCodec:_request.codec] ||
+        (!_request.keepsProgress && (info.dolbyVision.length || info.hdr10Plus));
     if (_request.keepsProgress) {
         NSDictionary *key = recipe(_request.sourceURL, dest, _request.rate, _request.slowdown, _request.startTime,
                                    _request.duration, _request.upscale, _request.codec, _request.cleanup, _request.animation && interpolate,
-                                   _request.sourceFingerprint);
+                                   _request.sourceFingerprint, info.dolbyVision.length || info.hdr10Plus);
         if (NSError *changed = [info checkSource]) return changed;
         if (_request.bitrate || _request.sharpness > 0) {
             NSMutableDictionary *settings = [key mutableCopy];
@@ -502,10 +511,11 @@ NSError *writingError(AVAssetWriter *writer) {
     // Check the finished container after any segment remux, before publication.
     if (info.hdr) {
         NSError *cause = nil;
-        self.droppedDynamicMetadata = info.dropsDynamicMetadata || _saved.dynamicMetadata();
+        self.droppedDynamicMetadata = _dropped || _saved.dynamicMetadata();
         auto output = [[SPOfflineMediaInfo alloc] initWithURL:_files.movie error:&cause];
-        if (!output || output.assumesPQ || ![output.colors isEqual:info.colors] || output.dropsDynamicMetadata)
-            return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve 10-bit HDR color and static metadata", cause);
+        NSString *expected = !_compatibility ? @"" : _compatibility == 4 ? @"8.4" : @"8.1";
+        if (!output || output.assumesPQ || ![output.colors isEqual:info.colors] || ![output.dolbyVision isEqual:expected])
+            return failure(SPOfflineErrorHDRMetadata, @"Encoder did not preserve HDR color and metadata", cause);
     }
     int64_t length = [NSFileManager.defaultManager attributesOfItemAtPath:_files.movie.path error:nil].fileSize;
     self.estimatedBytesForWholeMovie = std::llround(length * info.duration / CMTimeGetSeconds(_range.duration));
@@ -616,8 +626,11 @@ NSError *writingError(AVAssetWriter *writer) {
     [_segmentWriter finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     if (_segmentWriter.status != AVAssetWriterStatusCompleted) return writingError(_segmentWriter);
-    if (!_saved.commit(_segmentStart, end, rewind, complete, info.dropsDynamicMetadata))
+    bool hasMetadata = !_metadata.pictures.empty();
+    if ((hasMetadata && !_metadata.write(_saved.metadata(_saved.parts.count))) ||
+        !_saved.commit(_segmentStart, end, rewind, complete, _dropped, hasMetadata))
         return failure(SPOfflineErrorWriting, @"Cannot save video progress");
+    _metadata.pictures.clear();
     if (_cancelled.load()) return nil;
     [self enqueueSegment:_saved.parts.count-1 info:info size:size];
     return complete ? nil : [self beginSegment:end];
@@ -627,10 +640,11 @@ NSError *writingError(AVAssetWriter *writer) {
 - (void)enqueueSegment:(NSUInteger)index info:(SPOfflineMediaInfo *)info size:(CGSize)size {
     NSURL *url = _saved.segment(index);
     CMTime offset = recordedTime(_saved.parts[index][@"start"]);
+    NSURL *metadata = [_saved.parts[index][@"metadataBytes"] longLongValue] ? _saved.metadata(index) : nil;
     dispatch_async(_join, ^{
         @autoreleasepool {
             if (self->_cancelled.load()) return;
-            NSError *error = [self join:url offset:offset info:info size:size index:index];
+            NSError *error = [self join:url metadata:metadata offset:offset info:info size:size index:index];
             if (error && !self->_cancelled.load()) {
                 self->_joinError = error;
                 self->_cancelled.store(true);
@@ -641,7 +655,7 @@ NSError *writingError(AVAssetWriter *writer) {
     });
 }
 
-- (NSError *)join:(NSURL *)url offset:(CMTime)offset info:(SPOfflineMediaInfo *)info size:(CGSize)size
+- (NSError *)join:(NSURL *)url metadata:(NSURL *)side offset:(CMTime)offset info:(SPOfflineMediaInfo *)info size:(CGSize)size
             index:(NSUInteger)index {
     auto unreadable = [&](NSString *message, NSError *cause) {
         _badSegment = index;
@@ -656,8 +670,17 @@ NSError *writingError(AVAssetWriter *writer) {
     video.alwaysCopiesSampleData = NO;
     [reader addOutput:video];
     if (![reader startReading]) return unreadable(@"Cannot read segment", reader.error);
+    DynamicSegment metadata;
+    if (side && !metadata.read(side)) return unreadable(@"Cannot read segment metadata", nil);
+    __attribute__((objc_precise_lifetime)) id description = track.formatDescriptions.firstObject;
+    CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)description;
+    if (_compatibility) {
+        NSData *config = doviConfiguration(_compatibility, size, outputFPS(info.nominalFrameRate, _request.rate));
+        description = CFBridgingRelease(doviFormat(format, config));
+        format = (__bridge CMFormatDescriptionRef)description;
+        if (!format) return failure(SPOfflineErrorHDRMetadata, @"Cannot describe Dolby Vision output");
+    }
     if (!_writer) {
-        CMFormatDescriptionRef format = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
         NSError *error = [self openOutput:info size:size hint:format];
         if (error) return error;
     }
@@ -672,14 +695,26 @@ NSError *writingError(AVAssetWriter *writer) {
             CMSampleBufferGetOutputDecodeTimeStamp(sample)};
         if (CMTIME_IS_NUMERIC(timing.decodeTimeStamp)) timing.decodeTimeStamp = CMTimeAdd(timing.decodeTimeStamp, offset);
         CMSampleBufferRef shifted = nullptr;
-        OSStatus status = CMSampleBufferCreateCopyWithNewTiming(nullptr, sample, 1, &timing, &shifted);
+        CMTime local = CMSampleBufferGetOutputPresentationTimeStamp(sample);
+        auto row = metadata.pictures.find(CMTimeConvertScale(local, _timeScale, kCMTimeRoundingMethod_Default).value);
+        if (row != metadata.pictures.end()) {
+            auto picture = row->second;
+            if (picture.rpu)
+                picture.rpu = outputRPU(picture.rpu, [info.dolbyVision isEqual:@"5"], info.coded, info.aperture, size);
+            if (!_compatibility || picture.rpu) shifted = injectMetadata(sample, format, timing, picture);
+            metadata.pictures.erase(row);
+        } else if (!_compatibility) {
+            CMSampleBufferCreateCopyWithNewTiming(nullptr, sample, 1, &timing, &shifted);
+        }
         CFRelease(sample);
-        if (status) return failure(SPOfflineErrorProcessing, @"Segment timing");
+        if (!shifted) return failure(side || _compatibility ? SPOfflineErrorHDRMetadata : SPOfflineErrorProcessing,
+                                     @"Cannot restore video sample timing or metadata");
         NSError *error = [self pumpTracks:NO];
         if (!error && !_cancelled.load() && ![_out appendSampleBuffer:shifted]) error = writingError(_writer);
         CFRelease(shifted);
         if (error) return error;
     }
+    if (!_cancelled.load() && !metadata.pictures.empty()) return unreadable(@"Unmatched segment metadata", nil);
     return _cancelled.load() || reader.status == AVAssetReaderStatusCompleted ? nil : unreadable(@"Incomplete segment", reader.error);
 }
 
@@ -701,12 +736,12 @@ NSError *writingError(AVAssetWriter *writer) {
 
 - (void)removeTemporaryDirectory {
     if (_badSegment != NSNotFound) {
-        [NSFileManager.defaultManager removeItemAtURL:_saved.segment(_saved.parts.count) error:nil];
+        _saved.removeSegment(_saved.parts.count);
         _saved.discardFrom(_badSegment);
     }
     if (_join && _saved.parts.count && !_outputURL && (!_cancelled.load() || _suspended || _joinError)) {
         [NSFileManager.defaultManager removeItemAtURL:_files.movie error:nil];
-        [NSFileManager.defaultManager removeItemAtURL:_saved.segment(_saved.parts.count) error:nil];
+        _saved.removeSegment(_saved.parts.count);
     } else if (_files.directory) [NSFileManager.defaultManager removeItemAtURL:_files.directory error:nil];
     [_saved.lease closeFile];
 }
@@ -765,6 +800,10 @@ NSError *writingError(AVAssetWriter *writer) {
     BOOL ok = [(_segmentInput ?: _out) appendSampleBuffer:sample];
     CFRelease(sample);
     if (!ok) return writingError(_segmentWriter ?: _writer);
+    if (_preserve && frame.dynamic) {
+        CMTime local = CMTimeSubtract(frame.pts, _segmentStart);
+        _metadata.pictures[CMTimeConvertScale(local, _timeScale, kCMTimeRoundingMethod_Default).value] = *frame.dynamic;
+    } else if (frame.dynamic) _dropped = YES;
     _writtenEnd = end;
     _writtenRewind = rewind;
     ++_stats.written;
@@ -844,6 +883,8 @@ NSError *writingError(AVAssetWriter *writer) {
                 a.pts = _grid.output(a.pts);
                 b.pts = _grid.output(b.pts);
                 if (!_throttle->begin()) return false;
+                for (size_t j = 0; j < batch.size(); ++j)
+                    picture.metadata[j] = batch[j].phase > 0.5f ? b.dynamic : a.dynamic;
                 picture.middle = [_frames interpolate:a next:b steps:batch area:pairArea];
                 if (_throttle->limited()) dispatch_group_wait(picture.middle->done, DISPATCH_TIME_FOREVER);
                 _throttle->end();
@@ -925,6 +966,7 @@ NSError *writingError(AVAssetWriter *writer) {
         }
         auto start = Clock::now();
         Frame cleaned = [_cleaner clean:current.frame after:before before:after restart:restart error:error];
+        cleaned.dynamic = current.frame.dynamic;
         _stats.clean.record(start);
         if (cleaned.pixels && changedBrightness(sample(current.frame), sample(cleaned))) {
             *error = failure(SPOfflineErrorCleanup, @"Cleanup changed the brightness of a picture");
@@ -969,6 +1011,8 @@ NSError *writingError(AVAssetWriter *writer) {
         const bool ends = !repeats.empty() && (cut || !raw.pixels || !withinHold(repeat.pts, raw.pts));
         Frame last = ends ? [_frames original:repeat] : Frame{};
         Frame frame = !raw.pixels ? Frame{} : direct && !interpolate ? raw : [_frames original:raw];
+        frame.dynamic = raw.dynamic;
+        if (ends) last.dynamic = repeat.dynamic;
         _throttle->end();
         if (error) return error;
         if ((raw.pixels && !frame.pixels) || (ends && !last.pixels))
@@ -1004,6 +1048,7 @@ NSError *writingError(AVAssetWriter *writer) {
                 return source.middle->error ?: failure(SPOfflineErrorProcessing, @"Frame interpolation");
             _stats.frc.record(source.middle->seconds);
             frames = std::move(source.middle->frames);
+            for (size_t j = 0; j < frames.size(); ++j) frames[j].dynamic = source.metadata[j];
             _stats.generated += frames.size();
             _stats.remade += source.middle->remade;
         } else frames.push_back(source.original);
@@ -1012,6 +1057,7 @@ NSError *writingError(AVAssetWriter *writer) {
             NSError *error = nil;
             SPOfflineDetailTask *task = nil;
             Frame result = [_frames resized:frame pending:&task error:&error];
+            result.dynamic = frame.dynamic;
             if (!result.pixels) return error ?: failure(SPOfflineErrorProcessing, @"Frame scaling");
             if (_throttle->limited() && task) {
                 dispatch_async(_throttle->queue(), ^{

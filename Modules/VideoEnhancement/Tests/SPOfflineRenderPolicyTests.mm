@@ -540,6 +540,8 @@ static void testResume(NSURL *root) {
     auto key = [&] { return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10); };
     NSDictionary *initial = key();
     assert([initial isEqual:key()]);
+    assert(![initial isEqual:recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
+                                     SPOfflineCleanupNone, false, nil, true)]);
     auto signedKey = [&](NSString *digest) {
         return recipe(src, dst, SPOfflineRate60, 1, 0, 10, SPOfflineUpscaleNone, SPOfflineCodecHEVC10,
                       SPOfflineCleanupNone, false, digest);

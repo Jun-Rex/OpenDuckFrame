@@ -104,11 +104,11 @@ for path in ["full.mp4", "full.mkv"]:
     assert run("--decode-hdr", path)["pictures"][0]["codes"] == [64, 64, 502, 502, 940, 940, 64, 960]
 
 # Configuration records only. No Dolby Vision reconstruction or RPU generation.
-for name, profile, base in [("hdr10", 5, 0), ("hdr10", 8, 1), ("hlg", 8, 4)]:
+for name, profile, base in [("hdr10", 4, 2), ("hdr10", 7, 6), ("hdr10", 5, 0), ("hdr10", 8, 1), ("hlg", 8, 4)]:
     data = bytearray(Path(name+".mp4").read_bytes())
     end = data.index(b"hvcC")
-    record = struct.pack(">I4sBBHB19x", 32, b"dvcC" if profile == 5 else b"dvvC",
-                         1, 0, (profile << 9) | (6 << 3) | 5, base << 4)
+    record = struct.pack(">I4sBBHB19x", 32, b"dvcC" if profile < 8 else b"dvvC",
+                         1, 0, (profile << 9) | (6 << 3) | (7 if profile in (4, 7) else 5), base << 4)
     for tag in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"hvc1"]:
         pos = data.rindex(tag, 0, end) - 4
         n = int.from_bytes(data[pos:pos+4], "big")
@@ -118,11 +118,12 @@ for name, profile, base in [("hdr10", 5, 0), ("hdr10", 8, 1), ("hlg", 8, 4)]:
     Path(stem+".mp4").write_bytes(data)
     movie("-i", stem+".mp4", "-strict", "unofficial", "-c", "copy", stem+".mkv")
     for ext in [".mp4", ".mkv"]:
-        if profile == 5:
+        if profile != 8:  # A P5 configuration alone has no matrix for reconstruction.
             run("--info", stem+ext, error=15)
         else:
             info = run("--info", stem+ext)
-            assert info["drops_dynamic_metadata"] and info["dynamic_range"] == name
+            assert not info["drops_dynamic_metadata"] and info["dynamic_range"] == name
+            assert not info["dolby_vision"] and not info["drops_prores"]
 
 # Replace x265's unregistered SEI with a single-window ST 2094-40 message and filler.
 data = bytearray(Path("hdr10.mp4").read_bytes())
@@ -138,7 +139,8 @@ data[pos:pos+size] = sei
 Path("plus.mp4").write_bytes(data)
 movie("-i", "plus.mp4", "-c", "copy", "plus.mkv")
 for path in ["plus.mp4", "plus.mkv"]:
-    assert run("--info", path)["drops_dynamic_metadata"]
+    info = run("--info", path)
+    assert info["hdr10_plus"] and info["drops_prores"] and not info["drops_dynamic_metadata"]
 
 # Static metadata that changes, or dynamic metadata that starts late, must not end an export halfway.
 later = Path("hdr10.mp4").read_bytes()

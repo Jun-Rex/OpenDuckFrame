@@ -44,11 +44,18 @@ bool sp::offline::containerAccepts(AVFileType container, CMFormatDescriptionRef 
     return [writer canAddInput:input];
 }
 
+static bool listsChapters(AVAssetTrack *track) {
+    if ([track.mediaType isEqual:AVMediaTypeText])
+        for (AVAssetTrack *video in [track.asset tracksWithMediaType:AVMediaTypeVideo])
+            if ([[video associatedTracksOfType:AVTrackAssociationTypeChapterList] containsObject:track]) return true;
+    return false;
+}
+
 SPOfflineTrack *sp::offline::assetTrackInfo(AVAssetTrack *track) {
     auto meta = [SPOfflineTrack new];
     meta.assetTrack = track;
     meta.type = [track.mediaType isEqual:AVMediaTypeAudio] ? @"audio" :
-        [track.mediaType isEqual:AVMediaTypeVideo] ? @"video" : @"subtitle";
+        [track.mediaType isEqual:AVMediaTypeVideo] ? @"video" : listsChapters(track) ? @"chapters" : @"subtitle";
     meta.language = track.languageCode ?: track.extendedLanguageTag ?: @"und";
     meta.defaultTrack = track.enabled;
     meta.title = @"";
@@ -66,10 +73,8 @@ SPOfflineTrack *sp::offline::assetTrackInfo(AVAssetTrack *track) {
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     meta.handling = [meta.type isEqual:@"video"] ? SPOfflineTrackHandlingTranscode : SPOfflineTrackHandlingKeep;
     if (!desc) meta.handling = SPOfflineTrackHandlingUnsupported;
-    else if ([meta.type isEqual:@"audio"] && !containerAccepts(AVFileTypeMPEG4, desc, track.mediaType))
-        meta.handling = SPOfflineTrackHandlingTranscode;
-    else if ([meta.type isEqual:@"subtitle"] && !containerAccepts(AVFileTypeMPEG4, desc, track.mediaType))
-        meta.handling = SPOfflineTrackHandlingUnsupported;
+    else if (meta.handling == SPOfflineTrackHandlingKeep && !containerAccepts(AVFileTypeMPEG4, desc, track.mediaType))
+        meta.handling = [meta.type isEqual:@"audio"] ? SPOfflineTrackHandlingTranscode : SPOfflineTrackHandlingUnsupported;
     return meta;
 }
 
@@ -126,7 +131,7 @@ NSError *SourceTracks::open(SPOfflineMediaInfo *info, AVAssetReader *reader, AVA
         if (![writer canAddInput:input])
             return failure(SPOfflineErrorUnsupportedOutput, [@"Cannot write track: " stringByAppendingString:meta.codec]);
         [writer addInput:input];
-        if ([track.reader.track.mediaType isEqual:AVMediaTypeText] &&
+        if ([meta.type isEqual:@"chapters"] &&
             [[info.video associatedTracksOfType:AVTrackAssociationTypeChapterList] containsObject:meta.assetTrack]) {
             auto video = writer.inputs.firstObject;
             if ([video canAddTrackAssociationWithTrackOfInput:input type:AVTrackAssociationTypeChapterList])

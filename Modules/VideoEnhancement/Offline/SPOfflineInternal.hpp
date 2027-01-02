@@ -46,9 +46,11 @@ struct Stats {
     int64_t read = 0, written = 0, generated = 0, remade = 0, cuts = 0, interpolationAreas = 0;
     Timing decode, clean, resize, frc, write, audio, subtitles;
 };
+struct DynamicMetadata;
 struct Frame {
     id pixels = nil;
     CMTime pts = kCMTimeInvalid;
+    std::shared_ptr<const DynamicMetadata> dynamic = nullptr;
     CVPixelBufferRef buffer() const { return (__bridge CVPixelBufferRef)pixels; }
 };
 /// One batch of generated pictures. Wait for `done` before using the rest.

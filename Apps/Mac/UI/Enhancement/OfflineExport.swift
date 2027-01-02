@@ -553,7 +553,10 @@ import UniformTypeIdentifiers
             detailLabel.toolTip = names.joined(separator: "\n")
         } else if let info {
             detailLabel.stringValue = "\(Int(info.displaySize.width))×\(Int(info.displaySize.height))  ·  \(OfflineExportName.rate(info.nominalFrameRate)) FPS  ·  \(OfflineExportText.clock(info.duration))"
-            if let range = Self.ranges[info.dynamicRange] { detailLabel.stringValue += "  ·  \(range)" }
+            var ranges = info.dolbyVision.isEmpty ? [] : [EnhancementText.t("Dolby Vision", "杜比视界") + " \(info.dolbyVision)"]
+            if info.hdr10Plus { ranges.append("HDR10+") }
+            if ranges.isEmpty, let range = Self.ranges[info.dynamicRange] { ranges = [range] }
+            for range in ranges { detailLabel.stringValue += "  ·  \(range)" }
         }
         let enlarged = compactFrame != nil && trial?.comparable == true
         nameLabel.isHidden = enlarged
@@ -614,7 +617,7 @@ import UniformTypeIdentifiers
     /// What the copy will not have, said before the export.
     private var notes: [String] {
         var notes: [String] = []
-        if let info = movies.first(where: { $0.info.dropsDynamicMetadata && needsExport($0) })?.info, let range = Self.ranges[info.dynamicRange] {
+        if let info = movies.first(where: { $0.info.dropsDynamicMetadata(in: codec) && needsExport($0) })?.info, let range = Self.ranges[info.dynamicRange] {
             notes.append(movies.count == 1
                 ? EnhancementText.t("The copy stays HDR (\(range)), without the Dolby Vision or HDR10+ scene adjustments.",
                                     "导出后仍是 HDR（\(range)），但不带杜比视界或 HDR10+ 的逐场景调节。")
@@ -850,6 +853,7 @@ import UniformTypeIdentifiers
         request.codec = codec
         request.bitrate = bitrate
         request.sharpness = Double(sharpness) / 100
+        request.keepsProgress = carriesDynamicMetadata(movie)
         request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial = Trial(job: job, folder: folder)
@@ -891,6 +895,11 @@ import UniformTypeIdentifiers
         }
     }
 
+    /// Only an export in parts can carry it. The clip may be saved, and both sides should look alike.
+    private func carriesDynamicMetadata(_ movie: Movie) -> Bool {
+        !movie.info.dolbyVision.isEmpty || movie.info.hdr10Plus
+    }
+
     private func copyOriginal(_ movie: Movie, from begin: Double, against clip: URL, slowdown: Int) {
         guard let folder = trial?.folder else { return }
         let request = SPOfflineRequest()
@@ -898,6 +907,7 @@ import UniformTypeIdentifiers
         request.destinationURL = folder.appendingPathComponent("original.mp4")
         request.startTime = begin
         request.duration = ExportTrialRange.length
+        request.keepsProgress = carriesDynamicMetadata(movie)
         request.pauseChanged = pauseChanged(folder)
         let job = SPOfflineRender(request: request)
         trial?.original = job

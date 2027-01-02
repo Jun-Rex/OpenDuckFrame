@@ -161,6 +161,12 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
 
 - (BOOL)hdr { return ![_dynamicRange isEqual:@"sdr"]; }
 
+- (BOOL)dropsDynamicMetadataInCodec:(SPOfflineCodec)codec {
+    return (_dolbyVision.length || _hdr10Plus) && (codec != SPOfflineCodecHEVC10 || self.joined);
+}
+
+- (BOOL)dropsDynamicMetadata { return [self dropsDynamicMetadataInCodec:SPOfflineCodecHEVC10]; }
+
 - (BOOL)hasHEV1Video { return [_tracks.firstObject.codec isEqualToString:@"hev1"]; }
 
 - (BOOL)joined {
@@ -181,6 +187,7 @@ static bool fieldCodedAVC(CMFormatDescriptionRef format) {
         return nil;
     }
     _dynamicRange = @"sdr";
+    _dolbyVision = @"";
     _sourceIdentity = sourceRecord(url);
     if ([@[@"mkv", @"webm"] containsObject:url.pathExtension.lowercaseString]) {
         *error = inspectMatroska(self, url);

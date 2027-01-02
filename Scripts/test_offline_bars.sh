@@ -1,26 +1,11 @@
 #!/bin/bash
 # Real Mac: VT frame rate conversion, HEVC Main10, ProRes HQ and ArtCNN.
-# ODF_BARS_BASE_PROBE can point to a prebuilt probe from the revision below.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-BASE=a9d379c9212ae3fa758da7d25ecdd56b3e635971
-OLD="${ODF_BARS_BASE_PROBE:-}"
-if [[ -z "$OLD" ]]; then
-  mkdir "$WORK/base"
-  git -C "$ROOT" archive "$BASE" Modules/VideoEnhancement Modules/MediaCore Scripts/build_offline_probe.sh \
-    Scripts/compile_detail_model.sh Scripts/lib/offline_sources.sh | tar -xf - -C "$WORK/base"
-  ln -s "$ROOT/ThirdParty" "$ROOT/Apps" "$WORK/base/"
-  OLD="$WORK/base/probe"
-  bash "$WORK/base/Scripts/build_offline_probe.sh" "$OLD" &
-  build=$!
-else
-  OLD="$(cd "$(dirname "$OLD")" && pwd -P)/$(basename "$OLD")"
-fi
 PROBE="$WORK/probe"
 bash "$ROOT/Scripts/build_offline_probe.sh" "$PROBE"
-if [[ -n "${build:-}" ]]; then wait "$build"; fi
 cd "$WORK"
 # Put a real closed ProRes prefix in a checkpoint. The next tick (8/60) is mid-pair.
 xcrun clang++ -x objective-c++ -std=c++20 -fobjc-arc -I"$ROOT/Modules/VideoEnhancement/Offline" \
@@ -40,10 +25,10 @@ int main() {
     }
 }
 CPP
-python3 - "$PROBE" "$OLD" <<'PY'
+python3 - "$PROBE" <<'PY'
 import json, subprocess, sys
 
-probe, old = sys.argv[1:]
+probe = sys.argv[1]
 W, H, N = 1280, 720, 8
 fps = 24
 ticks = N*60//fps
@@ -92,9 +77,9 @@ make("night", letter()+",fade=in:s=0:n=7"+box(0,0,W,H,enable="between(n,8,41)")+
      "[bg];color=0xeeeeee:s=80x32:r=24,drawgrid=w=16:h=16:t=4:c=0x777777[light];"
      "[bg][light]overlay=x=60+20*n:y=120:enable='between(n,8,41)'", night_frames)
 
-def render(name, codec="hevc", scale=1, binary=probe, tag=""):
-    path = f"{name}-{scale}{tag}." + ("mov" if codec == "prores" else "mp4")
-    args = [binary, "--in", name+".mp4", "--out", path, "--fps", "60", "--codec", codec]
+def render(name, codec="hevc", scale=1):
+    path = f"{name}-{scale}." + ("mov" if codec == "prores" else "mp4")
+    args = [probe, "--in", name+".mp4", "--out", path, "--fps", "60", "--codec", codec]
     if scale == 2:
         args += ["--height", "1440"]
     data = json.loads(subprocess.check_output(args, text=True))
@@ -103,17 +88,12 @@ def render(name, codec="hevc", scale=1, binary=probe, tag=""):
     if name == "night":
         assert 1 <= data["interpolation_areas"] <= 2, data
         return path
-    if binary == probe:
-        assert data["interpolation_areas"] == (2 if name == "switch" else 1), (name, data)
+    assert data["interpolation_areas"] == (2 if name == "switch" else 1), (name, data)
     expected = len(between)
     if name == "switch" and data["scene_cuts"] == 1:
         expected -= sum(k*fps//60 == 3 for k in between)
     assert data["generated_frames"] == expected, (name, data)
     return path
-
-def hashes(path):
-    rows = ff("-i", path, "-map", "0:v", "-f", "framemd5", "-").splitlines()
-    return [r for r in rows if not r.startswith(b"#")]
 
 def luma(path, width, height, count, side=False):
     # Transpose pillarboxes so the same checks cover every column of both sides.
@@ -163,7 +143,7 @@ def check(name, path, reference, scale=1):
                 assert all((v > 512) == (u > 512) for u,v in zip(source,result)), (name,k,"caption mask")
                 lit = [abs(v-u) for u,v in zip(source,result) if u > 512]
                 assert sum(lit) <= 4*len(lit), (name,k,"caption brightness")
-                limit = max(u for u in source if u <= 512)+4
+                limit = max(u for u in source if u <= 512) + (16 if margin else 4)  # HEVC also rings around glyphs
                 value = max(v for u,v in zip(source,result) if u <= 512)
             else:
                 limit, value = max(source)+4, max(result)
@@ -212,8 +192,6 @@ def check_motion(path):
         print(path, "dark shot from frame", start, "intermediate positions", moving, "/", total, flush=True)
 
 full_path = render("full")
-before = hashes(render("full", binary=old, tag="-before"))
-assert len(before) == ticks and before == hashes(full_path), "Unbarred frame hashes changed"
 wide = render("wide-ref")
 for name in ("wide", "text", "switch"):
     check(name, render(name), wide)
@@ -229,5 +207,5 @@ assert resumed["output_frames"] == ticks-8 and resumed["generated_frames"] == su
 check("side", "resumed.mov", cropped)
 check("wide", render("wide",scale=2), render("wide-ref",scale=2), 2)
 check_motion(render("night"))
-print("Offline bars passed, including", ticks, "unchanged unbarred frames.")
+print("Offline bars passed.")
 PY

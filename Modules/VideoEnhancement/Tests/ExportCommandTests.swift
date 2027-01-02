@@ -286,6 +286,10 @@ private final class InterruptedMovie: URLProtocol, @unchecked Sendable {
         precondition(Origin.movie(base, rate: 60, slow: 1, start: 0, duration: 0, cleanup: 0) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 1) != base)
         precondition(Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0, animation: true) != base)
+        let choices = [(0, 0), (30, 0), (60, 0), (0, 1), (0, 2), (30, 1)].map { sharpness, bitrate in
+            Origin.movie(base, rate: 2, slow: 1, start: 0, duration: 0, cleanup: 0, sharpness: sharpness, bitrate: bitrate)
+        }
+        precondition(choices[0] == base && Set(choices).count == choices.count)
         precondition(same == base, "Keep the staging keys of unfinished transfers stable")
         var interrupted = stage
         interrupted.deliver(path, as: actual)

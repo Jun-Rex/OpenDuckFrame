@@ -392,12 +392,13 @@ func describe(_ error: Error) -> (code: String, message: String) {
         let tracks = info.tracks.filter { $0.type != "video" }.map(trackFields)
         report("info", movie, ["tracks": tracks, "size": [width, height], "fps": decimal(rate, places: 3), "duration": decimal(info.duration, places: 3),
                                "estimated_output_bytes": estimates,
-                               "dynamic_range": info.dynamicRange, "drops_dynamic_metadata": info.dropsDynamicMetadata,
+                               "dynamic_range": info.dynamicRange, "dolby_vision": info.dolbyVision,
+                               "hdr10_plus": info.hdr10Plus, "drops_dynamic_metadata": info.dropsDynamicMetadata,
                                "supports_denoise": SPOfflineRender.supportsCleanup(.noise), "supports_decompress": SPOfflineRender.supportsCleanup(.compression),
                                "has_audio": info.hasAudio, "available_fps": available, "upscaled_sizes": sizes, "can_double_fps": SPOfflineRender.supportsFrameDoubling],
                text: """
                \(movie.lastPathComponent): \(width)×\(height), \(OfflineExportName.rate(rate)) fps, \(Int(info.duration.rounded())) seconds
-               Dynamic range: \(info.dynamicRange)\(info.dropsDynamicMetadata ? " (dynamic metadata will be lost)" : "")
+               Dynamic range: \(([info.dynamicRange] + (info.dolbyVision.isEmpty ? [] : ["Dolby Vision \(info.dolbyVision)"]) + (info.hdr10Plus ? ["HDR10+"] : [])).joined(separator: ", "))\(info.dropsDynamicMetadata ? " (dynamic metadata will be lost)" : "")
                Upscales to: \(sizes.isEmpty ? "not available" : sizes.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value[0])×\($0.value[1])" }.joined(separator: ", "))
                """)
     }
@@ -456,7 +457,10 @@ func describe(_ error: Error) -> (code: String, message: String) {
         guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         // Two movies of one command must not end up in one file.
         guard used.insert(target.path.lowercased()).inserted else { throw refuse(nameTaken) }
+        // Copies made before 0.32 lack this metadata, so they don't count as the same export.
+        let drops = info.dropsDynamicMetadata(in: options.codec)
         let base = "\(Self.attributes(movie)[.size] ?? 0) \(Int(size.width))x\(Int(size.height)) \(decimal(rate, places: 3)) \(options.fileExtension)" + (info.assumesPQ ? " pq" : "")
+            + (!drops && !info.dolbyVision.isEmpty ? " dv" : "") + (!drops && info.hdr10Plus ? " hdr10+" : "")
         let recipe = Origin.movie(base, rate: request.rate.rawValue, slow: request.slowdown, start: request.startTime,
                                   duration: request.duration, cleanup: request.cleanup.rawValue, animation: request.animation,
                                   sharpness: options.sharpness, bitrate: request.bitrate.rawValue)
@@ -546,8 +550,8 @@ func describe(_ error: Error) -> (code: String, message: String) {
         // Another job may have paused while we waited for the drive or read the source.
         guard try !JobStore.standard.reservesCheckpoint(at: target, except: options.jobID) else { throw refuse(pausedTarget) }
         let shape: [String: Any] = ["output": target.path, "dynamic_range": info.dynamicRange,
-                                    "drops_dynamic_metadata": info.dropsDynamicMetadata, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
-        let warning = info.dropsDynamicMetadata ? " (\(info.dynamicRange), dynamic metadata will be lost)" : ""
+                                    "drops_dynamic_metadata": drops, "size": [Int(size.width), Int(size.height)], "fps": decimal(rate, places: 3)]
+        let warning = drops ? " (\(info.dynamicRange), dynamic metadata will be lost)" : ""
         report("started", movie, shape, text: "Exporting \(movie.lastPathComponent) at \(Int(size.width))×\(Int(size.height)), \(OfflineExportName.rate(rate)) fps\(warning)")
         let started = Date.now
         let saved: URL, companions: [URL]
@@ -613,7 +617,7 @@ func describe(_ error: Error) -> (code: String, message: String) {
         }
         let dropped = info.tracks.filter { $0.type != "video" && (!$0.isKept(in: options.codec) || request.slowdown > 1) }
             .map { trackFields($0).merging(["export": "drop"]) { $1 } }
-        let lost = droppedDynamicMetadata ?? info.dropsDynamicMetadata
+        let lost = droppedDynamicMetadata ?? drops
         report("done", movie, shape.merging(["output": saved.path, "source_sha256": digest, "drops_dynamic_metadata": lost,
                                               "subtitles": companions.map(\.path), "dropped_tracks": dropped,
                                               "seconds": decimal(Date.now.timeIntervalSince(started), places: 1)]) { $1 },

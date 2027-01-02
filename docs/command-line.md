@@ -46,7 +46,8 @@ saves it in a folder of your choice, which is created when missing:
 
 The data rate follows the size and frame rate of the result, not the size of the source file. At 4K and 59.94
 fps, `high` takes about 120 Mb/s, `medium` 60 and `low` 40, and the encoder labels them HEVC level 6.1, 5.2 and
-5.1. Many TVs stop at 5.1. In our tests on short live action
+5.1. Many TVs stop at 5.1. An enlarged web movie takes about half of these rates. A lower `--bitrate` alone
+is not a reason to export: a movie that already has the size and frame rate is skipped. In our tests on short live action
 clips, `medium` scored up to 1.3 VMAF points below `high`, and about 3 with added grain. `low` lost 2 to 5
 points, most of it in fast scenes.
 
@@ -94,7 +95,7 @@ Every picture carries the data of its source picture, and a generated one that o
 nearest. Dolby Vision 5 is converted to 8.1, whose base layer plays as HDR10 elsewhere.
 `drops_dynamic_metadata` is true when an HEVC export can't keep it, which is so for movies joined
 from several parts. `--format prores` never keeps it. Dolby Vision 8.1 and HDR10+ then become
-HDR10, and 8.4 becomes HLG. Earlier versions always dropped it and refused Dolby Vision 5.
+HDR10, and 8.4 becomes HLG. A Dolby Vision 5 movie joined from several parts is refused. Earlier versions always dropped it and refused Dolby Vision 5.
 Export such a movie again with `--overwrite` or another name.
 
 Both HEVC Main 10 MP4 and ProRes 422 HQ MOV retain the BT.2020 primaries,
@@ -102,7 +103,7 @@ PQ or HLG transfer function and BT.2020 non-constant luminance matrix. The
 export copies mastering display metadata and MaxCLL/MaxFALL when present.
 HDR is enlarged and cleaned up by the same models as other movies. Cleanup for
 HDR needs 0.31.0. Check `supports_denoise` before selecting `--clean noise`,
-which needs macOS 26.
+which needs macOS 26, as does `--clean light-noise`.
 
 A 10-bit movie can describe its HDR10 mastering display (wide gamut, 400 nits or
 more) and still name no transfer function. It is exported as HDR10 since 0.31.0. Earlier versions
@@ -146,7 +147,7 @@ for a network destination. Allow room for the result and one more copy.
 After an interruption run the same command with the same output path.
 Control-C and SIGTERM leave the checkpoints in place and exit with 130.
 Changing the source contents, file number, size, modification time, output size,
-codec, frame rate, slowdown or time range starts a new render. Older segments
+codec, data rate, frame rate, slowdown, cleanup, sharpness or time range starts a new render. Older segments
 without a source fingerprint cannot be reused. A fresh download has a
 new file identity. Successful publication removes the working files.
 Cancelling an active render discards its unfinished copy. Cancelling an already
@@ -396,11 +397,11 @@ Movies not reached yet get no line.
 The limits are the same as in the app: MP4, MOV, M4V, MKV and WebM in SDR, HDR10 or HLG, up to 1920×1080 when
 upscaling. A larger movie that is still below the requested size fails with
 `unsupported_size`; use `--size original` to change its frame rate only. Frame interpolation,
-including slow motion, needs macOS 15.4 on a real Apple silicon Mac, and `--clean noise` needs
-macOS 26; `--clean compression` has no such limit. Virtual machines do not offer that system video processing; there, add
+including slow motion, needs macOS 15.4 on a real Apple silicon Mac, and `--clean noise` and
+`--clean light-noise` need macOS 26; `--clean compression` has no such limit. Virtual machines do not offer that system video processing; there, add
 `--fps original` to upscale only.
 
-`odf info MOVIE --json` lists sound tracks and subtitles in `tracks`.
+`odf info MOVIE --json` lists sound tracks, subtitles and the chapters of MP4 and MOV files in `tracks`.
 The `sidecar` field gives the extension for a separate subtitle file.
 Unsupported tracks are skipped and listed in `done.dropped_tracks`, which also
 includes sound tracks and subtitles omitted for slow motion. The `export` field

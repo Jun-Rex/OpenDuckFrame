@@ -76,7 +76,7 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 };
 
 @interface SPOfflineTrack : NSObject
-/// "video", "audio" or "subtitle". Handling describes the default MP4 export.
+/// "video", "audio", "subtitle" or "chapters". Handling describes the default MP4 export.
 @property (nonatomic, copy, readonly) NSString *type;
 @property (nonatomic, copy, readonly) NSString *language;
 @property (nonatomic, copy, readonly) NSString *title;
@@ -101,6 +101,11 @@ typedef NS_ENUM(NSInteger, SPOfflineTrackHandling) {
 @property (nonatomic, readonly) BOOL hasHEV1Video;
 /// The exported base layer: "sdr", "hdr10" or "hlg".
 @property (nonatomic, copy, readonly) NSString *dynamicRange;
+/// "5", "8.1", "8.4" or empty.
+@property (nonatomic, copy, readonly) NSString *dolbyVision;
+@property (nonatomic, readonly) BOOL hdr10Plus;
+/// What an export in this format can't keep. The property below describes the default HEVC export.
+- (BOOL)dropsDynamicMetadataInCodec:(SPOfflineCodec)codec NS_SWIFT_NAME(dropsDynamicMetadata(in:));
 @property (nonatomic, readonly) BOOL dropsDynamicMetadata;
 /// Its HDR10 metadata describes a PQ picture, but the movie names no transfer function. Exported as SDR before 0.31.
 @property (nonatomic, readonly) BOOL assumesPQ;
